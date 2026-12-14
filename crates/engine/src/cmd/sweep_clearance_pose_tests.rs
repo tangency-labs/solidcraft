@@ -164,13 +164,13 @@ fn posing_a_position_again_gives_the_same_copy() {
         let firsts: Vec<(Vec<String>, Vec<String>)> = positions
             .iter()
             .map(|&x| {
-                let mut t = pose(&s, &motion, x, &cache, CMD).unwrap();
+                let mut t = pose(&s, &motion, x, &cache).unwrap();
                 let measured = seen_list(&measure(&mut t, &pairs).unwrap());
                 (copy_state(&t), measured)
             })
             .collect();
         for (&x, (state, measured)) in positions.iter().zip(&firsts).rev() {
-            let mut t = pose(&s, &motion, x, &cache, CMD).unwrap();
+            let mut t = pose(&s, &motion, x, &cache).unwrap();
             assert_eq!(&copy_state(&t), state, "{name} at {x}");
             assert_eq!(&seen_list(&measure(&mut t, &pairs).unwrap()), measured, "{name} at {x}");
         }
@@ -556,7 +556,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
-                let t = pose(s, &motion, x, &cache, CMD)?;
+                let t = pose(s, &motion, x, &cache)?;
                 let at = t.world_state()?;
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
                     let bx = world_box(b);
@@ -607,7 +607,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         if live.is_empty() {
             break;
         }
-        let mut t = pose(s, &motion, x, &cache, CMD)?;
+        let mut t = pose(s, &motion, x, &cache)?;
         let seen = measure(&mut t, &live)?;
         measurements += live.len();
         for st in states.iter_mut().filter(|st| !st.frozen) {
@@ -661,7 +661,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let mid = f64::from_bits(bits);
                 let listed: Vec<(String, String)> = members.iter().filter_map(|&i| states.get(i)).map(|st| (st.a.clone(), st.b.clone())).collect();
-                let mut t = pose(s, &motion, mid, &cache, CMD)?;
+                let mut t = pose(s, &motion, mid, &cache)?;
                 let seen = measure(&mut t, &listed)?;
                 measurements += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {

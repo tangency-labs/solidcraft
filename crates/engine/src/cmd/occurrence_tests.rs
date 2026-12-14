@@ -4752,3 +4752,92 @@ fn move_until_contact_refuses_what_it_cannot_do() {
         assert_eq!(s.doc, before, "{params}");
     }
 }
+
+/// The slide is tested on each moving body's exact swept volume, so a contact shorter than any
+/// sample is not missed: a box touching another's side face, moved along [6, -8, 0], would graze
+/// its corner for the first 0.25 mm (they overlap for travel 0 to 0.25), so it does not move; a
+/// sliver 0.01 mm thick 0.02 mm ahead stops it at 0.02.
+#[test]
+fn move_until_contact_misses_no_short_contact() {
+    let mut s = Session::default();
+    boxed(&mut s, "Wall", [10.0, 9.8, 0.0], [10.0, 10.0, 10.0]);
+    let block = boxed(&mut s, "Block", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [6, -8, 0], "until_contact": {}}));
+    let u = &r["until_contact"];
+    assert!(u["travel_mm"].as_f64().unwrap() <= 0.01, "{r}");
+    assert_eq!(u["stopped_by"], json!({"a": "BlockBody", "b": "WallBody"}), "{r}");
+    assert_eq!(u["touching_at_start"], json!([{"a": "BlockBody", "b": "WallBody"}]), "{r}");
+
+    let mut s = Session::default();
+    boxed(&mut s, "Sliver", [0.03, 0.0, 0.0], [0.01, 10.0, 10.0]);
+    let block = boxed(&mut s, "Block", [-10.0, 0.0, 0.0], [10.01, 10.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [5, 0, 0], "until_contact": {"tolerance": 0.001}}));
+    let travel = r["until_contact"]["travel_mm"].as_f64().unwrap();
+    assert!((0.019..=0.02).contains(&travel), "{r}");
+    assert_eq!(r["until_contact"]["stopped_by"]["b"], "SliverBody", "{r}");
+}
+
+/// A part within the clearance where it starts may move away from what is near it, and is
+/// stopped only where the move would bring them closer; every pair where it starts is listed.
+#[test]
+fn move_until_contact_lets_a_part_within_the_clearance_move_away() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    boxed(&mut s, "Side", [0.0, -10.3, 10.0], [40.0, 10.0, 20.0]);
+    let board = boxed(&mut s, "Board", [5.0, 0.0, 20.0], [30.0, 30.0, 2.0]);
+    // 0.3 mm from the side wall, lowered with a 0.5 mm clearance: the wall does not stop it, the
+    // base does, 0.5 mm above it.
+    let r = run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": board, "translate": [0, 0, -15], "until_contact": {"clearance": 0.5, "tolerance": 0.001}}),
+    );
+    let u = &r["until_contact"];
+    let travel = u["travel_mm"].as_f64().unwrap();
+    assert!((9.499..=9.5).contains(&travel), "{r}");
+    assert_eq!(u["stopped_by"]["b"], "BaseBody", "{r}");
+    assert_eq!(u["touching_at_start"], json!([{"a": "BoardBody", "b": "SideBody"}]), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    // Toward the wall it closes the gap at once: no move.
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": board, "translate": [0, -5, 0], "until_contact": {"clearance": 0.5}}));
+    assert!(r["until_contact"]["travel_mm"].as_f64().unwrap() <= 0.01, "{r}");
+    assert_eq!(r["until_contact"]["stopped_by"]["b"], "SideBody", "{r}");
+}
+
+/// A part inside a component placed twice moves in the placement its `path` names, against the
+/// bodies as placed there; the other placement's copy of it is not one of the moving bodies.
+#[test]
+fn move_until_contact_moves_the_placement_its_path_names() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [100.0, 40.0, 10.0]);
+    let (holder, first) = created(&mut s, "Holder");
+    let (_, plug) = created(&mut s, "Plug");
+    run(&mut s, "solid.box", json!({"corner": [5.0, 5.0, 30.0], "length": 10, "width": 10, "height": 10, "body_name": "PlugBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": holder, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let r = run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": plug, "path": [second, plug], "space": "world", "translate": [0, 0, -50], "until_contact": {}}),
+    );
+    let u = &r["until_contact"];
+    let travel = u["travel_mm"].as_f64().unwrap();
+    assert!((19.99..=20.0).contains(&travel), "{r}");
+    assert_eq!(u["stopped_by"]["b"], "BaseBody", "{r}");
+    let e = s.execute("occurrence.move", &json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {}})).unwrap_err().to_string();
+    assert!(e.contains("path"), "a part placed twice needs its path: {e}");
+    let _ = first;
+}
+
+/// Joints that hold the part to something fixed put it back: the reply says it did not move.
+#[test]
+fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
+    let mut s = Session::default();
+    let base = boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let plate = boxed(&mut s, "Plate", [0.0, 0.0, 30.0], [10.0, 10.0, 2.0]);
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": "Plate:1", "at": {"occurrence": "Base:1", "point": [0, 0, 10]}}));
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [0, 0, 5], "until_contact": {}}));
+    assert_eq!(r["reverted"], true, "{r}");
+    assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
+}

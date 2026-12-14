@@ -2097,15 +2097,21 @@ pub struct MoveKeys {
     pub base_transform: Option<BaseTransform>,
     /// Stop at contact (#32341): `translate` gives the direction and the longest travel, and the
     /// occurrence moves along it only as far as it can before one of its bodies comes within
-    /// `clearance` of another body, measured on the exact bodies. A body it touches where it
-    /// starts stops it only where they would pass into each other, so it can slide along that
-    /// body or away from it; a body it overlaps where it starts does not stop it, so a plug
-    /// partly in its socket can be pushed home. Expressions
+    /// `clearance` of another body, found on each moving body's exact swept volume, so nothing is
+    /// passed through. A body it touches, or is within `clearance` of, where it starts stops it
+    /// only where the move brings them closer, so it can slide along that body or away from it; a
+    /// body it overlaps where it starts does not stop it, so a plug partly in its socket can be
+    /// pushed home. Expressions
     /// in `translate` are not kept. A translation only, captured: not with `axis`, `angle`,
     /// `origin`, `matrix`, `to`, `to_matrix`, `base_transform`, `keep_joints` or
     /// `capture: false`. The reply's `until_contact` says how far it moved and what stopped it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub until_contact: Option<UntilContact>,
+}
+
+/// `until_contact.tolerance`: above 0 and at most 1 mm.
+fn until_contact_tolerance(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1})
 }
 
 /// `occurrence.move`'s `until_contact`: what the occurrence stops at.
@@ -2122,7 +2128,7 @@ pub struct UntilContact {
     /// How close to the stop the move ends, in mm: it ends on the clear side, at most this far
     /// from it. Above 0, at most 1. Default: 0.01.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0.0, max = 1.0))]
+    #[schemars(schema_with = "until_contact_tolerance")]
     pub tolerance: Option<f64>,
 }
 
@@ -2216,15 +2222,15 @@ pub struct MoveResult {
 /// What `occurrence.move` with `until_contact` did.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UntilContactResult {
-    /// How far it moved along `translate`, in mm.
+    /// How far it moved along `translate`, in mm: 0 when joints put it back (`reverted`).
     pub travel_mm: f64,
     /// The length of `translate`: the longest it could have moved, in mm.
     pub requested_mm: f64,
     /// The pair it stopped at: a body of the occurrence (`a`) and the body it met (`b`). `null`
     /// when it met nothing and moved the whole of `translate`.
     pub stopped_by: Option<BodyPair>,
-    /// Pairs touching where it started: they stopped it only where they would pass into each
-    /// other.
+    /// Pairs touching, or within `clearance`, where it started: they stopped it only where the
+    /// move brought them closer.
     pub touching_at_start: Vec<BodyPair>,
     /// Pairs overlapping where it started: they did not stop it.
     pub overlapping_at_start: Vec<BodyPair>,

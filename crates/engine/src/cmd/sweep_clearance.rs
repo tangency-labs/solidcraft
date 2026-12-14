@@ -7,6 +7,8 @@
 //! touches, refined by bisection when asked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -66,9 +68,8 @@ enum Motion {
     Joint { id: u64 },
 }
 
-/// A copy of the design with the occurrence at position `x` of its travel. `cmd` is the command
-/// a refusal names.
-fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>, cmd: &str) -> Result<Session> {
+/// A copy of the design with the occurrence at position `x` of its travel.
+fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> Result<Session> {
     #[cfg(test)]
     pose_counts::record();
     let mut t = s.scratch();
@@ -84,12 +85,7 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>, cmd
                     &json!({"occurrence": occurrence, "translate": [d.x, d.y, d.z], "space": "world", "move_grounded": true}),
                 )?;
                 if r.get("reverted").and_then(Value::as_bool) == Some(true) {
-                    let instead = if cmd == CMD {
-                        "sweep one of them with `joint` instead of a `direction`"
-                    } else {
-                        "drive one of them instead (joint.drive, which stops at contact with a contact set)"
-                    };
-                    return Err(bad(cmd, format!("joints hold the occurrence in place: {instead}")));
+                    return Err(bad(CMD, "joints hold the occurrence in place: sweep one of them with `joint` instead of a `direction`"));
                 }
             }
         }
@@ -424,7 +420,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
-                let t = pose(s, &motion, x, &cache, CMD)?;
+                let t = pose(s, &motion, x, &cache)?;
                 let at = t.world_state()?;
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
                     let bx = world_box(b);
@@ -482,7 +478,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut t = match kept.next() {
             Some(t) => t,
-            None => pose(s, &motion, x, &cache, CMD)?,
+            None => pose(s, &motion, x, &cache)?,
         };
         let seen = measure(&mut t, &live)?;
         measurements += live.len();
@@ -539,7 +535,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let mid = f64::from_bits(bits);
                 let listed: Vec<(String, String)> = members.iter().filter_map(|&i| states.get(i)).map(|st| (st.a.clone(), st.b.clone())).collect();
-                let mut t = pose(s, &motion, mid, &cache, CMD)?;
+                let mut t = pose(s, &motion, mid, &cache)?;
                 let seen = measure(&mut t, &listed)?;
                 measurements += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {
@@ -603,49 +599,90 @@ pub(super) struct Seat {
     /// The pair it meets there: a body of the occurrence, then the other. `None`: it met nothing
     /// within the travel.
     pub stopped_by: Option<(String, String)>,
-    /// Pairs touching where it starts: they stop it only where they would pass into each other.
+    /// Pairs touching or within the clearance where it starts: they stop it only where the move
+    /// would bring them closer.
     pub touching_at_start: Vec<(String, String)>,
     /// Pairs overlapping where it starts: they do not stop it.
     pub overlapping_at_start: Vec<(String, String)>,
-    /// Pairs whose distance could not be measured (a mesh or open body): they do not stop it.
+    /// Pairs that could not be measured (a mesh or open body): they do not stop it.
     pub unchecked: Vec<(String, String)>,
 }
 
-/// The least step [`seat`] takes when a gap is smaller: a step past a contact is halved back.
-const SEAT_MIN_STEP: f64 = 0.05;
-
-/// A pair [`seat`] follows.
-struct Watched {
-    pair: (String, String),
-    /// Touching where the slide starts: in contact only once the two overlap, so the occurrence
-    /// may slide along the other body or away from it, but not into it.
-    touching: bool,
+/// When a followed pair counts as met over a stretch of the slide.
+enum Meets {
+    /// The stretch's swept volume shares volume with the other body.
+    Overlap,
+    /// The swept volume comes closer to the other body than this (mm).
+    Within(f64),
 }
 
-impl Watched {
-    fn in_contact(&self, seen: Seen, clearance: f64) -> bool {
-        if self.touching { matches!(seen, Seen::Overlap) } else { seen.in_contact(clearance) == Some(true) }
+/// A pair [`seat`] follows: indexes into the moving bodies and the others, and when it is met.
+struct Followed {
+    moving: usize,
+    other: usize,
+    meets: Meets,
+}
+
+/// The least volume (mm³) that counts as two bodies sharing volume, for bodies of the sizes of
+/// `a` and `b`: below it a face the slide runs along is contact, not overlap.
+fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
+    1e-9 * a.size().max(b.size()).max(1.0).det_powi(3)
+}
+
+/// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
+/// be told, with why.
+fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+    let floor = shared_volume_floor(a, b);
+    match super::interference::measure_overlap(
+        a,
+        b,
+        solidcraft_kernel::measure_mass,
+        |m| super::interference::impossible_overlap(m, a, b),
+        |v| v > floor,
+        true,
+        || false,
+    ) {
+        super::interference::OverlapOutcome::Empty => Ok(false),
+        super::interference::OverlapOutcome::Measured(m) => Ok(m.volume > floor),
+        super::interference::OverlapOutcome::Unchecked { reason, .. } => Err(reason),
     }
 }
 
-/// How far `occurrence` can slide along the unit world `direction`, up to `travel` mm, before
-/// one of its bodies comes within `clearance` of a body of `against` (bodies or occurrences;
-/// default every other solid body), measured on the exact bodies. Every position is tried on a
-/// copy: the design is not changed.
+/// The exact least distance between `a` and `b` (mm), measured on their faces and edges (their
+/// meshes only rule faces out). `Err`: it could not be measured, with why.
+fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
+    let meshed = |x: &solidcraft_kernel::Body| {
+        let chord = (x.size() * 2e-3).max(1e-3);
+        x.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).map(|m| (m, chord)).map_err(|e| e.to_string())
+    };
+    let ((ma, ca), (mb, cb)) = (meshed(a)?, meshed(b)?);
+    let (sa, sb) = (solidcraft_kernel::DistanceShape::new(a, &ma, ca), solidcraft_kernel::DistanceShape::new(b, &mb, cb));
+    match solidcraft_kernel::body_distance(&sa, &sb, f64::INFINITY) {
+        Ok(Some(d)) => Ok(d.distance),
+        Ok(None) => Err("no distance between the bodies".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// How far the occurrence placed at `path` can slide along the unit world `direction`, up to
+/// `travel` mm, before one of its bodies comes within `clearance` of a body of `against` (bodies or
+/// occurrences; default every other solid body). Nothing is moved: the design is not changed.
 ///
-/// Each step is the least gap less `clearance`: a move that long brings no point of the occurrence
-/// closer than that to anything, so the slide cannot pass through a part however thin. A step is
-/// never shorter than [`SEAT_MIN_STEP`]; one that lands in contact is halved back toward the last
-/// clear position until the two are `tolerance` apart, and the stop is that clear position.
+/// The test is exact and continuous. Over the first `t` mm of the slide a moving body passes
+/// through its swept volume ([`solidcraft_kernel::swept_volume`]); the slide meets another body
+/// within those `t` mm exactly when that volume shares volume with it, or comes closer than the
+/// clearance. That grows with `t`, so the first contact is found by halving `t` until the last
+/// clear length and the first one in contact are `tolerance` apart; the stop is the clear one.
+/// No part is passed through, however thin, and no contact is missed between samples.
 ///
-/// Pairs touching where it starts have no gap to step by: while there are any, a step is at most
-/// half the depth of the occurrence's bodies along `direction`, which a contact with them lasts at
-/// least as long as. Pairs overlapping where it starts, such as a plug partly in its socket, are
-/// left out.
+/// Where it starts, a pair that overlaps is left out (a plug partly in its socket is pushed on);
+/// a pair that touches, or is already within the clearance, stops it only where the slide would
+/// bring the two closer than they are: into each other, for a touching pair. Mesh and open bodies
+/// are listed as not measured and never stop it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seat(
     s: &Session,
-    occurrence: u64,
+    path: &[u64],
     direction: Vec3,
     travel: f64,
     against: Option<Vec<String>>,
@@ -654,127 +691,146 @@ pub(super) fn seat(
     cmd: &str,
 ) -> Result<Seat> {
     let scene = Scene::of(s, cmd)?;
-    let moving = scene.under(occurrence);
+    let at_path = |name: &str| scene.paths.get(name).is_some_and(|p| p.starts_with(path));
+    let moving: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| at_path(&b.name)).collect();
     if moving.is_empty() {
         return Err(bad(cmd, "the occurrence holds no solid body to stop at contact"));
     }
-    let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
+    let moving_set: HashSet<&str> = moving.iter().map(|b| b.name.as_str()).collect();
+    let listed = against.clone();
     let candidates = scene.against(s, against, &moving_set, cmd)?;
-    // Pairs whose boxes, the moving one swept over the whole travel, stay apart never meet.
-    let boxes: HashMap<&str, Aabb3> = scene.solid().map(|b| (b.name.as_str(), world_box(b))).collect();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    // The least depth of a moving body along the direction.
-    let mut depth = f64::INFINITY;
-    for a in &moving {
-        let Some(ba) = boxes.get(a.as_str()).filter(|ba| !ba.is_empty()) else { continue };
-        let [low, high] = cad_geom::vec_geom::span_along(ba.min, ba.max, ba.min, direction);
-        depth = depth.min(high - low);
-        let reach = ba.union(&shifted(ba, direction * travel)).inflated(clearance + BOX_SLACK);
-        for b in &candidates {
-            if boxes.get(b.as_str()).is_some_and(|bb| box_gap(&reach, bb) <= 0.0) {
-                pairs.push((a.clone(), b.clone()));
+    let others: Vec<&solidcraft_doc::ModelBody> = candidates.iter().filter_map(|n| scene.world.body(n)).collect();
+    // What the moving bodies' boxes reach over the whole slide: only bodies that box meets can be met.
+    let reach = |b: &solidcraft_doc::ModelBody| {
+        let bx = world_box(b);
+        bx.union(&shifted(&bx, direction * travel)).inflated(clearance + BOX_SLACK)
+    };
+    let reaches: Vec<Aabb3> = moving.iter().map(|b| reach(b)).collect();
+    let meets_box = |bx: &Aabb3| reaches.iter().any(|r| box_gap(r, bx) <= 0.0);
+    let mut seat = Seat { travel, stopped_by: None, touching_at_start: Vec::new(), overlapping_at_start: Vec::new(), unchecked: Vec::new() };
+    // Meshes have no exact faces to sweep or measure: each one in the way is listed, never a stop.
+    let mesh_listed = |b: &solidcraft_doc::ModelBody| match &listed {
+        None => true,
+        Some(tokens) => tokens.iter().any(|t| {
+            *t == b.name
+                || super::joints::occurrence_id(s, Some(&Value::String(t.clone())), cmd)
+                    .is_ok_and(|id| id != 0 && scene.paths.get(&b.name).is_some_and(|p| p.contains(&id)))
+        }),
+    };
+    for b in scene.world.bodies.iter().filter(|b| b.body.is_mesh()) {
+        if at_path(&b.name) {
+            // A moving mesh: listed against each body its slide could reach.
+            let r = reach(b);
+            for o in others.iter().filter(|o| box_gap(&r, &world_box(o)) <= 0.0) {
+                seat.unchecked.push((b.name.clone(), o.name.clone()));
+            }
+        } else if mesh_listed(b) && meets_box(&world_box(b)) {
+            for (m, r) in moving.iter().zip(&reaches) {
+                if box_gap(r, &world_box(b)) <= 0.0 {
+                    seat.unchecked.push((m.name.clone(), b.name.clone()));
+                }
             }
         }
     }
-    if pairs.len() > MAX_PAIRS {
-        return Err(bad(cmd, format!("{} pairs to check, at most {MAX_PAIRS}: narrow `until_contact.against`", pairs.len())));
+    let mut followed: Vec<Followed> = Vec::new();
+    for (i, r) in reaches.iter().enumerate() {
+        for (j, b) in others.iter().enumerate() {
+            if box_gap(r, &world_box(b)) > 0.0 {
+                continue;
+            }
+            if followed.len() >= MAX_PAIRS {
+                return Err(bad(cmd, format!("more than {MAX_PAIRS} pairs to check: narrow `until_contact.against`")));
+            }
+            followed.push(Followed { moving: i, other: j, meets: Meets::Overlap });
+        }
     }
-    let mut seat = Seat { travel, stopped_by: None, touching_at_start: Vec::new(), overlapping_at_start: Vec::new(), unchecked: Vec::new() };
-    if pairs.is_empty() {
-        return Ok(seat);
-    }
-    let cache: Arc<Mutex<PairCache>> = Arc::default();
-    let motion = Motion::Slide { occurrence, direction };
-    let mut measurements = 0usize;
-    let look = |x: f64, pairs: &[(String, String)], measurements: &mut usize| -> Result<Vec<Seen>> {
-        if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
+    let name = |f: &Followed| {
+        (moving.get(f.moving).map(|b| b.name.clone()).unwrap_or_default(), others.get(f.other).map(|b| b.name.clone()).unwrap_or_default())
+    };
+    let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
+    // Where it starts: every pair is sorted before anything returns.
+    let mut kept: Vec<Followed> = Vec::new();
+    for mut f in followed {
+        if cancelled() {
             return Err(bad(cmd, "cancelled"));
         }
-        *measurements += pairs.len();
-        if *measurements > MAX_MEASUREMENTS {
-            return Err(bad(cmd, format!("more than {MAX_MEASUREMENTS} measurements: narrow `until_contact.against` or shorten the move")));
-        }
-        let mut t = pose(s, &motion, x, &cache, cmd)?;
-        let seen = measure(&mut t, pairs)?;
-        Ok(pairs.iter().map(|(a, b)| seen.get(&key(a, b)).copied().unwrap_or(Seen::Unchecked)).collect())
-    };
-    let at_start = look(0.0, &pairs, &mut measurements)?;
-    let mut watched: Vec<Watched> = Vec::new();
-    // Each watched pair's gap less `clearance` where the occurrence is: how far it may move.
-    let mut free: Vec<f64> = Vec::new();
-    for (pair, seen) in pairs.into_iter().zip(at_start) {
-        match seen {
-            Seen::Unchecked => seat.unchecked.push(pair),
-            Seen::Overlap => seat.overlapping_at_start.push(pair),
-            Seen::Gap(d) if d <= tolerance => {
-                seat.touching_at_start.push(pair.clone());
-                watched.push(Watched { pair, touching: true });
-                free.push(f64::INFINITY);
-            }
-            Seen::Gap(d) if d - clearance <= tolerance => {
-                // Already within the clearance: it stops here.
-                seat.travel = 0.0;
-                seat.stopped_by = Some(pair);
-                return Ok(seat);
-            }
-            Seen::Gap(d) => {
-                watched.push(Watched { pair, touching: false });
-                free.push(d - clearance);
-            }
-        }
-    }
-    if watched.is_empty() {
-        return Ok(seat);
-    }
-    let live: Vec<(String, String)> = watched.iter().map(|w| w.pair.clone()).collect();
-    let touch_step = if watched.iter().any(|w| w.touching) { (depth / 2.0).max(SEAT_MIN_STEP) } else { f64::INFINITY };
-    let mut x = 0.0;
-    loop {
-        let nearest = free.iter().enumerate().min_by(|p, q| p.1.total_cmp(q.1)).map(|(i, f)| (i, *f));
-        if let Some((i, f)) = nearest
-            && f <= tolerance
-        {
-            seat.travel = x;
-            seat.stopped_by = live.get(i).cloned();
-            return Ok(seat);
-        }
-        if x >= travel {
-            return Ok(seat);
-        }
-        let step = nearest.map_or(f64::INFINITY, |(_, f)| f).max(SEAT_MIN_STEP).min(touch_step);
-        let next = (x + step).min(travel);
-        let seen = look(next, &live, &mut measurements)?;
-        let hit = watched.iter().zip(&seen).position(|(w, v)| w.in_contact(*v, clearance));
-        let Some(mut hit) = hit else {
-            // Clear here. A pair not measured here no longer bounds the step.
-            free = watched
-                .iter()
-                .zip(&seen)
-                .map(|(w, v)| match v {
-                    Seen::Gap(d) if !w.touching => d - clearance,
-                    _ => f64::INFINITY,
-                })
-                .collect();
-            x = next;
-            continue;
-        };
-        // Past a contact: halve back toward the last clear position.
-        let (mut lo, mut hi) = (x, next);
-        while hi - lo > tolerance {
-            let mid = (lo + hi) / 2.0;
-            let seen = look(mid, &live, &mut measurements)?;
-            match watched.iter().zip(&seen).position(|(w, v)| w.in_contact(*v, clearance)) {
-                Some(j) => {
-                    hi = mid;
-                    hit = j;
+        let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
+        match shares_volume(&a.body, &b.body) {
+            Err(_) => seat.unchecked.push(name(&f)),
+            Ok(true) => seat.overlapping_at_start.push(name(&f)),
+            Ok(false) => match gap(&a.body, &b.body) {
+                Err(_) => seat.unchecked.push(name(&f)),
+                Ok(d) if d <= tolerance => {
+                    seat.touching_at_start.push(name(&f));
+                    kept.push(f);
                 }
-                None => lo = mid,
-            }
+                Ok(d) if d - clearance <= tolerance => {
+                    // Within the clearance already: met only where the slide brings it closer.
+                    seat.touching_at_start.push(name(&f));
+                    f.meets = Meets::Within(d - tolerance);
+                    kept.push(f);
+                }
+                Ok(_) => {
+                    if clearance > 0.0 {
+                        f.meets = Meets::Within(clearance);
+                    }
+                    kept.push(f);
+                }
+            },
         }
-        seat.travel = lo;
-        seat.stopped_by = live.get(hit).cloned();
+    }
+    if kept.is_empty() {
         return Ok(seat);
     }
+    // The first followed pair met over the first `t` mm, if any.
+    let mut sweeps = 0usize;
+    let mut met = |t: f64| -> Result<Option<usize>> {
+        if cancelled() {
+            return Err(bad(cmd, "cancelled"));
+        }
+        sweeps += 1;
+        if sweeps > MAX_REFINEMENTS + 1 {
+            return Err(bad(cmd, "the stop was not found within the halvings allowed: raise `until_contact.tolerance`"));
+        }
+        let motion = solidcraft_kernel::api::sweep::SolidMotion::Slide { by: direction * t };
+        let mut swept: Vec<Option<solidcraft_kernel::Body>> = vec![None; moving.len()];
+        for (k, f) in kept.iter().enumerate() {
+            let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
+            let Some(slot) = swept.get_mut(f.moving) else { continue };
+            if slot.is_none() {
+                let volume = solidcraft_kernel::swept_volume(&a.body, &motion)
+                    .map_err(|e| bad(cmd, format!("{} could not be swept along the move to find where it stops: {e}", a.name)))?;
+                *slot = Some(volume);
+            }
+            let Some(volume) = slot.as_ref() else { continue };
+            let hit = match f.meets {
+                Meets::Overlap => shares_volume(volume, &b.body),
+                Meets::Within(limit) => gap(volume, &b.body).map(|d| d < limit),
+            }
+            .map_err(|why| bad(cmd, format!("whether {} meets {} on the way could not be measured: {why}", a.name, b.name)))?;
+            if hit {
+                return Ok(Some(k));
+            }
+        }
+        Ok(None)
+    };
+    let Some(mut hit) = met(travel)? else {
+        return Ok(seat);
+    };
+    let (mut lo, mut hi) = (0.0, travel);
+    while hi - lo > tolerance {
+        let mid = (lo + hi) / 2.0;
+        match met(mid)? {
+            Some(k) => {
+                hi = mid;
+                hit = k;
+            }
+            None => lo = mid,
+        }
+    }
+    seat.travel = lo;
+    seat.stopped_by = kept.get(hit).map(name);
+    Ok(seat)
 }
 
 /// Per-thread count of the positions posed, for the tests; no production instrumentation.
