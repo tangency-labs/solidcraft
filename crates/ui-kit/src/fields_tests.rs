@@ -2579,7 +2579,7 @@ fn a_paste_inside_a_token_lands_after_it() {
 #[test]
 fn doubled_braces_stay_literal_braces() {
     let field = TokenField::new("{{value}} {value}");
-    assert_eq!(field.text.borrow().spans(), [10..17], "doubled braces read as words, not as a token");
+    assert_eq!(field.text.borrow().spans(), [std::ops::Range { start: 10, end: 17 }], "doubled braces read as words, not as a token");
     let output = field.frame(vec![]);
     let (_, galley) = painted_galley(&output, "{{value}} {value}");
     let chips: Vec<&str> = galley
@@ -2594,7 +2594,7 @@ fn doubled_braces_stay_literal_braces() {
     assert_eq!(field.text(), "{{value}} ");
     field.at(9, 9, key(egui::Key::Backspace));
     assert_eq!(field.text(), "{{value} ", "a literal brace goes one character at a time");
-    assert_eq!(TokenText::new("{{{value}}}", TEMPLATE_TOKENS, 1024).spans(), [2..9], "a brace, the token, a brace");
+    assert_eq!(TokenText::new("{{{value}}}", TEMPLATE_TOKENS, 1024).spans(), [std::ops::Range { start: 2, end: 9 }], "a brace, the token, a brace");
 }
 
 #[test]
