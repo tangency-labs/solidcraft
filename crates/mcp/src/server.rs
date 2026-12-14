@@ -21,9 +21,9 @@ use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::tools::call_tool_with;
 use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tools::{call_tool_with, text_result};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -410,15 +410,28 @@ fn side_probe(side: &Mutex<Option<Side>>) -> Option<Side> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_CANCELS: usize = 256;
 
-/// JSON-RPC request `id`s carried by one incoming line (one for a single request object, or every
-/// request's id in a JSON-RPC batch array). Notifications and invalid JSON yield none.
+/// Cap the requests a headless `running` lists, for the same reason: requests read behind the
+/// first 256 still waiting are answered as ever but not listed.
 #[cfg(not(target_arch = "wasm32"))]
-fn request_ids(line: &str) -> Vec<Value> {
+const MAX_LISTED: usize = 256;
+
+/// The JSON-RPC requests carried by one incoming line (one for a single request object, or every
+/// request in a JSON-RPC batch array), each as `{id, method, tool?}`: how a headless `running`
+/// lists it, never with its arguments. Notifications and invalid JSON yield none.
+#[cfg(not(target_arch = "wasm32"))]
+fn requests(line: &str) -> Vec<Value> {
     let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
     let one = |v: &Value| {
         let o = v.as_object()?;
-        o.get("method").and_then(Value::as_str)?;
-        o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64())).cloned()
+        let method = o.get("method").and_then(Value::as_str)?;
+        let id = o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?;
+        let mut row = json!({"id": id, "method": method.chars().take(64).collect::<String>()});
+        if method == "tools/call"
+            && let Some(tool) = o.get("params").and_then(|p| p.get("name")).and_then(Value::as_str)
+        {
+            row["tool"] = json!(tool.chars().take(64).collect::<String>());
+        }
+        Some(row)
     };
     match &msg {
         Value::Object(_) => one(&msg).into_iter().collect(),
@@ -435,19 +448,36 @@ struct FlightState {
     current_cancel: Arc<AtomicBool>,
     queued_ids: Vec<Value>,
     cancelled_queued: Vec<Value>,
+    /// Requests read and not yet answered, as [`requests`] lists them, with when each was read
+    /// (at most [`MAX_LISTED`]).
+    unanswered: Vec<(Value, Instant)>,
+    /// The options tools run with now, for a reply sent from the stdin reader: kept up to date
+    /// as each message is taken and answered.
+    options: Options,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FlightState {
-    fn new() -> Self {
-        Self { current_ids: Vec::new(), current_cancel: Arc::new(AtomicBool::new(false)), queued_ids: Vec::new(), cancelled_queued: Vec::new() }
+    fn new(options: Options) -> Self {
+        Self {
+            current_ids: Vec::new(),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            queued_ids: Vec::new(),
+            cancelled_queued: Vec::new(),
+            unanswered: Vec::new(),
+            options,
+        }
     }
 
-    fn enqueue(&mut self, ids: &[Value]) {
-        self.queued_ids.extend(ids.iter().cloned());
+    fn enqueue(&mut self, requests: &[Value]) {
+        let now = Instant::now();
+        self.queued_ids.extend(requests.iter().map(|r| r["id"].clone()));
+        let room = MAX_LISTED.saturating_sub(self.unanswered.len());
+        self.unanswered.extend(requests.iter().take(room).map(|r| (r.clone(), now)));
     }
 
-    fn start(&mut self, ids: Vec<Value>) -> Arc<AtomicBool> {
+    fn start(&mut self, ids: Vec<Value>, options: Options) -> Arc<AtomicBool> {
+        self.options = options;
         let mut already_cancelled = false;
         for id in &ids {
             if let Some(pos) = self.queued_ids.iter().position(|q| q == id) {
@@ -464,9 +494,31 @@ impl FlightState {
         flag
     }
 
-    fn finish(&mut self) {
-        self.current_ids.clear();
+    fn finish(&mut self, options: Options) {
+        self.options = options;
+        let answered = std::mem::take(&mut self.current_ids);
+        // By id: a client that reuses the id of a request still waiting (against JSON-RPC) loses
+        // that one from the listing too, nothing worse.
+        self.unanswered.retain(|(r, _)| !answered.contains(&r["id"]));
         self.current_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    /// What `running` answers in a headless session while a call is being handled: this client's
+    /// requests, that one and those behind it, with `running_s`, `queued` and `self` as the app
+    /// gives them; each names its JSON-RPC `method` (and `tool`) where the app names a command.
+    fn running(&self) -> Value {
+        let rows: Vec<Value> = self
+            .unanswered
+            .iter()
+            .map(|(request, since)| {
+                let mut row = request.clone();
+                row["running_s"] = json!((since.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                row["queued"] = json!(!self.current_ids.contains(&request["id"]));
+                row["self"] = json!(true);
+                row
+            })
+            .collect();
+        json!({"running": rows})
     }
 
     /// Record a `notifications/cancelled` for `request_id`. Returns `true` when `request_id`
@@ -1061,7 +1113,7 @@ impl Server {
         // picked up yet is not queued behind it. A `running` answered apart is never queued, so it
         // never counts.
         let in_flight = AtomicUsize::new(0);
-        let flight = Mutex::new(FlightState::new());
+        let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
@@ -1129,7 +1181,7 @@ impl Server {
                             if in_flight.load(Ordering::SeqCst) > 0
                                 && let Some((id, tool_name, args)) = side_call(line)
                                 && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
-                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
+                                && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
                             {
                                 let side_out = reader_out.clone();
                                 let own_args = with_own_document(&tool_name, &args, own.as_deref());
@@ -1149,14 +1201,36 @@ impl Server {
                                     continue;
                                 }
                             }
+                            // No side to ask means a headless session. (`Auto` gets one once it
+                            // bridges to an app, but `side` is refreshed only around calls: if it
+                            // bridges during the call in flight, this lists this client's requests
+                            // only.) The session answers nothing until its call returns, but this
+                            // server has read that call: `running` lists it at once instead of
+                            // waiting behind it.
+                            if in_flight.load(Ordering::SeqCst) > 0
+                                && side.lock().is_ok_and(|s| s.is_none())
+                                && let Some((id, tool_name, _)) = side_call(line)
+                                && tool_name == "running"
+                            {
+                                let (listing, options) =
+                                    flight.lock().map(|f| (f.running(), f.options)).unwrap_or_else(|_| (json!({"running": []}), Options::default()));
+                                let mut result = text_result(&listing, false, options);
+                                if options.structured {
+                                    structure(&mut result);
+                                }
+                                // The client may be gone; the main loop sees that on its own write.
+                                let _ = reader_out.send(response(id, result).to_string());
+                                continue;
+                            }
                         }
-                        let ids = match &incoming {
-                            Incoming::Line(line) => request_ids(line),
+                        let requests = match &incoming {
+                            Incoming::Line(line) => requests(line),
                             Incoming::Refused(_) => Vec::new(),
                         };
                         if let Ok(mut f) = flight.lock() {
-                            f.enqueue(&ids);
+                            f.enqueue(&requests);
                         }
+                        let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
                         in_flight.fetch_add(1, Ordering::SeqCst);
                         if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
                             break;
@@ -1167,7 +1241,8 @@ impl Server {
                 let mut watch = WatchMode::Idle;
                 let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
-                    let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids));
+                    let listed = self.inner.tools().listed;
+                    let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
                     self.inner.tools().cancel = cancel_flag;
                     self.inner.tools().remote_call_succeeded = false;
                     if let Ok(mut s) = side.lock() {
@@ -1184,7 +1259,7 @@ impl Server {
                     }
                     self.inner.tools().cancel = None;
                     if let Ok(mut f) = flight.lock() {
-                        f.finish();
+                        f.finish(self.inner.tools().listed);
                     }
                     let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
                     if remote_ok {

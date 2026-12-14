@@ -1152,6 +1152,35 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
 }
 
+/// #31221: an annotation plane on XY offset by `1 - w` in an inch design (`w` at 0.2 in) is drawn
+/// where the features would put that plane, 0.8 in (20.32 mm) up, not at the millimetre reading
+/// (-4.08 mm).
+#[test]
+fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() {
+    use solidcraft_engine::doc::annotations::{AnnotationPlane, PlaneSource};
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "0.2"})).unwrap();
+    let doc = h.app.session.doc_mut();
+    let id = doc.allocate_id().unwrap();
+    let on = solidcraft_engine::doc::PlaneRef::Offset {
+        base: Box::new(solidcraft_engine::doc::PlaneRef::Origin { name: "XY".into() }),
+        distance: solidcraft_engine::doc::expr::Expr::new("1 - w"),
+    };
+    doc.annotations.planes.push(AnnotationPlane {
+        id,
+        component: 0,
+        name: "Shelf".into(),
+        on: PlaneSource::Plane { plane: on },
+        sketch: solidcraft_engine::doc::sketch::Sketch::new(),
+        frames: Vec::new(),
+        datums: Vec::new(),
+        hidden: false,
+    });
+    let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
+    assert!((z - 20.32).abs() < 1e-9, "the annotation plane is drawn at z {z}");
+}
+
 /// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
 /// plane is a row with its eye, and the folder's eye hides them all.
 #[test]

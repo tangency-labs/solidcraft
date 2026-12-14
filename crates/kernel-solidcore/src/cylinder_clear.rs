@@ -183,6 +183,25 @@ impl Body {
             return false;
         }
         let Some(n) = unit(n_raw) else { return false };
+        // A body another kernel holds: its kernel's proof, so no record of it is made.
+        let column = solidcraft_kernel_api::RunOnColumn {
+            origin: o,
+            normal: n,
+            radius,
+            top,
+            column_min: [column_box.min.x, column_box.min.y, column_box.min.z],
+            column_max: [column_box.max.x, column_box.max.y, column_box.max.z],
+            plane_limit,
+            margin,
+        };
+        match self
+            .held_body()
+            .map(|held| crate::guard("run-on clearance", || held.faces_clear_of_run_on(&column).transpose().map_err(crate::KernelError::from)))
+        {
+            Some(Ok(Some(clear))) => return clear,
+            Some(Err(e)) => log::warn!("the body's kernel gives no run-on clearance ({e}); its record answers"),
+            Some(Ok(None)) | None => {}
+        }
         let record = self.kernel_record();
         if !(record.tolerance.is_finite() && record.tolerance >= 0.0) {
             return false;

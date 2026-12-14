@@ -1,5 +1,6 @@
 //! STEP export regressions found by round-tripping the robustness designs: a body the app built
 //! must export, and read back as the same solid.
+#![cfg(feature = "solidcore")]
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;

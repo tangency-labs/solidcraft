@@ -88,6 +88,45 @@ fn mcp_rejects_unknown_flags_and_missing_values() {
     assert!(structured.status.success(), "{}", String::from_utf8_lossy(&structured.stderr));
 }
 
+/// An option that names one file or one value is refused when given twice: all but the first
+/// were left out without a word.
+#[test]
+fn an_option_given_twice_is_refused_instead_of_using_the_first() {
+    let dir = Scratch::new("option-twice");
+    let design = parametric_design(&dir);
+    let (design, a, b) = (design.to_str().unwrap(), dir.0.join("a.sc"), dir.0.join("b.sc"));
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let cases: [(&[&str], &str); 16] = [
+        (&["run", "--in", design, "--save", a, "--save", b], "run: --save may be given only once"),
+        (&["run", "--in", design, "--in", b], "run: --in may be given only once"),
+        (&["run", "--in", design, "--json-out", a, "--json-out", b], "run: --json-out may be given only once"),
+        (&["run", "--in", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
+        (&["eval", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
+        (&["eval", "--in", design, "--in", b], "eval: --in may be given only once"),
+        (&["eval", design, "--json-out", a, "--json-out", b], "eval: --json-out may be given only once"),
+        (&["script", design, "--out", a, "--out", b], "script: --out may be given only once"),
+        (&["export-snapshot", design, "--out", a, "--out", b], "export-snapshot: --out may be given only once"),
+        (&["check", design, "--json-out", a, "--json-out", b], "check: --json-out may be given only once"),
+        (&["snapshot", design, "--out", a, "--out", b], "snapshot: --out may be given only once"),
+        (&["snapshot", design, "--out", a, "--view", "top", "--view", "front"], "snapshot: --view may be given only once"),
+        (&["plugin", "test", design, "--out", a, "--out", b], "plugin test: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--out", a, "--out", b], "fuzz: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--count", "1"], "fuzz: --count may be given only once"),
+        (&["fuzz-one", "1", "--steps", "0", "--steps", "1"], "fuzz-one: --steps may be given only once"),
+    ];
+    for (args, expected) in cases {
+        let output = cli().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!Path::new(a).exists() && !Path::new(b).exists(), "{args:?}: wrote a file");
+    }
+    let output = cli().args(["mcp", "--headless", "--in", design, "--in", b]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mcp: --in may be given only once"), "{stderr}");
+}
+
 #[test]
 fn mcp_render_gpu_bridges_to_auto_discovered_running_app_with_note() {
     let dir = Scratch::new("mcp-render-gpu");

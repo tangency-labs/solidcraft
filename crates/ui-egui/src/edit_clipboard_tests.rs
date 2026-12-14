@@ -1297,6 +1297,8 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
 #[test]
 fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     let (mut h, _) = rectangle();
+    // Only with the double-Esc preference on (off by default) could two Escapes finish it.
+    h.app.preferences.escape_twice_finishes_sketch = true;
     crate::install_logic_input_guard(&h.ctx);
     assert!(super::copy(&mut h.app));
     h.app.run("select.clear", json!({})).unwrap();

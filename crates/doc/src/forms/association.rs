@@ -3,7 +3,7 @@ use super::{
     Definition,
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
-use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
+use crate::kernel::form_maths::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{

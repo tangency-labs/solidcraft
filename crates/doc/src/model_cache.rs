@@ -1424,6 +1424,7 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1518,6 +1519,8 @@ impl SavedModel {
                 hole_start_moved: BTreeMap::new(),
                 // Like the hole's note, read from the evaluation that made the cut.
                 cut_splits: BTreeMap::new(),
+                // Said by the command that made the grid, not on opening.
+                slow_cuts: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -2211,6 +2214,10 @@ impl Model {
         // A failing feature's warning is as it failed: evaluating adds no notes to it either.
         for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
+            // A Cell Grid saved up to 0.64.0 kept its size note as a warning (#32143).
+            if matches!(f.kind, crate::FeatureKind::CellGrid { .. }) {
+                r.warning = crate::eval::without_slow_cut_note(r.warning.take());
+            }
         }
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();

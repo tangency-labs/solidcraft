@@ -1,1 +1,0 @@
-boolean: two crossings of a curve and a surface that 1e-4 of a large parameter interval called one stay two points where they lie farther apart than the solve's tolerance and the curve leaves the surface between them (#29889)

@@ -48,6 +48,7 @@ fn wall(s: &Session) -> solidcraft_kernel::Body {
     s.model.state().body("Wall").map(|b| b.body.clone()).unwrap()
 }
 
+#[cfg(feature = "solidcore")]
 /// The R1 round on the slab's end edge at x = −60 works after the join, as it does on the 3 mm
 /// slab (and on the 3.5 mm one before the loft), and adds no crossed face of its own.
 #[test]

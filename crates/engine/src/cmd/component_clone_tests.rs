@@ -770,6 +770,7 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
     check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn frozen_r6_bore_copy_uses_current_geometry_despite_mesh_measure_bias() {
     use cad_values::Vec3;
@@ -1312,6 +1313,36 @@ fn paste_new_copies_face_features_that_name_no_body() {
         let changed = volume(&mut s, new);
         assert!((changed - built).abs() > 1.0, "{cmd}: {changed}");
     }
+}
+
+/// A Revolve To Object on a face of another body of its component: an XZ ring 5..8 by 4 about
+/// Z, stopped by the x = 0 face of a 2 x 12 x 4 fence, a quarter turn, 39π, plus the fence's
+/// 96. Paste New builds the copy with no failing feature, its target face anchored to the
+/// copy's own fence (component and path), and the same volume.
+#[test]
+fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
+    use solidcraft_doc::{FeatureKind, ObjectRef, construct::GeoRef};
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"corner":[0,0,-2],"length":2,"width":12,"height":4,"body_name":"Fence"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"R"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[8,4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"R","axis":"Z","operation":"new","to":{"face":[0,11,0]},"body_name":"B"}));
+    let want = 96.0 + 39.0 * std::f64::consts::PI;
+    near(volume(&mut s, part), want);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    let occurrence = s.doc.occurrence_of(new).unwrap().id;
+    let revolve = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Revolve { .. })).unwrap();
+    let FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } = &revolve.kind else { panic!("{:?}", revolve.kind) };
+    let anchor = super::super::sketch::face::anchor(plane).unwrap();
+    assert_eq!(anchor.component, new, "{anchor:?}");
+    assert!(anchor.path.last() == Some(&occurrence) || anchor.path.is_empty(), "{anchor:?}");
+    near(volume(&mut s, new), want);
+    near(volume(&mut s, part), want);
 }
 
 fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {
@@ -2413,4 +2444,152 @@ fn paste_new_folds_earlier_features_with_notice_when_external_combine_uses_outsi
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
     near(volume(&mut reopened, new_comp), expected(1.0, 5.0));
+}
+
+/// A decal on a part's face comes with a copy of the part, on the copy's own face: Paste New shows it
+/// where the original shows its own, the original keeps its decal, and pasting the part into another
+/// design brings it too.
+#[test]
+fn a_pasted_copy_keeps_its_decals_on_its_own_faces() {
+    let png = || {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(20u32.to_be_bytes());
+        b.extend(10u32.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    let (part_id, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "canvas.decal", json!({"path": png(), "face": [10, 5, 5], "width": 4, "name": "Logo"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    // The original stands moved and turned, so a copy that read the decal in the wrong frame shows it elsewhere.
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": [0, 40, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 40, 0]}));
+    let shown = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+        let plane = s.doc.canvas_plane(&vals, c, &s.model.state()).unwrap();
+        (c.component, plane.to_world(c.center))
+    };
+    let (_, original) = shown(&s, "Logo");
+    let before = s.doc.to_json();
+
+    let copied = run(&mut s, "component.paste_new", json!({"component": part_id, "translate": [0, 0, 50]}));
+    let new = copied["component"].as_u64().unwrap();
+    assert_eq!(s.doc.canvases.len(), 2, "{copied}");
+    let (_, still) = shown(&s, "Logo");
+    assert_eq!((still.x, still.y, still.z), (original.x, original.y, original.z), "the original's decal stays where it was");
+    let name = s.doc.canvases.iter().find(|c| c.component == new).map(|c| c.name.clone()).expect("the copy has a decal");
+    assert_ne!(name, "Logo");
+    let (component, copy) = shown(&s, &name);
+    assert_eq!(component, new);
+    near(copy.x, original.x);
+    near(copy.y, original.y);
+    near(copy.z, original.z + 50.0);
+
+    // Another design gets the part with its decal.
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "component.paste_from_design", json!({}));
+    assert_eq!(target.doc.canvases.len(), 1);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.canvases.len(), 2);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.doc.canvases.len(), 2);
+    let (_, again) = shown(&reopened, &name);
+    near(again.z, original.z + 50.0);
+}
+
+/// A tiny PNG, as `canvas.insert` takes it.
+fn tiny_image() -> String {
+    let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    b.extend(20u32.to_be_bytes());
+    b.extend(10u32.to_be_bytes());
+    b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    crate::tests::image_file(&b)
+}
+
+/// The world centre of the image `name`.
+fn image_centre(s: &Session, name: &str) -> cad_values::Vec3 {
+    let (vals, _) = s.doc.param_values();
+    let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+    s.doc.canvas_plane(&vals, c, &s.model.state()).unwrap().to_world(c.center)
+}
+
+/// An image on one of the part's own construction planes moves with the copy: the copy's lies on
+/// the copied plane, not on the original's.
+#[test]
+fn a_pasted_copys_image_lies_on_the_copied_construction_plane() {
+    let mut s = Session::default();
+    let part_id = run(&mut s, "component.create", json!({"name":"Part","grounded":false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "construct.plane.offset", json!({"base":{"face":[5,5,10]},"offset":2,"name":"Above"}));
+    run(&mut s, "canvas.insert", json!({"path": tiny_image(), "plane": "Above", "center": [5, 5], "name": "Pic"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let original = image_centre(&s, "Pic");
+    run(&mut s, "component.paste_new", json!({"component": part_id, "translate": [0, 0, 50]}));
+    assert_eq!(s.doc.canvases.len(), 2);
+    let copy = s.doc.canvases[1].clone();
+    let (solidcraft_doc::PlaneRef::Construction { feature, .. }, solidcraft_doc::PlaneRef::Construction { feature: first, .. }) =
+        (&copy.plane, &s.doc.canvases[0].plane)
+    else {
+        panic!("{:?}", copy.plane)
+    };
+    assert_ne!(feature, first, "the copy's image is on the copy's plane");
+    let moved = image_centre(&s, &copy.name);
+    near(moved.x, original.x);
+    near(moved.y, original.y);
+    near(moved.z, original.z + 50.0);
+}
+
+/// An image that lies on something the copy does not get (a face of another part's body, a
+/// sketch outside the part) is left out of the copy and named, never shown where the original is.
+#[test]
+fn a_pasted_copy_leaves_out_an_image_on_something_outside_the_part() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name":"Other","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[100,0,0],"body_name":"Far"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let part_id = run(&mut s, "component.create", json!({"name":"Part","grounded":false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "canvas.decal", json!({"path": tiny_image(), "face": [105, 5, 10], "width": 4, "name": "Logo"}));
+    let id = run(&mut s, "canvas.insert", json!({"path": tiny_image(), "plane": "XY", "width": 10, "name": "Pic"}))["canvas"].as_u64().unwrap();
+    let corner = |k: &str| rect["corners"][k].as_str().unwrap().to_string();
+    let anchor = json!({"sketch": sketch, "bottom_left": corner("bottom_left"), "bottom_right": corner("bottom_right")});
+    run(&mut s, "canvas.edit", json!({"canvas": id, "anchor": anchor}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let reply = run(&mut s, "component.paste_new", json!({"component": part_id, "translate": [0, 0, 50]}));
+    assert_eq!(s.doc.canvases.len(), 2, "{reply}");
+    let notices = reply["notices"].to_string();
+    assert!(notices.contains("image Logo stays") && notices.contains("image Pic stays"), "{notices}");
+}
+
+/// An image's offset typed with a parameter keeps reading the part's own value in another design
+/// that already has that name.
+#[test]
+fn a_part_pasted_from_another_design_keeps_its_images_offset() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"lift","expression":"10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "canvas.insert", json!({"path": tiny_image(), "plane": "XY", "offset": "lift", "name": "Pic"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let original = image_centre(&s, "Pic");
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"lift","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let copy = target.doc.canvases[0].name.clone();
+    near(image_centre(&target, &copy).z, original.z);
 }

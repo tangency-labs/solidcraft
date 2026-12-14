@@ -6524,8 +6524,6 @@
   "ui.copy_details_tip": "Kopioi koko viesti hakua tai ilmoittamista varten.",
   "ui.corner": "Kulma",
   "ui.corners": "Kulmat",
-  "ui.cosmetic_thread_markings": "Kosmeettiset kierremerkinnät",
-  "ui.cosmetic_thread_markings_help": "Näytä kaavamaiset merkinnät kierteitetyissä sylinteriseinämissä. Muuttaa vain näyttöä, ei koskaan mallia tai vientejä.",
   "ui.counterbore": "Upotus",
   "ui.countersink": "Kartioupotus",
   "ui.create": "Luo",

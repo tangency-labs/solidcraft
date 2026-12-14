@@ -27,6 +27,10 @@ pub struct FaceAnchor {
     /// Origin and x direction in the exact canonical face plane's coordinates.
     pub coordinates: [f64; 2],
     pub x_axis: [f64; 2],
+    /// Saved in format 48 or before: on a reversed plane face of an imported body, `coordinates`
+    /// and `x_axis` are in 0.30.1's frame, the surface's axes swapped (#15891).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_kernel_frame: bool,
     /// The frame of a face named by its history ([`crate::config::FaceCertificate::Lineage`])
     /// takes the in-place Moves of its body too, as 0.52 and 0.53 measured it (formats 75 and 76,
     /// T-2073). Such an anchor of those designs gets it as they open, so it stays where it was
@@ -396,7 +400,8 @@ impl Document {
                 if renew(&mut anchor.target, &format!("feature {}", f.name))
                     && let Some(old) = old
                 {
-                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(anchor, f.component, after)) else {
+                    let today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
+                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, f.component, after)) else {
                         flat_lost.push(format!(
                             "feature {}: {} `{}` on `{}` no longer exists as a flat face",
                             f.name,
@@ -415,6 +420,7 @@ impl Document {
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
+                        anchor.old_kernel_frame = false;
                     }
                 }
             }
@@ -830,6 +836,7 @@ impl Document {
             placement: None,
             coordinates: [0., 0.],
             x_axis: [1., 0.],
+            old_kernel_frame: false,
             moved_frame: false,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
@@ -1001,8 +1008,24 @@ impl Document {
     fn anchor_canonical_plane(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Plane> {
         let body = self.anchored_body(state, &anchor.target)?;
         let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
-        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
-        map_plane(&anchor.source_to_author(self, author, body).ok()?, &plane).ok()
+        let first = *indices.first()?;
+        let plane = self.anchor_face_plane(body, first, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
+        self.anchor_frame(anchor, author, body, first, &plane).ok()
+    }
+
+    /// The face plane `plane` of the anchor's face `first` in the author's frame, in the frame its
+    /// coordinates were saved in ([`FaceAnchor::old_kernel_frame`]).
+    fn anchor_frame(&self, anchor: &FaceAnchor, author: u64, body: &ModelBody, first: usize, plane: &Plane) -> Result<Plane> {
+        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, plane)?;
+        if anchor.old_kernel_frame
+            && matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. }))
+            && !body.body.face_forward(first)
+        {
+            // 0.30.1 read the reversed plane (u, v) as (v, u); today's reads it as (u, -v).
+            return Plane::new(canonical.origin, -canonical.y, canonical.x)
+                .ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()));
+        }
+        Ok(canonical)
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
@@ -1096,7 +1119,7 @@ impl Document {
                 return Err(DocError::Invalid("attached face pieces no longer share one oriented plane".into()));
             }
         }
-        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &plane)?;
+        let canonical = self.anchor_frame(anchor, author, body, first, &plane)?;
         let origin = canonical.origin + canonical.x * anchor.coordinates[0] + canonical.y * anchor.coordinates[1];
         let x = canonical.x * anchor.x_axis[0] + canonical.y * anchor.x_axis[1];
         let plane =
@@ -1204,10 +1227,8 @@ impl Document {
                     .is_some_and(|selected| self.occurrences.iter().filter(|o| o.component == selected.component).count() == 1)
             });
             let world = unique.then(|| EmbossFace::component_frame(self, feature.component, &path).ok()).flatten();
-            let current = model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| {
-                let (vals, _) = self.param_values();
-                self.resolve_plane(&vals, plane, 0).ok()
-            });
+            let current =
+                model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| self.resolve_plane(&self.evaluation_values(), plane, 0).ok());
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
             if crate::sheet::plane_sheet_face(plane).is_some() {
@@ -1219,7 +1240,7 @@ impl Document {
                 FaceAttachmentStatus::Fixed { plane: current }
             };
         };
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let picked = self.resolve_plane(&vals, plane, 0).ok();
         let world = anchor.author_frame(self, feature.component);
         let repair_plane = world.as_ref().ok().and_then(|matrix| picked.as_ref().and_then(|picked| map_plane(matrix, picked).ok()));
@@ -1236,10 +1257,12 @@ impl Document {
 
 pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(|| DocError::Invalid("face anchor must be an object".into()))?;
-    if !(6..=8).contains(&fields.len())
-        || fields
-            .keys()
-            .any(|key| !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "moved_frame"].contains(&key.as_str()))
+    if !(6..=9).contains(&fields.len())
+        || fields.keys().any(|key| {
+            !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "old_kernel_frame", "moved_frame"]
+                .contains(&key.as_str())
+        })
+        || fields.get("old_kernel_frame").is_some_and(|flag| !flag.is_boolean())
         || fields.get("moved_frame").is_some_and(|moved| !moved.is_boolean())
     {
         return Err(DocError::Invalid("unknown or missing face anchor fields".into()));

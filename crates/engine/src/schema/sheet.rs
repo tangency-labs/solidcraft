@@ -558,8 +558,9 @@ pub struct FlangeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
-    /// Base and contour: the sheet metal rule, by name. Default: the active rule. Ignored by an
-    /// edge flange, which takes its sheet's.
+    /// Base and contour: the sheet metal rule, by name. Default: the active rule. An edge flange
+    /// takes its sheet's: that rule's name is accepted, another is refused (`k_factor` or
+    /// `bend_allowance` gives its bends another K-factor; the rule was ignored before #32315).
     #[serde(default)]
     pub rule: Option<String>,
     /// Base: the thickness goes to the other side of the sketch plane. Contour: the material goes
@@ -627,6 +628,18 @@ pub struct FlangeParams {
     /// Edge: how far each flange's flat runs on past its bend's end. Default: 0.
     #[serde(default)]
     pub end_extension: Option<LengthExpr>,
+    /// Edge: the K-factor these flanges' bends unfold by, 0 to 1, in place of the rule's; the
+    /// folded part is the same, the flat differs. Not with `bend_allowance`. Refused on a base or
+    /// contour flange. Default: the rule's.
+    #[serde(default)]
+    pub k_factor: Option<super::types::NumberExpr>,
+    /// Edge: the bend allowance of each of these flanges' bends, the flat length of its bend
+    /// zone at the bend's own angle, more than 0, in place of the rule's K-factor: the bend
+    /// unfolds by the K-factor (allowance / angle in radians − radius) / thickness, which may lie
+    /// outside 0 to 1 as a measured allowance does. Not with `k_factor`. Refused on a base or
+    /// contour flange. Default: none.
+    #[serde(default)]
+    pub bend_allowance: Option<LengthExpr>,
     /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
     #[serde(default)]
     pub body: Option<String>,

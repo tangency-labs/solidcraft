@@ -788,3 +788,19 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
         );
     }
 }
+
+/// On the tube's cylinder face (frame origin at z = 3, rims at z = 3 and z = 8, standard
+/// angle-in-u NURBS), `cylinder_angle_in_v` is `Some(false)` and `cylinder_axial_extent` reports
+/// `[0.0, 5.0]` from the frame origin within tolerance.
+#[test]
+fn cylinder_axial_extent_and_angle_in_v_read_a_tube_face() {
+    let b = tube();
+    let q = Query::new(&b);
+    assert_eq!(q.cylinder_angle_in_v(0), Some(false));
+    let ext = q.cylinder_axial_extent(0, 1e-5).unwrap();
+    assert!(ext.within_tolerance, "{ext:?}");
+    assert!(
+        ext.range[0].abs() < 1e-9 && (ext.range[1] - 5.0).abs() < 1e-9,
+        "{ext:?}"
+    );
+}

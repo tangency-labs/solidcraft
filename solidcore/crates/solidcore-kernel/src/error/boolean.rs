@@ -298,6 +298,10 @@ pub enum BooleanFailure {
         /// The entity of the other operand it was asked to be related to.
         asked: PlacedEntity,
     },
+    /// The union, intersection or difference of two manifold solids kept faces that bound
+    /// no material: every region of the result is void, so its volume is 0 though faces are
+    /// left (solidcraft#31708). A defect ([`ErrorKind::StageFailed`]); status `SM_ERR`.
+    ResultBoundsNoMaterial,
     /// An intersection curve from a vertex back to it leaves the reach of its ends (the
     /// vertex definition's tolerance, the proto edge's and the distance to its ends), so it
     /// can be neither split onto the vertex nor dropped (WR-214). Class `failed`.
@@ -406,6 +410,12 @@ impl BooleanFailure {
         cut: the curves where the two bodies meet do not close within a tolerance the result \
         can carry, so the faces on either side of the gap cannot take one class";
 
+    /// Not upstream (#31708): the message of [`Self::ResultBoundsNoMaterial`], shared with
+    /// `solidcore-ops` so the kernel and its callers report the same named cause.
+    pub const RESULT_BOUNDS_NO_MATERIAL: &'static str = "the result of two solids keeps faces \
+        that bound no material: every region of it is void, so its volume is 0 though faces \
+        are left";
+
     /// The entity the failure names, if any.
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
@@ -414,6 +424,7 @@ impl BooleanFailure {
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
             | Self::MergedVertexReaches { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::AbsorbedCoverReachesVertex { .. }
@@ -486,6 +497,7 @@ impl BooleanFailure {
             | Self::IntervalEdgeNotMade
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
             | Self::SelfLoopLeavesReach { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SliceNeedsSheet
@@ -541,7 +553,7 @@ impl BooleanFailure {
             | Self::StageFailed { .. }
             | Self::TreeBooleanFailed
             | Self::VertexInNoRegion => ErrorKind::Failed,
-            Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::Defect { .. } | Self::ResultBoundsNoMaterial => ErrorKind::StageFailed,
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
@@ -691,6 +703,7 @@ impl core::fmt::Display for BooleanFailure {
                  another entity is already related to the other one",
                 BooleanStage::Relate
             ),
+            Self::ResultBoundsNoMaterial => f.write_str(Self::RESULT_BOUNDS_NO_MATERIAL),
             Self::SelfLoopLeavesReach { reach } => write!(
                 f,
                 "{} failed: an intersection curve from a vertex back to it leaves the reach \
@@ -982,6 +995,16 @@ mod tests {
             assert_eq!(e.sm_status(), Some(status), "{e:?}");
             assert!(e.to_string().ends_with(why), "{e}");
         }
+        // named defect cause (#31708): keeps SM_ERR and StageFailed (is_defect)
+        let void_result = SolidError::boolean("boolean::op", F::ResultBoundsNoMaterial);
+        assert!(void_result.is_defect(), "{void_result:?}");
+        assert_eq!(void_result.sm_status(), Some(SM_ERR));
+        assert_eq!(void_result.kind(), K::StageFailed);
+        assert_eq!(void_result.entity(), None);
+        assert_eq!(
+            void_result.to_string(),
+            format!("boolean::op: {}", F::RESULT_BOUNDS_NO_MATERIAL)
+        );
     }
 
     /// The sites that build a Boolean phrase cause only fall:

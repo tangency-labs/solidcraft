@@ -82,6 +82,23 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
+        // What a drag on a part moves: the whole assembly, its subassembly, its own joint, or
+        // nothing (the drag selects).
+        crate::navigation_slots::DRAG_SCOPE => {
+            use solidcraft_engine::schema::drag_scope::DragScope;
+            rows.heading("heading", "navbar.drag_scope.heading")?;
+            for scope in DragScope::ALL {
+                if scope == DragScope::Nothing {
+                    rows.separator()?;
+                }
+                let target = command(crate::drag_scope::COMMAND, json!({ "scope": scope.name() }));
+                rows.row(
+                    scope.name(),
+                    choice(crate::drag_scope::label_id(scope), crate::drag_scope::bar_icon(scope), target, state.drag_scope == scope),
+                )?;
+            }
+            rows.value_tip(app, slot.label)?;
+        }
         "visual_style" => {
             for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
                 rows.row(

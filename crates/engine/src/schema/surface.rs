@@ -238,7 +238,8 @@ fn faces_required(schema: &mut Schema) {
 }
 
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
-/// close). Planes and cylinders move exactly; other faces are fitted. One undo step.
+/// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
+/// over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
@@ -256,7 +257,8 @@ pub struct OffsetParams {
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
-    /// How far a fitted face may stray from the true offset. Default: 0.01 mm.
+    /// How far apart the offsets of two neighbouring faces may lie along their shared edge and
+    /// still be joined into one edge. It does not change any face's shape. Default: 0.01 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -503,8 +505,8 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
-        "anyOf": [{"const": "bounds"}, face, whole, plane]
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
 

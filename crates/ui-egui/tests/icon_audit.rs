@@ -512,8 +512,14 @@ fn main_design_part() -> BTreeMap<String, bool> {
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
+    // Drag is in the catalogue, not on the default bar: its menu opens while the catalogue shows.
+    h.frames(3);
+    click(&mut h, "nav:slot:drag_scope");
+    h.frames(3);
+    collect(&mut h, "navigation drag scopes", &mut requested);
+    click(&mut h, "nav:slot:drag_scope");
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
     h.frames(3);

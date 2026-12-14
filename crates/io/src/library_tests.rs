@@ -1115,6 +1115,28 @@ fn a_new_files_name_is_safe_on_every_system_and_never_one_already_there() {
     assert_eq!(write::file_name("Steel", |_| true), None);
 }
 
+/// A name already there in another Unicode form (`é` as one character, or as `e` with a combining
+/// accent) is one file name on macOS: the new library or entry gets a `(2)`, not a refusal.
+#[test]
+fn a_name_already_there_in_another_unicode_form_gets_a_number() {
+    let (composed, apart) = ("\u{c9}tain", "E\u{301}tain");
+    let dir = tempfile::tempdir().unwrap();
+    let place = path(&dir.path().join("libraries"));
+    let libraries = libraries_of(vec![row(Place::Folder(place.clone()))]);
+    let (libraries, _) = libraries.create_library(&place, composed, Provenance::default()).unwrap();
+    libraries.create_library(&place, apart, Provenance::default()).unwrap();
+    assert!(dir.path().join("libraries").join(format!("{apart} (2)")).is_dir());
+
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+    let named = |name: &str| Definition::Material(LibraryMaterial { name: name.into(), density_g_cm3: 7.3, appearance: None, physical_card: None });
+    let (libraries, first) = libraries.add_entry(ID, named(composed), Provenance::default()).unwrap();
+    let (_, second) = libraries.add_entry(ID, named(apart), Provenance::default()).unwrap();
+    assert_eq!(first.file, format!("materials/{composed}.json"));
+    assert_eq!(second.file, format!("materials/{apart} (2).json"));
+}
+
 /// A changed-only refresh scans a place again only when a listing its scan made comes out
 /// different: an entry file's length or time, a file or folder added or gone, in a library place
 /// and in a folder place. A place whose files are as they were keeps its scan.

@@ -1,0 +1,1 @@
+offset: Transform Face on one of two rounds tangent across an S-bend, moved so that the two cross, builds with the cut on the kept round instead of refusing (tangency-labs/solidcore#3710)

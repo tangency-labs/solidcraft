@@ -246,7 +246,7 @@ fn designs_survive_mutation() {
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
     };
-    let preview = crate::DesignPreview { meshes: vec![mesh] };
+    let preview = crate::DesignPreview { meshes: vec![mesh], ..Default::default() };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();
     assert!(crate::read_design(&container).is_ok() && crate::read_design_preview(&container).is_some());
     survives("design container", &mutations(&container, false, 0xde5), usize::MAX, |b| {

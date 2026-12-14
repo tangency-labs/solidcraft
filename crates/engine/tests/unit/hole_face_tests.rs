@@ -2337,6 +2337,7 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 20.0, 20.0, 16.0));
 }
 
+#[cfg(feature = "solidcore")]
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
 fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
@@ -2407,6 +2408,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     (s, base_vol)
 }
 
+#[cfg(feature = "solidcore")]
 /// Countersunk holes sketched on a plane tangent to a cylindrical face succeed and preserve
 /// continuous removed volume when the cylinder protrudes past the sketch plane by sub-tolerance
 /// amounts (1e-9 .. 1e-6 mm) as well as below and above the tolerance band.
@@ -2447,6 +2449,7 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band(
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Flipping a countersunk hole sketched on a plane tangent to a cylindrical face (so it drills away
 /// from the cylinder into air) succeeds cleanly across the sub-tolerance band instead of failing in
 /// boolean radial-sector culling.
@@ -3709,4 +3712,40 @@ fn a_tapped_holes_bare_drill_is_checked_in_the_designs_unit() {
     // A 4.99 mm drill 0.8 in (20.32 mm) deep removes more than a 4.9 mm cylinder that deep.
     let removed = before - volume(&mut s);
     assert!(removed > std::f64::consts::PI * 2.45 * 2.45 * 20.32, "removed {removed} mm³");
+}
+
+/// A pick on the display facets of an inside curved face (a bore) lies slightly in the air on the
+/// open side of the exact surface; within the 0.025 mm curved-face band it is accepted without an
+/// explicit `direction`, moves onto the exact bore face, and reports how far it moved, while a
+/// point further into the air (or in the air beside a flat or convex face) is still refused.
+#[test]
+fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Base", "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"height": 60, "diameter": 40, "base": [50, 0, 40], "axis": "Y", "operation": "cut", "targets": ["Base"]}));
+    let before = volume(&mut s);
+    // 0.02 mm off the Ø40 bore on the open side (issue #32415 repro): accepted and drilled.
+    let bore_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.99, 30, 22.696812], "tip_angle": "118 deg", "name": "BoreHole",
+    });
+    let reply = run(&mut s, "solid.hole", bore_hole);
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{reply}");
+    assert_eq!(said(&s, "BoreHole"), "");
+    assert!(before - volume(&mut s) > 250.0, "expected Ø6 x 12 mm drilled hole to remove material");
+    // 0.5 mm into the air inside the same bore is past CURVED_FACE_BAND and remains refused.
+    let far_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.75, 30, 23.1125], "tip_angle": "118 deg",
+    });
+    let far = s.execute("solid.hole", &far_hole).unwrap_err().to_string();
+    assert!(far.contains("is not on a face of a body"), "{far}");
+    // 0.02 mm in the air outside a convex cylinder (whose chords lie inside the material) remains refused.
+    let mut convex = crate::session();
+    run(&mut convex, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
+    let out = convex
+        .execute("solid.hole", &json!({"type": "drilled", "diameter": "6 mm", "depth": "8 mm", "position": [20.02, 0, 20]}))
+        .unwrap_err()
+        .to_string();
+    assert!(out.contains("is not on a face of a body"), "{out}");
 }

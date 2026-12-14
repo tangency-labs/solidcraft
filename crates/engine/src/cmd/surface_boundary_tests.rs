@@ -620,6 +620,7 @@ fn a_bow_that_turns_tightly_into_the_keel_lofts() {
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #26358: a network through drawn 3D splines states how far its sides are from the splines. Each
 /// side was proved against the straight lines between the spline's display points (24 a span,
 /// one kernel proof each, which made the command take tens of seconds), so its edges carried

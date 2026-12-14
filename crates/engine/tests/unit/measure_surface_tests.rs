@@ -77,6 +77,42 @@ fn a_sphere_is_as_big_as_its_exact_surface() {
     assert!(close(&item["area_mm2"], 4.0 * std::f64::consts::PI * 100.0, 1e-4), "the sphere's area is its exact 4πr²: {r}");
 }
 
+/// The area of the first cone face of a body made by `params`, as Measure gives it.
+fn cone_side_area(params: Value) -> (f64, Value) {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", params);
+    let side = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cone { .. }));
+    let r = measure(&mut s, vec![side]);
+    (r["items"][0]["area_mm2"].as_f64().unwrap(), r)
+}
+
+/// A cone's side is its exact area, π·r·slant: r 30 and height 40 make a slant of 50, so 1500π.
+/// The display mesh's chords ran inside the curve and it read 4708.43 (#32385).
+#[test]
+fn a_cones_side_is_its_exact_area() {
+    let (area, r) = cone_side_area(json!({"radius": 30, "height": 40, "base": [0, 0, 0], "operation": "new"}));
+    assert!((area - 750.0 * TAU).abs() <= 1e-6, "the cone's side is 1500π: {r}");
+}
+
+/// A frustum's side is its exact area, π·(r₁ + r₂)·slant: radii 30 and 15, 20 high, make a slant
+/// of 25 (15, 20, 25), so π·45·25 = 1125π. The mesh read 3533.16 (#32385).
+#[test]
+fn a_frustums_side_is_its_exact_area() {
+    let (area, r) = cone_side_area(json!({"radius": 30, "top_radius": 15, "height": 20, "base": [0, 0, 0], "operation": "new"}));
+    assert!((area - 562.5 * TAU).abs() <= 1e-6, "the frustum's side is 1125π: {r}");
+}
+
+/// A torus's surface is its exact area, 4π²·R·r: ring 20 and tube 5 give 400π². The mesh read
+/// 3937.48, 10.36 short (#32385).
+#[test]
+fn a_torus_is_its_exact_area() {
+    let mut s = crate::session();
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": 20, "minor": 5, "operation": "new"}));
+    let ring = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Torus { .. }));
+    let r = measure(&mut s, vec![ring]);
+    assert!(close(&r["items"][0]["area_mm2"], 100.0 * TAU * TAU, 1e-6), "the torus is 400π²: {r}");
+}
+
 /// A planar face with straight edges keeps its area.
 ///
 /// The face picked is the box's side at x = 40 (30 × 10).
@@ -200,7 +236,7 @@ fn the_reports_cylinder_measures_exactly() {
 }
 
 /// A bore through the cylinder's wall cuts a rim that is not a circle: the band is no longer
-/// the uncut 2πrh, so the exact shortcut gives way to the mesh's measure.
+/// the uncut 2πrh, so the band shortcut gives way to the sum of the faces' exact areas.
 #[test]
 fn a_bore_through_the_wall_is_not_measured_as_the_uncut_band() {
     let mut s = crate::session();
@@ -210,6 +246,34 @@ fn a_bore_through_the_wall_is_not_measured_as_the_uncut_band() {
     let r = measure(&mut s, vec![side]);
     let area = r["items"][0]["area_mm2"].as_f64().unwrap();
     assert!(area < TAU * 5.0 * 20.0 - 1.0, "the bored wall's area {area} is less than the uncut {}: {r}", TAU * 5.0 * 20.0);
+}
+
+/// A patch split out of a half cylinder's round face leaves the rest with a hole whose two arcs
+/// are rims of their own: no band between two rims, so the rest is the sum of its faces' exact
+/// areas, not the display mesh's, which ran 2.39 mm² short (#32385). By hand: the round face is
+/// π·20·60 = 1200π; the 20 × 20 square covers 60° of the radius-20 cylinder, an arc of 20π/3,
+/// by 20 high, so the patch is 400π/3 and the rest 3200π/3.
+#[test]
+fn a_cylinder_face_with_a_patch_split_out_is_its_exact_area() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 20.0, "height": 60.0, "base": [0.0, 0.0, 0.0], "axis": [0, 0, 1], "operation": "new", "name": "A", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40.0, "width": 20.0, "height": 60.0, "corner": [-20.0, 0.0, 0.0], "operation": "intersect", "name": "B", "targets": ["A"]}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 50.0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "sk"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10.0, 20.0], [10.0, 20.0], [10.0, 40.0], [-10.0, 40.0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[16.0, 12.0, 30.0]], "body": "A", "sketch": "sk", "loops": true, "direction": [0, -1, 0]}));
+    let rest = measure(&mut s, vec![json!({"type": "face", "body": "A", "point": [16.0, 12.0, 30.0]})]);
+    assert!(close(&rest["items"][0]["area_mm2"], 1600.0 * TAU / 3.0, 1e-6), "the rest is 3200π/3: {rest}");
+    let patch = measure(&mut s, vec![json!({"type": "face", "body": "A", "point": [0.0, 20.0, 30.0]})]);
+    assert!(close(&patch["items"][0]["area_mm2"], 200.0 * TAU / 3.0, 1e-6), "the patch is 400π/3: {patch}");
 }
 
 /// A flat face with no hole: its perimeter is the length of its four edges, with no outer and

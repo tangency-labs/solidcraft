@@ -895,3 +895,370 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
         vertex_at(&b, [5.0 + c, y, -4.0]);
     }
 }
+
+/// Issue #32352: rounding two sets of edges meeting at a corner to the same radius (a block's
+/// upright then top edges, or a pocket's upright then floor edges) must succeed far from the
+/// origin (at `(100000, -200000, 50000)` and `(30000, -60000, 15000)`) across scales 0.01 and
+/// 1, producing a valid solid with exact closed-form volume.
+#[test]
+fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    type CrownCase<'a> = (&'a str, [f64; 3], [f64; 3], f64, Option<f64>);
+    all_fixes();
+
+    let pi = std::f64::consts::PI;
+    let rounded_crown_vol = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+        let lower = (a * b - (4.0 - pi) * r * r) * (c - r);
+        let upper = (a - 2.0 * r) * (b - 2.0 * r) * r
+            + (a + b - 4.0 * r) * (0.5 * pi) * r * r
+            + (2.0 * pi / 3.0) * r * r * r;
+        lower + upper
+    };
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let mut failures = Vec::new();
+    let check_upright_cyls = |label: &str, body: &Body, r: f64, failures: &mut Vec<String>| {
+        let (_, brep) = kernel_copy(body);
+        let mut cyl_count = 0usize;
+        for &fid in brep.face_list() {
+            if let Ok(Some(surf)) = solidcore::topology::face::surface(&brep, fid) {
+                if let solidcore::surface::surface::SurfaceKind::Cone(c) = surf.kind() {
+                    cyl_count += 1;
+                    if (c.radius(0.0) - r).abs() > 1e-15 || (c.radius(1.0) - r).abs() > 1e-15 {
+                        failures.push(format!(
+                            "{label}: upright cylinder radius drifted: r0={:.17e}, r1={:.17e} vs r={:.17e}",
+                            c.radius(0.0),
+                            c.radius(1.0),
+                            r
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(cyl_count, 4, "{label}: expected 4 upright cylinder faces");
+    };
+
+    // 1. Crown cases: uprights rounded r, then top 8 edges rounded r (and optionally shelled
+    //    from the bottom to wall thickness t).
+    let crown_cases: &[CrownCase<'_>] = &[
+        (
+            "crown s=1 origin",
+            [0.0, 0.0, 0.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 o=30k",
+            [30_000.0, -60_000.0, 15_000.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 non-integer far",
+            [100_000.3, -200_000.7, 50_000.1],
+            [60.0, 40.0, 25.0],
+            5.1,
+            None,
+        ),
+        (
+            "crown s=1 r=8 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [60.0, 40.0, 25.0],
+            8.0,
+            None,
+        ),
+        (
+            "crown s=1 30-cube r=10 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [30.0, 30.0, 30.0],
+            10.0,
+            None,
+        ),
+        (
+            "crown s=0.01 origin",
+            [0.0, 0.0, 0.0],
+            [0.6, 0.4, 0.25],
+            0.05,
+            Some(0.05),
+        ),
+        (
+            "crown s=0.01 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.6, 0.4, 0.25],
+            0.05,
+            Some(0.05),
+        ),
+        (
+            "crown s=0.01 30-cube r=0.05 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.3, 0.3, 0.3],
+            0.05,
+            None,
+        ),
+    ];
+    for &(label, [x, y, z], [a, b, c], r, shell_t) in crown_cases {
+        let want_solid = rounded_crown_vol(a, b, c, r);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    let removed = a * b * c - want_solid;
+                    if !got.is_finite() || (got - want_solid).abs() > 1e-6 * removed {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want_solid:.9}"));
+                    }
+                    if let Some(t) = shell_t {
+                        let bottom = pick::faces(&body, &[[x + 0.5 * a, y + 0.5 * b, z]], 1e-3 * r)
+                            .unwrap()
+                            .unwrap();
+                        let order = body.own_order();
+                        match shell(&body, &order, &bottom, -t) {
+                            Ok(()) => {
+                                let body = rt(&body);
+                                let report = body.check(CheckLevel::All).unwrap();
+                                if report.is_valid() {
+                                    let want_shell =
+                                        want_solid - (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+                                    let got = body.volume(1e-7).unwrap();
+                                    if !got.is_finite()
+                                        || (got - want_shell).abs() > 1e-6 * want_shell
+                                    {
+                                        failures.push(format!(
+                                            "{label} shell: vol={got:.9} vs want={want_shell:.9}"
+                                        ));
+                                    }
+                                } else {
+                                    failures
+                                        .push(format!("{label} shell: invalid: {}", report.text));
+                                }
+                            }
+                            Err(e) => failures.push(format!("{label} shell failed: {e:?}")),
+                        }
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 2. Shell-then-round crown far from origin (s = 0.01).
+    {
+        let label = "crown s=0.01 shell_round far";
+        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+        let want_shell = rounded_crown_vol(a, b, c, r) - (a - 2.0 * r) * (b - 2.0 * r) * (c - r);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let bottom = pick::faces(&body, &[[x + 0.5 * a, y + 0.5 * b, z]], 1e-3 * r)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &bottom, -r).unwrap();
+        let body = rt(&body);
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want_shell).abs() > 1e-6 * want_shell {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want_shell:.9}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 3. Pocket cases: uprights rounded r, then floor 8 edges rounded r.
+    let pocket_cases = [
+        ("pocket s=1 origin", [0.0, 0.0, 0.0], 1.0, 4.0),
+        (
+            "pocket s=1 r=4 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            4.0,
+        ),
+        (
+            "pocket s=1 non-integer far",
+            [100_000.3, -200_000.7, 50_000.1],
+            1.0,
+            4.1,
+        ),
+        (
+            "pocket s=1 r=6 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            6.0,
+        ),
+        ("pocket s=0.01 origin", [0.0, 0.0, 0.0], 0.01, 0.04),
+        (
+            "pocket s=0.01 r=0.04 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            0.04,
+        ),
+        (
+            "pocket s=0.01 r=0.06 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            0.06,
+        ),
+    ];
+    for (label, [x, y, z], s, r) in pocket_cases {
+        let (a, b, c) = (80.0 * s, 60.0 * s, 30.0 * s);
+        let (wx, wy, p) = (50.0 * s, 30.0 * s, 18.0 * s);
+        let (px, py, pz) = (x + 0.5 * (a - wx), y + 0.5 * (b - wy), z + c - p);
+        let want = a * b * c - rounded_crown_vol(wx, wy, p, r);
+        let outer = make_box([x, y, z], [a, b, c]).unwrap();
+        let cut = make_box([px, py, pz], [wx, wy, p + s]).unwrap();
+        let body = rt(&boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap());
+        let uprights = [
+            [px, py, pz + 0.5 * p],
+            [px + wx, py, pz + 0.5 * p],
+            [px, py + wy, pz + 0.5 * p],
+            [px + wx, py + wy, pz + 0.5 * p],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let floors = [
+            [px + 0.5 * wx, py, pz],
+            [px + 0.5 * wx, py + wy, pz],
+            [px, py + 0.5 * wy, pz],
+            [px + wx, py + 0.5 * wy, pz],
+            [px + k, py + k, pz],
+            [px + wx - k, py + k, pz],
+            [px + k, py + wy - k, pz],
+            [px + wx - k, py + wy - k, pz],
+        ];
+        let f_edges = pick::edges(&body, &floors, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &f_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    let added = wx * wy * p - rounded_crown_vol(wx, wy, p, r);
+                    if !got.is_finite() || (got - want).abs() > 1e-6 * added {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want:.9}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 4. Negative controls far from origin: a second-stage round genuinely below resolution
+    //    (r_top = 0.04999 on r_upright = 0.05) or past the axis (r_top = 0.051) is still refused.
+    for (tag, r_top) in [("below-resolution", 0.04999), ("past-axis", 0.051)] {
+        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(
+            &body,
+            Blend::Round,
+            &t_edges,
+            &[r_top; 8],
+            &[],
+            Corners::Filled,
+        ) {
+            Err(Error::TooLarge { .. }) => {}
+            other => failures.push(format!(
+                "negative control {tag} (r_top={r_top}): expected TooLarge, got {other:?}"
+            )),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32352 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

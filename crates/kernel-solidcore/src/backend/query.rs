@@ -5,7 +5,7 @@ use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Surface};
-use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused, SurfacePoint};
+use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, Queries, QueryRefused, SurfacePoint};
 use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use super::Solidcore;
@@ -107,6 +107,14 @@ impl Queries for Solidcore {
 
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
+    }
+
+    fn query_cylinder_angle_in_v(&self, query: &Query<'_>, f: usize) -> Option<bool> {
+        query.cylinder_angle_in_v(f)
+    }
+
+    fn query_cylinder_axial_extent(&self, query: &Query<'_>, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        query.cylinder_axial_extent(f, tolerance).map(|e| AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
     }
 
     fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused> {

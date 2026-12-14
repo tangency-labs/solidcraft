@@ -4360,8 +4360,6 @@
   "ui.copy": "Kopiera",
   "ui.corner": "Hörn",
   "ui.corners": "Hörn",
-  "ui.cosmetic_thread_markings": "Kosmetiska gängmarkeringar",
-  "ui.cosmetic_thread_markings_help": "Visa schematiska markeringar på gängade cylindriska väggar. Ändrar bara visningen, aldrig konstruktionen eller exporterna.",
   "ui.counterbore": "Försänkning",
   "ui.countersink": "Kägelsänkning",
   "ui.create": "Skapa",

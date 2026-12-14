@@ -665,6 +665,16 @@ fn an_extrude_keeps_a_sliver_on_a_spline_whose_pieces_change_with_a_parameter() 
             .map(|p| p["area_mm2"].as_f64().unwrap())
             .collect();
         assert_eq!(sliver.len(), 1, "cal {cal}: {inspected}");
+        if cal == "6.83 mm" {
+            // A command's pick stays exact: the saved list names no profile exactly now.
+            let saved = match &s.doc.features.last().unwrap().kind {
+                solidcraft_doc::FeatureKind::Extrude { profiles, .. } => profiles.clone(),
+                k => panic!("{k:?}"),
+            };
+            let sketch = &s.model.state().sketches[0];
+            assert!(solidcraft_doc::profile_selection_indices(sketch, &saved).is_err(), "{saved:?}");
+            assert!(solidcraft_doc::profile_selection_indices_lenient(sketch, &saved).is_ok());
+        }
         let changed = volume(&s);
         // The measure is of the mesh: a thousandth of the volume covers its chords.
         assert!((changed - 2.0 * sliver[0]).abs() < 2e-3 * changed, "cal {cal}: {changed}, the sliver is {} mm²", sliver[0]);

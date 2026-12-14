@@ -6571,8 +6571,6 @@
   "ui.copy_details_tip": "Copie a mensagem completa para pesquisá-la ou relatá-la.",
   "ui.corner": "Canto",
   "ui.corners": "Cantos",
-  "ui.cosmetic_thread_markings": "Marcações cosméticas de rosca",
-  "ui.cosmetic_thread_markings_help": "Mostrar marcações esquemáticas nas paredes cilíndricas roscadas. Muda apenas a exibição, nunca o projeto nem as exportações.",
   "ui.counterbore": "Rebaixo",
   "ui.countersink": "Escareado",
   "ui.create": "Criar",

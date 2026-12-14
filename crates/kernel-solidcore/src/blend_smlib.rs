@@ -146,6 +146,21 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
+/// the point a blend picks it by.
+pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
+    let picked = imp::resolve(body, picks)?;
+    Ok((picked.edges, picked.points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()))
+}
+
+/// Whether the edge a pick at `at` selects on `body` runs through `at`, within a millionth of
+/// the body's size: an edge picked by its middle on an earlier body is still there, where it was.
+pub(crate) fn edge_still_at(body: &Body, at: Vec3) -> bool {
+    let Ok(picked) = imp::resolve(body, &[at]) else { return false };
+    let tol = (body.size() * 1e-6).max(1e-6);
+    picked.edges.first().and_then(|&i| imp::exact_distance(body, i, at)).is_some_and(|d| d <= tol)
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.

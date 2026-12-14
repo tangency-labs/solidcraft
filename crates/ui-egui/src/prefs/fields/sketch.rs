@@ -41,10 +41,10 @@ macro_rules! sketch_preferences {
             /// its half-axes and axes can be dimensioned. Off: the ellipse alone, and D on it gives its
             /// minor radius, labelled R, as before.
             ellipse_axes: bool = true, PAGE_SKETCH;
-            /// Two quick presses of Esc in a sketch, with nothing left to cancel, finish it (the default,
-            /// as before). Off: Esc only cancels the tool, dialog or selection and the sketch stays open;
-            /// Finish Sketch ends it (#12069).
-            escape_twice_finishes_sketch: bool = true, PAGE_SKETCH;
+            /// On: two quick presses of Esc in a sketch, with nothing left to cancel, finish it. Off (the
+            /// default since 2026-12-13): Esc only cancels the tool, dialog or selection and the sketch
+            /// stays open; Finish Sketch ends it (#12069).
+            escape_twice_finishes_sketch: bool = false, PAGE_SKETCH;
             /// The first length dimension of a sketch with nothing sized yet scales the whole drawing to
             /// its value (#1365). Off: it sizes only what it measures (#4109).
             first_dimension_scales: bool = true, PAGE_SKETCH;

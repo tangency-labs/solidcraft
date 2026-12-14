@@ -110,6 +110,10 @@ pub const ICON_GROUP_HEIGHT: f32 = 62.0;
 pub const BUTTON_GAP: f32 = 3.0;
 pub const BUTTON_MIN_WIDTH: f32 = 54.0;
 pub const BUTTON_MAX_WIDTH: f32 = 76.0;
+/// How wide a button may grow for a one-word label wider than [`BUTTON_MAX_WIDTH`]
+/// ("Interference", "Perpendicular", German "Schnittansicht"), so the word shows whole instead of
+/// cut with an ellipsis (#9083). A label that can wrap still wraps at [`BUTTON_MAX_WIDTH`].
+pub const BUTTON_WORD_MAX_WIDTH: f32 = 100.0;
 pub const BUTTON_LABEL_PADDING: f32 = 10.0;
 /// Where a button's label starts below the button's top edge, under its icon.
 pub const BUTTON_LABEL_TOP: f32 = 32.0;
@@ -160,7 +164,7 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
     }
     // 1. Narrow together in one-pixel steps, keeping each button's measured width until it
     // reaches its minimum. The gallery's minimum equals its full width.
-    for reduction in 1..=((BUTTON_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
+    for reduction in 1..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
         for (plan, panel) in plans.iter_mut().zip(panels) {
             for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {
                 *width = (button.width - reduction as f32).max(button.min_width);
@@ -325,10 +329,18 @@ pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
     painter.layout_job(job).size().x
 }
 
+/// A button's width for `label`: its lines wrapped at [`BUTTON_MAX_WIDTH`], or up to
+/// [`BUTTON_WORD_MAX_WIDTH`] for a single word that has nowhere to wrap.
 pub fn button_width(painter: &egui::Painter, label: &str) -> f32 {
     let widest =
         label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING).iter().map(|line| label_width(painter, line)).fold(0.0_f32, f32::max);
-    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, BUTTON_MAX_WIDTH)
+    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, button_max_width(label))
+}
+
+/// The widest a button for `label` may be: [`BUTTON_WORD_MAX_WIDTH`] for one word (no space,
+/// slash or line break to wrap at), otherwise [`BUTTON_MAX_WIDTH`].
+pub fn button_max_width(label: &str) -> f32 {
+    if label.trim().chars().any(|c| c.is_whitespace() || c == '/') { BUTTON_MAX_WIDTH } else { BUTTON_WORD_MAX_WIDTH }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

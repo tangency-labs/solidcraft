@@ -37,10 +37,13 @@ fn schemas_and_the_key_check_agree() {
         "align",
         "angle",
         "at",
+        "by_layer",
         "dpi",
         "fixed",
+        "flatten",
         "group",
         "height",
+        "layers",
         "name",
         "path",
         "plane",
@@ -49,11 +52,14 @@ fn schemas_and_the_key_check_agree() {
         "size_from",
         "sketch",
         "text",
+        "three_d",
         "tolerance",
         "width",
     ];
+    let dxf_only = ["by_layer", "flatten", "layers", "three_d"];
+    let svg: Vec<&str> = insert.iter().copied().filter(|k| !dxf_only.contains(k)).collect();
     assert_keys(input_schema_for::<InsertDxfParams>(), &insert);
-    assert_keys(input_schema_for::<InsertSvgParams>(), &insert);
+    assert_keys(input_schema_for::<InsertSvgParams>(), &svg);
     assert_keys(
         input_schema_for::<InsertAirfoilParams>(),
         &["angle", "at", "chord", "flip", "format", "name", "path", "pivot", "plane", "sketch", "text", "tolerance"],

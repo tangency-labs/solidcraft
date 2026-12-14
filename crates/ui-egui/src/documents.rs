@@ -8644,6 +8644,25 @@ mod tests {
         assert!(h.app.home.open);
     }
 
+    /// #31816: Ctrl+W on a drawing sheet closes the view shown, as on the model: the key used to
+    /// go to the sheet's own shortcuts and do nothing.
+    #[test]
+    fn ctrl_w_closes_the_sheet_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(2);
+        let kinds = |h: &crate::scenario::Harness| views_info(&h.app, 0).iter().map(|(v, _)| format!("{:?}", v.kind)).collect::<Vec<_>>();
+        assert_eq!(kinds(&h), ["Model", "Sheet"], "the drawing opened as its sheet's view");
+        assert!(crate::drawing_workspace::active(&h.app), "the sheet is shown");
+        h.step(&json!({"key": "W", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(kinds(&h), ["Model"], "the sheet's view closed");
+        assert_eq!((h.app.docs.count(), h.app.docs.closing), (1, None), "the design stays open");
+    }
+
     #[test]
     fn tabs_keep_their_own_design() {
         let mut a = app();

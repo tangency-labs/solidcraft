@@ -485,9 +485,17 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
     Ok(sides)
 }
 
-/// For each point, the face of `body` nearest it (over one tessellation); the regions are not
-/// read.
+/// For each point, the face of `body` nearest it (the regions are not read): by the exact
+/// distance to each trimmed face, every face measured however far the point is
+/// ([`exact_nearest_face`]), else (a body without solidcore form) over one tessellation, by the
+/// triangles' corners and middles. A display triangle's corners are no measure of how near its
+/// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
+/// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
+    let exact: Option<Vec<usize>> = at.iter().map(|p| exact_nearest_face(body, *p)).collect();
+    if let Some(faces) = exact {
+        return Ok(faces);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     at.iter()
         .map(|p| {
@@ -502,6 +510,19 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
             best.map(|(_, f)| f as usize).ok_or_else(|| KernelError::Invalid("no face there".into()))
         })
         .collect()
+}
+
+/// The face of `body` nearest `p` by its exact distance, every face of the body measured: the
+/// kernel measures only the faces whose box is within the reach asked of the point, so the reach
+/// is the point's distance to the far corner of the body's box (past which no face lies), with
+/// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
+/// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
+/// kernel can't measure.
+fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
+    let form = body.ops_body()?;
+    let (lo, hi) = form.0.bounds().ok()?;
+    let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).ok()?;
+    body.face_within(p, far + body.size().max(1.0)).ok().flatten()
 }
 
 /// For each point, the face of `body` nearest it, by each face's exact closest point. A point as
@@ -989,6 +1010,26 @@ mod tests {
 
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
+    }
+
+    /// A pick far from the sheet still finds the face nearest it. The sheet: the slanted strip
+    /// (0, 0), (1, 0), (11, 10), (10, 10) and, apart from it, the square 4.5…5.5 × −0.5…0.5, on
+    /// XY. The pick p = (R + 8, −(R − 1), 0), R a hundred times the sheet's size: the square is
+    /// nearer (its corner (5.5, −0.5) at squared distance 2R² + 2R + 8.5, the strip's nearest
+    /// point (5, 4) at 2R² + 10R + 13), but only the strip's box lies within R of p along x
+    /// (8 past the box's side x = 11 against 2.5 past the square's x = 5.5): measured within R,
+    /// only the strip would be measured, and taken as nearest.
+    #[test]
+    fn a_far_pick_finds_the_face_nearest_it() {
+        let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(11.0, 10.0), Vec2::new(10.0, 10.0)]);
+        let strip = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let square = rect(&Plane::XY, 4.5, -0.5, 5.5, 0.5);
+        let both = stitch(&[&strip, &square], 0.0).unwrap();
+        assert_eq!(both.face_count(), 2);
+        let near = both.face_at(Vec3::new(5.0, 0.0, 0.0), 1e-6).unwrap();
+        let r = both.size().max(1.0) * 100.0;
+        let p = Vec3::new(r + 8.0, -(r - 1.0), 0.0);
+        assert_eq!(nearest_faces(&both, &[p], &[]).unwrap(), vec![near]);
     }
 
     /// A U-shaped sheet (legs x = 0 and x = 10, 10 high, a base along y = 0, 10 deep in z) cut

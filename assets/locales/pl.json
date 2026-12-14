@@ -6270,8 +6270,6 @@
   "ui.copy_details_tip": "Kopiuje pełny komunikat, aby go wyszukać lub zgłosić.",
   "ui.corner": "Naroże",
   "ui.corners": "Naroża",
-  "ui.cosmetic_thread_markings": "Kosmetyczne oznaczenia gwintu",
-  "ui.cosmetic_thread_markings_help": "Pokazuje schematyczne oznaczenia na gwintowanych ściankach walcowych. Zmienia tylko wyświetlanie, nigdy projekt ani eksport.",
   "ui.counterbore": "Pogłębienie walcowe",
   "ui.countersink": "Pogłębienie stożkowe",
   "ui.create": "Utwórz",

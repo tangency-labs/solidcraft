@@ -14,9 +14,11 @@
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
+pub mod guide;
 pub mod plan;
 pub mod tolerance;
 
+pub use guide::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule, TessPlan};
 pub use tolerance::{DISPLAY_ANGLE, MeshTolerance};
 

@@ -7718,8 +7718,6 @@
   "ui.copy_details_tip": "Copiar el missatge complet, per cercar-lo o informar-ne.",
   "ui.corner": "Cantonada",
   "ui.corners": "Cantonades",
-  "ui.cosmetic_thread_markings": "Marques cosmètiques de rosca",
-  "ui.cosmetic_thread_markings_help": "Mostra marques esquemàtiques a les parets cilíndriques roscades. Només canvia la visualització, mai el disseny ni les exportacions.",
   "ui.counterbore": "Escople cilíndric",
   "ui.countersink": "Escople cònic",
   "ui.crash_card.closed": "SolidCraft s'ha tancat de manera inesperada",

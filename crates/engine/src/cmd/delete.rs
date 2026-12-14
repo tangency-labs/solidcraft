@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -114,6 +114,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             tables: None,
             centre_marks: None,
             centre_lines: None,
+            centre_circles: None,
             tags: None,
             placed_symbols: None,
             feature_frames: None,
@@ -128,8 +129,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut tags, mut placed) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
     let mut tables = Vec::new();
     for item in items {
@@ -150,6 +151,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_marks.push(*object);
         } else if open.centre_line(*object).is_some() {
             centre_lines.push(*object);
+        } else if open.centre_circle(*object).is_some() {
+            centre_circles.push(*object);
         } else if open.revision_tag(*object).is_some() {
             tags.push(*object);
         } else if open.placed_symbols.by_id(*object).is_some() {
@@ -172,6 +175,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && notes.is_empty()
         && centre_marks.is_empty()
         && centre_lines.is_empty()
+        && centre_circles.is_empty()
         && tags.is_empty()
         && placed.is_empty()
         && images.is_empty()
@@ -217,6 +221,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.centre_lines.extend(centre_lines);
     gone.centre_lines.sort_unstable();
     gone.centre_lines.dedup();
+    gone.centre_circles.extend(centre_circles);
+    gone.centre_circles.sort_unstable();
+    gone.centre_circles.dedup();
     // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
     gone.tags.extend(tags);
     gone.tags.sort_unstable();
@@ -263,6 +270,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         tables: Some(listed(&gone.tables)),
         centre_marks: Some(listed(&gone.centre_marks)),
         centre_lines: Some(listed(&gone.centre_lines)),
+        centre_circles: Some(listed(&gone.centre_circles)),
         tags: Some(listed(&gone.tags)),
         placed_symbols: Some(listed(&gone.placed_symbols)),
         feature_frames: (!gone.feature_frames.is_empty()).then(|| listed(&gone.feature_frames)),
@@ -353,7 +361,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
     joints.sort_unstable();
     joints.dedup();
-    if let Some(why) = joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint)) {
+    if let Some(why) =
+        joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint, super::component_link::LinkedJointAsk::Delete))
+    {
         return Err(bad(cmd, why));
     }
     let features_before: Vec<(u64, String)> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
@@ -601,6 +611,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         tables: None,
         centre_marks: None,
         centre_lines: None,
+        centre_circles: None,
         tags: None,
         placed_symbols: None,
         feature_frames: None,

@@ -674,7 +674,7 @@ impl FilletSession<'_> {
             };
             self.set_solver_generator(solver, generator)?;
             if value(OP, generators, index)? == FilletSurfaceGenerator::Conic {
-                self.check_conic_room(k, id, solver, r1)?;
+                self.check_conic_room(k, id, solver, r1.abs())?;
             }
         }
         self.executive.initialized = true;
@@ -1396,10 +1396,14 @@ impl FilletSession<'_> {
                 _ => straight,
             };
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
-            if conic && (r1 <= 0.0 || r2 <= 0.0) {
+            // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
+            // offsets' meeting point past one face; the conic takes it (`tangent_conic`
+            // turns that face's normal back inside the wedge). A zero one puts it on a rail,
+            // where it gives the section no normal.
+            if conic && !(r1.abs() > 0.0 && r2.abs() > 0.0) {
                 return Err(SolidError::Unsupported {
                     operation: "two-distance fillet",
-                    reason: "these setbacks put the offset intersection outside the faces' wedge",
+                    reason: "these setbacks put the offset intersection on a face",
                 });
             }
             first.push(r1);

@@ -86,6 +86,26 @@ Allowance fills the 90° row with the value the rule's K-factor gives, for you t
 value over. Going between the two converts the value. Going back to K Factor puts the K-factor
 the 90° value works out to in the K Factor row.
 
+### A bend with its own K-factor
+
+A part's bends are not always made alike: a door flange bent at 45° with another tool, or a part
+converted from a system that applied a bend deduction at each angle. An edge flange can give its
+bends a K-factor of their own, in place of the rule's. From a script or the assistant:
+
+```json
+{"command":"sheet.flange","params":{"type":"edge","edges":[[50,0,2]],"height":"20 mm",
+ "angle":"30 deg","bend_allowance":"2.5 mm"}}
+```
+
+`k_factor` takes a K-factor from 0 to 1. `bend_allowance` takes the flat length of the bend at
+its own angle θ, and the bend unfolds by K = (BA/θ − R)/T, θ in radians: here
+(2.5 / 0.5236 − 2) / 2 = 1.387 for a 2 mm sheet with a 2 mm radius. A measured allowance may give
+a K-factor outside 0 to 1, and it is taken as measured. Give one or the other. The folded part
+does not change, only the flat. The bend table lists each bend's allowance and, in the CSV, the
+K-factor each bend unfolds by; the other bends of the part keep the rule's. The Flange dialog has
+no row for these two values yet: it keeps the ones a flange has when you edit it, and both are
+listed under the feature in Parameters.
+
 Picking a material and gauge from the standard library gives the rule a new thickness, so the
 rule goes back to **K Factor**, with the pick's K-factor. Set **Unfold** again and type the
 chart's value for the new thickness. A rule pack holds K-factors only: a rule that unfolds from

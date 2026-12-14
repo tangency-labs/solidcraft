@@ -112,6 +112,8 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
                 p[key] = json!("origin")
             }
             (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
+            // A component's origin, where its placement now stands (#32392).
+            (Some(Sel::ConstructionPoint { name, .. }), _) if s.origin_point(name).is_some() => p[key] = json!(s.origin_point(name).map(pt)),
             // A plane stays a plane, so the bodies follow it when it moves.
             (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
             _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),

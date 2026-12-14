@@ -489,3 +489,104 @@ fn the_blend_refuses_what_it_cannot_hold() {
     let body = loft_blend(&full, [Continuity::G3, Continuity::G3], [0.0, 0.0], 5).unwrap();
     assert_runs_through(&body, &full, 5);
 }
+
+/// A section held by position takes the stations its frames read, point for point: the chain is
+/// walked once, the same way, so a design whose section went through `section_frames` before is
+/// not moved by the other route. On an ellipse rim, a spline wall's edge and a chain of two lines
+/// and an arc.
+#[test]
+fn a_section_held_by_position_sits_on_the_stations_its_frames_read() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let v = Vec2::new;
+    let h = 10.0;
+    let at = |p: Vec2| Vec3::new(p.x, p.y, h);
+    let bezier = |p: [Vec2; 4], t: f64| {
+        let s = 1.0 - t;
+        let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        v(w[0] * p[0].x + w[1] * p[1].x + w[2] * p[2].x + w[3] * p[3].x, w[0] * p[0].y + w[1] * p[1].y + w[2] * p[2].y + w[3] * p[3].y)
+    };
+
+    // An ellipse of semi-axes 20 and 10, as four conic quarters called one wall; its top rim.
+    let (c, u, w) = (v(0.0, 0.0), v(20.0, 0.0), v(0.0, 10.0));
+    let corners = [c + u, c + w, c - u, c - w];
+    let quarters: Vec<Seg2> = (0..4)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            Seg2::Conic { a, apex: a + b - c, b, w: std::f64::consts::FRAC_1_SQRT_2 }
+        })
+        .collect();
+    let ellipse = crate::extrude_whole_sides(&Plane::XY, &[Region2 { outer: Loop2 { segs: quarters }, holes: vec![] }], 0.0, h, &|_, _| true)
+        .unwrap()
+        .remove(0);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    let rim: Vec<Vec3> =
+        [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].iter().map(|&(a, b)| Vec3::new(20.0 * k * a, 10.0 * k * b, h)).collect();
+
+    // A wall of three cubic spans, closed by lines; its top edge.
+    let spans = [
+        [v(0.0, 0.0), v(3.0, -2.0), v(7.0, -4.0), v(10.0, -3.0)],
+        [v(10.0, -3.0), v(13.5, -2.0), v(16.5, 3.0), v(20.0, 4.0)],
+        [v(20.0, 4.0), v(23.0, 4.5), v(26.5, 2.5), v(30.0, 0.0)],
+    ];
+    let mut segs: Vec<Seg2> = spans.iter().map(|&[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect();
+    segs.extend([
+        Seg2::Line { a: v(30.0, 0.0), b: v(30.0, 20.0) },
+        Seg2::Line { a: v(30.0, 20.0), b: v(0.0, 20.0) },
+        Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+    ]);
+    let wall = crate::extrude_whole_sides(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, h, &|_, _| true).unwrap().remove(0);
+    let edge: Vec<Vec3> = spans.iter().flat_map(|&s| [0.25, 0.75].map(|t| at(bezier(s, t)))).collect();
+
+    // A 40 by 20 plate with the corner at (40, 20) rounded at radius 5; its top edges there.
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let segs = vec![
+        Seg2::Line { a: v(0.0, 0.0), b: v(40.0, 0.0) },
+        Seg2::Line { a: v(40.0, 0.0), b: v(40.0, 15.0) },
+        Seg2::Arc { center: v(35.0, 15.0), radius: 5.0, start: 0.0, sweep: quarter },
+        Seg2::Line { a: v(35.0, 20.0), b: v(0.0, 20.0) },
+        Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+    ];
+    let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, h).unwrap().remove(0);
+    let mid = 35.0 + 5.0 * (quarter / 2.0).det_cos();
+    let line_arc_line = [Vec3::new(40.0, 7.5, h), Vec3::new(mid, 15.0 + 5.0 * (quarter / 2.0).det_sin(), h), Vec3::new(17.5, 20.0, h)];
+
+    // The spline's and the plate's chains are bounded as a whole by their top face alone, so they leave along it.
+    let (up, across) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(-1.0, -1.0, 0.0));
+    for (name, body, picks, leave) in [
+        ("ellipse rim", &ellipse, &rim[..], up),
+        ("spline wall edge", &wall, &edge[..], across),
+        ("line, arc, line", &plate, &line_arc_line[..], across),
+    ] {
+        let frames = section_frames(body, picks, leave, 33).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let held = section_positions(body, picks, leave, 33).unwrap();
+        assert_eq!(held.len(), frames.len(), "{name}");
+        for (i, (a, b)) in held.iter().zip(&frames).enumerate() {
+            assert_eq!(a.p, b.p, "{name}: station {i}");
+            assert_eq!(a.bend, Vec3::ZERO, "{name}: station {i}");
+            assert_eq!(a.bend_change, Vec3::ZERO, "{name}: station {i}");
+            assert!((a.leave.length() - 1.0).abs() < 1e-12, "{name}: station {i}");
+        }
+    }
+}
+
+/// A section held by position whose leave has no length, or is not finite, is refused in the
+/// app's words, as a section with frames is, and names no solidcore routine.
+#[test]
+fn a_section_held_by_position_refuses_a_leave_of_no_length_in_the_apps_words() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let v = Vec2::new;
+    let segs = vec![
+        Seg2::Line { a: v(0.0, 0.0), b: v(40.0, 0.0) },
+        Seg2::Line { a: v(40.0, 0.0), b: v(40.0, 20.0) },
+        Seg2::Line { a: v(40.0, 20.0), b: v(0.0, 20.0) },
+        Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+    ];
+    let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let edge = [Vec3::new(20.0, 0.0, 10.0)];
+    for leave in [Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0), Vec3::new(f64::INFINITY, 0.0, 0.0)] {
+        match section_positions(&plate, &edge, leave, 9) {
+            Err(KernelError::Invalid(m)) => assert_eq!(m, "the leave direction must be a finite vector", "{leave:?}"),
+            other => panic!("{leave:?}: {:?}", other.map(|f| f.len())),
+        }
+    }
+}

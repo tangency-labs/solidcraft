@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
          (the view stays); by_mm: [x, y] on paper → {moved: [ids], not_moved?: [{object, why}]}. Each moves its own place by by_mm: a \
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
          a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
-         keeps its anchor. What can't move stays and says why in not_moved: a centre mark or line sits on what it marks, a sheet sketch \
+         keeps its anchor. What can't move stays and says why in not_moved: a centre mark, line or pitch circle sits on what it marks, a sheet sketch \
          or fill moves by editing its sketch, a chain's or a set's texts sit on its members. One undo step for them all, none when \
          nothing moves; no model is evaluated.",
     )];
@@ -153,7 +153,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         } else if original.revisions.tags().iter().any(|tag| tag.id == id) {
             Arc::make_mut(&mut d.revisions).edit_tag(id, |tag| tag.at = shifted(tag.at, by)).map_err(|e| bad(MOVE, e.to_string()))?;
             true
-        } else if original.centre_mark(id).is_some() || original.centre_line(id).is_some() {
+        } else if original.centre_mark(id).is_some() || original.centre_line(id).is_some() || original.centre_circle(id).is_some() {
             stays(id, "it sits on what it marks: it moves with its view");
             continue;
         } else if original.sketches.iter().any(|sketch| sketch.id == id) || original.fills.iter().any(|fill| fill.id == id) {

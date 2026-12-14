@@ -670,6 +670,7 @@ fn circles_drawn_twice_are_cut_once() {
     assert_eq!(faces_twice, faces_once);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985: the STEP export of a small enclosure never finished. The export reads its own file
 /// back, and meshing the screw hole's seam cylinder never ended: the boundary walk took
 /// projected angles millions of turns apart. The file is written, reads back cleanly, and holds
@@ -686,6 +687,7 @@ fn step_export_of_an_enclosure_with_a_screw_hole_finishes_and_reads_back() {
     assert_eq!(file_faces, 27);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985, the reporter's second reproduction: the same walk on a standoff of a flanged
 /// enclosure without a screw hole.
 #[test]
@@ -710,6 +712,7 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
 fn read_back(s: &Session, body: &solidcraft_kernel::Body) -> (String, usize) {
@@ -1726,6 +1729,7 @@ fn cut_of_a_whole_face_beside_round_corners_after_a_chamfer() {
     assert!((top - 15.0).abs() < 1e-6, "top at {top}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The display tessellation of loft bodies joined into a bike frame plans at every display
 /// quality and every refinement step. The edge nodes on an intersection of two lofts once
 /// stepped back along the curve (the edge's fit rang where truck's parameter changes speed, and
@@ -3581,6 +3585,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     ]
 }
 
+#[cfg(feature = "solidcore")]
 /// #15701: arches offset to 97 points lofted to arches offset to 193. The loft split the small
 /// section to 200 segments and paired the vertices in turn from the start that lined up best: the
 /// small arch started near its crown, the large ones at a foot, so the side faces ran through each
@@ -5186,6 +5191,71 @@ fn joining_almost_overlapping_cylindrical_bosses_builds() {
     let want = std::f64::consts::PI * 1.5 * 1.5 * 4.0 + (2.0 * std::f64::consts::PI * r * r - lens) * 0.36;
     let got = volume(&s, "Base");
     assert!((got - want).abs() < 1e-7, "{got} expected {want}");
+}
+
+// Refs #500: disc volume 2π40² minus the tool overlap π20² × 1.
+#[test]
+fn revolved_cut_removes_only_the_overlapping_half_of_a_disc() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.cylinder", json!({"radius": 40, "height": 2, "base": [-1, 0, 0], "axis": "X", "body_name": "Disc"})),
+        ("sketch.create", json!({"plane": "XZ", "name": "R"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "R", "axis": "X", "operation": "cut", "targets": ["Disc"]})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 2800.0 * std::f64::consts::PI;
+    let actual = volume(&s, "Disc");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #559: 70×50×30 − 66×46×28 = 19992; subtract the Ø1 × 30 bore.
+#[test]
+fn rim_hole_removes_a_full_height_cylinder_from_the_shell() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-35, -25, 0], "length": 70, "width": 50, "height": 30})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 2})),
+        ("solid.hole", json!({"position": [0, 24, 30], "diameter": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 19992.0 - 30.0 * std::f64::consts::PI * cad_geom::det::powi(0.5_f64, 2);
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #562: four R3 corners remove 9(4−π) from each section; height becomes 11.
+#[test]
+fn pulling_a_rounded_floor_preserves_its_analytic_section() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10})),
+        ("solid.fillet", json!({"edges": [[30, 20, 5], [-30, 20, 5], [-30, -20, 5], [30, -20, 5]], "radius": 3})),
+        ("solid.press_pull", json!({"face": [0, 0, 0], "distance": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 11.0 * (60.0 * 40.0 - 9.0 * (4.0 - std::f64::consts::PI));
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
 }
 
 /// Joining a bevelled tongue (`y = -5 + 5e-10`) into a spline arc wall across its

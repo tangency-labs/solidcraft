@@ -1537,6 +1537,40 @@ fn a_dimension_writes_its_length_in_a_format_of_its_own() {
     assert_eq!(text(&mut s, fraction).as_deref(), Some("3 15/16"));
 }
 
+/// A length written as a fraction is checked against its tolerance from the fraction it shows, not
+/// from a decimal it doesn't (#27833). 100 mm is 3.937 in: at sixteenths it reads 3 15/16 (3.9375,
+/// 0.0005 off), so ±0.001 in holds it, though 3.94 at 2 decimals would not; at halves it reads 4
+/// (0.063 off), so ±0.01 in doesn't, though 3.94 would. A decimal dimension warns as before.
+#[test]
+fn a_fractions_tolerance_is_checked_from_the_fraction_it_shows() {
+    const OUTSIDE: &str = "rounding the dimension value puts the unrounded measurement outside its tolerance";
+    let (mut s, _, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+    let add = |s: &mut Session, offset: f64, extra: Value| {
+        let mut p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}, "offset_mm": offset});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "drawing.dimension.add", p)["dimension"].as_str().and_then(ids::decode).unwrap()
+    };
+    let read = |s: &mut Session, id: u64| {
+        let r = run(s, "drawing.dimension.inspect", json!({"dimension": ids::encode(id)}));
+        let warned = r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == Some(OUTSIDE)));
+        (r["text"].as_str().map(str::to_owned), warned)
+    };
+    let tight = json!({"plus": 0.001, "minus": 0.001});
+    let sixteenths = add(&mut s, 10.0, json!({"tolerance": tight}));
+    assert_eq!(read(&mut s, sixteenths), (Some("3 15/16 ±0.001".into()), false), "3.9375 is within 0.001 of 3.937");
+    let halves =
+        add(&mut s, 20.0, json!({"fraction_denominator": 2, "length_format": "fractional_inch", "tolerance": {"plus": 0.01, "minus": 0.01}}));
+    assert_eq!(read(&mut s, halves), (Some("4 ±0.01".into()), true), "4 is 0.063 from 3.937");
+    let decimal = add(&mut s, 30.0, json!({"length_format": "decimal", "decimals": 2, "tolerance": tight}));
+    assert_eq!(read(&mut s, decimal), (Some("3.94 ±0.001".into()), true), "the decimal check as before");
+    // The drawing's own fractions are checked the same way.
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 2}));
+    assert!(read(&mut s, sixteenths).1, "at halves the drawing's dimension reads 4");
+}
+
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.
@@ -6687,7 +6721,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)));
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -10157,6 +10191,39 @@ fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() 
             vec![(v(160.0, 155.0), v(160.0, 160.0))],
         ]
     );
+}
+
+/// A half section's cutting line carries an arrow and its letter at its first end only (#13046). Its
+/// last part turns square away from the arrows, so it runs along their way: an arrow there would lie
+/// on the line, and its letter on the section beyond.
+#[test]
+fn a_half_sections_cutting_line_has_its_arrow_and_letter_at_its_first_end_only() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Across at y 10 to x 50, then down to y -10, its arrows left (up): on the front's paper (1:2
+    // about (150, 150)) from (120, 150) to (150, 150), then down to (150, 140).
+    let line = json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, -10.0]], "arrows": "left"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let fills: Vec<Vec<Vec2>> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { region } => Some(region.outer.segs.iter().flat_map(|seg| [seg.start(), seg.end()]).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1, "one arrow: {fills:?}");
+    let tip = Vec2::new(120.0, 153.0);
+    assert!(fills[0].iter().any(|p| (*p - tip).len() < 1e-9), "at the first end, pointing up: {fills:?}");
+    let letters = cut.items.iter().filter(|i| matches!(i, Item::Text(_))).count();
+    assert_eq!(letters, 1, "the letter at that arrow alone");
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the

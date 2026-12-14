@@ -552,6 +552,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 |---|---|---|
 | an end face's offset: the ball touches the end face E | End | the blend ends on E; its end curve is S ∩ E |
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
+| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
@@ -628,6 +629,26 @@ never returns "no kind": a configuration the table does not name is a Setback.
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
 | **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
 | **Setback** | every corner not named above: unequal radii, four or more blends, mixed convexity with every edge rounded, any corner where G2 is selected, and three equal constant rounds of one convexity between planes at a vertex set back by a given distance (marked set back with no distance, such a vertex stays the N x N corner; a marked corner of rounds the Setback does not take, such as variable rounds or G1 rounds of mixed convexity, keeps the N x N corner's uncertified patch. A marked corner beside a curved face keeps that patch too until the curved Setback is the default; the design makes it a Setback, and the curved Setback of `blend_setback/curved.rs` is that step) | the setback hole and its certified fill: convex at a corner of one convexity, a saddle with a certified normal at a mixed one |
+
+**An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
+surface before the End, the end is planned before the round is traced: every crossing and both
+rail ends are roots of scalar equations on the edges' curves, and the points where the end face
+cuts the ball section at each crossing are circle-against-plane roots. The round is then one
+piece per pair of faces its balls touch: the piece on the edge's own faces is the traced one,
+each piece beyond a crossing is built by its exact class on the face it reaches, between the
+ball sections at its crossings, and the last piece runs on past the end face, which cuts it in
+the merge from the rail end on the fixed face to the rail end on the reached face. The rule is
+the definition's: no ball of the round crosses a face of the body. A plan that cannot be
+certified, or a case outside the reach above (an end face that crosses a ball section at a
+smooth edge among them), is not planned and is built as before. Two of the certificates: an
+edge is read as straight only where its curve is proved to be (an analytic line, or a spline
+whose control points lie on its chord), never from samples of it; and the end face is clear of
+a ball section only where the largest distance of the section's whole arc past it, the
+circle's extremum along the face's normal or a foot's, is behind it by more than the
+tolerance, so an end face that passes within the tolerance of a section between its feet is
+not planned either. Tests:
+`a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
+and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
@@ -1013,7 +1034,18 @@ Each cause is decided from its own geometry, before the construction that it wou
   open the same way. An end where the chain runs on into another blended edge closes the zone:
   the Join there places the next round's section through the centre,
   and the piece is the ball's triangle (#2403). So the same middle edge in a chain with the
-  upright and the arc's top edge builds at that radius.
+  upright and the arc's top edge builds at that radius. A face of no natural quadric (a B-spline)
+  is read from its geometry at stations along the edge: as wide as the ball at every station, its
+  offset collapses onto its focal curve as a cylinder's does onto its axis; at some stations only,
+  or with its radius crossing the ball's between two, it is refused, naming its least radius there,
+  open. Where the edge's points find the zone open, the face is read again where the ball touches
+  it, at the contact of each station's section: a face that bends tighter than the ball only on the
+  strip beside the edge, which the round takes away, has no offset collapsing where the ball rolls,
+  and the round is traced (or collapses, as wide as the ball at every contact). A zone open at the
+  contacts too is refused as the edge's points read it, naming the same radius. A ball the enclosure
+  check refuses (`NotEnclosed`) names its size from the edge's points alone: the contacts only lift
+  a refusal, and a ball refused already keeps the cap of the face's least radius along the edge
+  (a leaning slot's end wall names its tip radius).
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
@@ -1141,7 +1173,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 | [#2403](https://github.com/tangency-labs/solidcore/issues/2403) | a tangent chain over an earlier round's curved end curve fails |
 | [#2404](https://github.com/tangency-labs/solidcore/issues/2404) | building near a refusal's size bound fails |
 | [#2405](https://github.com/tangency-labs/solidcore/issues/2405) | follow-ups: refitted frames, exact plane∩cylinder/torus edges, pcurves, untested paths |
-| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End |
+| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face is clear of the ball sections at the smooth edges. Open: an end face that crosses such a section; the corner of two chains past such an edge; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
 | [#2388](https://github.com/tangency-labs/solidcore/issues/2388) | the definition kept through SolidCraft's record: a reopened or split round is solved on S |
 
 ## 7. Case gallery

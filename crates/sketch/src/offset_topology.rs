@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Curve, CurveKind, OffsetChain, Sketch, SketchError};
 type Result<T> = std::result::Result<T, SketchError>;
-const MAX_GROUPS: usize = 128;
+pub(crate) const MAX_GROUPS: usize = 128;
 const MAX_ROLES: usize = 512;
 const MAX_TOTAL_ROLES: usize = 20_000;
 const MAX_WORK: usize = 262_144;

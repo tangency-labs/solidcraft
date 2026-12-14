@@ -1683,6 +1683,59 @@ fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
     assert!((sk.radius(sk.curve_index("c1").unwrap()).unwrap() - 7.0).abs() < 1e-6);
 }
 
+/// The side of a circle that was clicked counts for a body's round edge, and for a circle of
+/// another sketch, as it does for a circle of this sketch. The circle has radius 5 about (20, 15):
+/// 20 from the free point, 25 from the centre of the circle of radius 5 in this sketch, and 30
+/// from the line. A click at (25, 15), where the extruded circle starts and ends, or just
+/// beside it, is on its edge too.
+#[test]
+fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, measure_dimension};
+    let of_body = [("solid.extrude", json!({"distance": 10})), ("sketch.create", json!({"plane": "XY", "offset": 10}))];
+    let of_sketch = [("sketch.create", json!({"plane": "XY"}))];
+    let point = ("sketch.point", json!({"point": [4, 3], "id": "pt"}));
+    let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let line = ("sketch.line", json!({"points": [[-10, -10], [-10, 30]], "infer": false}));
+    for (then, z) in [(of_body.as_slice(), 10.0), (of_sketch.as_slice(), 0.0)] {
+        for (from, clicks, want) in [
+            (&point, [[4., 3.], [16., 12.]], 15.0),
+            (&point, [[4., 3.], [24., 18.]], 25.0),
+            (&point, [[4., 3.], [25., 15.02]], 25.0),
+            (&point, [[4., 3.], [25., 14.98]], 25.0),
+            (&circle, [[4., 3.], [16., 12.]], 15.0),
+            (&circle, [[-4., -3.], [24., 18.]], 35.0),
+            (&line, [[-10., 20.], [15., 15.]], 25.0),
+            (&line, [[-10., 20.], [25., 15.]], 35.0),
+        ] {
+            for picks in [clicks, [clicks[1], clicks[0]]] {
+                let mut setup = vec![("sketch.circle.center", json!({"center": [20, 15], "radius": 5})), ("sketch.finish", json!({}))];
+                setup.extend(then.iter().cloned());
+                setup.push(from.clone());
+                let mut h = sketch_with(&setup, [5., 8.]);
+                let dims = dimension_count(&h);
+                for p in picks {
+                    h.step(&json!({"click": {"world": [p[0], p[1], z]}})).unwrap();
+                }
+                assert!(crate::dim_view::editing(), "{picks:?} at {z}: {:?}", h.app.status);
+                h.step(&json!({"key": "Enter"})).unwrap();
+                let new = added(&h, dims);
+                assert_eq!(new.len(), 1, "{picks:?} at {z}: {new:?}");
+                assert!(
+                    matches!(new[0].kind, K::PointCircleDistance { .. } | K::CircleCircleDistance { .. } | K::LineCircleDistance { .. })
+                        && !new[0].driven,
+                    "{picks:?} at {z}: {new:?}"
+                );
+                let got = measure_dimension(&solved(&h), &new[0].kind).unwrap();
+                assert!((got - want).abs() < 1e-6, "{picks:?} at {z}: {got}, not {want}");
+            }
+        }
+    }
+    // Cancelled, the places of the clicks are forgotten.
+    crate::dim_view::note_pick("c1", cad_values::Vec2::new(25.0, 15.0));
+    crate::dim_view::cancel();
+    assert!(crate::dim_view::picked_at("c1").is_none());
+}
+
 /// A value typed before the text is placed stays, and where the text then goes still picks the
 /// axis and the clicked edge: typed 30 from the point (0, 0) to the right side of a circle whose
 /// centre is above it, text pulled up past it, puts the rightmost point at x = 30.

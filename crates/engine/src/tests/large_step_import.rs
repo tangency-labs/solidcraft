@@ -8,6 +8,7 @@ use solidcraft_doc::{FeatureKind, progress::Progress};
 
 use crate::*;
 
+#[cfg(feature = "solidcore")]
 fn step_file(name: &str, count: usize) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
@@ -40,6 +41,7 @@ fn step_text(s: &Session) -> Arc<str> {
     s.doc.features.iter().find_map(|f| if let FeatureKind::Import { step, .. } = &f.kind { Some(step.clone()) } else { None }).unwrap()
 }
 
+#[cfg(feature = "solidcore")]
 /// Memory budget: 30 edits after a large import keep one copy of the STEP text, not 31.
 #[test]
 fn edits_after_a_large_import_share_one_copy_of_its_text() {
@@ -66,6 +68,7 @@ fn edits_after_a_large_import_share_one_copy_of_its_text() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn cancelled_import_stops_and_leaves_the_design_alone() {
     let path = step_file("cancelled", 300);
@@ -86,6 +89,7 @@ fn cancelled_import_stops_and_leaves_the_design_alone() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "solidcore")]
 /// A preview cancelled while it imports again (#7167) keeps no "cancelled" result: the scratch
 /// session shares the evaluation cache with the design, which then evaluates the same inputs and
 /// imports in full.
@@ -119,6 +123,7 @@ fn a_cancelled_preview_import_leaves_no_failure_in_the_shared_cache() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "solidcore")]
 /// A preview cancelled while the model still holds the import's read (its check of the parts not
 /// settled yet) reads nothing again and leaves no failure in the shared cache: the design then
 /// evaluates the same inputs in full. Once the check is settled, the read is let go.
@@ -127,7 +132,9 @@ fn a_preview_cancelled_while_the_read_is_held_leaves_no_failure_in_the_shared_ca
     let path = step_file("preview-held", 300);
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "first"})).unwrap();
-    // The check runs on after the import, as a large file's does.
+    // The check runs on after the import, as a large file's does in a window, whose insert does
+    // not wait for it.
+    s.set_answers_import_checks(false);
     let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
     s.execute("file.insert_step", &json!({"path": path})).unwrap();
     let import = s.doc.features.iter().position(|f| matches!(f.kind, FeatureKind::Import { .. })).unwrap();
@@ -150,6 +157,7 @@ fn a_preview_cancelled_while_the_read_is_held_leaves_no_failure_in_the_shared_ca
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "solidcore")]
 /// The largest files read (#4086). Over the default limits a STEP file, a design file and a glTF
 /// file (#17446) are refused before anything is read, saying how to raise the limit; with the
 /// limits raised (the preference, or `--max-file-size` for one run, which wins) the same reads go
@@ -261,6 +269,7 @@ fn a_drawing_over_its_limit_is_refused_with_its_size_and_the_limit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// #15588: a STEP file that may need more memory than the machine can spare opens all the same,
 /// with a warning naming that memory; a valid file is never refused. Later rebuilds read its text
 /// again without asking.

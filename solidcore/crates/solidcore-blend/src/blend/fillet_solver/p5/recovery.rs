@@ -21,6 +21,8 @@
 //! leave a corner walk looping forever.
 //! No recursion.
 
+pub(in crate::blend::fillet_solver) mod planned;
+
 pub(super) use super::super::p1::rails::SupportIntersection;
 use super::{
     edge, eu, ignored, p2, Brep, CurveClassification, EdgeId, EdgeuseId, EntityRef, FilletBrep,

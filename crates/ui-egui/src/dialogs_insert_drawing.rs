@@ -74,6 +74,9 @@ pub struct Place {
     /// The engine's fit distance for this drawing: 0 when it fits as drawn, `None` when no
     /// distance up to the cap does (Auto is then unavailable).
     pub auto_value: Option<f64>,
+    /// A DXF comes in as 3D lines in 3D sketches, keeping its Z (`sketch.insert_dxf`'s `three_d`).
+    /// Offered for a DXF only.
+    pub three_d: bool,
     /// The middle of the drawing's box in the file's own coordinates, when it could be read.
     pub middle: Option<(f64, f64)>,
     pub align: Align,
@@ -235,6 +238,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, bounds: Opt
         middle,
         align: Align::Middle,
         group: false,
+        three_d: false,
     };
     app.dialog = Some(Dialog::new(Kind::InsertDrawing(place), Vec::new()));
 }
@@ -344,18 +348,28 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     }
     fields.push(number("dialog:insert:scale", "Scale", &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "", true));
     fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
-    fields
-        .push(Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group).with_help(tr!("ui.insert_as_group_tip")).target("dialog:insert:group"));
+    let flat = !p.three_d;
+    fields.push(
+        Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group)
+            .enabled(flat)
+            .with_help(tr!("ui.insert_as_group_tip"))
+            .target("dialog:insert:group"),
+    );
+    if p.command.ends_with("dxf") {
+        fields.push(
+            Field::toggle("three_d", tr!("ui.insert_keep_z"), &mut p.three_d).with_help(tr!("ui.insert_keep_z_tip")).target("dialog:insert:three_d"),
+        );
+    }
     let was_auto = p.auto;
     let previous_simplify = p.simplify;
     fields.push(
         Field::accessory("auto", Accessory::LabeledToggle { label: "Auto", caption: "", value: &mut p.auto })
-            .enabled(p.auto_value.is_some())
+            .enabled(p.auto_value.is_some() && flat)
             .with_help(tr!("ui.insert_simplify_auto_tip"))
             .target("dialog:insert:auto"),
     );
     fields.push(
-        number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", true)
+        number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", flat)
             .with_help(tr!("ui.insert_simplify_tip")),
     );
     host.show(fields);
@@ -428,8 +442,10 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         // join the confirmed sketch may not make; the gaps it shows are at most the tolerance.
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
+        // and a flat view of it: the preview draws 2D curves, so a 3D import is shown flattened.
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
+            map.remove("three_d");
         }
     }
 }
@@ -448,6 +464,14 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
     let mut params = json!({"path": p.path, "at": [p.x, p.y], "scale": p.scale, "angle": p.angle, "align": p.align.word(), "simplify": p.simplify});
     if p.group {
         params["group"] = json!(true);
+    }
+    if p.three_d && p.command.ends_with("dxf") {
+        // The 3D lines come in as drawn and ungrouped: neither option applies.
+        params["three_d"] = json!(true);
+        if let Some(map) = params.as_object_mut() {
+            map.remove("group");
+            map.remove("simplify");
+        }
     }
     if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
         if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
@@ -615,6 +639,7 @@ mod tests {
             measured_dpi: DEFAULT_DPI,
             simplify: 0.0,
             group: false,
+            three_d: false,
             auto: false,
             auto_value: None,
         };
@@ -661,6 +686,7 @@ mod tests {
             measured_dpi: DEFAULT_DPI,
             simplify: 0.0,
             group: false,
+            three_d: false,
             auto: false,
             auto_value: None,
         };
@@ -967,6 +993,32 @@ mod tests {
         assert!(((lo_x + hi_x) / 2.0 - 5.0).abs() < 1e-6 && ((lo_y + hi_y) / 2.0 + 3.0).abs() < 1e-6, "about its middle");
     }
 
+    /// The Keep Z box is offered for a DXF only, opens off, and makes OK ask for a 3D import; the
+    /// preview stays a flat view.
+    #[test]
+    fn keep_z_asks_for_a_3d_import_of_a_dxf() {
+        let mut h = Harness::new();
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n0\nENDSEC\n0\nEOF\n";
+        open(&mut h.app, "sketch.insert_dxf", svg_text_file("keep-z.dxf", dxf));
+        h.frames(4);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the placement is open") };
+        assert!(!p.three_d, "it opens off");
+        assert!(commands(p).unwrap()[0].1.get("three_d").is_none(), "and asks for no 3D import");
+        h.step(&json!({"click": {"handle": "dialog:insert:three_d"}})).unwrap();
+        h.frames(2);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("still open") };
+        assert!(p.three_d, "the box is ticked");
+        let mut shown = commands(&p).unwrap();
+        assert_eq!(shown[0].1["three_d"], json!(true));
+        preview_placement(&p, &mut shown);
+        assert!(shown[0].1.get("three_d").is_none(), "the preview is a flat view: {}", shown[0].1);
+        // An SVG has no Z: no box.
+        h.step(&json!({"key": "Escape"})).unwrap();
+        open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));
+        h.frames(4);
+        assert!(handle_at("dialog:insert:three_d").is_none(), "an SVG offers no Keep Z box");
+    }
+
     /// #22102: the Insert as group box makes OK bring the drawing in as one group, its origin at
     /// X and Y and its axis along the angle; the preview still shows the drawing alone and moves
     /// it without importing it again.
@@ -1110,6 +1162,7 @@ mod tests {
             middle: None,
             align: Align::Middle,
             group: false,
+            three_d: false,
         };
         assert!(commands(&svg).unwrap()[0].1.get("dpi").is_none(), "96 dpi is what the command does without one");
         assert_eq!(commands(&Place { dpi: 72.0, ..svg.clone() }).unwrap()[0].1["dpi"], json!(72.0));
@@ -1175,6 +1228,7 @@ mod tests {
             align: Align::Middle,
             simplify: 0.0,
             group: false,
+            three_d: false,
         };
         assert!(commands(&bad).is_err());
         h.step(&json!({"key": "Escape"})).unwrap();

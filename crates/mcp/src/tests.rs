@@ -392,6 +392,89 @@ fn tool(s: &mut Server, name: &str, args: Value) -> Value {
     if c["type"] == "text" { serde_json::from_str(c["text"].as_str().unwrap()).unwrap_or(Value::Null) } else { c.clone() }
 }
 
+/// #32363: every argument of every tool whose schema takes a boolean reads a quoted "true" or
+/// "false", in any case and with spaces, as the boolean. The reader goes by the schema, so a new
+/// boolean argument is covered when it is listed; anything else in a plain flag is refused with
+/// what it got and a call that works.
+#[test]
+fn every_boolean_argument_of_every_tool_reads_quoted_true_and_false() {
+    let mut fields = 0;
+    for opts in [crate::Options::default(), crate::Options { compact: true, ..Default::default() }] {
+        let defs = crate::tool_definitions_with(opts);
+        for def in &defs {
+            let name = def["name"].as_str().unwrap();
+            for (key, shape) in def["inputSchema"]["properties"].as_object().into_iter().flatten() {
+                let alternatives: Vec<&Value> =
+                    shape["anyOf"].as_array().map_or_else(|| vec![&shape["type"]], |alts| alts.iter().map(|alt| &alt["type"]).collect());
+                if !alternatives.iter().any(|t| **t == "boolean") {
+                    continue;
+                }
+                fields += 1;
+                for (text, flag) in [("true", true), ("false", false), ("TRUE", true), ("False", false), (" false ", false), ("\ttrue\n", true)] {
+                    let mut args = json!({ key: text });
+                    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+                    assert_eq!(args[key], json!(flag), "{name}.{key} given {text:?}");
+                }
+                for other in [json!("yes"), json!("1"), json!("summary"), json!(1)] {
+                    let mut args = json!({ key: other });
+                    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+                    assert_eq!(args[key], other, "{name}.{key}: only true and false are read as a boolean");
+                }
+                if alternatives.len() == 1 {
+                    let refused = solidcraft_mcp_server::check_arguments(&defs, name, &json!({ key: "yes" }));
+                    let wanted = format!("`{key}` must be true or false (got string \"yes\"); example: {{\"{key}\": false}}");
+                    // A tool with required arguments refuses their absence first.
+                    assert!(refused.as_ref().is_err_and(|e| e.contains(&wanted) || e.contains("missing required")), "{name}.{key}: {refused:?}");
+                }
+            }
+        }
+    }
+    assert!(fields > 80, "the tools list {fields} boolean arguments in the two modes");
+}
+
+/// #32363: the quoted flags do what the booleans do, in a tool's own call, in compact mode and as
+/// a batch step: `timeline: "true"` was refused, and a caller that skipped the server's check got
+/// the default for `measure: "false"`.
+#[test]
+fn quoted_flags_run_a_tool_as_the_booleans_do() {
+    for compact in [false, true] {
+        let mut s = server().with_options(crate::Options { compact, ..Default::default() });
+        plate_with_holes_and_boss(&mut s);
+        let plain = json!({"measure": false, "sketches": false, "timeline": false, "bodies": true, "joints": false});
+        let quoted = json!({"measure": "false", "sketches": "FALSE", "timeline": " false ", "bodies": "True", "joints": "false"});
+        let wanted = tool(&mut s, "inspect_design", plain.clone());
+        assert_eq!(tool(&mut s, "inspect_design", quoted.clone()), wanted, "compact: {compact}");
+        assert!(wanted.get("timeline").is_none(), "{wanted}");
+        let all = tool(&mut s, "inspect_design", json!({"timeline": "true", "measure": "false"}));
+        assert_eq!(all, tool(&mut s, "inspect_design", json!({"timeline": true, "measure": false})));
+        assert!(all.get("timeline").is_some(), "{all}");
+        // As a batch step, and the batch's own flags.
+        let step = |params: &Value, verbose: Value| json!({"commands": [{"command": "inspect_design", "params": params}], "verbose": verbose});
+        assert_eq!(tool(&mut s, "batch", step(&quoted, json!("false"))), tool(&mut s, "batch", step(&plain, json!(false))));
+        assert_eq!(tool(&mut s, "measure", json!({"summary": "true"})), tool(&mut s, "measure", json!({"summary": true})));
+        // A caller that does not come through the server's check.
+        let opts = crate::Options { compact, ..Default::default() };
+        let mut b = Headless::new(solidcraft_engine_app::session());
+        let direct = |b: &mut Headless, args: Value| crate::tools::call_tool_with(b, "inspect_design", &args, opts);
+        assert_eq!(direct(&mut b, quoted.clone()), direct(&mut b, plain.clone()));
+        // Anything else is refused, never read as the default.
+        let r = raw_tool(&mut s, "inspect_design", json!({"measure": "yes"}));
+        assert!(
+            r["error"]["message"].as_str().unwrap().contains("`measure` must be true or false (got string \"yes\"); example: {\"measure\": false}"),
+            "{r}"
+        );
+        let r = raw_tool(&mut s, "inspect_design", json!({"timeline": "yes"}));
+        assert!(r.to_string().contains("`timeline` must be true, false or"), "{r}");
+        // `joints` had no such check: any word listed every joint.
+        for word in ["yes", "none", "off"] {
+            let r = raw_tool(&mut s, "inspect_design", json!({"joints": word}));
+            assert!(r.to_string().contains("`joints` must be true, false or"), "{word}: {r}");
+        }
+        let r = raw_tool(&mut s, "inspect_design", json!({"joints": " Summary "}));
+        assert!(!r.to_string().contains("`joints` must be"), "{r}");
+    }
+}
+
 /// A large whitespace prefix must not evade the raw 16 MiB JSON-RPC line limit.
 #[test]
 fn whitespace_does_not_bypass_mcp_request_limit() {
@@ -1218,6 +1301,37 @@ fn save_selects_container_or_json_and_reopens_by_contents() {
 }
 
 #[test]
+fn save_cache_false_omits_model_cache_and_schema_lists_cache() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let save_tool = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "save").expect("save tool listed");
+    assert_eq!(save_tool["inputSchema"]["properties"]["cache"]["type"], "boolean", "{save_tool}");
+    assert!(save_tool["description"].as_str().unwrap().contains("file.save"), "{save_tool}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
+    let dir = tempfile::tempdir().unwrap();
+    let with_cache = dir.path().join("with_cache.sc");
+    let no_cache = dir.path().join("no_cache.sc");
+    let batch_no_cache = dir.path().join("batch_no_cache.sc");
+
+    tool(&mut s, "save", json!({"path": with_cache.to_string_lossy()}));
+    tool(&mut s, "save", json!({"path": no_cache.to_string_lossy(), "cache": false}));
+    tool(&mut s, "batch", json!({"commands": [{"command": "save", "params": {"path": batch_no_cache.to_string_lossy(), "cache": false}}]}));
+
+    let has_cache = |p: &std::path::Path| {
+        let bytes = std::fs::read(p).unwrap();
+        solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache()
+    };
+    assert!(has_cache(&with_cache), "default save writes model cache");
+    assert!(!has_cache(&no_cache), "save with cache: false omits model cache");
+    assert!(!has_cache(&batch_no_cache), "batch save with cache: false omits model cache");
+
+    tool(&mut s, "new_design", json!({}));
+    tool(&mut s, "open", json!({"path": no_cache.to_string_lossy()}));
+    assert!(rel(volume(&mut s), 6000.0) < 1e-9);
+}
+
+#[test]
 fn parameters_drive_the_design() {
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "len", "value": "40 mm"}));
@@ -1704,6 +1818,56 @@ fn check_parameters_falls_back_per_name_and_says_when_the_restore_failed() {
     assert!(body["restore_error"].as_str().unwrap().contains("still running"), "{body}");
     assert!(body["note"].as_str().unwrap().contains("STILL HOLDS"), "{body}");
     assert_eq!(body["measure"]["total"]["volume_mm3"], 12.5, "{body}");
+}
+
+/// A reply that shows a sketch's lost projection (the app's "… is lost; delete the projection or
+/// project it again", meant for a person at the sketch) gets one more text block naming the
+/// commands that mend it; a reply without one is as it was.
+#[test]
+fn a_lost_projection_in_a_reply_comes_with_the_commands_that_mend_it() {
+    let hint = |r: &Value| -> Option<String> {
+        let content = r["result"]["content"].as_array().unwrap();
+        content.iter().skip(1).find_map(|c| c["text"].as_str().filter(|t| t.contains("sketch.repair_link")).map(str::to_string))
+    };
+    let mut s = server();
+    let run = |s: &mut Server, id: &str, params: Value| tool(s, "call_command", json!({"id": id, "params": params}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "body_name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 30, "name": "Guide"}));
+    run(&mut s, "sketch.create", json!({"plane": "Guide", "name": "Outline"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [20, 0, 5], "body": "Block"}]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let healthy = raw_tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    assert_eq!(healthy["result"]["content"].as_array().unwrap().len(), 1, "{healthy}");
+    assert_eq!(hint(&healthy), None);
+
+    // The block's front side drawn again: its face takes a new name, Outline's projection is lost.
+    run(&mut s, "sketch.edit", json!({"sketch": "Base"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    let finished = raw_tool(&mut s, "call_command", json!({"id": "sketch.finish", "params": {}}));
+    let lost = raw_tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    let text = lost["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("is lost; delete the projection or project it again"), "{text}");
+    let h = hint(&lost).unwrap_or_else(|| panic!("no hint: {lost}"));
+    for command in ["sketch.references", "sketch.edit", "sketch.repair_link", "sketch.remove_link", "sketch.update_references"] {
+        assert!(h.contains(command), "{command}: {h}");
+        assert!(solidcraft_engine::command_specs().iter().any(|c| c.id == command), "the hint names a command that exists: {command}");
+    }
+    assert_eq!(lost["result"]["content"].as_array().unwrap().len(), 2, "one hint: {lost}");
+    assert_eq!(hint(&finished).is_some(), finished.to_string().contains("project it again"), "{finished}");
+
+    // An error that is not a lost projection gets none.
+    let other = raw_tool(&mut s, "call_command", json!({"id": "sketch.edit", "params": {"sketch": "Nowhere"}}));
+    assert_eq!(other["result"]["isError"], json!(true), "{other}");
+    assert_eq!(hint(&other), None, "{other}");
+    assert!(solidcraft_engine::doc::mentions_lost_projection("S: 2 projected references are lost: a, b; delete each projection or project it again"));
+    assert!(!solidcraft_engine::doc::mentions_lost_projection("the reference `edge` no longer exists as it was picked; reselect it"));
 }
 
 /// Design properties (#1015) are set through `execute` and come back in `inspect_design`.
@@ -2403,7 +2567,10 @@ fn execute_delta_reports_what_each_step_did() {
 
     let before = volume(&mut s);
     let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "delta": "yes"}));
-    assert!(r["error"]["message"].as_str().unwrap().contains("`delta` must be of type \"boolean\""), "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("`delta` must be true or false (got string \"yes\"); example: {\"delta\": false}"),
+        "{r}"
+    );
     assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
 }
 
@@ -3832,7 +3999,7 @@ fn compact_execute_keeps_changes_ids_and_default_replies() {
         assert!((volume(&mut s) - expected_volume).abs() < 1e-9);
         let inspect = tool(&mut s, "execute", json!({"command": "sketch.inspect", "verbose": false}));
         assert_eq!(inspect["curves"].as_array().map(Vec::len), Some(4));
-        let invalid = raw_tool(&mut s, "execute", json!({"command": "solid.box", "verbose": "false"}));
+        let invalid = raw_tool(&mut s, "execute", json!({"command": "solid.box", "verbose": "no"}));
         assert_eq!(invalid["error"]["code"], -32602);
         assert!((volume(&mut s) - expected_volume).abs() < 1e-9);
         let error = raw_tool(&mut s, "execute", json!({"command": "not.a.command", "verbose": false}));
@@ -3847,8 +4014,10 @@ fn compact_reply_counts_repeated_mesh_warnings() {
     let mut warnings: Vec<String> = (0..130)
         .map(|i| format!("Node: face {i}: smallest angle {:.2}°, short of the 25° asked (stopped by: Corner)", 24.0 - f64::from(i) * 0.08))
         .collect();
-    warnings.push("Node: face 200: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 25.04°)".into());
-    warnings.push("Node: face 201: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 25.01°)".into());
+    warnings
+        .push("Node: face 200: reaches the 25° asked (smallest angle 25.04°); its shaping stopped at a bound (Points), for information only".into());
+    warnings
+        .push("Node: face 201: reaches the 25° asked (smallest angle 25.01°); its shaping stopped at a bound (Points), for information only".into());
     warnings.push(
         "Node: face 7: its shared boundary was kept. Its triangles lie up to 1.200e-3 mm off the surface, past it (chord tolerance 1.000e-3 mm)"
             .into(),
@@ -3861,7 +4030,7 @@ fn compact_reply_counts_repeated_mesh_warnings() {
         compact["warnings"],
         json!([
             "130 faces short of the 25° asked (stopped by: Corner); the sharpest: smallest angle 13.68° (\"Node\": face 129); bodies: \"Node\" (130)",
-            "2 faces whose shaping stopped at a bound (Points) with the 25° asked reached; the sharpest: smallest angle 25.01° (\"Node\": face 201); bodies: \"Node\" (2)",
+            "2 faces that reach the 25° asked, their shaping stopped at a bound (Points), for information only; the sharpest: smallest angle 25.01° (\"Node\": face 201); bodies: \"Node\" (2)",
             "Node: face 7: its shared boundary was kept. Its triangles lie up to 1.200e-3 mm off the surface, past it (chord tolerance 1.000e-3 mm)",
             "Lid has a print face but was written as it lies",
         ]),
@@ -5254,6 +5423,92 @@ fn running_sent_right_behind_a_batch_is_not_queued_behind_it() {
     let (order, held) = running_during_a_held_batch(true);
     assert_eq!(order, [json!(2), json!(1)], "`running` first");
     assert!(held, "the app was asked `control.running` while it held the batch");
+}
+
+/// A headless session, as `running` sees one: nothing to ask apart, and an `engine.execute` that
+/// holds until the test releases it (at most 10 s), saying when it has started.
+struct HeldHeadless {
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::backend::Backend for HeldHeadless {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        match method {
+            "engine.execute" => {
+                self.started.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(json!({"ok": true}))
+            }
+            "control.running" => Ok(json!({"running": []})),
+            _ => Ok(Value::Null),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        false
+    }
+    fn describe(&self) -> String {
+        "held headless".into()
+    }
+    fn in_process(&self) -> bool {
+        true
+    }
+}
+
+/// #14007 headless: a `running` call sent while a long call runs in the in-process session is
+/// answered at once, from what the server has read: that call, and the one queued behind it.
+#[test]
+fn headless_running_answers_at_once_and_names_the_call_in_progress() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    solidcraft_engine_app::install();
+    let (started, release) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+    let backend = HeldHeadless { started: started.clone(), release: release.clone() };
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(backend));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let call =
+        |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    writeln!(to_server, "{}", call(1, "execute", json!({"command": "solid.box", "params": {"length": 10}}))).unwrap();
+    let start = Instant::now();
+    while !started.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.load(Ordering::SeqCst), "`execute` reached the backend");
+    writeln!(to_server, "{}\n{}", call(2, "version", json!({})), call(3, "running", json!({}))).unwrap();
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let first = read();
+    release.store(true, Ordering::SeqCst);
+    let (second, third) = (read(), read());
+    drop(to_server);
+    server.join().unwrap();
+    assert_eq!(first["id"], 3, "`running` first, while the call still ran: {first}");
+    assert_eq!([&second["id"], &third["id"]], [&json!(1), &json!(2)], "then the others, in order");
+    let text = first["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let listing: Value = serde_json::from_str(text).unwrap();
+    let rows = listing["running"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listing}");
+    assert_eq!(rows[0]["id"], 1, "{listing}");
+    assert_eq!(rows[0]["method"], "tools/call", "{listing}");
+    assert_eq!(rows[0]["tool"], "execute", "{listing}");
+    assert_eq!(rows[0]["queued"], false, "{listing}");
+    assert_eq!(rows[0]["self"], true, "{listing}");
+    assert_eq!((&rows[1]["id"], &rows[1]["tool"], &rows[1]["queued"]), (&json!(2), &json!("version"), &json!(true)), "{listing}");
+    assert!(rows[0].get("arguments").is_none() && !text.contains("solid.box"), "never its parameters: {listing}");
 }
 
 /// #1989 with #1618: `cancel` goes out at once, not behind the request still running as other

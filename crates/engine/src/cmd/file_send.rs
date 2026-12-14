@@ -119,11 +119,14 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
         // The file the user keeps: named after the design (or the one body sent), in their folder,
         // and the slicer opens it.
         let stem = slicer_files::copy_stem(&s.doc.name, &bodies);
+        // The file replaced in place has the name alone, and Windows can't make `Aux.stl`: `_`
+        // first, as Insert STEP's split files get. A numbered one (`Aux-v1.stl`) is a plain file.
+        let bare = if solidcraft_io::vfs::is_windows_device_name(&stem) { format!("_{stem}") } else { stem.clone() };
         // Replacing is for the user's own kept copy: never for the file that is open in SolidCraft.
-        let overwrite = copy.overwrite && !is_open_file(s, &copy.dir, &stem, ext);
+        let overwrite = copy.overwrite && !is_open_file(s, &copy.dir, &bare, ext);
         let (file, numbered, version) = if overwrite {
             let (file, numbered) =
-                slicer_files::write_copy(&copy.dir, &stem, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", copy.dir.display())))?;
+                slicer_files::write_copy(&copy.dir, &bare, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", copy.dir.display())))?;
             (file, numbered, None)
         } else {
             let (file, n) =
@@ -416,6 +419,28 @@ mod tests {
         let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true }))).unwrap();
         assert_eq!(std::fs::read(&open).unwrap(), b"the saved design", "the open file is untouched");
         assert!(out["path"].as_str().unwrap().ends_with("-v1.sc") && out["version"] == 1, "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replaced_copy_is_never_named_for_a_windows_device() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-send-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "nul"})).unwrap();
+        s.doc_mut().name = "Aux".into();
+        let copy = |overwrite| Some(Copy { dir: dir.clone(), overwrite });
+        let file = |out: &Value| std::path::Path::new(out["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
+        // The design's name, then one body's.
+        let out = write_in_folder(&mut s, &design_send(copy(true))).unwrap();
+        assert_eq!(file(&out), "_Aux.sc", "{out}");
+        let mut mesh = design_send(copy(true));
+        (mesh.design, mesh.format, mesh.bodies) = (false, Format::StlBinary, vec!["nul".into()]);
+        let out = write_in_folder(&mut s, &mesh).unwrap();
+        assert_eq!(file(&out), "_nul.stl", "{out}");
+        // A numbered copy is no device and keeps the name it always had.
+        let out = write_in_folder(&mut s, &design_send(copy(false))).unwrap();
+        assert_eq!(file(&out), "Aux-v1.sc", "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

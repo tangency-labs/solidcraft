@@ -11,7 +11,7 @@ use solidcraft_geom::inertia::{self, Tensor3};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
-    PlacementPose, PropertiesResult, TotalProperties,
+    PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
 };
 use crate::{Result, Session};
 
@@ -95,7 +95,9 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(cmd, "occurrence has multiple placements; supply its `path`")),
         }
     };
-    let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let with = with_placements(s, p, &path, cmd)?;
+    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let placements = if with.is_empty() { Vec::new() } else { placement_rows(&doc, &properties, std::iter::once(&path).chain(&with)) };
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
     // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence
     // of a linked subassembly the pose that occurrence has its copy in, as `measure` places it.
@@ -103,7 +105,55 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         .occurrence_placement_with(&path, &s.uncaptured_moves())
         .ok()
         .map(|p| OccurrencePlacement { in_parent: pose(&p.local), world: pose(&p.world) });
-    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, param_warnings: Vec::new() })
+    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, placements, param_warnings: Vec::new() })
+}
+
+/// The most placements `with` takes: a selection, not a design's every placement.
+const MAX_WITH: usize = 256;
+
+/// The other placements `occurrence.properties` measures together with `first` (`with`: each a
+/// path of occurrence ids from the top of the design). One given twice, or the same as `first`,
+/// counts once; one inside another of them is refused, since its bodies would count twice.
+fn with_placements(s: &Session, p: &Value, first: &[u64], cmd: &str) -> Result<Vec<Vec<u64>>> {
+    let Some(value) = p.get("with") else { return Ok(Vec::new()) };
+    let listed = value.as_array().ok_or_else(|| bad(cmd, "`with` must be a list of placements, each a path of occurrence ids"))?;
+    if listed.len() > MAX_WITH {
+        return Err(bad(cmd, format!("`with` takes at most {MAX_WITH} placements")));
+    }
+    let mut with: Vec<Vec<u64>> = Vec::new();
+    for item in listed {
+        let path = super::path_ids(item).map_err(|e| bad(cmd, format!("`with`: {e}")))?;
+        s.occurrence_placement(&path).map_err(|e| bad(cmd, format!("`with`: {e}")))?;
+        if path != first && !with.contains(&path) {
+            with.push(path);
+        }
+    }
+    let all: Vec<&[u64]> = std::iter::once(first).chain(with.iter().map(Vec::as_slice)).collect();
+    for (i, a) in all.iter().enumerate() {
+        if all.iter().enumerate().any(|(j, b)| i != j && a.len() > b.len() && a.starts_with(b)) {
+            return Err(bad(cmd, format!("`with`: placement {a:?} is inside another of the placements measured, so its bodies would count twice")));
+        }
+    }
+    Ok(with)
+}
+
+/// One row per placement measured together: its name and what its bodies add to the totals.
+fn placement_rows<'a>(doc: &Document, properties: &PhysicalProperties, paths: impl Iterator<Item = &'a Vec<u64>>) -> Vec<PlacementRow> {
+    paths
+        .map(|path| {
+            let bodies: Vec<&BodyProperties> = properties.bodies.iter().filter(|b| b.path.starts_with(path)).collect();
+            let closed = bodies.iter().filter(|b| b.closed);
+            PlacementRow {
+                occurrence: path.last().copied().unwrap_or(0),
+                path: path.clone(),
+                name: path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()),
+                body_count: bodies.len(),
+                mass_g: closed.clone().filter_map(|b| b.mass_g).sum(),
+                volume_mm3: closed.filter_map(|b| b.volume_mm3).sum(),
+                area_mm2: bodies.iter().map(|b| b.area_mm2).sum(),
+            }
+        })
+        .collect()
 }
 
 /// One pose, in the form `occurrence.move` takes: position in mm, the rotation's axis and
@@ -401,6 +451,20 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<PhysicalProperties> {
+    measure_together(s, doc, selected, &[], descendants, about, cmd)
+}
+
+/// [`measure`] of the placement `selected` and the placements `with` as one: every body under
+/// any of them once, the totals over them all.
+fn measure_together(
+    s: &Session,
+    doc: &Document,
+    selected: &[u64],
+    with: &[Vec<u64>],
+    descendants: bool,
+    about: Option<Vec3>,
+    cmd: &str,
+) -> Result<PhysicalProperties> {
     let state = s.model.state();
     let mut bodies = Vec::new();
     let (mut volume, mut area, mut mass) = (0.0, 0.0, 0.0);
@@ -415,12 +479,19 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     // Closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a failed
     // exact integration): they leave the total's null.
     let mut inertia_omitted: Vec<String> = Vec::new();
-    let selected_placements = if selected.is_empty() {
-        subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
+    // Each placement with how long the path of the placement it was asked under is.
+    let mut selected_placements: Vec<(u64, Vec<u64>, Mat, usize)> = Vec::new();
+    if selected.is_empty() {
+        selected_placements
+            .extend(subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?.into_iter().map(|(c, p, m)| (c, p, m, 0)));
     } else {
-        let placement = s.occurrence_placement_with(selected, &s.uncaptured_moves()).map_err(|e| bad(cmd, e.to_string()))?;
-        subtree(doc, (placement.component, selected.to_vec(), placement.world), descendants, cmd)?
-    };
+        let moves = s.uncaptured_moves();
+        for root in std::iter::once(selected).chain(with.iter().map(Vec::as_slice)) {
+            let placement = s.occurrence_placement_with(root, &moves).map_err(|e| bad(cmd, e.to_string()))?;
+            let under = subtree(doc, (placement.component, root.to_vec(), placement.world), descendants, cmd)?;
+            selected_placements.extend(under.into_iter().map(|(c, p, m)| (c, p, m, root.len())));
+        }
+    }
     // As in the bill of materials, a placement that counts as a reference adds nothing, nor does
     // anything inside it; the one measured counts whatever its type.
     let reference: HashSet<u64> =
@@ -439,7 +510,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     // How each closed body's volume spreads about its centre of mass (#8095): measured once
     // however often it is placed, which each placement then turns; on the exact surfaces, or the
     // mesh of a body the kernel does not integrate (#27197).
-    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _)| *component).collect();
+    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _, _)| *component).collect();
     let spread_bodies: Vec<usize> =
         components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
     #[cfg(test)]
@@ -469,8 +540,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     }
     let mut active_paths: Vec<Vec<u64>> = Vec::new();
     let mut tasks: Vec<BodyTask<'_>> = Vec::new();
-    for (component, path, transform) in selected_placements {
-        if path.iter().skip(selected.len()).any(|id| reference.contains(id)) {
+    for (component, path, transform, asked) in selected_placements {
+        if path.iter().skip(asked).any(|id| reference.contains(id)) {
             continue;
         }
         placement_count += 1;

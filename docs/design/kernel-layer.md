@@ -519,9 +519,12 @@ What moves, one landable pull request each, with no path change for any caller:
    booleans, sweep, loft, blends, offsets, queries, tessellation, mass).
 4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
    `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
-   exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
-   structural validation, the native body file and the STEP model and parser. A schema change is
-   still made in the solidcore tree, and still updates every adapter (as above).
+   exchange format"), so its types move too. Structural validation moves with the schema: it is
+   the types' own methods (`Brep::validate`, the history's composition, a part's renumbering),
+   checks with no maths, and a type's methods live in its crate (amendment, 2026-12-13).
+   solidcore-record keeps what is solidcore's about it: the native body file and the STEP model
+   and parser, and it re-exports the schema under its own paths, so no caller changes. A schema
+   change is still made in the solidcore tree, and still updates every adapter (as above).
 5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
    geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
    kernel-api may depend on no `solidcore*` crate.

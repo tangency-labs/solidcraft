@@ -286,6 +286,8 @@ mod exit_keeps_view {
     fn double_escape_keeps_the_camera_with_or_without_geometry() {
         for line in [true, false] {
             let (mut h, cam) = sketching_in_3d();
+            // Double Esc finishes the sketch only with its preference on (off by default).
+            h.app.preferences.escape_twice_finishes_sketch = true;
             if line {
                 h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
             }
@@ -607,6 +609,7 @@ mod exit_view_preference {
     #[test]
     fn double_escape_and_cancel_go_back_too() {
         let (mut h, iso) = sketching(SketchExitView::Previous);
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.cam.orbit(60.0, -40.0);
         h.app.cam_anim = None;
         h.step(&json!({"key": "Escape"})).unwrap();
@@ -2053,8 +2056,9 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
     // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    // Its line crosses the 5 mm tall box: a line that misses the view is refused.
     let cut = app
-        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,2.5],[12,2.5]],"arrows":"right"}}))
         .unwrap();
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();

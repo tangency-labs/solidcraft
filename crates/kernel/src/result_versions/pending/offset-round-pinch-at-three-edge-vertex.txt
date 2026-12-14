@@ -1,1 +1,0 @@
-offset: a round put back beside a moved face that pinches to a point at a vertex of three or four edges builds as that corner (#31367)

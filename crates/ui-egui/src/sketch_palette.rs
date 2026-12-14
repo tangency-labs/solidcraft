@@ -242,6 +242,18 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     app.session.undo.truncate(depth);
 }
 
+/// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
+/// that made it.
+pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
+    if !app.preferences.sketch_grid_hidden || !matches!(id, "sketch.create" | "sketch.create3d") {
+        return;
+    }
+    let Some(sketch) = app.session.active_sketch else { return };
+    let depth = app.session.undo.len();
+    let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
+    app.session.undo.truncate(depth);
+}
+
 /// Selected curves of the active sketch.
 fn selected_curves(app: &SolveApp) -> Vec<String> {
     app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect()
@@ -939,10 +951,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.ui.sketch_open_view = choice;
     }
     if let Some((key, on)) = set {
+        let grid = key == "grid";
         let mut params = serde_json::Map::new();
         params.insert(key, Value::Bool(on));
-        if let Err(error) = app.run("sketch.options", Value::Object(params)) {
-            app.set_status(error, true);
+        match app.run("sketch.options", Value::Object(params)) {
+            // Kept for the next new sketch (#28838).
+            Ok(_) if grid => app.preferences.sketch_grid_hidden = !on,
+            Ok(_) => {}
+            Err(error) => app.set_status(error, true),
         }
     }
     // With a construction line tool running, the Construction mode box switches the tool's
@@ -1105,6 +1121,9 @@ mod tests {
             assert_ne!(h.app.session.doc.to_json(), before, "{key}");
             for (&(other, _), was) in TOGGLES.iter().zip(&states) {
                 assert_eq!(option_on(&h, other), *was != (other == key), "clicking {key}: {other}");
+            }
+            if key == "grid" {
+                assert!(h.app.preferences.sketch_grid_hidden, "the choice is kept for the next new sketch");
             }
             assert_eq!(h.app.session.undo.len(), undo + 1, "{key}");
             assert_eq!(h.app.session.active_sketch, Some(active));
@@ -2053,12 +2072,14 @@ mod tests {
         assert_ne!(line(&h), "No geometry yet", "a drawn rectangle is geometry");
     }
 
-    /// One Esc cancels the tool and keeps the sketch open; two quick presses finish it (the
-    /// sketch is kept and listed in the timeline), also when the first press cancelled a tool.
+    /// One Esc cancels the tool and keeps the sketch open; with "Double Esc finishes the sketch"
+    /// on, two quick presses finish it (the sketch is kept and listed in the timeline), also when
+    /// the first press cancelled a tool.
     #[test]
     fn escape_cancels_then_a_quick_second_escape_finishes_the_sketch() {
         let apart = |h: &mut crate::scenario::Harness| h.frames(60);
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.settle();
@@ -2099,15 +2120,15 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
     }
 
-    /// With "Double Esc finishes the sketch" off (#12069), any number of quick presses only cancel
-    /// the tool and the selection, and the sketch stays open, blank or not; Finish Sketch still
-    /// ends it. On (the default) keeps the double press finishing it.
+    /// With "Double Esc finishes the sketch" off (#12069, the default since the owner asked on
+    /// 2026-12-13), any number of quick presses only cancel the tool and the selection, and the
+    /// sketch stays open, blank or not; Finish Sketch still ends it. On keeps the double press
+    /// finishing it.
     #[test]
     fn escape_never_leaves_the_sketch_when_the_double_press_preference_is_off() {
-        assert!(crate::prefs::Prefs::default().escape_twice_finishes_sketch, "the default keeps today's double Esc");
+        assert!(!crate::prefs::Prefs::default().escape_twice_finishes_sketch, "by default a double Esc stays in the sketch");
         let mut h = crate::scenario::Harness::new();
-        h.call("ui.prefs", json!({"escape_twice_finishes_sketch": false}));
-        assert!(!h.app.preferences.escape_twice_finishes_sketch, "set through the control channel");
+        assert!(!h.app.preferences.escape_twice_finishes_sketch, "a new app starts with it off");
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
         let sketch = h.app.session.active_sketch;
@@ -2148,11 +2169,13 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none(), "on: a double Esc finishes the sketch");
     }
 
-    /// A double Esc on a sketch left blank takes it away (no empty sketch in the browser or the
-    /// timeline, one undo step) and leaves the view alone; one line is enough to keep it.
+    /// With "Double Esc finishes the sketch" on, a double Esc on a sketch left blank takes it away
+    /// (no empty sketch in the browser or the timeline, one undo step) and leaves the view alone;
+    /// one line is enough to keep it.
     #[test]
     fn a_quick_double_escape_discards_a_blank_sketch_and_keeps_one_with_a_line() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.call("ui.view", json!({"view": "iso"}));
         h.frames(3);
         let undo = h.app.session.undo.len();

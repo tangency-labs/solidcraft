@@ -90,6 +90,26 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
     jet.values().iter().all(|x| x.is_finite()).then_some(jet)
 }
 
+/// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d` (`d[i][j]` the
+/// derivative `i` times in u and `j` times in v), signed positive where the surface bends towards
+/// its natural normal `r_u × r_v`: the surface evaluator's own
+/// ([`crate::surface::surface::p2::evaluate_geometric`]), from the first and second derivatives.
+/// `None` where the normal is zero (a pole, a degenerate point), where the evaluator refuses the
+/// fundamental forms, or where a value is not finite.
+pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
+    // Only the first and second derivatives; [2][2] is where the evaluator looks for a stored
+    // normal, which a table of partials does not hold.
+    let [[p, rv, rvv, ..], [ru, ruv, ..], [ruu, ..], ..] = *d;
+    let mut eval = [
+        [p, rv, rvv],
+        [ru, ruv, Vec3::ZERO],
+        [ruu, Vec3::ZERO, Vec3::ZERO],
+    ];
+    let g = crate::surface::surface::p2::evaluate_geometric(&mut eval).ok()?;
+    let k = [g.principle_curvature1, g.principle_curvature2];
+    k.iter().all(|x| x.is_finite()).then_some(k)
+}
+
 /// `Σ_{2 ≤ i+j ≤ 4} d[i][j] du^i dv^j / (i! j!)`, as a series in `x`.
 fn nonlinear(d: &Partials, du: &Series<f64>, dv: &Series<f64>) -> Option<Series<Vec3>> {
     let pu = powers(du);
@@ -198,6 +218,43 @@ mod tests {
         );
         let along = jet(&s, [1.1, 2.0], |_, v| v);
         assert!(along.values().iter().all(|x| x.abs() < 1e-12), "{along:?}");
+    }
+
+    /// Principal curvatures against closed forms: a sphere of radius 4 bends 1/4 every way (away
+    /// from its outward natural normal, so -1/4 twice), a cylinder of radius 5 bends 1/5 across
+    /// its axis and not at all along it, and a plane not at all.
+    #[test]
+    fn principal_curvatures_match_the_closed_forms() {
+        let at = |s: Surface, uv: [f64; 2]| {
+            let d = SurfaceEval::new(&s)
+                .unwrap()
+                .partials(uv[0], uv[1])
+                .unwrap();
+            principal_curvatures(&d).unwrap()
+        };
+        let [k1, k2] = at(
+            Surface::Sphere {
+                frame: frame(),
+                radius: 4.0,
+            },
+            [0.7, 0.3],
+        );
+        assert!(near(k1, -0.25) && near(k2, -0.25), "sphere {k1} {k2}");
+        let [k1, k2] = at(
+            Surface::Cylinder {
+                frame: frame(),
+                radius: 5.0,
+            },
+            [1.1, 2.0],
+        );
+        assert!(near(k1, 0.0) && near(k2, -0.2), "cylinder {k1} {k2}");
+        let plane = Surface::Plane {
+            origin: [1., 2., 3.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let [k1, k2] = at(plane, [3.0, -2.0]);
+        assert!(k1.abs() < 1e-12 && k2.abs() < 1e-12, "plane {k1} {k2}");
     }
 
     /// The graph `z = x³/6 + x⁴/12`, an exact quartic Bézier in x and straight in y, has h″ = 0,

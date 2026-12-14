@@ -6,8 +6,12 @@
 
 /// The stub build's bodies built face by face: the assembly is kernel-api's, its body refused.
 pub mod assemble;
+/// The stub build's weld beads, under the solidcore build's names, each refused.
+pub mod bead;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's exact face and edge reads, each refused.
+pub mod eval_geometry;
 /// The stub build's Forms maths, each call refused or unanswered.
 pub mod form_services;
 /// The stub build's hidden lines: kernel-api's values, every drawing refused.
@@ -20,6 +24,8 @@ pub mod offset;
 pub mod path;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
+/// The stub build's checks of a feature's results: none left for later, a body's own refused.
+pub mod validation;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

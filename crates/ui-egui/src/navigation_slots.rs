@@ -4,6 +4,7 @@
 use crate::navigation_bar::{Catalogue, Slot};
 use crate::ui_kit::NavigationKind;
 use solidcraft_engine::PickMode;
+use solidcraft_engine::schema::drag_scope::DragScope;
 
 macro_rules! slot {
     ($id:literal, $kind:ident, $icon:literal, $command:expr) => {
@@ -48,20 +49,29 @@ pub(crate) fn visual_style_icon(style: u8) -> &'static str {
 pub(crate) const SELECTION_MODE_ICONS: [&str; 6] =
     ["select_faces_edges", "select_bodies", "select_features", "select_parts", "select_components", "select_sketch"];
 
+/// Each drag scope's icon on the Navigation Bar, in [`DragScope::ALL`] order: a flat robot arm
+/// with the parts that move filled (`crate::drag_scope::bar_icon`). The ribbon has its own.
+pub(crate) const DRAG_SCOPE_ICONS: [&str; 4] = ["drag_assembly", "drag_subassembly", "drag_joint", "drag_none"];
+
 /// The selection modes with their icons, in the menu's order.
 pub(crate) fn selection_mode_icons() -> impl Iterator<Item = (PickMode, &'static str)> {
     PickMode::ALL.into_iter().zip(SELECTION_MODE_ICONS)
 }
 
-/// The value a menu slot shows its icon by ([`Slot::current_icon`]): the visual style, or the
-/// selection mode's place in [`PickMode::ALL`]; 0 for a slot that holds no value.
+/// The value a menu slot shows its icon by ([`Slot::current_icon`]): the visual style, the
+/// selection mode's place in [`PickMode::ALL`], or the drag scope's in [`DragScope::ALL`]; 0 for a
+/// slot that holds no value.
 pub(crate) fn value(ui: &crate::UiState, slot: &Slot) -> u8 {
     match slot.id {
         "visual_style" => ui.visual_style,
         "selection_mode" => PickMode::ALL.iter().position(|mode| *mode == ui.pick_mode).and_then(|i| u8::try_from(i).ok()).unwrap_or(0),
+        DRAG_SCOPE => DragScope::ALL.iter().position(|scope| *scope == ui.drag_scope).and_then(|i| u8::try_from(i).ok()).unwrap_or(0),
         _ => 0,
     }
 }
+
+/// The drag scope slot: what a left drag on a part moves (`crate::drag_scope`).
+pub(crate) const DRAG_SCOPE: &str = "drag_scope";
 
 /// The zoom slot's command: the drag-zoom tool, which a key held down also starts.
 pub(crate) const ZOOM_TOOL: &str = "view.tool.zoom";
@@ -88,6 +98,7 @@ pub(crate) const CATALOGUE: &[Slot] = &[
     slot!("look_at", Action, "lookat", Some("view.normal_to"), orbit: true, pick: true),
     slot!("home", Action, "home", Some("view.home")),
     slot!("selection_mode", Menu, "select_faces_edges", Some("select.mode"), orbit: false, pick: true, icons: &SELECTION_MODE_ICONS),
+    slot!("drag_scope", Menu, "drag_assembly", Some("assembly.drag_scope"), orbit: false, pick: true, icons: &DRAG_SCOPE_ICONS),
     slot!("visual_style", Menu, "style_shaded_edges", Some("view.visual_style"), orbit: true, pick: true, icons: &VISUAL_STYLE_ICONS),
     slot!("projection", Toggle, "perspective", None, orbit: true, pick: false),
     slot!("display", Menu, "display", None),

@@ -74,7 +74,7 @@ pub struct Hole {
     pub depth: f64,
     /// Whether the hole runs through (open at both ends).
     pub through: bool,
-    /// The thread, when the feature that made the hole tapped it.
+    /// The thread from a tapped hole or a modeled thread cut into its wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<HoleThread>,
     /// The counterbore at the entry.

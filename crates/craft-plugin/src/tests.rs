@@ -353,6 +353,32 @@ fn ribbon_groups_parse_in_declared_order_and_are_opt_in() {
     assert_eq!(parse(&value).unwrap().runtime.unwrap().ribbon_groups, runtime.ribbon_groups);
 }
 
+/// #29501: a `-` in a group's entries is a separator line between two of its entries.
+#[test]
+fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!(["make", "inspect", "other"]);
+    value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":["inspect","-","make","-","other"]}]);
+    let runtime = parse(&value).unwrap().runtime.unwrap();
+    let group = &runtime.ribbon_groups[0];
+    assert_eq!(group.entries, ["inspect", "-", "make", "-", "other"], "the declared order keeps its separators");
+    assert_eq!(group.entry_names().collect::<Vec<_>>(), ["inspect", "make", "other"]);
+    assert_eq!(serde_json::to_value(&runtime).unwrap()["ribbon_groups"], value["runtime"]["ribbon_groups"]);
+    for (entries, message) in [
+        (json!(["-", "make"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-", "-", "inspect"]), "a separator `-` goes between two entry names"),
+        (json!(["-"]), "1..32 distinct entry names"),
+    ] {
+        value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":entries}]);
+        let error = parse(&value).unwrap_err();
+        assert!(
+            matches!(&error, HostError::InvalidManifest { field, reason } if field == "runtime.ribbon_groups.0.entries" && reason.contains(message)),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
     for (groups, field, message) in [

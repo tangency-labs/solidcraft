@@ -1128,7 +1128,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(_)) => {
             let reference = super::features::mirror_plane(s, p, CMD)?;
-            let (values, _) = s.doc.param_values();
+            let values = s.doc.evaluation_values();
             let picked = args.plane.as_ref().is_some_and(|plane| plane.0.get("face").is_some());
             let component = plane_component(s, &reference, picked);
             let frame = super::features::shown_frame(s, component);
@@ -2178,7 +2178,7 @@ mod tests {
                         let names = crate::doc::naming::face_names(body);
                         let index = names.iter().position(|name| name.starts_with(&format!("F{id}:")))?;
                         let at = crate::doc::naming::face_spot(body, index)?.point;
-                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()) })
+                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()), body: None })
                     })
                     .unwrap()
             };
@@ -4974,6 +4974,7 @@ mod tests {
         assert_eq!(restored.forms_prototype.as_ref().unwrap().definition(), replacement);
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_hierarchical_crease_preserves_the_exact_ridge_in_cad_and_undo() {
         use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
@@ -5863,6 +5864,7 @@ mod tests {
         sides.iter().find(|leaf| leaf.id == 1).unwrap().sides[1][0].edge
     }
 
+    #[cfg(feature = "solidcore")]
     fn curved_aligned_loop_match_fixture(order: usize) -> (Session, [usize; 2]) {
         use solidcraft_geom::bspline::NurbsSurface;
         let mut s = Session::default();
@@ -5928,6 +5930,7 @@ mod tests {
         view
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn hierarchical_loop_aligned_quarter_sculpted_cornered_support_preserves_actual_old_cad_seams() {
         for order in [1, 2] {

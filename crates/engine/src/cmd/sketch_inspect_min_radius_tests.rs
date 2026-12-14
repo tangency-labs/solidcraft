@@ -8,13 +8,12 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use cad_values::Vec3;
-use serde_json::{Value, json};
+use serde_json::json;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use super::{TRIANGLES_READ, face_min_radius};
+use super::{TRIANGLES_READ, exact_or_mesh, face_min_radius};
 use crate::Session;
-use crate::schema::sketch_inspect::RadiusItem;
 
 thread_local! {
     /// Triangles the old scan below has read on this thread.
@@ -260,49 +259,79 @@ fn plate_with_holes() -> Session {
     s
 }
 
-/// What the old code replied with nothing picked, from the old scan: the items, the smallest
-/// radius and where it is, as JSON text (exact for every bit of a finite number).
-fn old_reply(s: &Session) -> (String, String, String) {
-    let st = s.model.state();
-    let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
-    for b in &st.bodies {
-        let m = b.mesh();
-        let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-        for f in 0..n.min(100_000) {
-            items.push((format!("{}:face{f}", b.name), old_face_min_radius(&m, f)));
-        }
-    }
-    let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
-    let items: Vec<RadiusItem> =
-        items.into_iter().map(|(item, x)| RadiusItem { item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) }).collect();
-    let at: Option<[f64; 3]> = overall.map(|o| o.1.into());
-    (serde_json::to_value(items).unwrap().to_string(), json!(overall.map(|o| o.0)).to_string(), json!(at).to_string())
-}
-
-/// The command on a real design: the same reply as the old scan, and each body's mesh read once.
+/// The command on a real design with nothing picked: every face of its B-rep bodies from the
+/// face's exact surface, and no mesh read (#32050). The holes are 3 mm across and the cylinder
+/// 8 mm in radius, so each bore reads 1.5 mm, the cylinder's side 8 mm and the flat faces none.
 #[test]
-fn the_command_reads_each_body_mesh_once_with_the_old_reply() {
+fn the_command_reads_each_faces_exact_radius_and_no_mesh() {
     let mut s = plate_with_holes();
-    let (triangles, faces) = {
-        let st = s.model.state();
-        let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
-        let triangles: u64 = meshes.iter().map(|m| m.triangles.len().min(m.tri_face.len()) as u64).sum();
-        let faces: u64 = meshes.iter().map(|m| u64::from(face_count(m))).sum();
-        (triangles, faces)
-    };
-    assert!(faces > 25, "the holes cut the plate: {faces} faces");
     TRIANGLES_READ.with(|n| n.set(0));
     let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
-    let after = TRIANGLES_READ.with(Cell::get);
-    OLD_TRIANGLES_READ.with(|n| n.set(0));
-    let (items, min_radius, at) = old_reply(&s);
-    let before = OLD_TRIANGLES_READ.with(Cell::get);
-    assert_eq!(r["items"].to_string(), items);
-    assert_eq!(r["min_radius"].to_string(), min_radius);
-    assert_eq!(r.get("at").unwrap_or(&Value::Null).to_string(), at);
-    assert!(r["min_radius"].as_f64().is_some_and(|x| x > 0.0), "the holes and the cylinder bend: {r}");
-    assert_eq!(after, triangles, "one pass over each body's triangles");
-    assert!(before >= 10 * after, "{before} before, {after} after");
+    assert_eq!(TRIANGLES_READ.with(Cell::get), 0, "no display mesh is read");
+    let radii: Vec<f64> = r["items"].as_array().unwrap().iter().filter_map(|i| i["min_radius"].as_f64()).collect();
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-9;
+    assert!(radii.iter().all(|x| near(*x, 1.5) || near(*x, 8.0)), "only the bores and the cylinder bend: {radii:?}");
+    assert!(radii.iter().filter(|x| near(**x, 1.5)).count() >= 25, "each of the 25 bores: {radii:?}");
+    assert!(radii.iter().any(|x| near(*x, 8.0)), "the cylinder's side: {radii:?}");
+    assert!(r["min_radius"].as_f64().is_some_and(|x| near(x, 1.5)), "{r}");
+}
+
+/// The side of a closed fit-point spline extruded 20 mm reads the same smallest radius as its
+/// top edge, the profile curve's own (#32050): the face's exact surface, not its display mesh,
+/// which read 3.9 % too large.
+#[test]
+fn a_spline_faces_radius_is_its_profiles() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "nC"})).unwrap();
+    s.execute("sketch.spline.fit_point", &json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "nC", "distance": 20, "body_name": "Px", "name": "Px"})).unwrap();
+    let face = s.execute("inspect.minimum_radius", &json!({"faces": [[70, -8, 10]]})).unwrap();
+    let edge = s.execute("inspect.minimum_radius", &json!({"edges": [[70, -8, 20]]})).unwrap();
+    let (f, e) = (face["min_radius"].as_f64().unwrap(), edge["min_radius"].as_f64().unwrap());
+    assert!((e - 4.8).abs() < 1e-6, "the profile's exact smallest radius: {edge}");
+    assert!((f - e).abs() < 1e-6, "the face reads its profile's radius: face {f}, edge {e}");
+    // Where: on the profile's sharp end at x = 60 or x = 80, y = 0.
+    let at = face["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(((at[0] - 60.0).abs() < 1e-3 || (at[0] - 80.0).abs() < 1e-3) && at[1].abs() < 1e-3, "{face}");
+}
+
+/// A round along a curved edge reads the round's radius: a blend face is read on its
+/// definition, the face's exact surface, not on the net that only comes within a distance of it
+/// (#32050). A rolling ball's round bends across at the ball's radius everywhere.
+#[test]
+fn a_rounds_radius_is_its_definitions() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "nC"})).unwrap();
+    s.execute("sketch.spline.fit_point", &json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "nC", "distance": 20, "body_name": "Px", "name": "Px"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[70, -8, 20]], "radius": 1})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
+}
+
+/// A face whose exact reading is refused keeps its mesh reading, and the listing goes on: one
+/// face never fails the reply. A reading the exact search gives is kept, and the mesh not read.
+#[test]
+fn a_refused_exact_reading_falls_back_to_the_mesh() {
+    let mesh = Some((2.5, Vec3::new(1.0, 2.0, 3.0)));
+    let refused: Result<Option<(f64, Vec3)>, &str> = Err("a surface the kernel cannot read");
+    assert_eq!(exact_or_mesh(refused, || mesh), mesh);
+    let exact: Result<Option<(f64, Vec3)>, &str> = Ok(Some((2.0, Vec3::ZERO)));
+    assert_eq!(exact_or_mesh(exact, || panic!("the mesh is read only for a refused face")), Some((2.0, Vec3::ZERO)));
+    let flat: Result<Option<(f64, Vec3)>, &str> = Ok(None);
+    assert_eq!(exact_or_mesh(flat, || mesh), None, "a face found flat stays flat");
+}
+
+/// A pick 0.8 mm off a small cylinder's side still finds the side, as the mesh pick did (within
+/// 1 mm), though the body's own pick tolerance (5 % of its size) is smaller.
+#[test]
+fn a_pick_reaches_a_millimetre_off_a_small_face() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": 2, "height": 4})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[2.8, 0, 2]]})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-9), "{r}");
 }
 
 /// Triangles read and time taken before and after on a mesh, after checking the results agree.

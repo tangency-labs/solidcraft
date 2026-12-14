@@ -36,7 +36,9 @@
 //! shifted along the loft as far as the rail leads or lags; with two it moves with the first,
 //! turns and sizes with the line between them, and leans to follow the second. Its size and
 //! its lean are taken over the chord's own measure of its part across the loft's direction, so
-//! the guided points land within the rounding of the move (`turn_map`). The loft's
+//! the guided points land within the rounding of the move (`turn_map`). One rail that guides
+//! every section at its middle has nothing to turn or size about, so each station only moves
+//! with it. The loft's
 //! direction at a station is the central difference of the plain loft's middles over `1e-4`
 //! of the loft parameter, SolidCraft's convention. A side of the loft whose edge lies in one
 //! plane in every section, a plane one of its one or two rails lies in, keeps it: the station is
@@ -71,7 +73,8 @@
 //! do not pair (counts, degrees, knots or weights differing by more than `1e-9` relative,
 //! SolidCraft's convention); two sections on top of each other; a rail not crossing a section's
 //! plane exactly once, or crossing it farther than the loft's tolerance from its curves; two
-//! rails at one point of a section; a rail through the stations' middle, or two rails meeting
+//! rails at one point of a section; a rail through the stations' middle without guiding every
+//! section at its middle, or two rails meeting
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
 //!
@@ -1089,6 +1092,8 @@ struct Loft<'a> {
     /// The planes its stations keep ([`side_planes()`]).
     planes: Vec<SidePlane>,
     size: f64,
+    /// One rail, guiding each section at its middle: the stations move with it (module docs).
+    centred: bool,
     /// The certificate's tolerance in mm, from `opts.tolerance` at this loft's size.
     tolerance: f64,
 }
@@ -1208,6 +1213,7 @@ impl<'a> Loft<'a> {
             anchors: Vec::new(),
             planes,
             size,
+            centred: false,
             tolerance,
         };
         // the sections' normals, turned to agree with the previous section's; a 3D section
@@ -1226,7 +1232,25 @@ impl<'a> Loft<'a> {
         }
         loft.normals = normals;
         loft.anchors = loft.anchor_rails(k)?;
+        loft.centred = loft.guided_at_the_middles()?;
         Ok(loft)
+    }
+
+    /// Whether there is one rail and, at every section, the point it guides is the section's
+    /// middle across the loft's direction, within `1e-6` of the loft's size.
+    fn guided_at_the_middles(&self) -> Result<bool> {
+        let [anchors] = self.anchors.as_slice() else {
+            return Ok(false);
+        };
+        let tiny = 1e-6 * self.size.max(1e-9);
+        for ((anchor, section), &v) in anchors.iter().zip(&self.sections).zip(&self.along) {
+            let (mid, dir) = self.middle(v)?;
+            let a = wire_point(section, anchor.g)? - mid;
+            if (a - dir * a.dot(dir)).length() > tiny {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Where each rail meets each section (module docs).
@@ -1366,7 +1390,15 @@ impl<'a> Loft<'a> {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
             warp_station(&plains, &gs, &pairs, normal, self.size)?
         } else {
-            let map = station_map(&pairs, &self.planes, mid, dir, self.opts.fit, self.size)?;
+            let map = match pairs.as_slice() {
+                // nothing to turn or size about: the station moves with the rail
+                &[(from, to)] if self.centred => Affine {
+                    from,
+                    to,
+                    m: [Vec3::X, Vec3::Y, Vec3::Z],
+                },
+                _ => station_map(&pairs, &self.planes, mid, dir, self.opts.fit, self.size)?,
+            };
             station
                 .iter()
                 .map(|(c, _)| c.with(c.points.iter().map(|p| map.apply(*p)).collect()))

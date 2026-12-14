@@ -586,6 +586,63 @@ mod mapped_tests {
         }
     }
 
+    /// A 2e-5 edge at a parameter in the tens of thousands (the short side of a top face drafted
+    /// down to 0.00002 wide on a block 60000 long): 1e-9 of the
+    /// parameter, the remap's rounding, is 3e-5, wider than the edge's interval, and snapped both
+    /// ends of its trim onto its start, an empty domain the record refuses. The rounding is at
+    /// most a quarter of the interval: the trim maps onto its edge as a valid record, unchanged
+    /// on it, whether its ends are the edge's or a rounding off them.
+    #[test]
+    fn a_short_edges_trim_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let line = |a: f64, b: f64| b::Curve2::Spline { knots: vec![a, a, b, b], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        for trim in [line(t0, t1), line(t0 - 1e-11, t1 + 1e-11)] {
+            let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+            check_curve2(&out, &mut Budget::input()).unwrap();
+            assert_eq!(out.interval(), Some([t0, t1]));
+            for s in [t0, t1] {
+                let (got, want) = (eval(&out, s).unwrap(), eval(&trim, s).unwrap());
+                assert!((got[0] - want[0]).abs() <= 1e-6, "{out:?} at {s}");
+            }
+        }
+    }
+
+    /// The same short edge with a trim of two spans, its interior knot a fifth of the interval from
+    /// its start: that knot is a span of the trim, not a rounding of the end, so it stays, and the
+    /// trim maps onto the edge unchanged ([0, 0], [0, 1], [1, 0] at its start, knot and end).
+    /// Snapped onto the start, the first span and its control point went, and the trim began at
+    /// [0, 1].
+    #[test]
+    fn a_short_edges_interior_knot_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let m = t0 + 0.2 * (t1 - t0);
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([t0, t1]));
+        for (s, want) in [(t0, [0.0, 0.0]), (m, [0.0, 1.0]), (t1, [1.0, 0.0])] {
+            let got = eval(&out, s).unwrap();
+            assert!((got[0] - want[0]).abs() <= 1e-9 && (got[1] - want[1]).abs() <= 1e-9, "{out:?} at {s}: {got:?}");
+        }
+    }
+
+    /// A short edge whose interval, 2e-9 of its parameter, is still wider than the remap's rounding
+    /// (1e-9 of it): the trim maps as it did before the cap, which only binds where that rounding
+    /// leaves the trim no domain. An interior knot 0.5e-9 of the parameter from the start is that
+    /// start, its span dropped with its control point (the trim begins at [0, 1]), and a trim
+    /// starting 0.4 of the interval before the edge, within the rounding, still maps onto it.
+    #[test]
+    fn a_short_edge_wider_than_the_rounding_maps_its_trim_as_before() {
+        let (t0, t1) = (10000.0, 10000.00002);
+        let m = t0 + 0.000005;
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 1.0], [1.0, 0.0]] });
+        let line = b::Curve2::Spline { knots: vec![t0 - 0.000008, t0 - 0.000008, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        let out = mapped(&line, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] });
+    }
+
     /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
     /// SMLib's check takes its trim's end knots for one ("Bad Knot Count") and its mass properties
     /// find a trim of fewer than two knots. Such a trim is refused, its interval named, even when

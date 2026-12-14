@@ -540,11 +540,12 @@ enum Round {
 }
 
 /// A fillet's radius, a hole's diameter or a cylinder's radius: a circular edge of that radius on
-/// a face the feature made, found on the body's exact record, as a radial dimension of that edge.
+/// a face the feature made, found on the body's exact edges, as a radial dimension of that edge.
 /// A hole's or a cylinder's falls back on the diameter between the silhouettes of a cylindrical
 /// face of that radius it made, for a view that sees the edge edge-on (#29388).
 fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: Round) -> std::result::Result<Measure, (SkipReason, String)> {
-    use solidcraft_kernel::api::record::brep::{Curve, Surface};
+    use solidcraft_kernel::EdgeCurveKind;
+    use solidcraft_kernel::api::record::brep::Surface;
     let expected = s.doc.length_input(f.id, label).ok_or((SkipReason::NotFound, format!("its {label} doesn't evaluate")))?;
     let diameter = round == Round::Hole;
     let radius = if diameter { expected / 2.0 } else { expected };
@@ -552,9 +553,9 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: 
     for body in state.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let names = naming::face_names(body);
         let made = |face: usize| names.get(face).is_some_and(|name| made_by(name) == Some(f.id));
-        let record = body.body.record();
-        let found = record.edges.iter().position(|e| {
-            matches!(e.curve, Curve::Circle { radius: r, .. } if near(r)) && e.uses.iter().any(|u| usize::try_from(u.face).is_ok_and(made))
+        let topology = body.body.topology();
+        let found = (0..topology.edge_count()).find(|&e| {
+            topology.edge_faces(e).into_iter().any(made) && matches!(body.body.edge_curve_kind(e), EdgeCurveKind::Circle { radius: r, .. } if near(r))
         });
         if let Some(index) = found {
             let pick = EdgePick::Index { body: body.name.clone(), index };
@@ -562,11 +563,12 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: 
             let mut measure = Measure::new(DimensionKind::Radial { edge, diameter }, expected);
             let wall = (round != Round::Fillet)
                 .then(|| {
-                    let mut faces = record.faces.iter().enumerate();
-                    faces.find(|(i, face)| made(*i) && matches!(face.surface, Surface::Cylinder { radius: r, .. } if near(r)))
+                    (0..topology.face_count()).find(|&i| {
+                        made(i) && body.body.face_exact(i).is_some_and(|face| matches!(face.surface, Surface::Cylinder { radius: r, .. } if near(r)))
+                    })
                 })
                 .flatten()
-                .and_then(|(i, _)| names.get(i));
+                .and_then(|i| names.get(i));
             if let Some(name) = wall {
                 let face = ModelFace { body: body.name.clone(), origin_feature: body.feature, name: name.clone(), path: Vec::new() };
                 measure.or = Some(Box::new(Measure::new(DimensionKind::Cylinder { face }, 2.0 * radius)));

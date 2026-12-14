@@ -446,6 +446,11 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
             if !(bend.angle > 0.0 && bend.angle <= PI && bend.radius >= 0.0 && bend.radius.is_finite()) {
                 return Err(Refusal::Joint { joint: j, why: JointRefusal::BendRange });
             }
+            // A K-factor of the bend's own (from a bend allowance it may lie outside 0 to 1) leaves
+            // a neutral arc to lay flat: a radius of 0 or less has no width.
+            if bend.k_factor.is_some_and(|k| !(k.is_finite() && bend.neutral(sheet.thickness, sheet.k_factor) > 0.0)) {
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::BendNeutral });
+            }
             if bend.datum == Datum::Sharp && !(bend.setback(sheet.thickness).is_finite() && bend.angle < PI) {
                 return Err(Refusal::Joint { joint: j, why: JointRefusal::HalfTurnSharp });
             }
@@ -1521,7 +1526,7 @@ fn obround(frame: &JointFrame, (s0, s1): (f64, f64), (l0, l1): (f64, f64), sign:
 fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3, f64), (from, to): (f64, f64)) -> Option<Vec<Seg2>> {
     let (t, theta) = (sheet.thickness, bend.angle);
     let wrap = Wrap::of(bend, t, sheet.k_factor);
-    let neutral = bend.radius + sheet.k_factor * t;
+    let neutral = bend.neutral(t, sheet.k_factor);
     let straight = vec![Seg2::Line { a: frame.at(from, -bend.setback(t)), b: frame.at(to, theta * neutral - bend.setback(t)) }];
     // Along the joint, the distance off the plane changes alike at every depth.
     if !(normal.x.abs() > 1e-9 && neutral > 0.0 && theta > 0.0) {
@@ -1604,7 +1609,7 @@ impl BendMap {
         (bend.datum == Datum::Sharp && setback > 0.0 && surface_radius > 0.0).then(|| BendMap {
             setback,
             surface_radius,
-            neutral: bend.radius + sheet.k_factor * t,
+            neutral: bend.neutral(t, sheet.k_factor),
             width: bend.allowance(t, sheet.k_factor),
         })
     }

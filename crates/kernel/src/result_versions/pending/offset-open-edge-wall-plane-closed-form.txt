@@ -1,1 +1,0 @@
-offset: a Move/Offset Faces put-back that rebuilds a round between a plane and a wall pushed out of it on an open spline edge builds it in closed form (#27669)

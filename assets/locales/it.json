@@ -5094,8 +5094,6 @@
   "ui.copy_details_tip": "Copia il messaggio completo, per cercarlo o per segnalarlo.",
   "ui.corner": "Angolo",
   "ui.corners": "Angoli",
-  "ui.cosmetic_thread_markings": "Segni cosmetici della filettatura",
-  "ui.cosmetic_thread_markings_help": "Mostra segni schematici sulle pareti cilindriche filettate. Cambia solo la visualizzazione, mai il progetto né le esportazioni.",
   "ui.counterbore": "Lamatura",
   "ui.countersink": "Svasatura",
   "ui.create": "Crea",

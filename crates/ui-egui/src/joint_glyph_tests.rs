@@ -209,3 +209,52 @@ fn right_clicking_a_glyph_opens_the_joints_menu() {
     assert_eq!(h.app.menu.target, crate::context_menu::Target::Joint { id: hinge });
     assert!(h.app.viewport.context_menu.is_some());
 }
+
+/// #31636: the grid the plan fades piled-up glyphs with gives the answer of the rule as written
+/// (each glyph against every one placed before it), for glyphs spread out, piled up, of mixed
+/// reach, picked ones among them, and far off the screen.
+#[test]
+fn the_fade_grid_agrees_with_testing_every_pair() {
+    use super::faded_marks;
+    let fades = |c: egui::Pos2, rc: f32, centre: egui::Pos2, r: f32| c.distance(centre) < rc.max(r);
+    // The rule as it is written: each glyph against every one placed before it.
+    let faded_marks_pairwise = |marks: &[(egui::Pos2, f32, bool)]| {
+        let mut placed: Vec<(egui::Pos2, f32)> = Vec::new();
+        let mut faded = Vec::with_capacity(marks.len());
+        for &(centre, r, picked) in marks {
+            let fade = !picked && placed.iter().any(|(c, rc)| fades(*c, *rc, centre, r));
+            if !fade {
+                placed.push((centre, r));
+            }
+            faded.push(fade);
+        }
+        faded
+    };
+    let faded_marks = |marks: &[(egui::Pos2, f32, bool)]| faded_marks(marks, fades);
+    // A fixed sequence, the same on every run.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f32) / ((1u64 << 31) as f32)
+    };
+    // (how many, the side of the square they fall in, smallest and largest reach, one in how many picked)
+    let cases =
+        [(400, 2000.0, 6.0, 6.0, 0), (400, 30.0, 6.0, 6.0, 0), (600, 800.0, 4.0, 40.0, 7), (300, 5.0e9, 10.0, 30.0, 0), (1, 10.0, 6.0, 6.0, 0)];
+    for (count, side, low, high, picked_every) in cases {
+        let marks: Vec<(egui::Pos2, f32, bool)> = (0..count)
+            .map(|i| {
+                let centre = egui::pos2(next() * side - side / 2.0, next() * side - side / 2.0);
+                (centre, low + next() * (high - low), picked_every > 0 && i % picked_every == 0)
+            })
+            .collect();
+        let (grid, pairs) = (faded_marks(&marks), faded_marks_pairwise(&marks));
+        assert_eq!(grid, pairs, "{count} glyphs in {side}, reach {low} to {high}");
+        if side == 30.0 {
+            assert!(pairs.iter().filter(|faded| **faded).count() > count / 2, "piled up: most fade");
+        }
+    }
+    assert!(faded_marks(&[]).is_empty());
+    // A reach that is not a number takes the rule as written.
+    let odd = [(egui::pos2(0.0, 0.0), f32::NAN, false), (egui::pos2(1.0, 0.0), 6.0, false)];
+    assert_eq!(faded_marks(&odd), faded_marks_pairwise(&odd));
+}

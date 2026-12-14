@@ -91,6 +91,39 @@ impl JsonSchema for DimensionEntities {
     }
 }
 
+/// The circles and arcs `far` names, each as `entities` writes it: an id, or a model edge
+/// `{edge: [x, y, z], body?}`, which stands for its projection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FarEntities(pub Vec<Value>);
+
+impl FarEntities {
+    /// The entries `v` lists, or the handler's message. Whether `entities` has each of them is the
+    /// handler's to check.
+    fn read(v: &Value) -> Result<FarEntities, String> {
+        match v {
+            Value::Array(list) if list.iter().all(|e| e.is_string() || model_ref(e)) => Ok(FarEntities(list.clone())),
+            _ => Err(FAR_FORM.into()),
+        }
+    }
+}
+
+/// What `far` must be, in the handler's words.
+pub(crate) const FAR_FORM: &str = "`far` must list the ids of circles or arcs among `entities`";
+
+impl JsonSchema for FarEntities {
+    fn schema_name() -> Cow<'static, str> {
+        "FarEntities".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let edge = serde_json::json!({
+            "type": "object",
+            "properties": {"edge": generator.subschema_for::<Point3>(), "body": {"type": "string"}},
+            "required": ["edge"]
+        });
+        json_schema!({"type": "array", "items": {"anyOf": [{"type": "string"}, edge]}})
+    }
+}
+
 /// Dimension one or two sketch entities: a length, distance, radius, diameter, angle or ellipse
 /// half-axis, driving the sketch (it adds a parameter) or only measuring (`driven: true`). The
 /// kind follows from the entities, `type` and where `text_at` is. One undo step.
@@ -170,13 +203,14 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub half_axes: Option<bool>,
-    /// Ids from `entities` of circles or arcs to measure to their far edge, the side that faces
+    /// Entries of `entities` that are circles or arcs (ids, or a model's circular edge written as
+    /// `entities` writes it) to measure to their far edge, the side that faces
     /// away from the other entity (#26202): from a line, the distance to the far edge; between
     /// two circles, the far edge of each one named (both: the overall extent); a slot's two caps
     /// both named: the slot's overall length. Default: none, the near edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Vec<String>")]
-    pub far: Option<Vec<String>>,
+    #[schemars(with = "FarEntities")]
+    pub far: Option<FarEntities>,
     /// `driven` (any case): when the sketch already determines the dimension, place it as a
     /// driven (reference) dimension instead of refusing it; the reply then has `redundant` and
     /// `determined_by`. Any other text refuses it. Read only when the dimension turns out to be
@@ -238,13 +272,7 @@ impl SketchDimensionParams {
         let name = text(o, "name")?;
         let previous_axis = text(o, "previous_axis")?;
         let half_axes = flag(o, "half_axes", Some("`half_axes` must be true or false"))?;
-        let far = match given(o, "far") {
-            None => None,
-            Some(Value::Array(list)) if list.iter().all(Value::is_string) => {
-                Some(list.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            }
-            Some(_) => return Err("`far` must list the ids of circles or arcs among `entities`".into()),
-        };
+        let far = given(o, "far").map(FarEntities::read).transpose()?;
         // The sketch is read after the entities; a model reference among them is left to the
         // handler, which looks the sketch up first (see `DimensionEntities::read`).
         let sketch = typed::<SketchTarget>(o, "sketch")?;

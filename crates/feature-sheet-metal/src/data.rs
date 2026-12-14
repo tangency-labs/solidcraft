@@ -180,6 +180,13 @@ pub struct Bend {
     pub tails: (Tail, Tail),
     /// What is cut at each of the zone's ends, `(start, end)` along the joint.
     pub relief: (Relief, Relief),
+    /// The bend's own K-factor, where its neutral surface lies through the thickness, in place of
+    /// the sheet's (#32315): a bend made at another angle or with another tool than the rest of
+    /// the part unfolds by its own. `None`: the sheet's. One worked out from a bend allowance may
+    /// lie outside 0 to 1, as a shop's measured allowance does; the neutral radius `R + K T` it
+    /// gives is more than 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
 }
 
 /// What is cut at one end of a bend's zone, from both its panels alike. Reliefs are the bend's,

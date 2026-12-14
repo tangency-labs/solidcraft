@@ -1931,11 +1931,84 @@ fn generator_has_same_parameterization(k: &Kernel, s: &Surface) -> Result<bool> 
     has_same_parameterization_curve(k, s, SurfParamType::V, nurb_dir, &gen)
 }
 
+/// Number of sample points along the generator curve checked against the NURBS form.
+const REV_GEN_SAMPLE_COUNT: usize = 4;
+
+/// Samples a surface of revolution's generator curve at [`REV_GEN_SAMPLE_COUNT`]
+/// evenly spaced parameters, rotated to `anal_min_x` (degrees), together with the
+/// spatial scale spanned by those samples: the largest of their coordinate magnitudes,
+/// their bounding-box diagonal, and their distance from the revolution axis.
+///
+/// Using this full generator scale keeps the NURBS compatibility tolerances invariant
+/// when one end of a long or wide surface happens to sit near the origin.
+fn revolution_generator_samples(
+    k: &Kernel,
+    rev: &SurfOfRevolution,
+    gen: &Curve,
+    anal_min_x: f64,
+) -> Result<([Point3; REV_GEN_SAMPLE_COUNT], f64)> {
+    let ivl = gen.natural_interval();
+    let cos = det::cos(anal_min_x * PI / 180.0);
+    let sin = det::sin(anal_min_x * PI / 180.0);
+    let pos = rev.position();
+    let o = pos.origin();
+    let x = pos.x_axis();
+    let y = pos.y_axis();
+    let z = pos.z_axis();
+    let gen_b = curve_b_spline(k, gen)?;
+
+    let mut points = [Point3::new(0.0, 0.0, 0.0); REV_GEN_SAMPLE_COUNT];
+    let mut min = Point3::new(0.0, 0.0, 0.0);
+    let mut max = Point3::new(0.0, 0.0, 0.0);
+    let mut coord = 0.0_f64;
+    let mut max_radius = 0.0_f64;
+    let mut all_finite = true;
+
+    for (ii, slot) in points.iter_mut().enumerate() {
+        let param = if ii == 0 {
+            0.0
+        } else if ii == REV_GEN_SAMPLE_COUNT - 1 {
+            1.0
+        } else {
+            ii as f64 / (REV_GEN_SAMPLE_COUNT - 1) as f64
+        };
+        let raw = gen_b.evaluate_point(ivl.evaluate(param))?;
+        let (d_r, _) = line_point_distance(o, z, raw);
+        let p = raw - d_r * x + d_r * (cos * x + sin * y);
+        *slot = p;
+        if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d_r.is_finite() {
+            if ii == 0 {
+                min = p;
+                max = p;
+            } else {
+                min.x = min2(min.x, p.x);
+                min.y = min2(min.y, p.y);
+                min.z = min2(min.z, p.z);
+                max.x = max2(max.x, p.x);
+                max.y = max2(max.y, p.y);
+                max.z = max2(max.z, p.z);
+            }
+            coord = max2(coord, p.max_dimension());
+            max_radius = max2(max_radius, d_r.abs());
+        } else {
+            all_finite = false;
+        }
+    }
+
+    let scale = if all_finite {
+        max2(max2(coord, (max - min).length()), max_radius)
+    } else {
+        0.0
+    };
+    Ok((points, scale))
+}
+
 /// `SmSurfOfRevolution::AssertValid`.
 #[allow(clippy::too_many_lines)]
 fn surf_of_revolution_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
     const CLASS: i64 = SURF_OF_REVOLUTION_TYPE;
     let mut rtn = true;
+    let mut gen_samples: Option<([Point3; REV_GEN_SAMPLE_COUNT], f64)> = None;
 
     if has_nurb(s) {
         rtn &= if r.bases() {
@@ -1981,11 +2054,19 @@ fn surf_of_revolution_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>
             /*  3 */
             // compare a GenCurve near midPoint evaluation
             if rtn && rev.polar_converter().is_polar_conversion_possible() {
+                let gen_scale = if let Some((_, scale)) = gen_samples {
+                    scale
+                } else {
+                    let sampled = revolution_generator_samples(k, rev, gen, anal.min().x)?;
+                    let scale = sampled.1;
+                    gen_samples = Some(sampled);
+                    scale
+                };
                 let step_uv = anal.evaluate(0.0, 0.4567);
                 let nurb_uv = s.convert_uv_from_step_to_nurbs(k, step_uv)?;
                 let step_point = s.evaluate_step_point(k, step_uv)?;
                 let nurb_point = s.evaluate_point(k, nurb_uv)?;
-                let scaled_zero = EFF_ZERO * (1.0 + step_point.max_dimension());
+                let scaled_zero = EFF_ZERO * (1.0 + max2(step_point.max_dimension(), gen_scale));
                 rtn &= r.report(
                     CLASS,
                     3,
@@ -2085,11 +2166,22 @@ fn surf_of_revolution_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>
             /*  8 */
             // compare a Sweep near midPoint evaluation
             if rtn && rev.polar_converter().is_polar_conversion_possible() {
+                let gen_scale = if let Some((_, scale)) = gen_samples {
+                    scale
+                } else if let Some(gen) = rev.gen_curve() {
+                    let sampled = revolution_generator_samples(k, rev, gen, anal.min().x)?;
+                    let scale = sampled.1;
+                    gen_samples = Some(sampled);
+                    scale
+                } else {
+                    0.0
+                };
                 let step_uv = anal.evaluate(0.4567, 0.7654);
                 let nurb_uv = s.convert_uv_from_step_to_nurbs(k, step_uv)?;
                 let step_point = s.evaluate_step_point(k, step_uv)?;
                 let nurb_point = s.evaluate_point(k, nurb_uv)?;
-                let scaled_zero = EFF_ZERO * 10.0 * (1.0 + step_point.max_dimension());
+                let scaled_zero =
+                    EFF_ZERO * 10.0 * (1.0 + max2(step_point.max_dimension(), gen_scale));
                 let dist = step_point.distance(nurb_point);
                 rtn &= r.report(CLASS, 8, 0, dist < scaled_zero, scaled_zero, dist)?;
             }
@@ -2099,35 +2191,26 @@ fn surf_of_revolution_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>
     // SurfaceNurb/GenCurveNurb compatibility
     let rev = rev_of(s)?;
     if let (true, Some(gen)) = (has_nurb(s), rev.gen_curve()) {
-        const COUNT: usize = 4;
         let part = b_spline_part(s).ok_or_else(|| invalid("not an SmBSplineSurface"))?;
         let uv_domain = s.natural_uv_domain_with_nurb(k)?;
-        let ivl = gen.natural_interval();
-        let anal_min_x = anal.min().x;
-        let cos = det::cos(anal_min_x * PI / 180.0);
-        let sin = det::sin(anal_min_x * PI / 180.0);
-        let pos = rev.position();
-        let o = pos.origin();
-        let x = pos.x_axis();
-        let y = pos.y_axis();
-        let z = pos.z_axis();
-        let gen_b = curve_b_spline(k, gen)?;
         let swap_uv = rev.swap_uv();
+        let (crv_points, gen_scale) = if let Some(sampled) = gen_samples {
+            sampled
+        } else {
+            revolution_generator_samples(k, rev, gen, anal.min().x)?
+        };
+        let scaled_zero = EFF_ZERO * 100.0 * (1.0 + gen_scale);
 
-        for ii in 0..COUNT {
+        for (ii, &crv_point) in crv_points.iter().enumerate() {
             let param = if ii == 0 {
                 0.0
-            } else if ii == COUNT - 1 {
+            } else if ii == REV_GEN_SAMPLE_COUNT - 1 {
                 1.0
             } else {
-                ii as f64 / (COUNT - 1) as f64
+                ii as f64 / (REV_GEN_SAMPLE_COUNT - 1) as f64
             };
             let surf_u0 = part.evaluate_point(uv_domain.evaluate(0.0, param))?;
             let surf_v0 = part.evaluate_point(uv_domain.evaluate(param, 0.0))?;
-            let mut crv_point = gen_b.evaluate_point(ivl.evaluate(param))?;
-            let (d_r, _) = line_point_distance(o, z, crv_point);
-            crv_point = crv_point - d_r * x + d_r * (cos * x + sin * y);
-            let scaled_zero = EFF_ZERO * 100.0 * (1.0 + crv_point.max_dimension());
             let dist_u0 = (crv_point - surf_u0).length();
             let dist_v0 = (crv_point - surf_v0).length();
 
@@ -4069,6 +4152,89 @@ mod tests {
                 "Size",
                 "Bad GenCurve length degenerates SurfOfRevolution to an approximate circular curve",
             )],
+        );
+    }
+
+    /// Shifts every NURBS control point on `s` at `v = 0` (the start of the generator)
+    /// along X by `dx` to simulate floating-point rounding or a real mismatch between
+    /// the NURBS form and the generating curve.
+    fn cylinder_with_nurb_start_shift(
+        origin: Vec3,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        height: f64,
+        dx: f64,
+    ) -> Surface {
+        let k = Kernel::default();
+        let mut s = Surface::from(Cone::new_cylinder_bounded(
+            origin, X, Y, radius, start_deg, end_deg, height, false, false, false,
+        ));
+        s.kind_with_nurb(&k).unwrap();
+        let (nu, nv, cps) = b_spline_part(&s).unwrap().control_points().unwrap();
+        let SurfaceKind::Cone(cone) = s.kind_mut() else {
+            unreachable!("built as a cylinder")
+        };
+        let b = cone.base_mut();
+        for i in 0..nu {
+            let p = cps[i * nv];
+            let w = if p.w == NOW { 1.0 } else { p.w };
+            let q = Point3::new(p.x + w * dx, p.y, p.z);
+            b.set_control_point(ControlPointForm::HomogeneousRational, i, 0, q, w)
+                .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn issue_32211_long_cylinder_test_10_scales_with_generator_extent() {
+        // A 60000-long radius-2 cylinder near the origin with ~3.5e-8 rounding in its
+        // NURBS form at the near-origin end passes at every placement (origin, +100,
+        // centered, and with v = 0.4567 crossing z = 0).
+        for origin in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 100.0, 100.0),
+            Vec3::new(0.0, 0.0, -30_000.0),
+            Vec3::new(0.0, 0.0, -27_402.0),
+        ] {
+            let s = cylinder_with_nurb_start_shift(origin, 2.0, 0.0, 90.0, 60_000.0, 3.5e-8);
+            assert_clean(&s);
+        }
+
+        // A wide-radius, short cylinder whose start meridian passes through the origin
+        // scales by its revolution radius as well as its generator length.
+        let wide = cylinder_with_nurb_start_shift(
+            Vec3::new(0.0, 60_000.0, 0.0),
+            60_000.0,
+            270.0,
+            360.0,
+            1.0,
+            3.5e-8,
+        );
+        assert_clean(&wide);
+
+        // Negative control 1: a real 1e-5 mismatch on the 60000-long cylinder is still
+        // refused by test 10 (6.0001e-6 tolerance).
+        let bad_long = cylinder_with_nurb_start_shift(O, 2.0, 0.0, 90.0, 60_000.0, 1e-5);
+        let (ok, failed) = failures(&bad_long, 2);
+        assert!(!ok);
+        assert!(
+            failed
+                .iter()
+                .any(|(t, idx, _, _)| *t == SURF_OF_REVOLUTION_TYPE && *idx == 10),
+            "expected test 10 failure on 1e-5 defect, got {failed:?}"
+        );
+
+        // Negative control 2: a small 1-mm-long cylinder near the origin keeps its tight
+        // tolerance and still refuses a 1e-8 defect.
+        let bad_short = cylinder_with_nurb_start_shift(O, 2.0, 0.0, 90.0, 1.0, 1e-8);
+        let (ok, failed) = failures(&bad_short, 2);
+        assert!(!ok);
+        assert!(
+            failed
+                .iter()
+                .any(|(t, idx, _, _)| *t == SURF_OF_REVOLUTION_TYPE && *idx == 10),
+            "expected test 10 failure on small cylinder 1e-8 defect, got {failed:?}"
         );
     }
 

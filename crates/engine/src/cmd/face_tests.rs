@@ -664,6 +664,7 @@ fn transform_face_raises_one_named_cap_and_survives_undo_redo_and_reopen() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     let mut s = Session::default();
@@ -723,6 +724,7 @@ fn annular_boss(s: &mut Session) {
     run(s, "solid.cylinder", json!({"base": [0, 0, -6], "radius": 1.75, "height": 17, "operation": "cut"}));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_near_annular_rims_keeps_the_end_face_name_and_body() {
     let mut s = Session::default();
@@ -754,6 +756,7 @@ fn offset_face_near_annular_rims_keeps_the_end_face_name_and_body() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_refuses_a_point_far_from_the_annular_end_but_takes_one_just_off_it() {
     let mut s = Session::default();

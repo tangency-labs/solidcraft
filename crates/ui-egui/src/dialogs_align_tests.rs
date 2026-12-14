@@ -129,6 +129,25 @@ fn the_component_the_from_pick_is_on_moves_without_picking_components() {
     assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[second]])), "{p}");
 }
 
+/// A body's vertex aligns onto another component's origin, where that component stands (#32392).
+#[test]
+fn a_vertex_aligns_onto_another_components_origin() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "A"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "translate": [30, 20, 10], "move_grounded": true})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
+    let placed = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    let low = crate::open_meshing::session_world(&h.app.session).body("Block").unwrap().mesh().bounds().min;
+    h.app.start("solid.align");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Vertex { body: "Block".into(), point: low }];
+    d.inputs[2].items = vec![Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[placed], "O"), feature: None }];
+    let (_, [min, _]) = apply_and_bound(&mut h, "Block");
+    assert!((min - Vec3::new(30.0, 20.0, 10.0)).length() < 1e-6, "{min:?}");
+}
+
 /// Clicks the face at `at` into input `input`.
 fn pick_face(h: &mut Harness, input: usize, at: Vec3) {
     let Some(Sel::Face { body, index, point }) = crate::dialogs::face_sel(&h.app.session, at) else { panic!("no face at {at:?}") };

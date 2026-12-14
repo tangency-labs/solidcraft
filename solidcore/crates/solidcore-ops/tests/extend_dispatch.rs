@@ -15,6 +15,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+mod common;
+
 use solidcore_ops::extend::{extend_sheet, Continuation};
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -397,4 +399,69 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
             "{d:e}"
         );
     }
+}
+
+/// A face on a procedural blend (a variable round's: 2 to 5 along the block's edge at x = 10,
+/// z = 30, from y = 0), grown 1 past its rail on the block's top (z = 30) by the curved trim
+/// extension. Its net only approximates the definition it evaluates by, so the moved edge's
+/// distance from it is not enclosed: the edge is taken on its measured gaps, as before the bound
+/// (and counted unproved), so the face still grows, or is refused with a reason of its own, never
+/// as an edge proved off the surface.
+#[test]
+fn a_procedural_blend_face_grows_past_its_top_rail() {
+    use solidcore::surface::extend::Continuity;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
+    use solidcore::topology::face::p4 as face_p4;
+    use solidcore::SolidError;
+    use solidcore_ops::{fillet_variable, make_box};
+
+    common::all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = common::edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = common::vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let mut k = solidcore::kernel::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..solidcore::kernel::Kernel::default()
+    };
+    let (made, _) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let blend = *made
+        .face_list()
+        .iter()
+        .find(|&&f| {
+            made.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)))
+        })
+        .expect("the variable round keeps its definition");
+    // the rail on the top z = 30: the outer loop's edge with both ends there
+    let end = face_p4::edges(&made, blend, None, true, None)
+        .unwrap()
+        .into_iter()
+        .find(|&e| {
+            made.edge(e)
+                .unwrap()
+                .vertices
+                .iter()
+                .all(|&v| (made.vertex(v).unwrap().point.z - 30.0).abs() < 1e-6)
+        })
+        .expect("the round's rail on the top");
+    match extend_trim_on_surface(&mut k, &made, blend, end, 1.0, Continuity::Natural) {
+        Ok(_) => {}
+        Err(SolidError::Unsupported { reason, .. }) => {
+            assert!(!reason.contains("moved edge proved"), "{reason}");
+        }
+        Err(e) => assert!(
+            matches!(
+                e,
+                SolidError::InvalidInput { .. } | SolidError::NotConverged { .. }
+            ),
+            "{e:?}"
+        ),
+    }
+    assert!(k.work_counters.moved_edges_unproved() > 0);
 }

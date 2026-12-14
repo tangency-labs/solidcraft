@@ -254,27 +254,169 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// Where SMLib refuses the round of a single edge as too large or fails it as an operation, the
 /// concave round whose contact line runs off the flat face it rolls on is built by carrying that
 /// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
-/// foot by carrying the foot's face on ([`concave_loop_round`]); where that does not apply,
-/// SMLib's error.
+/// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
+/// edges together, the picks whose round carries a face on are rounded one at a time, after the
+/// others ([`lone_rounds_in_turn`]). Where none of that applies, SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
+    match fillet_carrying(body, edges, radius, turn) {
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
+            if crate::watch::cancelled() {
+                return Err(crate::watch::cancelled_error("fillet"));
+            }
+            or_refused(e, || lone_rounds_in_turn(body, edges, radius, turn))
+        }
+        out => out,
+    }
+}
+
+/// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
+/// of a single edge or of a closed loop carried on past its flat face.
+fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
         Ok((b, gone)) => Ok((closed(body, b)?, gone)),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
             [pick] => {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
                 or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
                     .map(|b| (b, Vec::new()))
             }
             _ if loop_may_carry(&e) => {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
                 or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
                     .map(|b| (b, Vec::new()))
             }
             _ => Err(e),
         },
         Err(e) => Err(e),
+    }
+}
+
+/// Whether the caller's watch or stop token asked this thread's work to stop.
+fn cancelled() -> bool {
+    crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
+/// Several picks SMLib refuses to round together, where some of them round a straight concave
+/// edge whose round can carry a flat face of it on ([`solidcore_ops::carried_faces_ordered`]) and
+/// that stands alone among the picks (no other pick takes it or an edge meeting it at a vertex):
+/// the other picks rounded together first, then each of those on its own, picked by its middle, on
+/// the body the step before made, so that each can be carried on past its face where SMLib refuses
+/// it ([`fillet_carrying`]). A round of one such edge whose face has an opening under it (a hole
+/// coming up through the floor of a window, by its corner) is built only that way, and it made
+/// SMLib refuse every other round picked with it. Rounds that stand alone meet no other round at a
+/// corner, so in turn they are the rounds SMLib would make together. The result has the history
+/// of the steps composed over `body`, and the picks a step said were removed whole. `Ok(None)`
+/// where no pick is such an edge, where a step fails, or where a step's edge is no longer whole
+/// where it was (an earlier round reached it): the caller keeps SMLib's refusal. A cancellation
+/// from the watch or stop token is returned as an error instead.
+fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    let (picked, middles) = match crate::blend_smlib::picked_middles(body, edges) {
+        Ok(picked) => picked,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+        Err(_) => return Ok(None),
+    };
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let rec = Faces::of(body)?;
+    let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let apart = |e: usize, f: usize| match (ends(e), ends(f)) {
+        (Some(a), Some(b)) => e != f && !a.iter().any(|v| b.contains(v)),
+        _ => false,
+    };
+    let mut lone = Vec::new();
+    for (i, &e) in picked.iter().enumerate() {
+        if !picked.iter().enumerate().all(|(j, &f)| j == i || apart(e, f)) {
+            continue;
+        }
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
+        if carries_a_face(crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, radius)))? {
+            lone.push(i);
+        }
+    }
+    if lone.is_empty() {
+        return Ok(None);
+    }
+    // each step: its picks, and the pick each stands for
+    let mut steps: Vec<(Vec<Vec3>, Vec<usize>)> = Vec::new();
+    let rest: Vec<usize> = (0..edges.len()).filter(|i| !lone.contains(i)).collect();
+    if !rest.is_empty() {
+        steps.push((rest.iter().filter_map(|&i| edges.get(i).copied()).collect(), rest));
+    }
+    for &i in &lone {
+        let Some(&mid) = middles.get(i) else { return Ok(None) };
+        steps.push((vec![mid], vec![i]));
+    }
+    let mut out = body.clone();
+    let mut history: Option<crate::history::History> = None;
+    let mut gone = Vec::new();
+    for (k, (at, stands_for)) in steps.iter().enumerate() {
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
+        // a lone edge is picked by its middle, which an earlier round must have left on it
+        if let [mid] = at.as_slice()
+            && k > 0
+            && !crate::blend_smlib::edge_still_at(&out, *mid)
+        {
+            return Ok(None);
+        }
+        let (next, step_gone) = match fillet_carrying(&out, at, radius, turn) {
+            Ok(step) => step,
+            Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
+                return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
+            }
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => return Ok(None),
+        };
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
+        for (p, &i) in at.iter().zip(stands_for) {
+            if step_gone.contains(p)
+                && let Some(&pick) = edges.get(i)
+            {
+                gone.push(pick);
+            }
+        }
+        history = match (k, next.history(), history) {
+            (0, Some(h), _) => Some(h.clone()),
+            (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
+            _ => None,
+        };
+        out = next;
+    }
+    Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
+}
+
+/// Whether a pick's round carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s
+/// answer for it ([`lone_rounds_in_turn`]). A cancellation, a reentered call or a spent budget
+/// stops the work, as in [`edges_within`], so the caller does not get SMLib's refusal instead;
+/// any other failure leaves the pick with the rest.
+fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -> Result<bool> {
+    match found {
+        Ok(found) => Ok(!found.is_empty()),
+        Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("fillet")),
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
+            Err(crate::body::ops_failure("rounding lone picks in turn", e))
+        }
+        Err(_) if cancelled() => Err(crate::watch::cancelled_error("fillet")),
+        Err(_) => Ok(false),
     }
 }
 
@@ -285,6 +427,7 @@ fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) ->
     let code = crate::failure::code_for(&e);
     match instead()? {
         Some(built) => Ok(built),
+        None if cancelled() => Err(crate::watch::cancelled_error("blend")),
         None => Err(crate::failure::remember(e, code)),
     }
 }
@@ -1039,13 +1182,14 @@ pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
 /// or a vertex, directly or through other points' edges: indices into `pts`. `None` when a point
 /// has no edge near it.
 fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
-    let rec = Faces::of(body).ok()?;
+    // Read from the body's topology: no record made of a body another kernel holds.
+    let topology = body.topology();
     let (picked, _) = crate::blend_smlib::picked_edges(body, pts).ok()?;
     // What each point's edge touches: its faces and its ends.
     let mut groups: Vec<(BTreeSet<u32>, BTreeSet<u32>, Vec<usize>)> = Vec::new();
     for (i, idx) in picked.into_iter().enumerate() {
-        let mut faces = rec.faces_of(idx);
-        let mut ends: BTreeSet<u32> = rec.rec.edges.get(idx)?.vertices.into_iter().collect();
+        let mut ends: BTreeSet<u32> = topology.edge_vertices(idx)?.into_iter().collect();
+        let mut faces: BTreeSet<u32> = topology.edge_faces(idx).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
         let mut members = vec![i];
         // Join every group touching one of these faces or ends.
         let (meet, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(fs, vs, _)| !fs.is_disjoint(&faces) || !vs.is_disjoint(&ends));
@@ -1684,13 +1828,18 @@ fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
+    crease_closings_read(body).unwrap_or_default()
+}
+
+/// [`crease_closings`], with `None` where the query failed (the form's conversion failed now,
+/// the query was cancelled, or the kernel refused it) rather than an empty list: a caller that
+/// keeps what it reads must not keep a failure as "no crease closes". A body with no form for
+/// good (a mesh, a refused conversion) has no closings, every time.
+pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
+    let Some(form) = body.ops_body_unkept_read().ok()? else { return Some(Vec::new()) };
     let (ops, order) = &*form;
-    ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
-        log::debug!("no crease closings: {e}");
-        Vec::new()
-    })
+    ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
 }
 
 /// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
@@ -1933,6 +2082,24 @@ mod tests {
         let e = or_refused(refused(), own).unwrap_err();
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
         clear();
+    }
+
+    /// A pick's carried-face search that stops (#31321's review): a cancellation, a reentered
+    /// call or a spent budget is passed up as an error, so `fillet_removing` returns the stop
+    /// and not SMLib's refusal; any other failure only leaves the pick out of the lone ones.
+    #[test]
+    fn a_stopped_carried_face_search_is_passed_up_not_read_as_no_face() {
+        use solidcore_ops::Error;
+        assert_eq!(carries_a_face(Ok(vec![()])), Ok(true));
+        assert_eq!(carries_a_face(Ok(Vec::<()>::new())), Ok(false));
+        assert_eq!(carries_a_face::<()>(Err(Error::Argument)), Ok(false));
+        let e = carries_a_face::<()>(Err(Error::Cancelled)).unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        let stops: [fn() -> Error; 2] = [|| Error::Reentered, || Error::OutOfFuel { op: "carried_faces", spent: 11, limit: 10 }];
+        for stop in stops {
+            let e = carries_a_face::<()>(Err(stop())).expect_err("a stop is not read as no face");
+            assert_eq!(e, crate::body::ops_failure("rounding lone picks in turn", stop()));
+        }
     }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).

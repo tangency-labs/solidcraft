@@ -223,6 +223,13 @@ impl ExactSurface {
     }
 }
 
+/// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d`
+/// ([`solidcore::eval::normal_section::principal_curvatures`]).
+#[must_use]
+pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
+    solidcore::eval::normal_section::principal_curvatures(&solidcore_convert::table(d))
+}
+
 /// The normal section at the point of `d` with unit normal `normal`, along the unit tangent
 /// `direction` ([`solidcore::eval::normal_section::normal_section`]).
 pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<SectionJet> {

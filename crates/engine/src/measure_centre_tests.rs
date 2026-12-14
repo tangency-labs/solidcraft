@@ -1165,3 +1165,101 @@ fn a_sketch_spline_is_refused_by_name() {
     let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }
+
+/// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
+/// circle and a body's rim alike, standing off the plane or cut by it.
+#[test]
+fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let mut circle = |centre: [f64; 2]| {
+        let c = run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": 5}));
+        json!({"type": "sketch_curve", "id": c["curves"][0]})
+    };
+    let (off, across) = (circle([30.0, 40.0]), circle([80.0, 2.0]));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 1, 10], "radius": 5, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let rim = json!({"type": "edge", "body": "Pin", "point": [-25, 1, 10]});
+    let mut to = |item: &Value, plane: &str| run(&mut s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+    let value = |r: &Value, key: &str, i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+    for (item, plane, want) in [(&off, "XZ", 35.0), (&rim, "XY", 10.0), (&rim, "YZ", 25.0)] {
+        let r = to(item, plane);
+        assert!(close(&r["distance_mm"], want, 0.05) && r["closest_exact"] == false, "{plane} {r}");
+    }
+    // Cut by XZ: 0, at one point on the plane and on the circle (within the polyline's chords).
+    for (item, x, y) in [(&across, 80.0, 2.0), (&rim, -30.0, 1.0)] {
+        let r = to(item, "XZ");
+        assert!(close(&r["distance_mm"], 0.0, 1e-9) && r["closest_exact"] == false, "{r}");
+        assert_eq!(r["from"], r["to"], "{r}");
+        assert!(value(&r, "from", 1).abs() < 1e-9, "{r}");
+        let from_axis = (value(&r, "from", 0) - x).det_hypot(value(&r, "from", 1) - y);
+        assert!((from_axis - 5.0).abs() < 0.05, "{from_axis} {r}");
+    }
+}
+
+/// A datum plane runs on for ever: a body, a cylinder face or a sphere face measured against it
+/// is as far from it as its nearest point, not as far as the point where the plane is drawn
+/// (the origin). Each part stands well off the origin, so the two answers differ.
+#[test]
+fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, z: f64| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, z], "operation": "new", "body_name": name}));
+    };
+    cube(&mut s, "Above", 5.0);
+    cube(&mut s, "Across", -5.0);
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [30, -40, 20], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 40, 10], "radius": 3, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let to = |s: &mut Session, item: Value, plane: &str| {
+        let r = run(s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+        (r["distance_mm"].as_f64().unwrap_or(f64::NAN), r)
+    };
+    let body = |name: &str| json!({"type": "body", "name": name});
+    // The box's underside is 5 above XY; its far side of the plane is nothing.
+    let (d, r) = to(&mut s, body("Above"), "XY");
+    assert!((d - 5.0).abs() < 1e-9, "{r}");
+    assert!((r["from"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9 && r["to"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9, "{r}");
+    // A box the plane passes through touches it; the plane named first reads the same.
+    let (d, r) = to(&mut s, body("Across"), "XY");
+    assert!(d.abs() < 1e-9, "{r}");
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
+    assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    let at = |r: &Value, key: &str| {
+        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+        Vec3::new(k(0), k(1), k(2))
+    };
+    // The ball (centre 20 above XY): its lowest point is 15 above XY, on its exact surface.
+    let (d, r) = to(&mut s, body("Ball"), "XY");
+    assert!((d - 15.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    let ball = Vec3::new(30.0, -40.0, 20.0);
+    assert!((at(&r, "from").dist(ball) - 5.0).abs() < 1e-6 && (at(&r, "from").z - 15.0).abs() < 1e-6, "{r}");
+    assert!(at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A face is read off the display mesh, and says so.
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
+    assert!((d - 15.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    // The pin's side stands 40 - 3 from the XZ plane.
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
+    assert!((d - 37.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    let (d, r) = to(&mut s, body("Pin"), "XZ");
+    assert!((d - 37.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    // Turned, the ball's lowest point is no corner of its display mesh.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [90, -40, 20], "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Turned"], "axis": [1, 0, 0], "angle": "17.3 deg"}));
+    let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
+    let (d, r) = to(&mut s, body("Turned"), "XY");
+    let x = at(&r, "from");
+    assert!((d - (20.0 * cos - 40.0 * sin - 5.0)).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    assert!((x.z - d).abs() < 1e-6 && at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A ball the plane cuts: 0, at a point that is on the ball and on the plane.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [-60, -60, 3], "operation": "new", "body_name": "Cut"}));
+    let (d, r) = to(&mut s, body("Cut"), "XY");
+    let x = at(&r, "from");
+    assert!(d.abs() < 1e-9 && r["closest_exact"].is_null() && x == at(&r, "to"), "{r}");
+    assert!(x.z.abs() < 1e-6 && (x.dist(Vec3::new(-60.0, -60.0, 3.0)) - 5.0).abs() < 1e-6, "{r}");
+    // One body in two pieces, one each side of the plane, meets it nowhere.
+    cube(&mut s, "Split", 100.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, -18], "operation": "new", "body_name": "Under"}));
+    run(&mut s, "solid.combine", json!({"target": "Split", "tools": ["Under"], "operation": "join"}));
+    let (d, r) = to(&mut s, body("Split"), "XY");
+    assert!((d - 8.0).abs() < 1e-6 && (at(&r, "from").z + 8.0).abs() < 1e-6, "{r}");
+}

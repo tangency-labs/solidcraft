@@ -1246,11 +1246,20 @@ impl FilletSolver {
     /// With equal setbacks the control triangle is isosceles, so the middle weight
     /// sin(wedge / 2) makes the ordinary circular section. Scaling each setback along
     /// its ray is an affine map of that circle and preserves the rational weights.
+    ///
+    /// `center` is the offsets' meeting point, whose feet are the rails. In an acute wedge
+    /// with unequal setbacks it lies past one face (a negative offset, #31223), and the
+    /// direction from that face's rail to it points out of the wedge. The tangent lines and
+    /// their corner do not depend on that direction's sense, but the weight does, so each
+    /// direction is turned to point inside the wedge, towards the other rail: the weight is
+    /// then sin(wedge / 2) on every wedge. Inside the wedge nothing is turned, and the
+    /// section is the same as before, bit for bit.
     fn tangent_conic(center: Point3, first: Point3, second: Point3) -> Result<BSplineCurve> {
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 
-        let n0 = (center - first).unitize()?;
-        let n1 = (center - second).unitize()?;
+        let inward = |n: Vec3, towards: Vec3| if n.dot(towards) < 0.0 { -n } else { n };
+        let n0 = inward((center - first).unitize()?, second - first);
+        let n1 = inward((center - second).unitize()?, first - second);
         let tangent = n0.cross(n1).cross(n0).unitize()?;
         let divisor = tangent.dot(n1);
         let weight = (0.5 * (1.0 + n0.dot(n1))).sqrt();
@@ -1403,11 +1412,11 @@ impl FilletSolver {
         let end_uv1 = t_last.uv_pos(SrfIndex::Second);
 
         // set OffsetSurface offset = radius for begin point and get sCenter0
-        let mut radius0 = offset_radius(ops, t_first)?;
+        let radius0 = offset_radius(ops, t_first)?;
         let mut center0 = eval_offset(k, ops.solver_mut(), 0, start_uv0)?;
 
         // set OffsetSurface offset = radius for end point and get sCenter1
-        let mut radius1 = offset_radius(ops, t_last)?;
+        let radius1 = offset_radius(ops, t_last)?;
         let mut center1 = eval_offset(k, ops.solver_mut(), 0, end_uv0)?;
 
         // check state - cylinder case = constant radius fillets
@@ -1463,12 +1472,14 @@ impl FilletSolver {
         let ext1 = ext_factor * (end_pnt1 - start_pnt1);
         let center_ext = ext_factor * (center1 - center0);
 
-        // when extending the start of the fillet
+        // when extending the start of the fillet (solidcraft#32352: extending a
+        // constant-radius cylinder along its axis preserves `radius0`; recomputing
+        // `center0.distance(start_pnt0)` in world coordinates rounds to the ULP of
+        // `center0` far from the origin)
         if s.extend_before {
             start_pnt0 -= ext0;
             start_pnt1 -= ext1;
             center0 -= center_ext;
-            radius0 = center0.distance(start_pnt0);
         }
 
         // when extending the end of the fillet
@@ -1476,9 +1487,7 @@ impl FilletSolver {
             end_pnt0 += ext0;
             end_pnt1 += ext1;
             center1 += center_ext;
-            radius1 = center1.distance(end_pnt0);
         }
-        let _ = radius1;
 
         // get the cylinder parameters
         let mut x_vec = start_pnt0 - center0;

@@ -53,10 +53,10 @@
 
 use super::p1::REMOVAL_PARAM_TOL;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
-use crate::math::max2;
+use crate::math::{max2, EFF_ZERO_PARAM};
 use crate::nurbs::basis_basic::{
-    compatible_knot_array, compatible_knot_vectors_exact, compatible_knot_vectors_to_tol,
-    find_all_span_maxima, SpanMaxima, COMPATIBLE_KNOT_TOL,
+    compatible_knot_array, compatible_knot_vectors_exact, compatible_knot_vectors_resolved,
+    compatible_knot_vectors_to_tol, find_all_span_maxima, SpanMaxima, COMPATIBLE_KNOT_TOL,
 };
 use crate::nurbs::bezier::{
     check_short_degree, degree_reduce_coefs, reduce_degree as bez_reduce_degree,
@@ -1455,7 +1455,7 @@ pub(crate) fn make_compatible_knot_tol_mapped(
     knot_tol: f64,
     maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Vec<EntryKnots>> {
-    make_compatible_mapped(curves, Some(knot_tol), maps)
+    make_compatible_mapped(curves, Some(knot_tol), false, maps)
 }
 
 /// Makes the curves compatible without snapping distinct knots to each other.
@@ -1463,12 +1463,32 @@ pub(crate) fn make_compatible_knots_mapped(
     curves: &mut [Curve],
     maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Vec<EntryKnots>> {
-    make_compatible_mapped(curves, None, maps)
+    make_compatible_mapped(curves, None, false, maps)
 }
 
+/// [`make_compatible_knots_mapped`] at the kernel's knot resolution (not upstream, SolidCraft
+/// #15863): the curves get the union of their distinct knots, except that knots of different
+/// curves closer than `EFF_ZERO_PARAM` become the least of them
+/// ([`compatible_knot_vectors_resolved`]). A B-spline surface keeps no two distinct knots that
+/// close (its knot fix-up spreads them apart and keeps the control points), so a skin made on
+/// these knots keeps them, and `maps` say where they are. A curve whose knot moves changes by
+/// as little as a knot move under that resolution can change it; equal knots keep their bits,
+/// so curves whose knots are equal or that far apart are made exactly as
+/// [`make_compatible_knots_mapped`] makes them.
+pub(crate) fn make_compatible_knots_resolved_mapped(
+    curves: &mut [Curve],
+    maps: Option<&mut [Option<KnotMap>]>,
+) -> Result<Vec<EntryKnots>> {
+    make_compatible_mapped(curves, None, true, maps)
+}
+
+/// The compatibility of [`make_compatible_knot_tol_mapped`] (`knot_tol`),
+/// [`make_compatible_knots_mapped`] (none) and [`make_compatible_knots_resolved_mapped`]
+/// (none, `resolved`).
 fn make_compatible_mapped(
     curves: &mut [Curve],
     mut knot_tol: Option<f64>,
+    resolved: bool,
     mut maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Vec<EntryKnots>> {
     const OP: &str = "nurbs::crv_tool::p2::make_compatible_knot_tol";
@@ -1543,6 +1563,12 @@ fn make_compatible_mapped(
     }
 
     match knot_tol {
+        None if resolved => merge_and_refine(
+            curves,
+            |k| compatible_knot_vectors_resolved(k, EFF_ZERO_PARAM),
+            Some(&mut trace),
+            maps,
+        )?,
         None => merge_and_refine(
             curves,
             compatible_knot_vectors_exact,

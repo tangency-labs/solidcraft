@@ -145,12 +145,22 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     }
     let items = &d.inputs.first()?.items;
     let picks = if matches!(d.kind, Kind::Loft { .. }) { items.as_slice() } else { items.get(..1)? };
-    let body = picks.iter().find_map(|pick| match pick {
-        Sel::Face { body, .. } => Some(body.clone()),
-        Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => solidcraft_engine::sketch_join_target(s, *sketch),
+    let (body, from_sketch) = picks.iter().find_map(|pick| match pick {
+        Sel::Face { body, .. } => Some((body.clone(), false)),
+        Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => {
+            solidcraft_engine::sketch_join_target(s, *sketch).map(|body| (body, true))
+        }
         _ => None,
     })?;
-    solidcraft_engine::joinable_body(s, &body).then_some(body)
+    // A sketch's body may be in a component inside the active one, moved or turned: the command
+    // joins it there (#32041), and [`solidcraft_engine::sketch_join_target`] has checked that.
+    let inside = from_sketch && s.body_visible(&body) && s.model.state().body(&body).is_some_and(|b| !b.is_surface());
+    (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
+}
+
+/// [`profile_body`] when it is in a component inside the active one.
+pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
+    profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body

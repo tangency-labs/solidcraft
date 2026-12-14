@@ -4358,8 +4358,6 @@
   "ui.copy": "Kopiér",
   "ui.corner": "Hjørne",
   "ui.corners": "Hjørner",
-  "ui.cosmetic_thread_markings": "Kosmetiske gevindmarkeringer",
-  "ui.cosmetic_thread_markings_help": "Vis skematiske markeringer på cylindriske vægge med gevind. Ændrer kun visningen, aldrig designet eller eksporterne.",
   "ui.counterbore": "Cylindrisk forsænkning",
   "ui.countersink": "Konisk forsænkning",
   "ui.create": "Opret",

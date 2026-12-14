@@ -23,6 +23,63 @@ fn design() -> Session {
     s
 }
 
+#[test]
+fn drawing_short_reply_counts_views_on_each_sheet() {
+    let mut s = design();
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate drawing", "standard_views": true, "reply": "short"}));
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    let first = inspected["sheets"][0]["id"].clone();
+    assert_eq!(made, json!({"id": inspected["id"], "name": "Plate drawing", "sheets": [{"id": first, "name": "Sheet 1", "views": 4}]}));
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let empty = run(&mut s, "drawing.sheet.add", json!({"name": "Empty"}))["sheet"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let opened = run(&mut s, "drawing.open", json!({"drawing": made["id"], "reply": "short"}));
+    assert_eq!(
+        opened,
+        json!({"id": made["id"], "name": "Plate drawing", "sheets": [
+            {"id": first, "name": "Sheet 1", "views": 4},
+            {"id": other, "name": "Other", "views": 1},
+            {"id": empty, "name": "Empty", "views": 0}
+        ]})
+    );
+}
+
+#[test]
+fn drawing_short_reply_keeps_full_replies_by_default() {
+    let mut s = design();
+    for params in [json!({}), json!({"reply": "full"})] {
+        let made = run(&mut s, "drawing.create", params);
+        assert_eq!(made, run(&mut s, "drawing.inspect", json!({})));
+        assert!(made["sheets"][0]["title_block_cells"].as_array().is_some_and(|cells| !cells.is_empty()));
+        for reply in [None, Some("full")] {
+            run(&mut s, "drawing.close", json!({}));
+            let mut params = json!({"drawing": made["id"]});
+            if let Some(reply) = reply {
+                params["reply"] = json!(reply);
+            }
+            assert_eq!(run(&mut s, "drawing.open", params), made);
+        }
+    }
+}
+
+#[test]
+fn drawing_short_reply_refuses_invalid_options_before_changes() {
+    let mut s = design();
+    let first = run(&mut s, "drawing.create", json!({"name": "First", "reply": "short"}));
+    run(&mut s, "drawing.create", json!({"name": "Second", "reply": "short"}));
+    let (before, open, undo) = (s.doc.clone(), s.open_drawing, s.undo.len());
+    for reply in [json!("brief"), json!(null), json!(true), json!(1), json!([]), json!({})] {
+        for (command, params) in [("drawing.create", json!({"reply": reply})), ("drawing.open", json!({"drawing": first["id"], "reply": reply}))] {
+            let error = refused(&mut s, command, params);
+            assert!(error.contains("reply"), "{error}");
+            assert!(Arc::ptr_eq(&s.doc, &before));
+            assert_eq!(s.open_drawing, open);
+            assert_eq!(s.undo.len(), undo);
+        }
+    }
+}
+
 /// A through-hole gives the front view one automatic centre mark beside the manual centre line.
 #[test]
 fn centre_annotations_use_the_iso_chain_on_iso_sheets() {

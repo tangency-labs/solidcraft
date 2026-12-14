@@ -1,0 +1,837 @@
+//! The midsurface feature's geometry the router answers, as `solidcraft_kernel::midsurface`: pairs
+//! of facing faces ([`facing_planes`], [`drafted_planes`], [`drafted_thickness`],
+//! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
+//! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
+//! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
+//! [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
+//! [`onto_cylinder`], [`join_on_circles`]) and the
+//! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
+//! [`in_frame`], [`from_frame`]).
+//!
+//! The values are plain data with the same fields as solidcore's. The router asks the kernel that
+//! runs the call ([`crate::which`]). solidcore's midsurface geometry is the one implementation: the
+//! solidcore build asks it through its adapter and keeps its refusals' words ([`MidRefused`]). The
+//! stub build has no kernel to ask, so every call refuses.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
+
+use std::fmt;
+
+use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::record::{Region2, Vec2};
+
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::NO_KERNEL;
+use crate::{Which, which};
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_solidcore::services::{self, face_pair as fp, mid_joint as mj, mid_sheet as msh};
+
+/// A midsurface call refused, in the kernel's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MidRefused {
+    /// The kernel's words.
+    pub words: String,
+    /// Whether the work was stopped (cancelled, out of fuel, or a call made inside another) rather
+    /// than the input refused.
+    pub stopped: bool,
+}
+
+impl MidRefused {
+    /// A refusal of the input, in `words`.
+    #[must_use]
+    pub fn refusal(words: impl Into<String>) -> Self {
+        Self { words: words.into(), stopped: false }
+    }
+
+    /// Work that was stopped, in `words`.
+    #[must_use]
+    pub fn stop(words: impl Into<String>) -> Self {
+        Self { words: words.into(), stopped: true }
+    }
+}
+
+impl fmt::Display for MidRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for MidRefused {}
+
+/// What every call answers: the value, or the kernel's refusal.
+pub type Result<T> = std::result::Result<T, MidRefused>;
+
+/// A plane face as a point on it and its unit outward normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutwardPlane {
+    /// A point on the plane.
+    pub point: [f64; 3],
+    /// The unit normal pointing out of the material.
+    pub outward: [f64; 3],
+}
+
+/// Two parallel plane faces that face each other across material ([`facing_planes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacingPlanes {
+    /// The distance between the planes.
+    pub thickness: f64,
+    /// A point halfway between them.
+    pub mid_point: [f64; 3],
+    /// The unit direction from the halfway plane toward the first face.
+    pub toward_first: [f64; 3],
+}
+
+/// Two plane faces that face each other at a small draft angle ([`drafted_planes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftedPlanes {
+    /// The angle between the faces, in degrees.
+    pub draft_degrees: f64,
+    /// The plane halfway between them.
+    pub bisector: OutwardPlane,
+    /// An in-plane axis of the bisector.
+    pub x: [f64; 3],
+    /// The other in-plane axis of the bisector.
+    pub y: [f64; 3],
+}
+
+/// A cylinder face: its axis, radius and which side the material is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CylinderFace {
+    /// A point on the axis.
+    pub axis_point: [f64; 3],
+    /// The unit axis.
+    pub axis: [f64; 3],
+    /// The radius.
+    pub radius: f64,
+    /// Whether the material lies toward the axis (an outer wall) rather than away from it (a bore).
+    pub material_toward_axis: bool,
+}
+
+/// Two coaxial cylinder faces that face each other across material ([`facing_cylinders`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacingCylinders {
+    /// The distance between the cylinders.
+    pub thickness: f64,
+    /// The radius halfway between them.
+    pub mid_radius: f64,
+    /// A point on the shared axis.
+    pub axis_point: [f64; 3],
+    /// The shared unit axis.
+    pub axis: [f64; 3],
+}
+
+/// An ellipse in space: its centre and its two semi-axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ellipse {
+    /// The centre.
+    pub centre: [f64; 3],
+    /// The major semi-axis.
+    pub major: [f64; 3],
+    /// The minor semi-axis.
+    pub minor: [f64; 3],
+}
+
+/// Where a plane meets a cylinder ([`plane_meets_cylinder`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaneCylinder {
+    /// A plane along the axis: the rulings it cuts.
+    Lines(Vec<Line>),
+    /// A plane across the axis: the ellipse (a circle when square) it cuts.
+    Ellipse {
+        /// The ellipse.
+        ellipse: Ellipse,
+        /// Whether the plane is square to the axis (the ellipse is a circle).
+        square: bool,
+        /// Whether the plane is tilted to the axis (neither square nor along it).
+        tilted: bool,
+    },
+}
+
+/// A rational quadratic arc in a plane frame: end `a`, apex, end `b` and the apex weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conic {
+    /// The start.
+    pub a: [f64; 2],
+    /// The apex control.
+    pub apex: [f64; 2],
+    /// The end.
+    pub b: [f64; 2],
+    /// The apex weight.
+    pub w: f64,
+}
+
+/// A line in space: a point and a unit direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    /// A point on the line.
+    pub point: [f64; 3],
+    /// The unit direction.
+    pub direction: [f64; 3],
+}
+
+/// A round wall meeting a flat sheet square on, as a circle in the sheet's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointCircle {
+    /// The circle's centre in the sheet's frame.
+    pub centre: Vec2,
+    /// The halfway radius of the round wall.
+    pub radius: f64,
+    /// The round wall's inner radius.
+    pub inner: f64,
+    /// The round wall's outer radius.
+    pub outer: f64,
+}
+
+/// A flat sheet joined to the round walls that meet it ([`join_on_circles`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircleJoints {
+    /// The sheet's region after the joints.
+    pub shared: Vec<Region2>,
+    /// The area filled over by the joints.
+    pub filled_over: f64,
+    /// The circles joined all the way round.
+    pub joined: Vec<usize>,
+    /// The circles joined part of the way round.
+    pub partial: Vec<usize>,
+}
+
+/// A wall between two faces whose midsurface a sheet stands for ([`wall_holds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wall {
+    /// A flat wall of `thickness` on the outer side of `face`.
+    Flat {
+        /// The face the wall stands on.
+        face: OutwardPlane,
+        /// The wall's thickness.
+        thickness: f64,
+    },
+    /// A wall between two drafted plane faces.
+    Drafted {
+        /// The first face.
+        first: OutwardPlane,
+        /// The second face.
+        second: OutwardPlane,
+    },
+    /// A wall between two coaxial cylinders.
+    Round {
+        /// A point on the axis.
+        axis_point: [f64; 3],
+        /// The unit axis.
+        axis: [f64; 3],
+        /// The inner radius.
+        inner: f64,
+        /// The outer radius.
+        outer: f64,
+    },
+}
+
+/// A plane frame: origin and two in-plane unit axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    /// The origin.
+    pub origin: [f64; 3],
+    /// The x axis.
+    pub x: [f64; 3],
+    /// The y axis.
+    pub y: [f64; 3],
+}
+
+/// A flat sheet as [`joint_lines`] reads it: its corners in order and the halfway plane it lies
+/// in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetOnPlane {
+    /// The polygon's corners, in order.
+    pub corners: Vec<[f64; 3]>,
+    /// The halfway plane the sheet lies in.
+    pub plane: OutwardPlane,
+}
+
+/// Where two walls' sheets were joined, or tried: the line their halfway planes meet in
+/// ([`planes_meeting`]) and the sheets of both walls there (indices into the sheets given).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meeting {
+    /// The line the two halfway planes meet in.
+    pub line: Line,
+    /// The sheets of both walls, as indices into the sheets given.
+    pub sheets: Vec<usize>,
+}
+
+/// How the walls on a joint line meet ([`joint_lines`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallsMeet {
+    /// Two walls, each ending on the line: a corner (an L).
+    Corner,
+    /// Two walls, one ending on the line and one running on past it on both sides: a T.
+    Tee,
+    /// Two walls, each running on past the line on both sides: an X.
+    Cross,
+    /// Three walls or more on the line.
+    Star,
+}
+
+/// Sheets that meet on one joint line ([`joint_lines`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointLine {
+    /// The sheets on the line, as indices into the sheets given, in increasing order.
+    pub sheets: Vec<usize>,
+    /// The line's two ends: where the stretch on which the same walls meet the same way starts
+    /// and ends.
+    pub ends: [[f64; 3]; 2],
+    /// How the walls meet on it.
+    pub meet: WallsMeet,
+}
+
+/// The angle between two planes ([`planes_angle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanesAngle {
+    /// The angle between the planes, radians, from 0 to a right angle.
+    pub angle: f64,
+    /// Whether they are square to each other within the kernel's angular tolerance.
+    pub square: bool,
+}
+
+/// The stub build's refusal of `call`.
+#[cfg(not(feature = "solidcore"))]
+fn no_kernel<T>(call: &str) -> Result<T> {
+    Err(MidRefused::refusal(format!("midsurface {call}: {NO_KERNEL}")))
+}
+
+#[cfg(feature = "solidcore")]
+fn refused(e: services::Error) -> MidRefused {
+    use services::Error;
+    let stopped = matches!(e, Error::Cancelled | Error::OutOfFuel { .. } | Error::Reentered);
+    MidRefused { words: e.to_string(), stopped }
+}
+
+#[cfg(feature = "solidcore")]
+fn plane(p: &OutwardPlane) -> fp::OutwardPlane {
+    fp::OutwardPlane { point: p.point, outward: p.outward }
+}
+
+#[cfg(feature = "solidcore")]
+fn plane_back(p: fp::OutwardPlane) -> OutwardPlane {
+    OutwardPlane { point: p.point, outward: p.outward }
+}
+
+#[cfg(feature = "solidcore")]
+fn cylinder(c: &CylinderFace) -> fp::CylinderFace {
+    fp::CylinderFace { axis_point: c.axis_point, axis: c.axis, radius: c.radius, material_toward_axis: c.material_toward_axis }
+}
+
+#[cfg(feature = "solidcore")]
+fn frame(f: &Frame) -> msh::Frame {
+    msh::Frame { origin: f.origin, x: f.x, y: f.y }
+}
+
+#[cfg(feature = "solidcore")]
+fn line_back(l: mj::Line) -> Line {
+    Line { point: l.point, direction: l.direction }
+}
+
+#[cfg(feature = "solidcore")]
+fn ellipse_back(e: mj::Ellipse) -> Ellipse {
+    Ellipse { centre: e.centre, major: e.major, minor: e.minor }
+}
+
+/// The two faces as parallel planes facing each other across material; `None` when they are not.
+///
+/// # Errors
+/// [`MidRefused`]: the kernel refuses the faces; always in the stub build.
+pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<FacingPlanes>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::facing_planes(&plane(a), &plane(b))
+            .map(|f| f.map(|f| FacingPlanes { thickness: f.thickness, mid_point: f.mid_point, toward_first: f.toward_first }))
+            .map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("facing_planes"),
+    }
+}
+
+/// The two faces as drafted planes facing each other across material; `None` when they are not.
+///
+/// # Errors
+/// [`MidRefused`]: the kernel refuses the faces; always in the stub build.
+pub fn drafted_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<DraftedPlanes>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::drafted_planes(&plane(a), &plane(b))
+            .map(|d| d.map(|d| DraftedPlanes { draft_degrees: d.draft_degrees, bisector: plane_back(d.bisector), x: d.x, y: d.y }))
+            .map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("drafted_planes"),
+    }
+}
+
+/// The thickness between two drafted faces at each of `points`.
+///
+/// # Errors
+/// [`MidRefused`]: too many points or faces the kernel refuses; always in the stub build.
+pub fn drafted_thickness(a: &OutwardPlane, b: &OutwardPlane, points: &[[f64; 3]]) -> Result<Vec<f64>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::drafted_thickness(&plane(a), &plane(b), points).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("drafted_thickness"),
+    }
+}
+
+/// The direction in which the thickness between two drafted faces grows fastest, scaled by the
+/// rate.
+///
+/// # Errors
+/// [`MidRefused`]: faces the kernel refuses; always in the stub build.
+pub fn drafted_thickness_gradient(a: &OutwardPlane, b: &OutwardPlane) -> Result<[f64; 3]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::drafted_thickness_gradient(&plane(a), &plane(b)).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("drafted_thickness_gradient"),
+    }
+}
+
+/// How far a drafted wall's contact moves for its `thickest` thickness at `draft_degrees`.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn drafted_contact_offset(thickest: f64, draft_degrees: f64) -> Result<f64> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::drafted_contact_offset(thickest, draft_degrees).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("drafted_contact_offset"),
+    }
+}
+
+/// The plane `p` moved `by` into the material.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn inset(p: &OutwardPlane, by: f64) -> Result<OutwardPlane> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::inset(&plane(p), by).map(plane_back).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("inset"),
+    }
+}
+
+/// The two faces as coaxial cylinders facing each other across material; `None` when they are
+/// not.
+///
+/// # Errors
+/// [`MidRefused`]: faces the kernel refuses; always in the stub build.
+pub fn facing_cylinders(a: &CylinderFace, b: &CylinderFace) -> Result<Option<FacingCylinders>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::facing_cylinders(&cylinder(a), &cylinder(b))
+            .map(|f| f.map(|f| FacingCylinders { thickness: f.thickness, mid_radius: f.mid_radius, axis_point: f.axis_point, axis: f.axis }))
+            .map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("facing_cylinders"),
+    }
+}
+
+/// Whether a cylinder face whose `outward` normal at `point` is given has its material toward
+/// the axis.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn material_toward_axis(axis_point: [f64; 3], axis: [f64; 3], point: [f64; 3], outward: [f64; 3]) -> Result<bool> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::material_toward_axis(axis_point, axis, point, outward).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("material_toward_axis"),
+    }
+}
+
+/// The directions square to `axis` that a round wall is probed along, starting at `along`.
+///
+/// # Errors
+/// [`MidRefused`]: directions the kernel refuses; always in the stub build.
+pub fn round_directions(axis: [f64; 3], along: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::round_directions(axis, along).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("round_directions"),
+    }
+}
+
+/// The unit directions that stay inside a round wall from one of its points, where `across` points
+/// across the wall at right angles to `axis`: both ways along the axis, then both ways round it.
+///
+/// # Errors
+/// [`MidRefused`]: a vector that is not finite, an axis of zero length or an `across` along the
+/// axis; always in the stub build.
+pub fn wall_steps(axis: [f64; 3], across: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::wall_steps(axis, across).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("wall_steps"),
+    }
+}
+
+/// The axial `range` of cylinder `b` mapped onto the axis of cylinder `a`.
+///
+/// # Errors
+/// [`MidRefused`]: cylinders that are not coaxial or values the kernel refuses; always in the
+/// stub build.
+pub fn axial_range_in(a: &CylinderFace, b: &CylinderFace, range: [f64; 2]) -> Result<[f64; 2]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => fp::axial_range_in(&cylinder(a), &cylinder(b), range).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("axial_range_in"),
+    }
+}
+
+/// The line two planes meet in; `None` for parallel planes.
+///
+/// # Errors
+/// [`MidRefused`]: planes the kernel refuses; always in the stub build.
+pub fn planes_meeting(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Line>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::planes_meeting(&plane(a), &plane(b)).map(|l| l.map(line_back)).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("planes_meeting"),
+    }
+}
+
+/// The angle between planes `a` and `b`, from 0 (parallel) to a right angle, and whether they are
+/// square to each other within the kernel's angular tolerance.
+///
+/// # Errors
+/// [`MidRefused`]: a normal that is not finite or of zero length; always in the stub build.
+pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::planes_angle(&plane(a), &plane(b)).map(|g| PlanesAngle { angle: g.angle, square: g.square }).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("planes_angle"),
+    }
+}
+
+/// The joint lines `meetings` make among `sheets`: each stretch of a line on which the same walls
+/// meet the same way, with a sheet's edge on it all along, the sheets on it, its two ends and how
+/// the walls meet. A stretch with fewer than two walls is left out.
+///
+/// # Errors
+/// [`MidRefused`]: too many sheets, meetings or corners, a meeting naming a sheet past those
+/// given, or values the kernel refuses; stopped work ([`MidRefused::stopped`]) when the work is
+/// cancelled or runs out of fuel; always a refusal in the stub build.
+pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<JointLine>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let sheets: Vec<mj::SheetOnPlane> =
+                sheets.iter().map(|s| mj::SheetOnPlane { corners: s.corners.clone(), plane: plane(&s.plane) }).collect();
+            let meetings: Vec<mj::Meeting> = meetings
+                .iter()
+                .map(|m| mj::Meeting { line: mj::Line { point: m.line.point, direction: m.line.direction }, sheets: m.sheets.clone() })
+                .collect();
+            mj::joint_lines(&sheets, &meetings)
+                .map(|lines| {
+                    lines
+                        .into_iter()
+                        .map(|l| JointLine {
+                            sheets: l.sheets,
+                            ends: l.ends,
+                            meet: match l.meet {
+                                mj::WallsMeet::Corner => WallsMeet::Corner,
+                                mj::WallsMeet::Tee => WallsMeet::Tee,
+                                mj::WallsMeet::Cross => WallsMeet::Cross,
+                                mj::WallsMeet::Star => WallsMeet::Star,
+                            },
+                        })
+                        .collect()
+                })
+                .map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("joint_lines"),
+    }
+}
+
+/// `polygon` with its `edge` moved onto `line`; `None` when the edge cannot be moved there.
+///
+/// # Errors
+/// [`MidRefused`]: a polygon or line the kernel refuses; always in the stub build.
+pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<Option<Vec<[f64; 3]>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::move_edge_onto_line(polygon, edge, &mj::Line { point: line.point, direction: line.direction }).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("move_edge_onto_line"),
+    }
+}
+
+/// Where the plane `on` meets the cylinder at `axis_point` along `axis` of `radius`; `None` where
+/// it does not.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn plane_meets_cylinder(on: &OutwardPlane, axis_point: [f64; 3], axis: [f64; 3], radius: f64) -> Result<Option<PlaneCylinder>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::plane_meets_cylinder(&plane(on), axis_point, axis, radius)
+            .map(|met| {
+                met.map(|m| match m {
+                    mj::PlaneCylinder::Lines(lines) => PlaneCylinder::Lines(lines.into_iter().map(line_back).collect()),
+                    mj::PlaneCylinder::Ellipse { ellipse, square, tilted } => {
+                        PlaneCylinder::Ellipse { ellipse: ellipse_back(ellipse), square, tilted }
+                    }
+                })
+            })
+            .map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("plane_meets_cylinder"),
+    }
+}
+
+/// The ellipse as four rational quadratic arcs in the plane frame `f`.
+///
+/// # Errors
+/// [`MidRefused`]: an ellipse not in the frame's plane or values the kernel refuses; always in
+/// the stub build.
+pub fn ellipse_in_frame(f: &Frame, ellipse: &Ellipse) -> Result<[Conic; 4]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let ellipse = mj::Ellipse { centre: ellipse.centre, major: ellipse.major, minor: ellipse.minor };
+            mj::ellipse_in_frame(&frame(f), &ellipse).map(|arcs| arcs.map(|k| Conic { a: k.a, apex: k.apex, b: k.b, w: k.w })).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("ellipse_in_frame"),
+    }
+}
+
+/// How far along `axis` from `point` the plane `on` lies; `None` for an axis along the plane.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn along_axis_to_plane(on: &OutwardPlane, point: [f64; 3], axis: [f64; 3]) -> Result<Option<f64>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::along_axis_to_plane(&plane(on), point, axis).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("along_axis_to_plane"),
+    }
+}
+
+/// `point` moved square to the axis onto the cylinder at `axis_point` along `axis` of `radius`.
+///
+/// # Errors
+/// [`MidRefused`]: a point on the axis or values the kernel refuses; always in the stub build.
+pub fn onto_cylinder(axis_point: [f64; 3], axis: [f64; 3], radius: f64, point: [f64; 3]) -> Result<[f64; 3]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::onto_cylinder(axis_point, axis, radius, point).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("onto_cylinder"),
+    }
+}
+
+/// The flat sheet `shared` (with `filled`, already filled over by `filled_over`) joined to the
+/// round walls `circles` that meet it square on, within `tol`.
+///
+/// # Errors
+/// [`MidRefused`]: regions or circles the kernel refuses; always in the stub build.
+pub fn join_on_circles(shared: &[Region2], filled: &[Region2], filled_over: f64, circles: &[JointCircle], tol: f64) -> Result<CircleJoints> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let circles: Vec<_> =
+                circles.iter().map(|c| mj::JointCircle { centre: c.centre, radius: c.radius, inner: c.inner, outer: c.outer }).collect();
+            mj::join_on_circles(shared, filled, filled_over, &circles, tol)
+                .map(|j| CircleJoints { shared: j.shared, filled_over: j.filled_over, joined: j.joined, partial: j.partial })
+                .map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("join_on_circles"),
+    }
+}
+
+/// Whether every one of `points` lies within `wall`, give or take `slack`.
+///
+/// # Errors
+/// [`MidRefused`]: too many points or a wall the kernel refuses; always in the stub build.
+pub fn wall_holds(wall: &Wall, points: &[[f64; 3]], slack: f64) -> Result<bool> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let wall = match *wall {
+                Wall::Flat { face, thickness } => msh::Wall::Flat { face: plane(&face), thickness },
+                Wall::Drafted { first, second } => msh::Wall::Drafted { first: plane(&first), second: plane(&second) },
+                Wall::Round { axis_point, axis, inner, outer } => msh::Wall::Round { axis_point, axis, inner, outer },
+            };
+            msh::wall_holds(&wall, points, slack).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("wall_holds"),
+    }
+}
+
+/// `regions` shrunk by `width` on every side, within `tolerance`.
+///
+/// # Errors
+/// [`MidRefused`]: regions or values the kernel refuses; always in the stub build.
+pub fn eroded(regions: &[Region2], width: f64, tolerance: f64) -> Result<Vec<Region2>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => msh::eroded(regions, width, tolerance).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("eroded"),
+    }
+}
+
+/// The area of the planar polygon with `corners`.
+///
+/// # Errors
+/// [`MidRefused`]: a polygon the kernel refuses; always in the stub build.
+pub fn corners_area(corners: &[[f64; 3]]) -> Result<f64> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => msh::polygon_area(corners).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("corners_area"),
+    }
+}
+
+/// `point` moved square onto the plane `on`.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn onto_plane(on: &OutwardPlane, point: [f64; 3]) -> Result<[f64; 3]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => msh::onto_plane(&plane(on), point).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("onto_plane"),
+    }
+}
+
+/// `point` in the plane frame `f`'s coordinates.
+///
+/// # Errors
+/// [`MidRefused`]: a frame or point the kernel refuses; always in the stub build.
+pub fn in_frame(f: &Frame, point: [f64; 3]) -> Result<[f64; 2]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => msh::in_frame(&frame(f), point).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("in_frame"),
+    }
+}
+
+/// The point at `uv` in the plane frame `f`.
+///
+/// # Errors
+/// [`MidRefused`]: a frame or point the kernel refuses; always in the stub build.
+pub fn from_frame(f: &Frame, uv: [f64; 2]) -> Result<[f64; 3]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => msh::from_frame(&frame(f), uv).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("from_frame"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+    const Y: [f64; 3] = [0.0, 1.0, 0.0];
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    /// solidcore's midsurface geometry answers through the router as it does through the adapter.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_shipped_kernel_answers_the_midsurface_geometry() {
+        let bottom = OutwardPlane { point: [0.0; 3], outward: [0.0, 0.0, -1.0] };
+        let top = OutwardPlane { point: [0.0, 0.0, 2.0], outward: Z };
+        let facing = facing_planes(&top, &bottom);
+        assert!(facing.as_ref().is_ok_and(|f| f.is_some_and(|f| (f.thickness - 2.0).abs() < 1e-12)), "{facing:?}");
+        assert_eq!(inset(&top, 0.5), Ok(OutwardPlane { point: [0.0, 0.0, 1.5], outward: Z }));
+        assert_eq!(onto_plane(&top, [3.0, 4.0, 9.0]), Ok([3.0, 4.0, 2.0]));
+        let met = planes_meeting(&top, &OutwardPlane { point: [0.0; 3], outward: X });
+        assert!(met.as_ref().is_ok_and(|l| l.is_some_and(|l| l.direction[1].abs() > 1.0 - 1e-12)), "{met:?}");
+        let frame = Frame { origin: [1.0, 2.0, 3.0], x: X, y: Y };
+        assert_eq!(in_frame(&frame, [4.0, 6.0, 3.0]), Ok([3.0, 4.0]));
+        assert_eq!(from_frame(&frame, [3.0, 4.0]), Ok([4.0, 6.0, 3.0]));
+        let area = corners_area(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 3.0, 0.0], [0.0, 3.0, 0.0]]);
+        assert!(area.as_ref().is_ok_and(|a| (a - 6.0).abs() < 1e-12), "{area:?}");
+        let on = onto_cylinder([0.0; 3], Z, 2.0, [1.0, 0.0, 5.0]);
+        assert!(on.as_ref().is_ok_and(|p| (p[0] - 2.0).abs() < 1e-12 && p[1].abs() < 1e-12 && (p[2] - 5.0).abs() < 1e-12), "{on:?}");
+        let across = plane_meets_cylinder(&OutwardPlane { point: [0.0; 3], outward: Z }, [0.0; 3], Z, 1.0);
+        assert!(matches!(across, Ok(Some(PlaneCylinder::Ellipse { square: true, tilted: false, .. }))), "{across:?}");
+        assert_eq!(along_axis_to_plane(&top, [0.0; 3], Z), Ok(Some(2.0)));
+        let outer = CylinderFace { axis_point: [0.0; 3], axis: Z, radius: 2.0, material_toward_axis: true };
+        let bore = CylinderFace { radius: 1.0, material_toward_axis: false, ..outer };
+        let tube = facing_cylinders(&outer, &bore);
+        assert!(tube.as_ref().is_ok_and(|t| t.is_some_and(|t| (t.thickness - 1.0).abs() < 1e-12)), "{tube:?}");
+        assert_eq!(axial_range_in(&outer, &bore, [0.0, 1.0]), Ok([0.0, 1.0]));
+        let wall = Wall::Flat { face: top, thickness: 2.0 };
+        assert_eq!(wall_holds(&wall, &[[0.0, 0.0, 1.0]], 1e-9), Ok(true));
+        assert_eq!(wall_holds(&wall, &[[0.0, 0.0, 5.0]], 1e-9), Ok(false));
+        assert_eq!(wall_steps([0.0, 0.0, 2.0], X), Ok(vec![Z, [0.0, 0.0, -1.0], Y, [0.0, -1.0, 0.0]]));
+        assert!(planes_angle(&top, &OutwardPlane { point: [0.0; 3], outward: X }).is_ok_and(|a| a.square));
+        // An L's floor and wall ending on one line: one corner.
+        let floor = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, -1.0] };
+        let side = OutwardPlane { point: [1.0, 0.0, 0.0], outward: [-1.0, 0.0, 0.0] };
+        let sheets = [
+            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [40.0, 1.0, 1.0], [40.0, 40.0, 1.0], [1.0, 40.0, 1.0]], plane: floor },
+            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [1.0, 40.0, 1.0], [1.0, 40.0, 30.0], [1.0, 1.0, 30.0]], plane: side },
+        ];
+        let line = planes_meeting(&floor, &side).ok().flatten();
+        assert!(line.is_some(), "the planes meet");
+        if let Some(line) = line {
+            let got = joint_lines(&sheets, &[Meeting { line, sheets: vec![0, 1] }]);
+            assert!(got.as_ref().is_ok_and(|g| g.len() == 1 && g[0].meet == WallsMeet::Corner && g[0].sheets == [0, 1]), "{got:?}");
+        }
+        // A refusal keeps the kernel's words.
+        let flat = Wall::Flat { face: OutwardPlane { point: [0.0; 3], outward: [0.0; 3] }, thickness: 1.0 };
+        let refused = wall_holds(&flat, &[[0.0; 3]], 0.0);
+        assert!(refused.as_ref().is_err_and(|e| !e.words.is_empty() && !e.stopped), "a zero normal is refused: {refused:?}");
+    }
+
+    /// The stub build has no kernel to ask, so every call refuses.
+    #[cfg(not(feature = "solidcore"))]
+    #[test]
+    fn the_stub_refuses_the_midsurface_geometry() {
+        let p = OutwardPlane { point: [0.0; 3], outward: Z };
+        let c = CylinderFace { axis_point: [0.0; 3], axis: Z, radius: 1.0, material_toward_axis: true };
+        let f = Frame { origin: [0.0; 3], x: X, y: Y };
+        let said = |r: Result<()>| r.err().is_some_and(|e| e.words.contains(NO_KERNEL) && !e.stopped);
+        assert!(said(facing_planes(&p, &p).map(drop)));
+        assert!(said(drafted_planes(&p, &p).map(drop)));
+        assert!(said(drafted_thickness(&p, &p, &[]).map(drop)));
+        assert!(said(drafted_thickness_gradient(&p, &p).map(drop)));
+        assert!(said(drafted_contact_offset(1.0, 1.0).map(drop)));
+        assert!(said(inset(&p, 1.0).map(drop)));
+        assert!(said(facing_cylinders(&c, &c).map(drop)));
+        assert!(said(material_toward_axis(X, Z, X, X).map(drop)));
+        assert!(said(round_directions(Z, X).map(drop)));
+        assert!(said(axial_range_in(&c, &c, [0.0, 1.0]).map(drop)));
+        assert!(said(wall_steps(Z, X).map(drop)));
+        assert!(said(planes_angle(&p, &p).map(drop)));
+        assert!(said(joint_lines(&[], &[]).map(drop)));
+        assert!(said(planes_meeting(&p, &p).map(drop)));
+        assert!(said(move_edge_onto_line(&[X, Y, Z], 0, &Line { point: X, direction: Z }).map(drop)));
+        assert!(said(plane_meets_cylinder(&p, X, Z, 1.0).map(drop)));
+        assert!(said(ellipse_in_frame(&f, &Ellipse { centre: X, major: X, minor: Y }).map(drop)));
+        assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
+        assert!(said(onto_cylinder(X, Z, 1.0, X).map(drop)));
+        assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
+        assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
+        assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));
+        assert!(said(corners_area(&[]).map(drop)));
+        assert!(said(onto_plane(&p, X).map(drop)));
+        assert!(said(in_frame(&f, X).map(drop)));
+        assert!(said(from_frame(&f, [0.0; 2]).map(drop)));
+    }
+}

@@ -2384,3 +2384,37 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
         );
     }
 }
+
+/// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
+/// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
+/// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
+/// loose piece. Opened, the design says it came out differently and keeps what was saved.
+#[test]
+fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-halves.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-equal-halves-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
+}
+
+/// A Base Flange is a lone panel: a slot down its middle leaves two equal halves, and the panel
+/// keeps the left one, so a flange goes on the edge at x = 0 (the right half's was kept before).
+#[test]
+fn a_slot_down_a_base_flange_keeps_its_left_half() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    engrave(&mut s, "Slot", 5.0, [9.9, -1.0], [10.1, 11.0], 10.0, true);
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

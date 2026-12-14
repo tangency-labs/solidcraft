@@ -2546,7 +2546,8 @@ pub(crate) fn keep_on_right_click(app: &mut SolveApp) -> bool {
     app.tool.as_mut().is_some_and(|t| std::mem::take(&mut t.picks_dropped) && t.picks.is_empty())
 }
 
-/// Where on the active sketch the hit for entity `id` is, in sketch coordinates.
+/// Where on the active sketch the hit for entity `id` is, in sketch coordinates. A body's edge is
+/// named by its reference ([`model_ref`]), and its place is the click's, seen square to the sketch.
 pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
     let sid = active_sketch(app)?;
     let st = crate::open_meshing::session_world(&app.session);
@@ -2554,6 +2555,19 @@ pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> 
     hits.iter().find_map(|h| match h {
         Hit::SketchPoint { sketch, id: hit, at } if *sketch == sid && hit == id => Some(*at),
         Hit::SketchCurve { sketch, id: hit, point, .. } if *sketch == sid && hit == id => Some(plane.to_local(*point)),
+        Hit::Edge { point, .. } if model_ref(app, h).map(|r| r.to_string()).as_deref() == Some(id) => Some(plane.to_local(*point)),
+        _ => None,
+    })
+}
+
+/// Where on the active sketch the click on another sketch's curve is, in sketch coordinates: that
+/// curve is picked as its projection, which the hits do not name.
+pub(crate) fn foreign_curve_place(app: &SolveApp, hits: &[Hit]) -> Option<Vec2> {
+    let sid = active_sketch(app)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let plane = st.sketch(sid)?.plane;
+    hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, point, .. } if *sketch != sid => Some(plane.to_local(*point)),
         _ => None,
     })
 }

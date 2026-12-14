@@ -668,7 +668,13 @@ impl BallSearch {
             ratio.get(lk).copied().unwrap_or(1.0),
             ratio.get(lj).copied().unwrap_or(1.0),
         );
-        let reach = max * (ratio_k.abs() + ratio_j.abs());
+        // A negative ratio is a conic's offset past its face (an acute wedge with unequal
+        // setbacks, #31223): the centre lies on the far side of that face from the other one,
+        // so the side of it that `h` must start on is the other, and `h` is turned over. Each
+        // offset's length is its ratio's size; with both positive nothing changes, bit for bit.
+        let side_j = if ratio_j < 0.0 { -1.0 } else { 1.0 };
+        let (ratio_k, ratio_j) = (ratio_k.abs(), ratio_j.abs());
+        let reach = max * (ratio_k + ratio_j);
         let (Some(base_k), Some(domain_k)) = (self.bases.get(lk), self.domains.get(lk)) else {
             return Err(null_defect(RAIL_IS_A_FACE));
         };
@@ -677,7 +683,8 @@ impl BallSearch {
         // normal fan in closed form instead of running degenerate 2D global drops.
         if let Some(spine) = self.spines.get(lj).copied().flatten() {
             k.check_cancelled(OP)?;
-            let (dist0, h_0) = spine.distance_and_signed(q);
+            let (dist0, signed0) = spine.distance_and_signed(q);
+            let h_0 = side_j * signed0;
             if dist0 > 2.0 * reach + self.approx_tol_3d {
                 return Ok(None);
             }
@@ -697,7 +704,7 @@ impl BallSearch {
             let mut h_edge = |rho: f64| -> Result<Option<f64>> {
                 let c = q + n * (rho * ratio_k);
                 let (_, signed) = spine.distance_and_signed(c);
-                Ok(Some(signed - rho * ratio_j))
+                Ok(Some(side_j * (signed - rho * ratio_j)))
             };
             let mut lo = 0.0;
             let mut h_lo = h_0;
@@ -736,7 +743,7 @@ impl BallSearch {
             return Ok(None);
         }
         // Reuse the rho = 0 drop on `base_j` directly instead of dropping `q` a second time.
-        let h_0 = (q - f0).dot(nj0);
+        let h_0 = side_j * (q - f0).dot(nj0);
         if !(h_0 > 0.0) {
             return Ok(None); // q not on the ball's side of the other face
         }
@@ -769,7 +776,7 @@ impl BallSearch {
             }
             guess = Some(foot.result_uv);
             let (f, nj) = self.toward(k, solver, lj, foot.result_uv)?;
-            let value = (c - f).dot(nj) - rho * ratio_j;
+            let value = side_j * ((c - f).dot(nj) - rho * ratio_j);
             foot_at = f;
             Ok(Some(value))
         };
@@ -1231,7 +1238,14 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
         kind = FitKind::Scale; // both offsets scaled together
-        ratio = off;
+                               // a conic's offsets signed in its wedge: one past its face is negative (#31223)
+        ratio = match &base.chamfer {
+            Some(chamfer) => match chamfer.offsets() {
+                Ok([a, b]) => [off[0].copysign(a), off[1].copysign(b)],
+                Err(_) => off,
+            },
+            None => off,
+        };
         max = 2.0; // the factor, twice the blend's own (1), as for a ball
     } else {
         return Ok(None);

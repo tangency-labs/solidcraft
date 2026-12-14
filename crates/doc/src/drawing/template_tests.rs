@@ -157,6 +157,40 @@ fn a_template_applied_replaces_only_its_sheets_format() {
     assert_eq!(Drawing::from_json(&json).unwrap().sketches, applied.sketches, "the marker is saved");
 }
 
+/// A property a template's format notes read comes back when the drawing has lost it, though the
+/// format is the same and no sheet changes; a value of the drawing's own is kept.
+#[test]
+fn a_lost_property_a_formats_note_reads_comes_back() {
+    let mut chosen = made("iso-a3-part");
+    let on = chosen.sheets[0].id;
+    let field = Part::Field { source: Source::Drawing, key: "properties.project".into(), format: Default::default() };
+    let note = Note {
+        id: 9001,
+        anchor: Anchor::Sheet(on),
+        at: [20.0, 20.0],
+        content: Content(vec![field]),
+        cap_mm: Some(5.0),
+        wrap_mm: None,
+        align: None,
+        branches: Vec::new(),
+        hardware: None,
+        format: true,
+    };
+    chosen.notes.add([Arc::new(note)]);
+    Arc::make_mut(&mut chosen.properties).set(crate::metadata::Owner::Design, "project", serde_json::json!("J-17")).unwrap();
+    check(&chosen).unwrap();
+    let d = instantiate(&made("iso-a3-part"), "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let (mut applied, changed) = apply(&d, &chosen, &mut IdSource::seeded(2)).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!(applied.properties.text("project"), Some("J-17"));
+    Arc::make_mut(&mut applied.properties).set(crate::metadata::Owner::Design, "project", serde_json::json!("J-18")).unwrap();
+    let (own, changed) = apply(&applied, &chosen, &mut IdSource::seeded(3)).unwrap();
+    assert_eq!((changed.len(), own.properties.text("project")), (0, Some("J-18")));
+    Arc::make_mut(&mut applied.properties).remove("project");
+    let (back, changed) = apply(&applied, &chosen, &mut IdSource::seeded(3)).unwrap();
+    assert_eq!((changed.len(), back.properties.text("project")), (0, Some("J-17")));
+}
+
 /// A drawing saved before the ISO 7200 cells (#20121) keeps the title block it was saved with, cell for
 /// cell, and its border keeps printing no labels: reading and saving it again changes neither.
 #[test]

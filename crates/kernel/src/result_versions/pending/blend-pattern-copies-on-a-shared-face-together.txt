@@ -1,0 +1,1 @@
+blend: a pattern's rounds or chamfers on one shared face are blended in one call, where each copy's blend stays apart from the others' (#6478)

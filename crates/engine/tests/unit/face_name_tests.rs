@@ -1105,6 +1105,7 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// #23681: repeated command calls must read the body's cached exact areas. A blind hole
 /// keeps the reported 2π·2.5·12 wall area; another hole changes the top face's area and
 /// must not inherit the old body's cache. No wall-clock threshold is needed.

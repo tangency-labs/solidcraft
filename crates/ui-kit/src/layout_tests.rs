@@ -725,3 +725,53 @@ fn elided_list_row_shows_full_text_on_hover() {
         "hovering an elided list row must show its full untruncated label"
     );
 }
+
+/// #9083: a theme name too long for its card (an imported theme can be named anything) is cut
+/// with an ellipsis on the card, and hovering the card shows the whole name.
+#[test]
+fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let name = "Gruvbox Dark Hard with Extra Contrast";
+    let mut card = egui::Rect::NOTHING;
+    let (mut on_card, mut on_hover) = (None, false);
+    for frame in 0..6 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            time: Some(frame as f64),
+            ..Default::default()
+        };
+        if frame > 1 {
+            input.events.push(egui::Event::PointerMoved(card.center()));
+        }
+        let output = raw_frame(&ctx, input, |ui| {
+            card = theme_card(
+                ui,
+                &ThemeCard {
+                    name,
+                    note: "Imported file",
+                    options: None,
+                    sample: ThemeSample::from_tokens(&Tokens::light()),
+                    selected: false,
+                    dark: false,
+                    high: false,
+                    day: false,
+                    night: false,
+                },
+                Tokens::get().space_24 * 5.0 - Tokens::get().space_2,
+            )
+            .rect;
+        });
+        for text in text_shapes(&output).filter(|text| text.galley.job.text == name) {
+            let rows: Vec<_> = text.galley.rows.iter().map(|row| row.text()).collect();
+            if card.contains(text.pos) {
+                on_card = Some(rows);
+            } else if rows.concat().replace(char::is_whitespace, "") == name.replace(char::is_whitespace, "") {
+                on_hover = true;
+            }
+        }
+    }
+    let on_card = on_card.expect("the name is painted on the card");
+    assert!(on_card.len() == 1 && on_card[0].ends_with('…'), "cut on the card: {on_card:?}");
+    assert!(on_hover, "the whole name shows on hover");
+}

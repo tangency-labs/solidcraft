@@ -295,6 +295,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -323,6 +324,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -353,6 +355,7 @@ fn a_fillet_weld_follows_its_part() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]

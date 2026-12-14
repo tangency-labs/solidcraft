@@ -93,6 +93,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::{self, DeleteFaceOptions};
@@ -959,16 +960,20 @@ pub fn create_faces_with_curves(
 
 /// `MakeFacesWithCurves`: [`p7::make_face_with_curves`] on `surface` (over `uv_domain`,
 /// `orientation`) when the surface has no `C0` knots; otherwise the surface is split at
-/// its creases (in `U` when it has `U` creases, else in `V`), the loop curves are split
+/// its creases (in `U` when it has `U` creases, else in `V`; a piece split in `U` that
+/// keeps a `V` crease is split again in `V`, #31814), the loop curves are split
 /// where the crease iso curves cross them and the crossing iso curve segments are
 /// inserted into the loops, each loop is assigned to the sub-patch containing it, and
 /// one face is made per outer loop group of each sub-patch (failures skipped). With
-/// UV curves the loops are in UV and the iso curves are UV lines.
+/// UV curves the loops are in UV and the iso curves are UV lines. In the split case each
+/// vertex loop point goes to the first face made on the piece it lies on
+/// ([`loop_points_by_piece`]; upstream: to the first face made, solidcraft#31818).
 ///
 /// # Errors
 ///
 /// Those of `FindKnotsByMaxContinuity`; in the split case `SM_ERR_INVALID_INPUT`
-/// without curves, those of `SplitAt`; else those of `MakeFaceWithCurves`;
+/// without curves, those of `SplitAt`, [`TopologyFailure::LoopPointOffSurface`] for a
+/// vertex loop point on no piece with a loop; else those of `MakeFaceWithCurves`;
 /// [`SolidError::InvalidInput`] (see the module docs); [`SolidError::Unported`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
 pub fn make_faces_with_curves(
@@ -1400,8 +1405,14 @@ pub fn make_faces_with_curves(
     // For each sub-patch: collect its loops, find its outer loop groups and make a face
     // per group.
     let mut surface_uses: Vec<usize> = vec![0; num_sub_patches];
-    let mut loop_points = loop_points; // passed in on the first call only
+    let mut points_of =
+        loop_points_by_piece(k, &sub_patches, &which_sub_patch, &loop_points, zone_tol)?;
     for (ii, sub_patch) in sub_patches.iter().enumerate() {
+        // this piece's vertex loop points, given to its first face
+        let mut loop_points = points_of
+            .get_mut(ii)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let mut patch_loops = CurveLoops::new();
         for (jj, &w) in which_sub_patch.iter().enumerate() {
             if w == ii {
@@ -1476,43 +1487,170 @@ pub fn make_faces_with_curves(
                 orientations: single_orients,
                 loop_points: loop_points.clone(),
             };
-            let r = p7::make_face_with_curves(
-                k,
-                b,
-                region,
-                face_input,
-                src_to_use,
-                &sub_domain,
-                orientation,
-                None,
-                fenv.this_face,
-                fenv.env,
-            );
+            // A piece split in U keeps any V crease (#31814): it is split again, in V, so
+            // that each face lies on a piece with no crease, as a surface creased in V
+            // alone is. (Upstream makes a face on the piece as it is.)
+            let (piece_u, piece_v) =
+                match src_to_use.find_knots_by_max_continuity(k, ContinuityType::C0, false) {
+                    Ok(knots) => knots,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // (unread, the piece is made a face as it is)
+                    Err(_) => (Vec::new(), Vec::new()),
+                };
+            let r = if piece_u.is_empty() && piece_v.is_empty() {
+                p7::make_face_with_curves(
+                    k,
+                    b,
+                    region,
+                    face_input,
+                    src_to_use,
+                    &sub_domain,
+                    orientation,
+                    None,
+                    fenv.this_face,
+                    fenv.env,
+                )
+                .map(|made| NewFaces {
+                    region: made.region,
+                    shell: made.shell,
+                    faces: made.face.into_iter().collect(),
+                    ..NewFaces::default()
+                })
+            } else {
+                // The piece's loops run their curves forwards, as a caller's do: the crease
+                // segments the split put in run reversed on one side, and the second split's
+                // loop curve split and its crossing test read a curve's own direction as the
+                // loop's (a reversed one gets its halves and neighbours the wrong way round).
+                let mut face_input = face_input;
+                forwards(k, &mut face_input)?;
+                make_faces_with_curves(
+                    k,
+                    b,
+                    region,
+                    face_input,
+                    src_to_use,
+                    &sub_domain,
+                    orientation,
+                    fenv,
+                )
+            };
             match r {
                 Ok(made) => {
-                    if let Some(face) = made.face {
+                    if !made.faces.is_empty() {
                         if made.region.is_some() {
                             out.region = made.region;
                         }
                         if made.shell.is_some() {
                             out.shell = made.shell;
                         }
-                        out.faces.push(face);
                         if let Some(u) = surface_uses.get_mut(ii) {
-                            *u += 1;
+                            *u += made.faces.len();
                         }
+                        out.faces.extend(made.faces);
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // the piece's own split found a loop point on no piece with a loop: refused
+                // as the first split's is, not a face left out (#31818)
+                Err(e)
+                    if matches!(
+                        e.topology_failure(),
+                        Some(TopologyFailure::LoopPointOffSurface { .. })
+                    ) =>
+                {
+                    return Err(e)
+                }
                 Err(_) => {}
             }
 
-            // sLoopPoints only used on the 1st pass
+            // sLoopPoints only used on the 1st pass (of the piece they lie on, #31818)
             loop_points.clear();
         }
     }
     let _ = surface_uses; // (unused sub-patches are dropped)
     Ok(out)
+}
+
+/// (not upstream, solidcraft#31818) The vertex loop points `points` of a creased surface split
+/// into `pieces`, each given to the first piece it lies on (dropped onto it within `zone_tol`)
+/// among those a loop was assigned to (`which_piece`, a loop's piece by index), so it becomes
+/// a vertex loop of a face on that piece. Upstream gives them all to the first face made,
+/// whichever piece they lie on, and a point on a later piece becomes a vertex loop of a face
+/// whose surface does not reach it. A point on the crease lies on both pieces and goes to the
+/// first.
+///
+/// # Errors
+///
+/// [`TopologyFailure::LoopPointOffSurface`] for a point on none of those pieces; those of
+/// the pieces' domains; [`SolidError::Unported`] and a cancellation from the drops (a drop
+/// that fails otherwise counts as not on that piece).
+fn loop_points_by_piece(
+    k: &Kernel,
+    pieces: &[Surface],
+    which_piece: &[usize],
+    points: &[Point3],
+    zone_tol: f64,
+) -> Result<Vec<Vec<Point3>>> {
+    let mut by_piece: Vec<Vec<Point3>> = vec![Vec::new(); pieces.len()];
+    for &p in points {
+        let mut nearest = f64::INFINITY;
+        let mut on = None;
+        for (ii, piece) in pieces.iter().enumerate() {
+            // a piece no loop was given makes no face to hold the point
+            if !which_piece.contains(&ii) {
+                continue;
+            }
+            let domain = piece.natural_uv_domain_with_nurb(k)?;
+            let gap =
+                match piece.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                    Ok(dropped) => dropped.gap,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => continue,
+                };
+            if gap <= zone_tol {
+                on = Some(ii);
+                break;
+            }
+            nearest = nearest.min(gap);
+        }
+        let Some(held) = on.and_then(|ii| by_piece.get_mut(ii)) else {
+            return Err(failure(TopologyFailure::LoopPointOffSurface {
+                at: [p.x, p.y, p.z],
+                gap: nearest,
+            }));
+        };
+        held.push(p);
+    }
+    Ok(by_piece)
+}
+
+/// Each curve of `input` its loop runs reversed ([`OrientType::Opposite`]) turned into a
+/// reversed copy run forwards ([`OrientType::Same`]): the same loops, every curve running
+/// the loop's way. A curve that can't be reversed (an iso or composite curve) is kept as it
+/// is (#31814).
+fn forwards(k: &Kernel, input: &mut FaceCurvesInput) -> Result<()> {
+    let curves: Vec<Option<&mut Curve>> = match (input.uv_curves.as_mut(), input.curves_3d.as_mut())
+    {
+        (Some(uv), _) => uv.iter_mut().map(Some).collect(),
+        (None, Some(c3)) => c3.iter_mut().map(Option::as_mut).collect(),
+        (None, None) => return Ok(()),
+    };
+    for (curve, orient) in curves.into_iter().zip(input.orientations.iter_mut()) {
+        let Some(curve) = curve.filter(|_| *orient == OrientType::Opposite) else {
+            continue;
+        };
+        let mut reversed = curve.clone();
+        let interval = reversed.natural_interval();
+        match reversed.reverse_parameterization(k, &interval) {
+            Ok(_) => {
+                *curve = reversed;
+                *orient = OrientType::Same;
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// `SmTol::MapTo1d(tol, param, curve)`: `tol` over the curve's first derivative at
@@ -1749,6 +1887,246 @@ mod tests {
         }
     }
 
+    /// #31814: a biquadratic patch with a `C0` crease at 0.5 in both U and V is split in both
+    /// directions: a face for each piece a loop group covers, each on a piece with no crease
+    /// left, and the B-rep passes the check. Split in U alone, each face kept its V crease
+    /// (`Bad Surf Discontinuity`, and `Bad CurveKink` on the edges crossing it). The loops are
+    /// the goldens' `topology.brep_p8` `make_faces_uv_crease_uv_*` ones: the full square and an
+    /// inner one across both creases (4 faces, 2 before), and a strip left of the U crease
+    /// across the V one (2 faces, 1 before). (A hole across a crease is not split in either
+    /// direction: the crease segment would join two loops, and the split only parts one.)
+    #[test]
+    fn a_surface_creased_in_u_and_v_is_split_in_both() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        // degree 2, 4 spans, the middle knot doubled: a crease at 0.5
+        let knots = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let n = knots.len() - 3;
+        let net: Vec<Vec<CPoint>> = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        let h = 0.1 * ((i * 7 + j * 3) % 5) as f64 - 0.2;
+                        CPoint::new(i as f64 / (n - 1) as f64, j as f64 / (n - 1) as f64, h, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let surface = || {
+            let nl = NlSurface::new(net.clone(), 2, 2, knots.clone(), knots.clone()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nl, false))
+        };
+        // A UV rectangle's four sides, counterclockwise; reversed, clockwise.
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64, reversed: bool| {
+            let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            let sides: Vec<Curve> = (0..4)
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                    Curve::from(Line::from_points(
+                        Point3::new(a[0], a[1], 0.0),
+                        Point3::new(b[0], b[1], 0.0),
+                        2,
+                    ))
+                })
+                .collect();
+            if reversed {
+                sides.into_iter().rev().collect()
+            } else {
+                sides
+            }
+        };
+        let cases = [
+            ("full", vec![rect(0.0, 0.0, 1.0, 1.0, false)], 4),
+            ("inner", vec![rect(0.1, 0.2, 0.9, 0.8, false)], 4),
+            ("left", vec![rect(0.1, 0.1, 0.4, 0.9, false)], 2),
+        ];
+        for (name, loops, faces) in cases {
+            let orientations = loops
+                .iter()
+                .enumerate()
+                .flat_map(|(i, l)| {
+                    vec![
+                        if i == 0 {
+                            OrientType::Same
+                        } else {
+                            OrientType::Opposite
+                        };
+                        l.len()
+                    ]
+                })
+                .collect();
+            let input = FaceCurvesInput {
+                loops: loops.iter().map(Vec::len).collect(),
+                curves_3d: None,
+                uv_curves: Some(loops.into_iter().flatten().collect()),
+                orientations,
+                loop_points: Vec::new(),
+            };
+            let (made, mut b) = with_brep(|k, b, fenv| {
+                make_faces_with_curves(
+                    k,
+                    b,
+                    None,
+                    input,
+                    surface(),
+                    &unit_box(),
+                    OrientType::Same,
+                    fenv,
+                )
+            });
+            let made = made.unwrap();
+            assert_eq!(
+                made.faces.len(),
+                faces,
+                "{name}: a face per piece the loops cover"
+            );
+            let mut k = Kernel::default();
+            for &f in &made.faces {
+                let s = b.face(f).unwrap().surface.clone().unwrap();
+                let (u, v) = s
+                    .find_knots_by_max_continuity(&k, ContinuityType::C0, false)
+                    .unwrap();
+                assert!(
+                    u.is_empty() && v.is_empty(),
+                    "{name}: face {f:?} keeps a crease: u {u:?}, v {v:?}"
+                );
+            }
+            let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+            assert!(sound.check.is_valid(), "{name}: {:?}", sound.check);
+        }
+    }
+
+    /// solidcraft#31818: a vertex loop's point goes to the face on the piece of the creased
+    /// surface it lies on. Biquadratic patches over the unit square, creased (the middle knot
+    /// doubled) at 0.5 in U, in V or in both, the full square as the loop and one point of the
+    /// surface as a vertex loop. Upstream gave the point to the first face made, the piece
+    /// below 0.5, so a point past the crease became a vertex of a face whose surface does not
+    /// reach it, and the check's `Bad Vertex Gap` refused the B-rep (`crease_u` and `crease_uv`
+    /// at uv (0.8, 0.5), `crease_v` at (0.5, 0.8)). Now every point is a vertex of the B-rep and it
+    /// passes the check, wherever the point lies. A point off the surface is refused, the
+    /// sentence naming it.
+    #[test]
+    fn a_vertex_loop_point_goes_to_the_piece_it_lies_on() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        // degree 2, 4 spans: C1 throughout, or the middle knot doubled, a crease at 0.5
+        let plain = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let creased = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let surface = |u_knots: &[f64], v_knots: &[f64]| {
+            let (nu, nv) = (u_knots.len() - 3, v_knots.len() - 3);
+            let net: Vec<Vec<CPoint>> = (0..nu)
+                .map(|i| {
+                    (0..nv)
+                        .map(|j| {
+                            let h = 0.1 * ((i * 7 + j * 3) % 5) as f64 - 0.2;
+                            let (u, v) = (i as f64 / (nu - 1) as f64, j as f64 / (nv - 1) as f64);
+                            CPoint::new(u, v, h, NOW)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nl = NlSurface::new(net, 2, 2, u_knots.to_vec(), v_knots.to_vec()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nl, false))
+        };
+        // the four sides of the square from `lo` to `hi` in UV, counterclockwise
+        let square = |lo: f64, hi: f64| -> Vec<Curve> {
+            let corners = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
+            (0..4)
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                    Curve::from(Line::from_points(
+                        Point3::new(a[0], a[1], 0.0),
+                        Point3::new(b[0], b[1], 0.0),
+                        2,
+                    ))
+                })
+                .collect()
+        };
+        let input = |point: Point3, (lo, hi): (f64, f64)| FaceCurvesInput {
+            loops: vec![4],
+            curves_3d: None,
+            uv_curves: Some(square(lo, hi)),
+            orientations: vec![OrientType::Same; 4],
+            loop_points: vec![point],
+        };
+        let make = |s: Surface, point: Point3, across: (f64, f64)| {
+            with_brep(|k, b, fenv| {
+                make_faces_with_curves(
+                    k,
+                    b,
+                    None,
+                    input(point, across),
+                    s,
+                    &unit_box(),
+                    OrientType::Same,
+                    fenv,
+                )
+            })
+        };
+        let surfaces = [
+            ("crease_u", (&creased, &plain)),
+            ("crease_v", (&plain, &creased)),
+            ("crease_uv", (&creased, &creased)),
+        ];
+        for (name, (u_knots, v_knots)) in surfaces {
+            for uv in [[0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]] {
+                let k = Kernel::default();
+                let s = surface(u_knots, v_knots);
+                let p = s.evaluate_point(&k, Point2::new(uv[0], uv[1])).unwrap();
+                let (made, mut b) = make(s, p, (0.0, 1.0));
+                let made = made.unwrap_or_else(|e| panic!("{name} at {uv:?}: {e}"));
+                assert!(!made.faces.is_empty(), "{name} at {uv:?}: no face");
+                let nearest = b
+                    .vertices()
+                    .ids()
+                    .map(|v| {
+                        let q = b.vertex(v).unwrap().point;
+                        det::hypot(det::hypot(q.x - p.x, q.y - p.y), q.z - p.z)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    nearest <= 1e-12,
+                    "{name} at {uv:?}: the point's vertex is {nearest} off"
+                );
+                let mut k = Kernel::default();
+                let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+                assert!(
+                    sound.check.is_valid(),
+                    "{name} at {uv:?}: {:?}",
+                    sound.check
+                );
+            }
+        }
+
+        // a point 1 above the surface's point at uv (0.8, 0.5): on no piece
+        let k = Kernel::default();
+        let s = surface(&creased, &plain);
+        let on = s.evaluate_point(&k, Point2::new(0.8, 0.5)).unwrap();
+        let p = Point3::new(on.x, on.y, on.z + 1.0);
+        let (made, _) = make(s, p, (0.0, 1.0));
+        let e = made.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("lies on no piece of the creased surface that bounds a face"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("({}, {}, {})", p.x, p.y, p.z)),
+            "{text}"
+        );
+
+        // the loop on one quarter of the surface creased both ways, the point on the quarter
+        // beside it across the V crease, which no loop is on: refused, not a face left out
+        let s = surface(&creased, &creased);
+        let p = s.evaluate_point(&k, Point2::new(0.2, 0.8)).unwrap();
+        let (made, _) = make(s, p, (0.1, 0.4));
+        let e = made.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    }
+
     #[test]
     fn a_square_reaches_the_face_construction_and_restores_editing() {
         let square = vec![
@@ -1774,5 +2152,119 @@ mod tests {
             Err(e) => assert!(e.is_unported(), "{e}"),
         }
         assert!(!b.editing_enabled());
+    }
+
+    /// The faces `make_faces_with_curves` makes on a roof `z = 0.4 min(u, 1 - u)` over the
+    /// unit square, creased along u = 0.5, from the outline [0.05, 0.95]^2 with `holes`
+    /// ([u0, v0, u1, v1] each) cut from it: their areas and the check's failures.
+    fn roof_faces_with_holes(holes: &[[f64; 4]]) -> (Vec<f64>, Vec<String>) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let net = (0..3)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let z = if i == 1 { 0.2 } else { 0.0 };
+                        CPoint::new(0.5 * f64::from(i), f64::from(j), z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let nl = NlSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let roof = Surface::from(BSplineSurface::from_nurb(nl, false));
+        let uv_line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(Line::from_points(
+                Point3::new(a[0], a[1], 0.0),
+                Point3::new(b[0], b[1], 0.0),
+                2,
+            ))
+        };
+        let rect = |[u0, v0, u1, v1]: [f64; 4]| {
+            vec![
+                uv_line([u0, v0], [u1, v0]),
+                uv_line([u1, v0], [u1, v1]),
+                uv_line([u1, v1], [u0, v1]),
+                uv_line([u0, v1], [u0, v0]),
+            ]
+        };
+        let mut uv_curves = rect([0.05, 0.05, 0.95, 0.95]);
+        let mut orientations = vec![OrientType::Same; 4];
+        for &hole in holes {
+            // a hole: the square's curves in reverse order, each run against
+            uv_curves.extend(rect(hole).into_iter().rev());
+            orientations.extend([OrientType::Opposite; 4]);
+        }
+        let input = FaceCurvesInput {
+            loops: vec![4; 1 + holes.len()],
+            curves_3d: None,
+            uv_curves: Some(uv_curves),
+            orientations,
+            loop_points: Vec::new(),
+        };
+        let (made, _) = with_brep(|k, b, fenv| {
+            let made = make_faces_with_curves(
+                k,
+                b,
+                None,
+                input,
+                roof,
+                &unit_box(),
+                OrientType::Same,
+                fenv,
+            )
+            .unwrap();
+            let areas: Vec<f64> = made
+                .faces
+                .iter()
+                .map(|&f| crate::mass::integrator::properties::face_area(k, b, f, 1e-10).unwrap())
+                .collect();
+            let check = crate::topology::brep::validation::soundness(k, b)
+                .unwrap()
+                .check;
+            let failures: Vec<String> = check.failures().map(|f| f.name.to_string()).collect();
+            (areas, failures)
+        });
+        made
+    }
+
+    /// (solidcraft#29698) A hole across a surface's crease: the crease splits the face in
+    /// two, and each half has half the hole in its outline. The splitter read the hole's
+    /// curves, which its loop runs against, from the wrong end, and upstream refused the
+    /// iso segment from the outline to the hole, so no face was made. Each half is
+    /// `(0.45 * 0.9 - 0.2 * 0.4) * sqrt(1 + 0.4^2)`.
+    #[test]
+    fn a_hole_across_a_crease_leaves_half_of_it_in_each_face() {
+        let (areas, failures) = roof_faces_with_holes(&[[0.3, 0.3, 0.7, 0.7]]);
+        assert_eq!(areas.len(), 2, "{areas:?}");
+        assert!(failures.is_empty(), "{failures:?}");
+        let half = (0.45 * 0.9 - 0.2 * 0.4) * 1.16_f64.sqrt();
+        for area in areas {
+            assert!((area - half).abs() < 1e-9 * half, "{area} against {half}");
+        }
+    }
+
+    /// Two holes across the crease, one above the other: along the crease the first
+    /// segment joins the outline to the lower hole, the second joins that loop to the upper
+    /// hole, and the third splits the joined loop in two. Each half is
+    /// `(0.45 * 0.9 - 0.2 * 0.2 - 0.2 * 0.25) * sqrt(1 + 0.4^2)`.
+    #[test]
+    fn two_holes_across_a_crease_leave_half_of_each_in_each_face() {
+        let (areas, failures) =
+            roof_faces_with_holes(&[[0.3, 0.15, 0.7, 0.35], [0.3, 0.6, 0.7, 0.85]]);
+        assert_eq!(areas.len(), 2, "{areas:?}");
+        assert!(failures.is_empty(), "{failures:?}");
+        let half = (0.45 * 0.9 - 0.2 * 0.2 - 0.2 * 0.25) * 1.16_f64.sqrt();
+        for area in areas {
+            assert!((area - half).abs() < 1e-9 * half, "{area} against {half}");
+        }
     }
 }

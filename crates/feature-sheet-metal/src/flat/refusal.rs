@@ -71,6 +71,9 @@ pub enum JointRefusal {
     /// A bend that turns 0 or less, or more than a half turn, or round a radius below 0 or not
     /// finite.
     BendRange,
+    /// A bend whose own K-factor is not finite, or puts its neutral arc at a radius of 0 or less:
+    /// nothing to lay flat.
+    BendNeutral,
     /// A half turn anchored at its virtual sharp, which it has none of.
     HalfTurnSharp,
     /// A bend zone whose ends are not finite.

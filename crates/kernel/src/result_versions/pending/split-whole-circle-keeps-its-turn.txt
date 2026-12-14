@@ -1,1 +1,0 @@
-split: where a split leaves a small whole circle far from the origin, the circle keeps its whole turn, where rounding could leave its ends short of one (#29879)

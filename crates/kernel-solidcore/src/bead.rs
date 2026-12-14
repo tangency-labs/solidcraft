@@ -5,7 +5,9 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{BeadFace, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
+pub use solidcore_ops::bead::{
+    BeadFace, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size, legs_and_throat, stretches,
+};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -143,6 +145,21 @@ pub fn meet_read(parts: &[&Body], meet: &Meet) -> Result<Option<MeetRead>> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
     guard(WHAT, || solidcore_ops::bead::meet_read(&pairs, meet).map_err(kernel_error))
+}
+
+/// Which toes of the beads [`weld_among`] would build for `joints` among `parts` over `spans`
+/// lie over a hole of their face (#24180 W19 item 2): one [`HoleUnder`] for each joint and part
+/// ([`solidcore_ops::bead::holes_under`]). The weld is built over such a hole and says so.
+/// Parts with no face of more than one loop answer none at once, their joints not placed.
+///
+/// # Errors
+/// A span not usable (out of order or overlapping the next included), a mesh part; an index past
+/// its record or a size not usable where a part has a face of more than one loop (with none,
+/// joints are not placed, so neither is checked); the kernel's errors.
+pub fn holes_under(parts: &[&Body], joints: &[Placed], face: impl Into<BeadFace>, spans: &[[f64; 2]]) -> Result<Vec<HoleUnder>> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    guard(WHAT, || solidcore_ops::bead::holes_under(&pairs, joints, face, spans).map_err(kernel_error))
 }
 
 /// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` (record

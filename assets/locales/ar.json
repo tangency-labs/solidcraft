@@ -7719,8 +7719,6 @@
   "ui.copy_details_tip": "انسخ الرسالة كاملة للبحث عنها أو للإبلاغ عنها.",
   "ui.corner": "زاوية",
   "ui.corners": "الزوايا",
-  "ui.cosmetic_thread_markings": "علامات السن اللولبي الشكلية",
-  "ui.cosmetic_thread_markings_help": "إظهار علامات تخطيطية على الجدران الأسطوانية الملولبة. يتغير العرض فقط، لا التصميم ولا الملفات المصدّرة.",
   "ui.counterbore": "توسيع أسطواني",
   "ui.countersink": "توسيع مخروطي",
   "ui.crash_card.closed": "أُغلق SolidCraft بشكل غير متوقع",

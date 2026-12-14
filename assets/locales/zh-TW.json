@@ -5955,8 +5955,6 @@
   "ui.copy_details_tip": "複製完整消息，以便查找或報告。",
   "ui.corner": "角",
   "ui.corners": "角點",
-  "ui.cosmetic_thread_markings": "裝飾螺紋標記",
-  "ui.cosmetic_thread_markings_help": "在帶螺紋的圓柱面上顯示示意標記。僅改變顯示，不影響設計或導出。",
   "ui.counterbore": "沉頭孔",
   "ui.countersink": "錐形沉孔",
   "ui.create": "創建",

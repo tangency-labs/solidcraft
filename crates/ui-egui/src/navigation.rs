@@ -1824,8 +1824,13 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
         p
     };
     // Around the view's centre the cap turns about the camera's target, wherever zooms and pans left it.
-    if turn && cap && pivot.is_none() {
+    // A target they lost is brought back to the model as the cap leaves rest, never during a turn: a
+    // part swinging across the middle of the view would catch it there and stay locked (#32316).
+    if turn && cap && pivot.is_none() && !app.viewport.device_turning {
         find_lost_target(app, rect);
+    }
+    if cap {
+        app.viewport.device_turning = true;
     }
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
@@ -1834,6 +1839,13 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
         with_fov(&mut app.cam, fov, |cam| device_camera(cam, queued.motion, queued.seconds, height, turn, free, lock, anchor, pivot));
         app.cam = crate::view_angles::keep_locked(app, before, app.cam);
     }
+}
+
+/// The 3D mouse's cap is back at rest: the next push picks what the view turns around afresh, and may
+/// bring a lost view centre back to the model ([`device`]).
+pub(crate) fn device_at_rest(app: &mut SolveApp) {
+    app.viewport.device_pivot = None;
+    app.viewport.device_turning = false;
 }
 
 /// How far a full deflection of the 3D mouse's cap moves the view in a second ([`device_camera`]):
@@ -1984,8 +1996,6 @@ pub(crate) fn orbit_drag(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press
 fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Option<Pos2>, snap: bool, around_cursor: bool, free_style: bool) {
     if around_cursor {
         find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
-    } else if app.viewport.orbit_free.is_none() {
-        find_lost_target(app, rect);
     }
     let displayed = app.cam;
     let previous_free = app.viewport.orbit_free.take();
@@ -2437,6 +2447,16 @@ fn model_middle_in_view(app: &SolveApp, rect: Rect) -> Option<Vec3> {
     }
     let middle = bounds.center();
     projection(app, rect).to_screen(middle).is_some_and(|at| rect.contains(at)).then_some(middle)
+}
+
+/// A drag on the axis view turns about the camera's target unless Orbit around is the origin. A target
+/// that earlier zooms and pans lost is brought back to the model as the drag's first step turns the
+/// view, never later in the drag: a part swinging across the middle of the view would catch it there
+/// and stay locked (#32316). A click that doesn't drag leaves it alone.
+pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
+    if app.preferences.orbit_around != OrbitAround::Origin {
+        find_lost_target(app, rect);
+    }
 }
 
 /// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
@@ -6304,13 +6324,14 @@ mod tests {
         assert_eq!(h.app.viewport.device_pivot, None, "the view's centre is unmarked");
     }
 
-    /// Turn the 3D mouse's cap for half a second, with Orbit Classic.
+    /// Turn the 3D mouse's cap for half a second, with Orbit Classic, and let it go back to rest.
     fn turn_cap(h: &mut crate::scenario::Harness, rect: egui::Rect) {
         use crate::space_mouse::{DeviceMotion, Motion};
         for _ in 0..10 {
             h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
             super::device(&mut h.app, rect, super::NavCaps::MODEL);
         }
+        super::device_at_rest(&mut h.app);
     }
 
     /// A far-off view turned with the part off to one side leaves the camera's target beside the part
@@ -6358,6 +6379,100 @@ mod tests {
             let after = projection(&h.app, rect).to_screen(Vec3::ZERO).expect("the part is still on screen");
             assert!(after.distance(before) < 2.0, "perspective={perspective}: the part moved from {before:?} to {after:?}");
             assert_eq!(h.app.viewport.device_pivot, None, "perspective={perspective}: the view's centre stays unmarked");
+        }
+    }
+
+    /// One turn of the cap keeps the point it began with. The view's centre is in empty space beside the
+    /// part, where a pan put it, and the part swings round it across the middle of the view. There the
+    /// target counts as lost, but the turn is already going: the part goes on round instead of snapping
+    /// to the middle and spinning in place for the rest of the turn (#32316). Let go and turned again,
+    /// the lost target is put right as the new turn begins (#20257).
+    #[test]
+    fn one_turn_of_the_cap_keeps_its_centre_as_the_part_crosses_the_middle() {
+        use super::*;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        for free in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+            h.app.ui.perspective = false;
+            h.app.preferences.free_orbit = free;
+            h.app.preferences.space_mouse_horizon_lock = false;
+            h.settle();
+            assert_eq!(h.app.preferences.orbit_around, OrbitAround::ViewCentre, "the default");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            // Level, so a turn about the up axis sweeps the part straight across the middle of the view.
+            let level = Camera { distance: 150.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
+            let (right, _, _) = level.basis();
+            h.app.cam = Camera { target: right * 60.0, ..level };
+            let part = Vec3::ZERO;
+            assert!(
+                projection(&h.app, rect).to_screen(part).expect("the part on screen").x < rect.center().x - 20.0,
+                "free={free}: the part starts off to the left"
+            );
+            assert_eq!(found_target(&h.app, rect), None, "free={free}: beside the part the target is where the user put it");
+            // About 200 degrees in one turn: the part goes behind or in front of the target, then out to the right.
+            let mut crossed = false;
+            let mut centre = None;
+            for _ in 0..70 {
+                h.app.viewport.device_motion =
+                    Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.0, 0.5, 0.0] }, seconds: 0.05 });
+                device(&mut h.app, rect, NavCaps::MODEL);
+                let target = *centre.get_or_insert(h.app.cam.target);
+                assert_eq!(h.app.cam.target, target, "free={free}: the turn changed its centre part way through");
+                crossed |= found_target(&h.app, rect).is_some();
+            }
+            assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
+            let after = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(
+                after.x > rect.center().x + rect.height() * 0.25,
+                "free={free}: the part went on round, to {after:?}, not stopping at the middle"
+            );
+            // At rest, with the part in the middle and the target behind it, a new turn starts about the part.
+            device_at_rest(&mut h.app);
+            h.app.cam.target = part - h.app.cam.back() * 80.0;
+            assert!(found_target(&h.app, rect).is_some(), "free={free}: the part in the middle, the target off it");
+            let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            turn_cap(&mut h, rect);
+            let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(now.distance(before) < 2.0, "free={free}: a new turn turns the part in place, it moved from {before:?} to {now:?}");
+        }
+    }
+
+    /// A drag on the axis view keeps its centre for the whole drag, in both orbit styles: the part swings
+    /// on across the middle of the view instead of snapping there (#32316). A lost target is put right as
+    /// the drag begins.
+    #[test]
+    fn an_axis_view_drag_keeps_its_centre_for_the_whole_drag() {
+        use super::*;
+        for free in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+            h.app.ui.perspective = false;
+            h.app.preferences.free_orbit = free;
+            h.app.preferences.arcball_orbit = false;
+            h.settle();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let level = Camera { distance: 150.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
+            let (right, _, _) = level.basis();
+            let beside = right * 60.0;
+            h.app.cam = Camera { target: beside, ..level };
+            let part = Vec3::ZERO;
+            axis_orbit_begins(&mut h.app, rect);
+            assert_eq!(h.app.cam.target, beside, "free={free}: beside the part the target is where the user put it");
+            let mut crossed = false;
+            for _ in 0..70 {
+                orbit_drag(&mut h.app, rect, 6.25, 0.0, None, false, false);
+                assert_eq!(h.app.cam.target, beside, "free={free}: the drag changed its centre part way through");
+                crossed |= found_target(&h.app, rect).is_some();
+            }
+            assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
+            // A new drag with the part in the middle and the target behind it: the target comes to the part.
+            h.app.cam.target = part - h.app.cam.back() * 80.0;
+            let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            axis_orbit_begins(&mut h.app, rect);
+            assert!(h.app.cam.target.dist(part) < 20.0, "free={free}: target {:?}", h.app.cam.target);
+            let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(now.distance(before) < 0.1, "free={free}: putting it right moved the part from {before:?} to {now:?}");
         }
     }
 

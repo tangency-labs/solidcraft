@@ -119,6 +119,29 @@ pub fn normal(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Vec3> {
     })
 }
 
+/// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) of the face's surface at its
+/// (u, v), signed positive where it bends towards [`normal`]: the surface's own
+/// ([`crate::surface::surface::Surface::evaluate_geometric`]), so a blend's are its definition's,
+/// not its net's. They do not depend on how the parameters are scaled, only the normal's side.
+///
+/// # Errors
+///
+/// Those of the evaluation, and the evaluator's refusal at a singular point (a pole, an apex) or
+/// where the fundamental forms degenerate.
+pub fn principal_curvatures(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<[f64; 2]> {
+    use crate::nurbs::knots::Side;
+    let g = f
+        .surface
+        .evaluate_geometric(k, kernel_uv(f, uv), Side::Left, Side::Left)?;
+    let (k1, k2) = (g.principle_curvature1, g.principle_curvature2);
+    // the face's parameters are the kernel's over the scales: its normal turns with their sign
+    Ok(if f.scale[0] * f.scale[1] < 0.0 {
+        [-k2, -k1]
+    } else {
+        [k1, k2]
+    })
+}
+
 /// The point of the face's surface nearest `p`, searched from the middle of the face's parameter
 /// box ([`face_domain`]): [`nearest`] seeded at its centre.
 ///

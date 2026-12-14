@@ -58,6 +58,8 @@ solidcore-convert = { path = "../solidcore-convert" }
 cad-geom = { path = "../cad-geom" }
 # Plain spline maths moved out of the kernel: ops keeps its public paths as re-exports.
 solidcore-nurbs = { path = "../solidcore-nurbs" }
+# A weld bead's plain values (`bead`), which applications name without a kernel.
+solidcore-weld-values = { path = "../solidcore-weld-values" }
 # The typed refusals applications name without a kernel (a datum construction's), defined once.
 cad-refusals = { path = "../cad-refusals" }
 # A failure's plain data: the remedy and the size that builds (`Error::remedy`), named by record index.

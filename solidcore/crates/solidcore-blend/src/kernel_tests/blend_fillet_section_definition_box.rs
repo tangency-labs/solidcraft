@@ -456,6 +456,197 @@ fn check_feet_models_on_a_definition() {
     );
 }
 
+/// The rows of a round's arc enclose its definition. Over boxes of `wr698`'s `circle_root`
+/// (at the start, near the start, at the middle, near the end and at the end of a first, a
+/// middle and a last piece of its net along s, each over three parts of the arc, and as wide
+/// as an eighth of the piece or a point), the partials [`rows_partials`] gives to total order 2 hold, at a grid of the
+/// box's points, the partials the definition itself evaluates there (its own station solve,
+/// `ProceduralBlend::evaluate_definition`, which reads no row), within the solve's stop.
+#[test]
+fn a_rounds_rows_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_circle_root();
+    rows_hold_the_definition(&k, &def);
+}
+
+/// [`a_rounds_rows_hold_its_definition_over_a_box`] on the round reparameterized onto
+/// `[0, 3] x [0, 0.7]`, as an offset of a round leaves it: its map from the net's `(u, v)` to
+/// the definition's `(s, t)` then takes the net's knots to no float exactly, so a box at a
+/// piece's end is taken as the enclosure's cells are, up to the cut beside the leader's knot
+/// (`leader_cuts`), and the map must still take the net onto the leader's knots
+/// (`on_the_leader`), or the enclosure reads the round on its net.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_reparameterized_rounds_rows_hold_its_definition_over_a_box() {
+    use crate::geom::extent2d::Extent2d;
+    let (k, mut def) = wr698_circle_root();
+    def.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 3.0, 0.7))
+        .unwrap();
+    rows_hold_the_definition(&k, &def);
+}
+
+/// A round whose map takes the start of its net before its leader's start is not read by its
+/// rows (`on_the_leader`): no leaf holds a box there and the direct enclosure refuses it, so
+/// the enclosure reads that round on its net. `wr698`'s `circle_root` as built is read by its
+/// rows; its map moved back by a million times its slope, before its leader's start, is not.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_round_whose_map_runs_past_its_leader_is_not_read_by_its_rows() {
+    use crate::blend::fillet_section::definition_box::rows::on_the_leader;
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let mut d = gn_def_face_of(&k, &def).unwrap();
+    assert!(on_the_leader(&d, &net));
+    d.a[0] -= 1e6 * d.b[0].abs();
+    assert!(!on_the_leader(&d, &net));
+}
+
+/// The rows tests on the round `def`: boxes at the start, near the start, at the middle,
+/// near the end and at the end of a first, a middle and a last piece of its net along s.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
+    use crate::blend::fillet_section::definition_box::rows::{
+        leader_cuts, on_the_leader, rows_partials, RowFace,
+    };
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::surface::SurfaceKind;
+    const LK: usize = 2;
+    let net = Nurbs::of(&as_b_spline(k, def).unwrap().unwrap()).unwrap();
+    let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
+        panic!("the round is not a procedural blend");
+    };
+    let d = gn_def_face_of(k, def).unwrap();
+    let (a, b, swapped) = (d.a, d.b, d.swapped);
+    // the enclosure reads the round by its rows
+    assert!(
+        on_the_leader(&d, &net),
+        "the map takes the net onto the leader's knots"
+    );
+    let (_, cuts) = leader_cuts(&d);
+    let mut face = RowFace::new(d);
+    // the net's knots along s and across, as (u, v) or (v, u)
+    let (along, across, p_s, n_s, p_t, n_t) = if swapped {
+        (&net.v, &net.u, net.q, net.nv, net.p, net.nu)
+    } else {
+        (&net.u, &net.v, net.p, net.nu, net.q, net.nv)
+    };
+    let (t0, t1) = (knot(across, p_t as isize), knot(across, n_t as isize));
+    // the net's pieces along s that are not empty: the first, a middle and the last
+    let pieces: Vec<usize> = (p_s..n_s)
+        .filter(|&ks| knot(along, ks as isize + 1) > knot(along, ks as isize))
+        .collect();
+    let pick = [0, pieces.len() / 2, pieces.len().saturating_sub(1)]
+        .map(|i| *pieces.get(i).expect("a piece along s"));
+    let mut boxes = 0;
+    for ks in pick {
+        let (s0, s1) = (knot(along, ks as isize), knot(along, ks as isize + 1));
+        for (from, wide) in [
+            (0.0, 0.125),
+            (0.0625, 0.125),
+            (0.4375, 0.125),
+            (0.8125, 0.125),
+            (0.875, 0.125),
+            (0.5, 0.0),
+        ] {
+            for third in 0..3 {
+                let third = f64::from(third);
+                // the piece's ends as its knots, exactly
+                let at = |x: f64| {
+                    if x >= 1.0 {
+                        s1
+                    } else {
+                        s0 + x * (s1 - s0)
+                    }
+                };
+                let (pa, pb) = (at(from), at(from + wide));
+                // as the enclosure's cells take the box: an end a few roundings from a cut at
+                // a leader's knot (where the map does not take the knot exactly, two cuts about
+                // it) pulled onto the cut on the box's side, so the box lies on one piece of
+                // the leader
+                let near = |x: f64, c: f64| (x - c).abs() <= 1e-12 * (1.0 + x.abs());
+                let (pa, pb) = if wide > 0.0 {
+                    let pb = cuts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c > pa && c <= pb && near(pb, c))
+                        .reduce(f64::min)
+                        .unwrap_or(pb);
+                    let pa = cuts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c >= pa && c < pb && near(pa, c))
+                        .reduce(f64::max)
+                        .unwrap_or(pa);
+                    (pa, pb)
+                } else {
+                    (pa, pb)
+                };
+                let (qa, qb) = if wide == 0.0 {
+                    let q = t0 + (third + 0.5) / 3.0 * (t1 - t0);
+                    (q, q)
+                } else {
+                    (
+                        t0 + (third + 0.25) / 3.0 * (t1 - t0),
+                        t0 + (third + 0.75) / 3.0 * (t1 - t0),
+                    )
+                };
+                let kt = span(across, p_t, n_t, 0.5 * (qa + qb));
+                let ((ku, kv), u, v) = if swapped {
+                    ((kt, ks), Ivl::new(qa, qb), Ivl::new(pa, pb))
+                } else {
+                    ((ks, kt), Ivl::new(pa, pb), Ivl::new(qa, qb))
+                };
+                let over = rows_partials(k, &mut face, &net, (ku, kv), u, v, LK, true)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("piece {ks}, box {from} + {wide}, arc part {third}: the rows do not enclose the box {u:?} x {v:?}")
+                    });
+                boxes += 1;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let p = pa + f64::from(i) / 2.0 * (pb - pa);
+                        let q = qa + f64::from(j) / 2.0 * (qb - qa);
+                        // at the box's end (a station, where the definition is only as
+                        // smooth as its faces, at the piece's end knot) the side before it:
+                        // the box's
+                        let before = wide > 0.0 && i == 2;
+                        let exact = blend
+                            .evaluate_definition_sided(
+                                k,
+                                a[0] + b[0] * p,
+                                a[1] + b[1] * q,
+                                LK,
+                                LK,
+                                before,
+                            )
+                            .unwrap();
+                        for (ds, row) in exact.iter().enumerate().take(LK + 1) {
+                            for (dt, e) in row.iter().enumerate().take(LK + 1 - ds) {
+                                // d^(ds + dt) / dp^ds dq^dt, from the definition's in (s, t)
+                                let scale = det::powi(b[0], ds as i32) * det::powi(b[1], dt as i32);
+                                let got = if swapped {
+                                    over.at(dt, ds)
+                                } else {
+                                    over.at(ds, dt)
+                                };
+                                let pairs = [(e.x, got.x), (e.y, got.y), (e.z, got.z)];
+                                for (x, r) in pairs {
+                                    let x = x * scale;
+                                    let slack = 1e-8 * (1.0 + x.abs());
+                                    assert!(
+                                        r.lo - slack <= x && x <= r.hi + slack,
+                                        "piece {ks}, box {from} + {wide}, arc part {third}, d^({ds}, {dt}) at ({p}, {q}): {x} not in {r:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(boxes, 54, "every box read");
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -479,7 +670,7 @@ fn is_wr698_round(s: &Surface) -> bool {
 
 /// `wr698`'s body, its pipe's root rounded r 2 ([`wr698_circle_root`]).
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-fn wr698_rounded() -> (Kernel, crate::Brep) {
+pub(super) fn wr698_rounded() -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;

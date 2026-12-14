@@ -206,6 +206,7 @@ mod tests {
     fn place() -> Place {
         Place {
             command: "sketch.insert_svg".into(),
+            three_d: false,
             path: "a.svg".into(),
             x: 10.0,
             y: 5.0,

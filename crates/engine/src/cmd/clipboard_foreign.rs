@@ -180,7 +180,12 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
         // One that doesn't read here is left for the rebuild to report.
         let value = expr::eval_with(e, &look).ok()?;
-        let written = value.unitless().then(|| format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e)))?;
+        // A length that adds a bare number (`w + 1`) reads the number in the design's units: it
+        // keeps the old unit by naming it.
+        if !value.unitless() {
+            return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
+        }
+        let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
         // As long as an expression may be.
         (written.len() <= 4096).then_some(written)
     };

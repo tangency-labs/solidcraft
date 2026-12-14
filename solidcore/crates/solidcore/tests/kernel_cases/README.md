@@ -74,6 +74,12 @@ Entries without a recorded volume, including hand-written cases, skip this compa
 Re-exporting a passing case without a known-failure marker must not hide a disagreement
 with its independent expected volume.
 
+For a hand-written case whose expected result is relative to an unchanged operand, `expected`
+may name that body with `volume_increase_over` and give `volume_increase_upper_mm3`. The runner
+measures the unchanged body and requires the result volume to be strictly greater and no more
+than that upper bound above it. Derive the bound independently from the operation's geometry;
+the measured operand is only the baseline, not an expected output value.
+
 ### Seam expectations
 
 `expected.seams` is a nonempty array of geometric edge expectations. Each names a result

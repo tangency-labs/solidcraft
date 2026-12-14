@@ -50,10 +50,11 @@ pub(crate) fn own_pick(app: &SolveApp) -> bool {
     app.session.active_sketch.is_some() || crate::render_workspace::active(app)
 }
 
-/// Whether the bar shows `slot` on a page with `caps`: the selection mode only where a click
-/// picks by it (not where the page picks by a rule of its own, `own_pick`).
+/// Whether the bar shows `slot` on a page with `caps`: the selection mode and Drag only where a
+/// click picks by it and a drag moves parts (not where the page picks by a rule of its own,
+/// `own_pick`: a sketch's drags edit its geometry).
 pub(crate) fn shows(slot: &Slot, caps: NavCaps, own_pick: bool) -> bool {
-    caps.shows(slot) && !(own_pick && slot.id == SELECTION_MODE)
+    caps.shows(slot) && !(own_pick && (slot.id == SELECTION_MODE || slot.id == crate::navigation_slots::DRAG_SCOPE))
 }
 
 pub(crate) fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, NavigationBar> {
@@ -157,6 +158,7 @@ struct ViewState {
     nav: Option<NavMode>,
     spin: bool,
     pick_mode: solidcraft_engine::PickMode,
+    drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
     visual_style: u8,
     projection_locked: bool,
     perspective: bool,
@@ -207,6 +209,7 @@ impl ViewState {
             nav: app.viewport.nav,
             spin: app.viewport.spin,
             pick_mode: app.ui.pick_mode,
+            drag_scope: app.ui.drag_scope,
             visual_style: app.ui.visual_style,
             projection_locked: projection_locked(app),
             perspective: app.perspective_view(),
@@ -277,7 +280,9 @@ impl ViewNavigation {
             };
             let kind = match slot.id {
                 "separator" => NodeKind::Separator,
-                SHEET_ZOOM | SELECTION_MODE | "visual_style" | "display" => menus::slot_menu(app, state, slot, &id)?,
+                SHEET_ZOOM | SELECTION_MODE | crate::navigation_slots::DRAG_SCOPE | "visual_style" | "display" => {
+                    menus::slot_menu(app, state, slot, &id)?
+                }
                 _ => {
                     let Some(a) = slot_action(app, state, slot) else { continue };
                     NodeKind::Action(a)

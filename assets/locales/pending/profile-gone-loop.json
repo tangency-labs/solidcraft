@@ -18,7 +18,7 @@
     "diagnostic.profile_gone": "không còn đường viền nào trong {sketch} được bao đúng bởi {curves} (mỗi đường cong đó đã bị xóa hoặc chuyển thành dựng hình); bỏ nó ra khỏi tính năng"
   },
   "de": {
-    "diagnostic.profile_gone": "In {sketch} wird kein Profil mehr genau von {curves} begrenzt (jede dieser Kurven wurde gelöscht oder zur Konstruktionslinie gemacht); es wird im Feature ausgelassen"
+    "diagnostic.profile_gone": "In {sketch} wird kein Profil mehr genau von {curves} begrenzt (jede dieser Kurven wurde gelöscht oder zur Konstruktionslinie gemacht); es wird im Merkmal ausgelassen"
   },
   "ko": {
     "diagnostic.profile_gone": "{sketch}에 더 이상 {curves}로 정확히 둘러싸인 프로파일이 없습니다(이 곡선들은 모두 삭제되었거나 구성선으로 바뀌었습니다). 이 프로파일은 피처에서 제외됩니다"

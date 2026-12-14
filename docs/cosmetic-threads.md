@@ -1,10 +1,11 @@
 # Cosmetic thread display
 
-Cosmetic markings are **off by default**, including when preferences saved by an older
-version have no setting for them. Turn on **Preferences > Graphics > Cosmetic thread markings**
-to display them. The switch applies immediately, without moving the camera or rebuilding
-the design, and is saved in application preferences. Cancel, Apply and Restore page defaults
-follow the other Graphics settings. It is not a document property or a geometry feature.
+Cosmetic markings are **always shown** in the viewport. There is no setting for them: the
+**Preferences > Graphics > Cosmetic thread markings** checkbox was removed on 2026-12-14.
+Preferences saved by an older version with `cosmetic_threads` still load and the key is
+dropped; a `ui.prefs` request that still sends it is accepted, the key ignored (listed in the
+reply's `ignored`) and the rest of the request applied. The markings are not a document
+property or a geometry feature.
 
 Tapped Hole and non-modeled Thread features now mark the threaded cylindrical wall with
 original, slightly tilted bands. Plain holes remain smooth. Both internal and external
@@ -16,9 +17,9 @@ use the existing edge color and depth-tested line renderer, and are clipped by s
 Selection and hover still use the original faces and their normal highlight passes. No
 geometry, volume, physical material, design format, or mesh-export data changes.
 
-The shaded desktop/web viewport and its GPU/CPU model snapshots share the setting and the
-same marking generator. Ordinary headless scene helpers leave markings off; callers can
-explicitly request them through `scene_with_thread_markings`. The marking needs no texture
+The shaded desktop/web viewport and its GPU/CPU model snapshots (`ui.render`)
+draw the markings with the same generator. Ordinary headless engine scene helpers leave markings
+off; callers can explicitly request them through `scene_with_thread_markings`. The marking needs no texture
 file, compute shader or new graphics capability.
 The wireframe viewport omits the marking. Transparent or faded bodies omit it because the
 ordinary depth-tested line pass cannot represent their visibility correctly.

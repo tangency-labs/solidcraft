@@ -3073,7 +3073,7 @@ mod tests {
     #[test]
     fn ticket_report_payload_carries_only_the_ticked_boxes() {
         let evidence = evidence_with_design();
-        let ticks = payload::Ticks { system: false, repro: false, log: true, screenshot: false, design: false, crash: false };
+        let ticks = payload::Ticks { system: false, repro: false, log: true, screenshot: false, design: false, crash: false, kernel_case: false };
         let out = payload::build(&form(), ticks, &evidence, "solidcraft test");
         let t = &out.ticket;
         assert!(t.get("system").is_none() && t.get("appVersion").is_none() && t.get("os").is_none(), "system info unticked: {t}");
@@ -3083,7 +3083,7 @@ mod tests {
         assert_eq!((t["consent"]["via"].as_str(), t["consent"]["client"].as_str()), (Some("dialog"), Some("solidcraft test")));
         assert_eq!((t["app"].as_str(), t["type"].as_str(), t["title"].as_str()), (Some("solidcraft"), Some("bug"), Some("Fillet fails")));
 
-        let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true };
+        let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true, kernel_case: true };
         let out = payload::build(&form(), all, &evidence, "solidcraft test");
         assert_eq!(out.ticket["system"]["text"], json!(evidence.system), "the exact text the dialog shows");
         let failing = &out.ticket["repro"]["failing"];
@@ -3408,6 +3408,254 @@ mod tests {
     }
 
     #[test]
+    fn ticket_report_that_could_not_be_sent_goes_back_to_its_form_with_what_was_typed() {
+        // #26540: after a failed send the window offered only Retry and Copy details. Back to the
+        // form shows what was typed again and the kept copy stays, so closing loses nothing;
+        // sending again replaces it, so there are never two. Both ways of keeping it: in memory (the web) and the folder.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let frame = |app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| show(app, ui.ctx()));
+            out.textures_delta.clear();
+        };
+        // Pictures for the PR, only when asked for: SOLIDCRAFT_REPORT_EVIDENCE names a folder.
+        let picture = |app: &mut SolveApp, name: &str, size: egui::Vec2| {
+            let Ok(folder) = std::env::var("SOLIDCRAFT_REPORT_EVIDENCE") else { return };
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut textures = Default::default();
+            for step in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if step == 5 {
+                    std::fs::create_dir_all(&folder).unwrap();
+                    let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                    image.save(std::path::Path::new(&folder).join(name)).unwrap();
+                }
+            }
+        };
+        for folder in [false, true] {
+            let dir = temp_dir("back-to-form");
+            let (mut app, _, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            // A report kept earlier, from another window, is not this form's to replace.
+            let other = payload::build(
+                &payload::Form { app: "solidcraft".into(), title: "Shell fails".into(), description: "Too thin".into(), ..Default::default() },
+                payload::Ticks::default(),
+                &evidence_with_design(),
+                "t",
+            );
+            tickets::send(&mut app, other);
+            let ctx = crate::fonts::test_context();
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(tickets::queued(&app), 1);
+
+            let mut draft = draft_for(&app, None, None);
+            let mut t = ticket::new_ticket(&mut app, &draft, None);
+            t.form.title = "Fillet fails".into();
+            t.form.description = "It refused".into();
+            let id = t.id;
+            let report = ticket::outgoing(&draft, &t);
+            draft.ticket = Some(Box::new(t));
+            app.issue_report.draft = Some(draft);
+            let send = |app: &mut SolveApp, report: payload::Outgoing| {
+                tickets::send_for(app, report, id);
+                frames_until(app, &ctx, |a| a.tickets.sending.is_none());
+                assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Queued(_))), "{:?}", app.tickets.outcome);
+                assert_eq!(tickets::queued(app), 2, "this report is kept beside the other one");
+            };
+            send(&mut app, report.clone());
+            if !folder {
+                picture(&mut app, "1-could-not-send-1280x720.png", egui::vec2(1280.0, 720.0));
+                picture(&mut app, "2-could-not-send-small-640x480.png", egui::vec2(640.0, 480.0));
+            }
+
+            frame(&mut app, &ctx, Vec::new());
+            let at = crate::scenario::handle_at("report:back_to_form").expect("the error offers Back to the form");
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, &ctx, vec![button(true)]);
+            frame(&mut app, &ctx, vec![button(false)]);
+            frame(&mut app, &ctx, Vec::new());
+
+            assert_eq!(app.tickets.outcome, None, "the form shows again");
+            let ticket = app.issue_report.draft.as_ref().and_then(|d| d.ticket.as_ref()).expect("the window is still open");
+            assert_eq!((ticket.form.title.as_str(), ticket.form.description.as_str()), ("Fillet fails", "It refused"));
+            assert_eq!(tickets::queued(&app), 2, "both reports still wait");
+            if !folder {
+                picture(&mut app, "3-back-to-the-form-1280x720.png", egui::vec2(1280.0, 720.0));
+            }
+
+            // Changed, sent again and failed again: one copy of it, the new one.
+            let mut changed = report;
+            changed.ticket["title"] = json!("Fillet fails on a cone");
+            send(&mut app, changed);
+            if folder {
+                let mut titles: Vec<_> =
+                    tickets::queue::list(&dir).iter().map(|f| tickets::queue::load(f).unwrap().ticket["title"].clone()).collect();
+                titles.sort_by_key(|t| t.to_string());
+                assert_eq!(titles, [json!("Fillet fails on a cone"), json!("Shell fails")]);
+            }
+
+            // Back, then Close: the report still waits.
+            tickets::back_to_form(&mut app, id);
+            frame(&mut app, &ctx, Vec::new());
+            let at = crate::scenario::handle_at("dialog:cancel").expect("the form has Close");
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, vec![button(true)]);
+            frame(&mut app, &ctx, vec![button(false)]);
+            frame(&mut app, &ctx, Vec::new());
+            assert!(app.issue_report.draft.is_none(), "the window is closed");
+            assert_eq!(tickets::queued(&app), 2, "closing after going back loses nothing");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn report_with_picture(title: &str, picture: &[u8]) -> payload::Outgoing {
+        let form = payload::Form { app: "solidcraft".into(), title: title.into(), description: "It refused".into(), ..Default::default() };
+        let mut report = payload::build(&form, payload::Ticks::default(), &evidence_with_design(), "t");
+        report.files = vec![payload::File {
+            name: "picture.png".into(),
+            content_type: "image/png".into(),
+            kind: "screenshot".into(),
+            bytes: picture.to_vec(),
+            upload: None,
+            done: false,
+        }];
+        report
+    }
+
+    /// A report with one picture, sent from form `owner` to a server that cannot be reached.
+    fn keep_report_of(app: &mut SolveApp, ctx: &egui::Context, owner: u64, picture: &[u8]) {
+        tickets::send_for(app, report_with_picture("Fillet fails", picture), owner);
+        frames_until(app, ctx, |a| a.tickets.sending.is_none());
+        assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Queued(_))), "{:?}", app.tickets.outcome);
+    }
+
+    /// The picture of the report Retry sends from form `owner`; sending it stops again.
+    fn retried_picture(app: &mut SolveApp, owner: u64) -> Vec<u8> {
+        tickets::retry(app, owner);
+        app.tickets.sending.take().expect("a report to send").report.files.remove(0).bytes
+    }
+
+    #[test]
+    fn ticket_report_sent_again_from_its_form_replaces_only_its_own_kept_copy() {
+        // #26540: two windows sent the same words with different pictures. Sending again from one
+        // replaces its own copy, also after Retry took a turn; the other keeps its report.
+        for folder in [false, true] {
+            let dir = temp_dir("back-same-text");
+            let (mut app, _, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            let ctx = crate::fonts::test_context();
+            let (first, second) = (tickets::new_owner(&mut app), tickets::new_owner(&mut app));
+            keep_report_of(&mut app, &ctx, first, b"first");
+            keep_report_of(&mut app, &ctx, second, b"second");
+            tickets::retry(&mut app, second);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(tickets::queued(&app), 2);
+
+            tickets::back_to_form(&mut app, second);
+            assert_eq!(tickets::queued(&app), 2, "going back drops nothing");
+            keep_report_of(&mut app, &ctx, second, b"changed");
+            assert_eq!(tickets::queued(&app), 2, "this window's copy was replaced");
+            let mut left = Vec::new();
+            for _ in 0..2 {
+                // Other windows: what is in the queue, one after the other.
+                left.push(retried_picture(&mut app, 0));
+                if folder {
+                    std::fs::remove_dir_all(&tickets::queue::list(&dir)[0]).unwrap();
+                }
+            }
+            left.sort();
+            assert_eq!(left, [b"changed".to_vec(), b"first".to_vec()]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ticket_report_sent_again_keeps_the_old_copy_until_the_new_one_is_safe() {
+        // #26540: sending again from the form and cancelling, or being refused, leaves the copy
+        // kept before; Retry then sends what the form says now. A full queue still takes the new
+        // copy, as it replaces the old one.
+        for folder in [false, true] {
+            let dir = temp_dir("back-until-safe");
+            let (mut app, online, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            let ctx = crate::fonts::test_context();
+            let owner = tickets::new_owner(&mut app);
+            keep_report_of(&mut app, &ctx, owner, b"old");
+            tickets::back_to_form(&mut app, owner);
+
+            tickets::send_for(&mut app, report_with_picture("Fillet fails", b"cancelled"), owner);
+            tickets::cancel(&mut app);
+            assert_eq!(tickets::queued(&app), 1, "cancelled: the old copy stays");
+
+            online.store(true, std::sync::atomic::Ordering::SeqCst);
+            tickets::send_for(&mut app, report_with_picture("REFUSE-ME", b"refused"), owner);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Failed(_))), "{:?}", app.tickets.outcome);
+            assert_eq!(tickets::queued(&app), 1, "refused: the old copy stays");
+            assert_eq!(retried_picture(&mut app, owner), b"refused", "Retry sends what the form says now");
+
+            if folder {
+                online.store(false, std::sync::atomic::Ordering::SeqCst);
+                for _ in 1..tickets::queue::MAX_QUEUED {
+                    tickets::queue::put(&dir, &report_with_picture("Shell fails", b"other"), &[]).unwrap();
+                }
+                keep_report_of(&mut app, &ctx, owner, b"new");
+                assert_eq!(tickets::queued(&app), tickets::queue::MAX_QUEUED);
+                online.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            tickets::send_for(&mut app, report_with_picture("Fillet fails", b"sent"), owner);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(app.tickets.outcome, Some(tickets::Outcome::Opened(draft_page())));
+            assert_eq!(tickets::queued(&app), if folder { tickets::queue::MAX_QUEUED - 1 } else { 0 }, "sent: its kept copy goes");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_report_sent_again_never_sends_an_old_copy_it_could_not_delete() {
+        // #26540: the old copy's folder cannot be changed, so it stays on the disk. Retry must send
+        // the new text only, also after a restart.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("back-undeletable");
+        let (mut app, _, _, _) = ticket_app(false, None);
+        app.tickets.queue_dir = Some(dir.clone());
+        let ctx = crate::fonts::test_context();
+        let owner = tickets::new_owner(&mut app);
+        keep_report_of(&mut app, &ctx, owner, b"old");
+        let kept = tickets::queue::list(&dir)[0].clone();
+        let allow = |mode| std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        let root = std::fs::write(kept.join("probe"), b"").is_ok();
+        tickets::back_to_form(&mut app, owner);
+        keep_report_of(&mut app, &ctx, owner, b"new");
+        // Root may delete anything: nothing is left to check there.
+        if !root {
+            assert!(kept.join("report.json").is_file(), "the old copy is still on the disk");
+            assert_eq!(tickets::queued(&app), 1, "it no longer waits");
+            let (mut restarted, _, _, _) = ticket_app(false, None);
+            restarted.tickets.queue_dir = Some(dir.clone());
+            assert_eq!(tickets::queued(&restarted), 1, "nor after a restart");
+            assert_eq!(retried_picture(&mut app, 0), b"new");
+            assert!(app.session.log.iter().any(|l| l.contains("could not be deleted")), "{:?}", app.session.log);
+            allow(0o755);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ticket_report_sends_a_step_again_once_when_it_went_unanswered() {
         // The first part of an upload gets no answer (a connection that hung, #17932): it goes
         // again and the report opens, instead of waiting in the queue.
@@ -3620,7 +3868,7 @@ mod tests {
         let sent = |app: &mut SolveApp, error: &str| {
             let draft = draft_for(app, None, Some(error));
             let t = ticket::new_ticket(app, &draft, None);
-            let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true };
+            let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true, kernel_case: true };
             payload::build(&t.form, all, &t.evidence, "solidcraft test").ticket["repro"]["failing"].clone()
         };
         let as_json = |c: &solidcraft_engine::kernel::ErrorCode| json!({"call": c.call, "kind": c.kind, "operation": c.operation});
@@ -3646,6 +3894,165 @@ mod tests {
         // a failure no kernel call made
         let failing = sent(&mut app, "Synthetic command error");
         assert!(failing.get("code").is_none(), "{failing}");
+    }
+
+    /// The kernel case is the design the report was opened on: with another design's tab shown,
+    /// ticking the box builds nothing (the same failing fillet there would trace that design's
+    /// geometry) and the report sends no case; back on the report's tab, it builds.
+    #[test]
+    fn a_kernel_case_is_built_only_from_the_reports_own_design() {
+        fn failing_wall(s: &mut Session) -> (serde_json::Value, solidcraft_engine::EngineError) {
+            for (c, p) in [
+                ("sketch.create", json!({"plane":"XY"})),
+                ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"distance":"10 mm"})),
+            ] {
+                s.execute(c, &p).unwrap();
+            }
+            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+            let e = s.execute("solid.fillet", &params).unwrap_err();
+            (params, e)
+        }
+        let mut s = Session::default();
+        let (params, e) = failing_wall(&mut s);
+        let mut app = SolveApp::new(s, Default::default());
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let reported = app.docs.current_tab();
+        assert_eq!(t.tab, reported);
+
+        // another design, whose same fillet fails too, is shown when the box is ticked
+        let mut other = Session::default();
+        failing_wall(&mut other);
+        crate::documents::open_tab(&mut app, other).unwrap();
+        let other_tab = app.docs.current_tab();
+        assert_ne!(other_tab, reported);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle), "nothing built from another design");
+        assert!(t.kernel_case_elsewhere(app.docs.current_tab()) && !t.kernel_case_building());
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "Send waits while the ticked case waits for its design");
+        let sent = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
+        assert!(sent.files.iter().all(|f| f.kind != "kernel_case"), "no case sent");
+        assert!(!sent.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+
+        // back on the report's own design, the ticked box builds its case
+        assert!(crate::documents::select_tab(&mut app, reported));
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "and while it is built");
+
+        // unticked, Send goes without the case, from any tab
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
+        assert!(crate::documents::select_tab(&mut app, other_tab));
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
+    }
+
+    /// A kernel case being built stops when its box is unticked, and a report about no failed
+    /// operation offers no box (and builds nothing).
+    #[test]
+    fn a_kernel_case_build_stops_when_unticked_and_is_offered_only_for_a_failed_operation() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm"})),
+        ] {
+            s.execute(c, &p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let e = s.execute("solid.fillet", &params).unwrap_err();
+        let mut app = SolveApp::new(s, Default::default());
+        let plain = draft_for(&app, None, None);
+        assert!(matches!(ticket::new_ticket(&mut app, &plain, None).kernel_case, ticket::KernelCaseBuild::NotOffered));
+
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        let ticket::KernelCaseBuild::Building { stop, .. } = &t.kernel_case else { panic!("ticking starts the build") };
+        let stop = stop.clone();
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(stop.is_stopped() || matches!(t.kernel_case, ticket::KernelCaseBuild::Built), "unticked, the build is stopped");
+        assert!(!matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+    }
+
+    /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
+    /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
+    /// its entry and records go as two private `kernel_case` files, consented to, named in the
+    /// repro; an agent's ask never ticks it.
+    #[test]
+    fn a_kernel_case_goes_only_with_its_box_ticked() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm", "body_name":"Wall"})),
+        ] {
+            s.execute(c, &p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let e = s.execute("solid.fillet", &params).unwrap_err();
+        let mut app = SolveApp::new(s, Default::default());
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        assert!(!t.ticks.kernel_case, "off until the person ticks it");
+        // Drafting builds nothing: the case is built only once its box is ticked.
+        let ctx = egui::Context::default();
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle) && t.evidence.kernel_case.is_none(), "nothing built without the tick");
+        // Ticked, it is built on its own thread; the window only polls it.
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }), "built off the window thread");
+        assert!(t.kernel_case_building(), "Send waits while the ticked case is built");
+        let start = std::time::Instant::now();
+        while matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }) && start.elapsed() < std::time::Duration::from_secs(120) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        }
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built) && !t.kernel_case_building());
+        let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
+        assert_eq!(case.code.as_ref(), e.error_code());
+        t.ticks.kernel_case = false;
+
+        let without = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
+        assert!(without.files.iter().all(|f| f.kind != "kernel_case"), "no case without consent");
+        assert!(!without.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+        assert!(without.ticket["repro"]["failing"].get("kernel_case").is_none(), "{}", without.ticket);
+
+        let ticked = payload::Ticks { kernel_case: true, ..t.ticks };
+        let with = payload::build(&t.form, ticked, &t.evidence, "solidcraft test");
+        let files: Vec<(&str, &str)> =
+            with.files.iter().filter(|f| f.kind == "kernel_case").map(|f| (f.name.as_str(), f.content_type.as_str())).collect();
+        assert_eq!(files, [(case.entry_name().as_str(), "application/json"), (case.bodies_name().as_str(), "application/gzip")]);
+        assert!(with.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+        // Ticked, the case goes to reproduce this report only: neither kept for the test set nor
+        // published as a CC0 test case (the reporter chooses those on the report's page).
+        assert_eq!(with.ticket["consent"]["agreements"], json!({"retain": false, "public_test_case": false}), "{}", with.ticket);
+        assert_eq!(with.ticket["repro"]["failing"]["kernel_case"]["name"], case.name.as_str());
+        assert!(with.ticket["repro"]["failing"]["code"].is_object(), "{}", with.ticket);
+
+        // an agent asks with every box: the kernel case stays the person's to tick
+        let mut draft = draft;
+        draft.agent = Some(crate::tickets::agent::Ask {
+            id: "r-1".into(),
+            ticks: payload::Ticks { kernel_case: true, design: true, crash: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.kernel_case);
     }
 
     #[test]

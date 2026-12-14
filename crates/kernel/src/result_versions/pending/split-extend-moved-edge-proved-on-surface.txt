@@ -1,0 +1,1 @@
+split: a surface trim that extends a curved sheet refuses a moved edge not proved within the body's tolerance of its surface, instead of building a face whose edge leaves it between the points measured (follow-up to #31256)

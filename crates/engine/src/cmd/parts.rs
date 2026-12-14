@@ -957,9 +957,24 @@ fn metric_size_key(size: &str) -> String {
 /// series does not have (a fine pitch, `M6x1`, is another series' size). Every metric family's
 /// thread is read here: the ISO and the GOST tables hold no thread numbers of their own.
 fn metric(size: &str) -> Option<(f64, f64)> {
+    thread_numbers(&metric_listed(size)?)
+}
+
+/// An ISO metric coarse size as the series lists it (`M6` for `m6` or ` M6 `).
+fn metric_listed(size: &str) -> Option<String> {
     let size = size.trim();
-    let listed = thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))?;
-    thread_numbers(&listed)
+    thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))
+}
+
+/// A part's size as its standard writes it, whatever the spelling it was asked for in: `M6` for
+/// `m6`, `1/4-20 UNC` for `1/4-20 unc`, and no stray spaces. A part's name, part number and
+/// bill-of-materials row come from it, so two spellings of one size are one part, not two.
+fn canonical_size(family: &str, size: &str) -> String {
+    let listed = match family {
+        "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
+        _ => metric_listed(size),
+    };
+    listed.unwrap_or_else(|| size.trim().to_string())
 }
 
 /// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1` or
@@ -2208,7 +2223,7 @@ fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
     let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
-    let size = str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?.to_string();
+    let size = canonical_size(&family, str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?);
     let explicit = length_param(p, cmd)?;
     let mut sh = shape(&family, &size, explicit).map_err(|e| bad(cmd, e))?;
     let hardness = hardness_param(p, cmd, &family)?;
@@ -3090,8 +3105,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let comp =
         s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{key}`")))?;
     let part = s.doc.parts.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not a standard part"))?;
-    let size = str_(p, "size").map(str::to_string).unwrap_or(part.size.clone());
-    let length = length_param(p, cmd)?.or(if size == part.size { part.length } else { None });
+    let size = str_(p, "size").map(|s| canonical_size(&part.family, s)).unwrap_or(part.size.clone());
+    // A part saved with another spelling (`m6`) is still that size: it keeps its length.
+    let same_size = canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size);
+    let length = length_param(p, cmd)?.or(if same_size { part.length } else { None });
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
@@ -3198,6 +3215,7 @@ mod tests {
         (b.min, b.max)
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn bore_seats_choose_the_open_end_and_return_a_reusable_origin() {
         let mut s = Session::default();
@@ -3651,6 +3669,50 @@ mod tests {
             ("dowel_pin_gost", "7"),
         ] {
             assert!(Session::default().execute("parts.insert", &json!({"family": family, "size": size})).is_err(), "{family} {size}");
+        }
+    }
+
+    /// Two spellings of one size are one part: the name, part number and bill-of-materials row
+    /// are the standard's (`M6`, `1/4-20 UNC`), not the spelling the caller used.
+    #[test]
+    fn a_size_spelled_two_ways_is_one_part() {
+        let mut s = Session::default();
+        for size in ["M6", "m6"] {
+            let out = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": size, "length": 20}));
+            assert!(out["name"].as_str().is_some_and(|n| n.starts_with("SHCS M6x20")), "{size}: {out}");
+        }
+        for size in ["1/4-20 UNC", "1/4-20 unc", " 1/4-20 UNC "] {
+            let out = run(&mut s, "parts.insert", json!({"family": "hex_cap_screw_inch", "size": size, "length": 25.4}));
+            assert!(out["name"].as_str().is_some_and(|n| n.starts_with("Hex Cap Screw 1/4-20 UNC x 1")), "{size:?}: {out}");
+        }
+        let rows = run(&mut s, "assembly.bom", json!({}))["rows"].as_array().cloned().unwrap_or_default();
+        let parts: Vec<(&str, u64)> = rows.iter().map(|r| (r["part_number"].as_str().unwrap_or(""), r["count"].as_u64().unwrap_or(0))).collect();
+        assert_eq!(parts, [("ASME B18.2.1 1/4-20 UNC x 1", 3), ("ISO 4762 M6x20", 2)], "{rows:?}");
+        // A nut is named by its standard's size too.
+        let out = run(&mut s, "parts.insert", json!({"family": "hex_nut_inch", "size": "1/4-20 unc"}));
+        assert_eq!(out["name"].as_str().map(|n| n.starts_with("Hex Nut 1/4-20 UNC")), Some(true), "{out}");
+    }
+
+    #[test]
+    fn a_part_saved_with_another_spelling_keeps_its_length() {
+        for (family, size, saved, length) in [("socket_head_cap_screw", "M6", "m6", 20.0), ("hex_cap_screw_inch", "1/4-20 UNC", "1/4-20 unc", 25.4)] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": length}));
+            let comp = out["component"].as_u64().unwrap_or(0);
+            // As a design saved before the size was respelled holds it.
+            if let Some(part) = s.doc_mut().parts.get_mut(&comp) {
+                part.size = saved.to_string();
+            }
+            let held = |s: &Session| s.doc.parts.get(&comp).map(|p| (p.size.clone(), p.length));
+            // Only a metric part has a thread mode to change.
+            let mut change = json!({"component": comp});
+            if family == "socket_head_cap_screw" {
+                change["thread"] = json!("modeled");
+            }
+            run(&mut s, "parts.resize", change);
+            assert_eq!(held(&s), Some((saved.to_string(), Some(length))), "{saved}: no size given");
+            run(&mut s, "parts.resize", json!({"component": comp, "size": saved}));
+            assert_eq!(held(&s), Some((size.to_string(), Some(length))), "{saved}: its own size given");
         }
     }
 
@@ -5210,6 +5272,7 @@ mod tests {
         assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #27268: coordinate-only `at` refuses points equidistant from two close or intersecting
     /// bores, while structured `picks` resolve each bore deterministically and still allow flat
     /// face picks.

@@ -140,6 +140,9 @@ impl Rule {
             material: self.material.clone(),
             unfold_method: self.unfold_method.clone(),
             unfold_value: self.unfold_value.clone(),
+            // A personal rule's lengths carry their unit (`portable_length`); the manager's OK
+            // gives the design's rule the design's unit.
+            units: String::new(),
         }
     }
 
