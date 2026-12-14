@@ -11,9 +11,9 @@ use crate::tool_form::Field;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::construct::ConstructGeom;
 use solidcraft_engine::geom::prelude::*;
@@ -60,7 +60,12 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
         form.mesh_draft = Some(d.inputs.remove(0));
         d.active = d.active.saturating_sub(1);
     } else if !has_cloud && d.inputs.len() == 3 {
-        d.inputs.insert(0, form.mesh_draft.take().unwrap_or_else(|| SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control()));
+        d.inputs.insert(
+            0,
+            form.mesh_draft
+                .take()
+                .unwrap_or_else(|| SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control()),
+        );
         d.active = 0;
     }
 }
@@ -99,11 +104,11 @@ fn build_dialog(target_cloud: Option<u64>) -> Dialog {
         ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
-        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control());
+        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control());
     }
-    inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true));
-    inputs.push(SelInput::new("Direction", DIR_PICKS, true));
-    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, false));
+    inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true).tip("scan_align.primary_plane_tip"));
+    inputs.push(SelInput::new("Direction", DIR_PICKS, true).tip("scan_align.direction_tip"));
+    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, false).tip("scan_align.origin_tip"));
     Dialog::new(Kind::ScanAlign(Box::new(form)), inputs)
 }
 
@@ -113,10 +118,11 @@ fn sel_point(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
         Sel::PointCloudPoint { point, .. } | Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => {
             Some([point.x, point.y, point.z])
         }
-        Sel::ConstructionPoint { name } => {
+        // The point picked, by its feature id when the pick carries one (#28984).
+        Sel::ConstructionPoint { name, feature } => {
             let st = crate::open_meshing::shown_world(app);
             st.construct.iter().find_map(|c| match &c.geom {
-                ConstructGeom::Point(p) if c.name == *name => Some([p.x, p.y, p.z]),
+                ConstructGeom::Point(p) if feature.map_or(c.name == *name, |id| c.feature == id) => Some([p.x, p.y, p.z]),
                 _ => None,
             })
         }
@@ -183,7 +189,7 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     }
     if plane_items.len() == 1 {
         match &plane_items[0] {
-            Sel::Plane { name } => p["plane"] = json!(name),
+            Sel::Plane { name, feature } => p["plane"] = json!(Sel::pick_key(name, *feature)),
             Sel::Face { point, .. } => p["plane"] = json!({"face": [point.x, point.y, point.z]}),
             _ => return Err(tr!("scan_align.err_need_three_points").to_string()),
         }
@@ -207,7 +213,7 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     }
     if dir_items.len() == 1 {
         match &dir_items[0] {
-            Sel::Axis { name } => p["direction"] = json!(name),
+            Sel::Axis { name, feature } => p["direction"] = json!(Sel::pick_key(name, *feature)),
             Sel::Edge { point, .. } => p["direction"] = json!({"edge": [point.x, point.y, point.z]}),
             _ => {
                 return Err(tr!("scan_align.err_need_two_dir_points").to_string());
@@ -304,7 +310,9 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels).reveals(&[MESH_OCCURRENCES])]);
+    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)
+        .reveals(&[MESH_OCCURRENCES])
+        .with_help(tr!("scan_align.target_tip"))]);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
@@ -324,7 +332,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let frame_idx = frames.iter().position(|(k, _)| *k == form_box.target_frame).unwrap_or(0);
     let frame_labels: Vec<&str> = frames.iter().map(|(_, l)| l.as_str()).collect();
     let mut picked_frame = frame_idx;
-    host.show([Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)]);
+    host.show([Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)
+        .with_help(tr!("scan_align.target_frame_tip"))]);
     if let Some((k, _)) = frames.get(picked_frame) {
         form_box.target_frame.clone_from(k);
     }
@@ -333,8 +342,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let flip_n_lbl = tr!("scan_align.flip_normal");
     let flip_d_lbl = tr!("scan_align.flip_direction");
     host.show([
-        Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal),
-        Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction),
+        Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal).with_help(tr!("scan_align.flip_normal_tip")),
+        Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction).with_help(tr!("scan_align.flip_direction_tip")),
     ]);
 
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
@@ -580,6 +589,31 @@ end_header
         assert_eq!(h.app.session.doc.point_clouds[0].transform, initial_transform);
 
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    /// #32184: every pick of the dialog, for a cloud or for mesh parts, says on hover what it
+    /// is for and what can be picked, and still does after the target is switched.
+    #[test]
+    fn every_pick_of_the_dialog_explains_itself_on_hover() {
+        // The app's messages are installed with it.
+        let _app = Harness::new();
+        let explained = |d: &Dialog| {
+            for input in &d.inputs {
+                let id = input.tip.unwrap_or_else(|| panic!("{} has no hover text", input.label));
+                let text = solidcraft_ui_text::tr_by_id(id);
+                assert!(text != id && text.len() > 40, "{}: {text}", input.label);
+            }
+        };
+        let mut meshes = build_dialog(None);
+        assert_eq!(meshes.inputs.len(), 4);
+        explained(&meshes);
+        explained(&build_dialog(Some(1)));
+        sync_inputs(&mut meshes, true);
+        sync_inputs(&mut meshes, false);
+        assert_eq!(meshes.inputs.len(), 4);
+        explained(&meshes);
+        // The pick of an axis or two points says which way the direction runs.
+        assert!(solidcraft_ui_text::tr_by_id("scan_align.direction_tip").contains("X axis"));
     }
 
     #[test]

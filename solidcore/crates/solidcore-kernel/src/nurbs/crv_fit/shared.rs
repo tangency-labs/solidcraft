@@ -166,6 +166,32 @@ pub fn fit_shared_knots(
     held: &[HeldKnot],
     end_derivatives: bool,
 ) -> Result<SharedFit> {
+    fit_shared_knots_spaced(members, budgets, held, end_derivatives, 0.0)
+}
+
+/// [`fit_shared_knots`] with a floor on the fit's spans: the search adds no source knot closer
+/// than `min_span` (in parameter) to a knot the fit already has or to an end of the domain, so
+/// no span it makes is shorter than that (the source's own dense runs, such as a trace's tiny
+/// first steps, are never copied into the fit). Held knots are kept whatever their spacing. A
+/// floor of 0 is [`fit_shared_knots`]. A span past its budget that only a knot under the floor
+/// could split stays past it: the caller compares the bounds with its budgets.
+///
+/// # Errors
+///
+/// Those of [`fit_shared_knots`], and `InvalidInput` for a floor not finite or negative.
+pub fn fit_shared_knots_spaced(
+    members: &[Curve],
+    budgets: &[f64],
+    held: &[HeldKnot],
+    end_derivatives: bool,
+    min_span: f64,
+) -> Result<SharedFit> {
+    if !(min_span.is_finite() && min_span >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a span floor not finite or negative",
+        ));
+    }
     let Some(first) = members.first() else {
         return Err(SolidError::invalid_input(OP, "no curves"));
     };
@@ -253,7 +279,7 @@ pub fn fit_shared_knots(
     loop {
         // enough control points for the ends held: two of them at each end with the derivatives
         while p + 1 + mult.iter().sum::<usize>() < 2 * fixed {
-            if !add_middle(&inner, &mut mult, lo, hi) {
+            if !add_middle(&inner, &mut mult, (lo, hi), (lo, hi), min_span) {
                 return Ok(as_is(members, fits));
             }
         }
@@ -314,7 +340,7 @@ pub fn fit_shared_knots(
             let (Some(&a), Some(&b)) = (breaks.get(j), breaks.get(j + 1)) else {
                 continue;
             };
-            if add_middle(&inner, &mut mult, a, b) {
+            if add_middle(&inner, &mut mult, (a, b), (lo, hi), min_span) {
                 grew = true;
                 continue;
             }
@@ -456,14 +482,30 @@ fn kind(c: &Curve) -> Result<Kind> {
 }
 
 /// Adds the source knot nearest the middle of `(a, b)` not yet in the fit (`mult` 0), once;
-/// whether one was.
-fn add_middle(inner: &[(f64, usize)], mult: &mut [usize], a: f64, b: f64) -> bool {
+/// whether one was. A knot closer than `min_span` to a knot of the fit (or to an end of the
+/// domain `(lo, hi)`) is not a candidate.
+fn add_middle(
+    inner: &[(f64, usize)],
+    mult: &mut [usize],
+    (a, b): (f64, f64),
+    (lo, hi): (f64, f64),
+    min_span: f64,
+) -> bool {
     let mid = 0.5 * a + 0.5 * b;
+    // whether `u` keeps `min_span` from the fit's knots and the domain's ends
+    let spaced = |u: f64| {
+        u - lo >= min_span
+            && hi - u >= min_span
+            && inner
+                .iter()
+                .zip(mult.iter())
+                .all(|((v, _), m)| *m == 0 || (u - *v).abs() >= min_span)
+    };
     let mut best: Option<(usize, f64)> = None;
     for (i, ((u, _), m)) in inner.iter().zip(mult.iter()).enumerate() {
         if *u > a && *u < b && *m == 0 {
             let d = (*u - mid).abs();
-            if best.is_none_or(|(_, e)| d < e) {
+            if best.is_none_or(|(_, e)| d < e) && (min_span == 0.0 || spaced(*u)) {
                 best = Some((i, d));
             }
         }
