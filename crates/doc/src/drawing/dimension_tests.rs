@@ -1335,6 +1335,43 @@ fn a_corner_reads_its_saved_end_of_first_old_or_new() {
     );
 }
 
+/// A midpoint (#32542) is a corner of one named straight edge saved with `end_of_first: midpoint`:
+/// it saves and reads back as it was, and a midpoint of two edges, or of a centre, is refused. It is
+/// a drawing-format change, so a release that reads up to format 26 knows a drawing with one is newer,
+/// not damaged: a point this build can't read, in a newer drawing, sets only its dimension aside. The
+/// rest opens, the notice names it, and a save puts it back as it was.
+#[test]
+fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a midpoint is numbered as one format 26 can read");
+    let middle = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::Midpoint), ..point });
+    let point = middle(body_corner(&["F1:front|F1:top"]));
+    let saved = serde_json::to_value(&point).unwrap();
+    assert_eq!(saved["end_of_first"], "midpoint", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), point);
+    check_point(&point).unwrap();
+    assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
+    assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
+
+    let (mut d, [linear, length, angle]) = measured();
+    let i = d.dimension_index(linear).unwrap();
+    if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
+        *b = point;
+    }
+    d.validate().unwrap();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "it reads back as it was saved");
+
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["kind"]["linear"]["b"]["end_of_first"] = json!("future_point");
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses a point it can't read");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert!(opened.dimension(linear).is_none(), "the dimension with the point is set aside");
+    assert!(opened.dimension(length).is_some() && opened.dimension(angle).is_some(), "the others open");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}
+
 /// A dimension's tolerance or fit code saves only when set, roundtrips across save/reopen,
 /// leaves older drawings without `tolerance` unchanged, and enforces its validation rules.
 #[test]

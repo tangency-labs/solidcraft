@@ -6247,3 +6247,36 @@ fn hostile_attach_params_never_panic() {
     }
     assert!(internal.is_empty(), "attach panicked:\n{}", internal.join("\n"));
 }
+
+/// #32542 F9: a corner can be the middle of a straight edge, `{midpoint: an edge}`, saved by the
+/// edge's name as a corner of one edge with `end_of_first: midpoint`. On the box's front view a
+/// horizontal linear from the bottom left corner to the middle of the top front edge reads 40; its end
+/// `b` attached onto the middle of the right front edge reads 80, in one undo step. The middle of a
+/// cylinder's rim is refused (a round edge has no straight middle), and so are a midpoint given beside
+/// another way to name a point and a midpoint's edge with a path of its own (it is on the corner's
+/// body), the drawing unchanged.
+#[test]
+fn a_dimension_measures_to_an_edges_midpoint_and_an_end_attaches_onto_one() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": {"midpoint": [40, 0, 30]}, "direction": "horizontal"}}));
+    reads(&added, 40.0, "40.00");
+    let b = &added["record"]["kind"]["linear"]["b"];
+    assert_eq!((b["end_of_first"].as_str(), b["edges"].as_array().map(Vec::len)), (Some("midpoint"), Some(1)), "{added}");
+    let steps = s.undo.len();
+    let attached = run(&mut s, ATTACH, json!({"dimension": added["dimension"], "slot": "b", "pick": {"corner": {"midpoint": [80, 0, 15]}}}));
+    reads(&attached, 80.0, "80.00");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    for b in [json!({"midpoint": [40, 0, 30], "point": [0, 0, 30]}), json!({"midpoint": {"point": [40, 0, 30], "path": [1]}})] {
+        let p = json!({"view": ids::encode(view), "kind": {"linear": {"a": [0, 0, 0], "b": b}}});
+        assert!(s.execute(ADD, &p).is_err(), "accepted: {p}");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before);
+
+    let mut shaft = Session::default();
+    run(&mut shaft, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft"}));
+    let (mut shaft, view) = drawn_from_the_front(shaft);
+    let rim = json!({"midpoint": [0.0, 7.0710678118654755, 7.0710678118654755]});
+    let e = refused(&mut shaft, json!({"view": ids::encode(view), "kind": {"linear": {"a": rim, "b": [20, 0, 10]}}}));
+    assert!(e.contains("isn't straight"), "{e}");
+}

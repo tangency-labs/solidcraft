@@ -26,8 +26,8 @@ const EDGE: &str = "an edge is a point on it [x, y, z], or {point} or {body, ind
 const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, index}, with path?";
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
-const CORNER: &str =
-    "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
+const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge} \
+                      or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
@@ -176,14 +176,16 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
-    let o = keys(v, &["point", "edges", "centre", "intersection", "path"], CORNER)?;
+    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "path"], CORNER)?;
     let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
-    let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection")) {
-        (Some(p), None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
+    let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection"), o.get("midpoint")) {
+        (Some(p), None, None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
         // The centre's edge is on the point's body, so it has no path of its own.
-        (None, None, Some(edge), None) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
-        (None, Some(edges), None, None) => {
+        (None, None, Some(edge), None, None) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
+        // So is a midpoint's edge (#32542).
+        (None, None, None, None, Some(edge)) if edge.get("path").is_none() => CornerPick::Midpoint(edge_pick(edge)?),
+        (None, Some(edges), None, None, None) => {
             let listed = || format!("a corner's `edges` lists 1 to {MAX_LISTED_EDGES} edges, each without a path of its own");
             let edges = edges.as_array().filter(|l| l.len() <= MAX_LISTED_EDGES).ok_or_else(listed)?;
             let own_path = edges.iter().any(|e| e.get("path").is_some());
@@ -192,7 +194,7 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
             }
             CornerPick::Edges(edges.iter().map(edge_pick).collect::<Result<_, _>>()?)
         }
-        (None, None, None, Some(int)) => {
+        (None, None, None, Some(int), None) => {
             let int_obj = keys(int, &["a", "b"], INTERSECTION)?;
             let (Some(a), Some(b)) = (int_obj.get("a"), int_obj.get("b")) else {
                 return Err(INTERSECTION.to_string());
@@ -315,7 +317,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
