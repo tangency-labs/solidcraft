@@ -77,6 +77,44 @@ fn point_to_point_goes_onto_another_components_origin() {
     assert_eq!(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), Vec3::new(30.0, 20.0, 10.0), "{p}");
 }
 
+/// The issue's own steps: a component goes onto another component's origin, from a corner of its
+/// body or from its own origin after a move already made in the window (#32392).
+#[test]
+fn a_component_moves_onto_another_components_origin() {
+    for own_origin_after_a_move in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "A", "grounded": false})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "A:1", "translate": [30, 20, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "B", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Moved"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.id).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let low = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).body("Moved").unwrap().mesh().bounds().min;
+        let start = low(&h);
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.clone().unwrap();
+        d.kind = kind(TRANSLATE, &h.app.session.doc);
+        d.inputs = inputs(TRANSLATE);
+        d.inputs[0].items = vec![Sel::Occurrence { path: vec![b] }];
+        if own_origin_after_a_move && let Kind::Move { x, .. } = &mut d.kind {
+            *x = "10 mm".into();
+        }
+        switch_type(&h.app, &mut d, POINT_TO_POINT);
+        let origin = |id| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+        d.inputs[1].items = vec![if own_origin_after_a_move { origin(b) } else { Sel::Vertex { body: "Moved".into(), point: start } }];
+        d.inputs[2].items = vec![origin(a)];
+        for (cmd, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+        let end = low(&h);
+        // From its own origin the box keeps where it stands about that origin.
+        let want = if own_origin_after_a_move { Vec3::new(30.0, 20.0, 10.0) + start } else { Vec3::new(30.0, 20.0, 10.0) };
+        assert!((end - want).length() < 1e-6, "{own_origin_after_a_move}: {end:?} against {want:?}");
+    }
+}
+
 #[test]
 fn editing_a_move_in_a_turned_component_keeps_world_distances() {
     let mut h = crate::scenario::Harness::new();
