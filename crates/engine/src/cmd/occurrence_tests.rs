@@ -4571,3 +4571,69 @@ fn visibility_changed_counts_only_the_states_that_change() {
     assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(0));
     assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
 }
+
+/// An inch design with `w` = 0.2 in: a 10 mm cube PartA (x 20…30, z 0…10) mirrored about a plane
+/// placed at z = `1 - w`, which is 0.8 in (20.32 mm) as the features read it (#31221).
+fn mirrored_about_a_plane_beside_a_parameter() -> (Session, u64) {
+    let mut s = Session::default();
+    created(&mut s, "PartA");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let plane = json!({"origin": [0, 0, "1 - w"], "normal": [0, 0, 1]});
+    let r = run(&mut s, "component.mirror", json!({"components": ["PartA"], "plane": plane}));
+    let mirrored = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    (s, mirrored)
+}
+
+/// The height of the middle of the mirrored cube.
+fn mirrored_middle(s: &Session, occurrence: u64) -> f64 {
+    let o = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap();
+    solidcraft_doc::apply_point(&o.transform, cad_values::Vec3::new(25.0, 5.0, 5.0)).z
+}
+
+#[test]
+fn a_part_mirrored_about_a_plane_beside_a_parameter_reads_it_in_the_designs_unit() {
+    let (mut s, mirrored) = mirrored_about_a_plane_beside_a_parameter();
+    // The cube's middle at z 5 mirrors across z 20.32 to 35.64.
+    let z = mirrored_middle(&s, mirrored);
+    assert!((z - 35.64).abs() < 1e-9, "mirrored to z {z}");
+    let m = s.doc.assembly.mirrors[0].clone();
+    let plane = solidcraft_doc::occurrence_mirror::world_plane(&s.doc, None, &m.plane, m.frame).unwrap();
+    assert!((plane.origin.z - 20.32).abs() < 1e-9, "the mirror plane is at z {}", plane.origin.z);
+    // It follows the parameter at the same reading: 1 - 0.6 in is 10.16 mm.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.6"}));
+    let z = mirrored_middle(&s, mirrored);
+    assert!((z - 15.32).abs() < 1e-9, "mirrored to z {z}");
+}
+
+/// A design saved before #31221 holds the mirrored placement at the millimetre reading, the plane
+/// at z 1 - 5.08 mm. Opening it mirrors the part at the new reading, and says so.
+#[test]
+fn opening_a_part_mirrored_at_the_millimetre_reading_says_it_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, mirrored) = mirrored_about_a_plane_beside_a_parameter();
+    let name = s.doc.occurrences.iter().find(|o| o.id == mirrored).unwrap().name.clone();
+    let open = |s: &mut Session, file: &str| {
+        let path = dir.path().join(file);
+        // The design as it stands, written without a save's refresh.
+        std::fs::write(&path, solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+        let path = path.to_str().unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": path, "reuse_import": false}));
+        let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        (opened, said)
+    };
+    // As this version saves it, nothing moves and nothing is said.
+    let (_, said) = open(&mut s, "now.sc");
+    assert!(!said.contains("mirrored elsewhere"), "{said}");
+    // As saved before: the cube's middle mirrored across z -4.08, at -13.16.
+    let shift = -13.16 - mirrored_middle(&s, mirrored);
+    let o = s.doc_mut().occurrences.iter_mut().find(|o| o.id == mirrored).unwrap();
+    o.transform[3][2] += shift;
+    let (opened, said) = open(&mut s, "before.sc");
+    assert!(said.contains(&format!("{name} is mirrored elsewhere")), "{said}");
+    let z = mirrored_middle(&opened, mirrored);
+    assert!((z - 35.64).abs() < 1e-9, "mirrored to z {z}");
+}
