@@ -4587,6 +4587,32 @@ fn press_pull_on_a_blend_keeps_its_stored_radius_in_millimetres() {
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
 }
 
+/// Press Pull on a face of a fillet with a radius per edge changes those radii. It set only
+/// `radius`, which such a fillet is not built from, and reported success.
+#[test]
+fn press_pull_on_a_fillet_with_a_radius_per_edge_changes_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    // The two top edges along X, each at its own radius.
+    let edges = json!([[20, 0, 10], [20, 30, 10]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": [1, "w"], "tangent_chain": false, "name": "Round"}));
+    let left = |a: f64, b: f64| 12000.0 - (1.0 - PI / 4.0) * (a * a + b * b) * 40.0;
+    assert!(rel(volume(&mut s), left(1.0, 3.0)) < 1e-6, "{}", volume(&mut s));
+    // The middle of the second round.
+    let off = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.press_pull", json!({"face": [20.0, 30.0 - off, 10.0 - off], "distance": 1}));
+    assert_eq!(out["edited"], "Round", "{out}");
+    assert!(rel(volume(&mut s), left(2.0, 4.0)) < 1e-6, "{}", volume(&mut s));
+    // A radius given by a parameter still follows it.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "4 mm"}));
+    assert!(rel(volume(&mut s), left(2.0, 5.0)) < 1e-6, "{}", volume(&mut s));
+    // Too far in for one of them: refused, the fillet as it was.
+    let off = 2.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    assert!(s.execute("solid.press_pull", &json!({"face": [20.0, off, 10.0 - off], "distance": -3})).is_err());
+    assert!(rel(volume(&mut s), left(2.0, 5.0)) < 1e-6, "{}", volume(&mut s));
+}
+
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
 #[test]
 fn extrude_a_body_face() {

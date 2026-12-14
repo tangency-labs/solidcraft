@@ -3678,15 +3678,26 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
             // The stored one says so here: beside a unit-less formula `length_operands` writes no
             // unit, and an inch design would read a stored 4 as 4 in.
-            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
-                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
-            } else {
-                old
+            let grown = |s: &Session, old: &Expr| {
+                let old = if solidcraft_doc::expr::is_bare_number(old) && typed_length_unit(s) != "mm" {
+                    Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(old).trim()))
+                } else {
+                    old.clone()
+                };
+                let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
+                format!("({old}) + ({more})")
             };
-            let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
-            let new = format!("({old}) + ({more})");
+            let new = grown(s, &old);
+            let mut set = json!({key: new});
+            // A fillet with a radius per edge is built from those: `radius` alone changes nothing.
+            // All of them grow, as every round of a constant fillet does; `radius` stays the first.
+            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
+                && !edge_radii.is_empty()
+            {
+                set["edge_radii"] = json!(edge_radii.iter().map(|r| grown(s, r)).collect::<Vec<_>>());
+            }
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
-            let out = (r.run)(s, &json!({"feature": f.id, "set": {key: new}}))?;
+            let out = (r.run)(s, &json!({"feature": f.id, "set": set}))?;
             return Ok(json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")}));
         }
         // Another curved face moves along its normal.
