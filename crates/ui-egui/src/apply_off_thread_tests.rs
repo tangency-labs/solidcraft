@@ -852,7 +852,7 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
