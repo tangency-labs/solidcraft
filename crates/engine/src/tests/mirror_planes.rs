@@ -504,3 +504,23 @@ fn a_body_in_another_component_that_stays_leaves_the_mirrored_copy_carried() {
     run(&mut s, "solid.mirror", json!({"features": [hole], "plane": "YZ"}));
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
 }
+
+/// #32379 review: a new body made by a feature that keeps `targets` from an earlier operation
+/// follows its own Moves, not those of the bodies it names. The cylinder made at x = 15..25 as a
+/// new body, with `targets` naming the plate, stays where it is while the plate moves by +10; its
+/// Mirror over YZ is at x = -25..-15. Before, the targets' motion carried it to x = -35..-25.
+#[test]
+fn a_new_body_keeping_targets_is_mirrored_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 40, "height": 10}));
+    let plate = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 10, "operation": "new", "targets": [plate]}));
+    let made = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": [plate], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [made], "plane": "YZ"}));
+    let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert!((min_x(&s, &image) + 25.0).abs() < 1e-6, "{}", min_x(&s, &image));
+}

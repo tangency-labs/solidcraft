@@ -23975,7 +23975,7 @@ pub fn pattern_marker_info_within(
     copier: Option<usize>,
 ) -> Result<crate::PatternMarkerInfo> {
     let vals = doc.evaluation_values();
-    let sources = PatternSources { features, bodies, placements, seed: None };
+    let sources = PatternSources { features, bodies, placements, seed: None, copier };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
@@ -24082,6 +24082,7 @@ fn pattern_seed_center(
     features: &[FeatureId],
     bodies: &[crate::BodyName],
     placements: &[Vec<u64>],
+    copier: Option<usize>,
 ) -> Result<Vec3> {
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
     if !bodies.is_empty() {
@@ -24125,17 +24126,11 @@ fn pattern_seed_center(
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             }
-            let seed = match moves_since(doc, st, src, component, None) {
-                Some(carry) if !seed.is_empty() => {
-                    let (lo, hi) = (seed.min, seed.max);
-                    let mut carried = solidcraft_geom::Aabb3::EMPTY;
-                    for corner in 0..8usize {
-                        let pick = |bit: usize, a: f64, b: f64| if corner & bit == 0 { a } else { b };
-                        carried.add(crate::apply_point(&carry, Vec3::new(pick(1, lo.x, hi.x), pick(2, lo.y, hi.y), pick(4, lo.z, hi.z))));
-                    }
-                    carried
-                }
-                _ => seed,
+            // only the Moves before the Pattern that copies it (`copier`): a later Move or body
+            // transfer is none of its timeline (#32379 review)
+            let seed = match moves_since(doc, st, src, component, copier) {
+                Some(carry) => seed.image_bounds(|p| crate::apply_point(&carry, p)),
+                None => seed,
             };
             bounds = bounds.union(&seed);
         }
@@ -24724,6 +24719,10 @@ struct PatternSources<'a> {
     bodies: &'a [crate::BodyName],
     placements: &'a [Vec<u64>],
     seed: Option<Vec3>,
+    /// The timeline index of the Pattern that copies these sources, when it is one in the
+    /// timeline: its seed follows only the Moves before it. `None` for a new Pattern, previewed
+    /// at the end of the timeline.
+    copier: Option<usize>,
 }
 
 fn pattern_transforms(
@@ -24745,7 +24744,7 @@ fn source_pattern_transforms(
     p: &crate::PatternKind,
     sources: PatternSources<'_>,
 ) -> Result<Vec<Mat>> {
-    let PatternSources { features, bodies, placements, seed } = sources;
+    let PatternSources { features, bodies, placements, seed, copier } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -24788,7 +24787,7 @@ fn source_pattern_transforms(
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
                 }
-                Some((pattern_seed_center(doc, vals, st, component, features, bodies, placements)?, construction_state(doc, st, component)?))
+                Some((pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier)?, construction_state(doc, st, component)?))
             } else {
                 None
             };
@@ -24914,7 +24913,7 @@ fn source_pattern_transforms(
             // No centre (a fillet or a chamfer, or a seed that does not build) keeps the old
             // measurement from the path's start.
             let feature_at = if from.is_none() && bodies.is_empty() && !features.is_empty() && seed.is_none() {
-                pattern_seed_center(doc, vals, st, component, features, bodies, placements).ok().filter(|p| p.is_finite())
+                pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier).ok().filter(|p| p.is_finite())
             } else {
                 None
             };
@@ -26321,7 +26320,8 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
             let seed = components.first().and_then(|id| occurrence_origin(doc, f.component, *id)).or_else(|| {
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
-            source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed })
+            let copier = doc.feature_index(f.id);
+            source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed, copier })
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
         _ => Ok(Vec::new()),
@@ -27507,15 +27507,17 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     // body's own bodies, not every body beside it, which a Move may leave where it is (#32379
     // review); else its participants.
     let (operation, targets) = feature_op(src);
-    let made: Vec<String> = if operation == Operation::NewBody && targets.is_empty() {
+    // (a new body's, even where the feature keeps `targets` from an earlier operation: it makes
+    // its own bodies and leaves those where they are)
+    let made: Vec<String> = if operation == Operation::NewBody {
         st.bodies.iter().filter(|b| !b.envelope && b.feature == src.id).map(|b| b.name.clone()).collect()
     } else {
         Vec::new()
     };
-    let scope = if !targets.is_empty() {
-        targets
-    } else if !made.is_empty() {
+    let scope = if !made.is_empty() {
         made
+    } else if !targets.is_empty() {
+        targets
     } else {
         effective_participants(st, src).into_owned()
     };
