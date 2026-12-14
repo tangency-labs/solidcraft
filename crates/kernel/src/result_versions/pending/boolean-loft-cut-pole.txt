@@ -1,0 +1,1 @@
+boolean: a loft cut with a tangent tip keeps the wall's pole (solidcore#3706)
