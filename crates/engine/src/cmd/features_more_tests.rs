@@ -8451,12 +8451,13 @@ fn emboss_takes_a_point_exactly_on_a_revolved_dome_high_up() {
     // t = 0.2, 0.5, 0.65 and 0.85, worked out by hand: (radius, height), so no curve is evaluated here.
     for (r, z) in [(22.656, 9.824), (16.5, 20.75), (12.0855, 24.41075), (5.3595, 27.33175)] {
         // A fresh dome each time. The kernel may still refuse to offset this dome afterwards, which
-        // is not the pick's business; no refusal may be about the face, whichever way it is worded.
+        // is not the pick's business; no refusal may be the pick's own (`face` lies on no face, no
+        // target face). The kernel's words may name a surface, so "face" alone is not looked for.
         let mut s = Session::default();
         dome_with_a_mark_sketch(&mut s);
         let e = s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [-r, 0, z], "targets": ["Dome"]}));
         let e = e.err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(!e.contains("face"), "point [{}, 0, {z}]: {e}", -r);
+        assert!(!e.contains("`face`") && !e.contains("no target face"), "point [{}, 0, {z}]: {e}", -r);
     }
 }
 
