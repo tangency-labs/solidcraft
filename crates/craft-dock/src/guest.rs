@@ -209,6 +209,8 @@ pub struct Guest {
     /// The last texture id given.
     last_texture: u32,
     pub dark_mode: bool,
+    /// Who the host is, from its answer to `session.hello`.
+    pub host: AppInfo,
     /// The serial of the host's newest camera (feature `layer3d`).
     camera: u32,
     /// The serial of the last host view taken (feature `view`).
@@ -273,7 +275,7 @@ impl Guest {
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
         let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
-        let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
+        let (peer, Welcome { app: host, fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
@@ -297,6 +299,7 @@ impl Guest {
             parts: Vec::new(),
             last_texture: 0,
             dark_mode: display.dark,
+            host,
             camera: 0,
             view: 0,
             panel_shown: display.shown,

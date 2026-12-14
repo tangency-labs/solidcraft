@@ -133,7 +133,7 @@ impl OffscreenUi {
         self.moved = true;
         // The host's uncovered rectangle is its panel's; the window is all the app's.
         crate::surfaces::give_clear(&self.ctx, None);
-        crate::undock::set_undocked(&self.ctx, true);
+        crate::undock::set_undocked(&self.ctx, Some(guest.host.name.clone()));
         Ok(())
     }
 
@@ -144,7 +144,7 @@ impl OffscreenUi {
         // The host says when the panel has the keyboard again.
         self.focused = false;
         self.moved = true;
-        crate::undock::set_undocked(&self.ctx, false);
+        crate::undock::set_undocked(&self.ctx, None);
     }
 
     /// Whether the interface shows in its own window.
