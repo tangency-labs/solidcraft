@@ -1,0 +1,32 @@
+{
+  "en": {
+    "scan_align.mesh_occurrences_tip": "The scanned parts to move: click one or more mesh parts in the view or the Browser. They move together, as one rigid piece.",
+    "scan_align.primary_plane_tip": "The flat reference of the scan, which lands on the target frame's XY plane; its normal becomes Z. Pick a plane or a flat face, or at least 3 points that are not on one line (more points fit a plane through them).",
+    "scan_align.direction_tip": "The direction on the scan that becomes the target frame's X axis, after it is projected into the primary plane. Pick an axis or a straight edge, or 2 points (from the first to the second).",
+    "scan_align.origin_tip": "The point of the scan that lands on the target frame's origin. Pick one point; it is projected onto the primary plane first.",
+    "scan_align.target_tip": "What to align: a point cloud of the design, or mesh parts you pick.",
+    "scan_align.target_frame_tip": "Where the scan goes: the frame the primary plane, direction and origin are moved onto. World Origin is the design's XY plane at the origin; XZ, YZ or a construction plane puts the primary plane on that plane.",
+    "scan_align.flip_normal_tip": "Turn the primary plane's normal the other way, when the scan would land upside down.",
+    "scan_align.flip_direction_tip": "Turn the direction the other way, when the scan would land facing backwards along X."
+  },
+  "de": {
+    "scan_align.mesh_occurrences_tip": "Die gescannten Teile, die bewegt werden: ein oder mehrere Netzteile in der Ansicht oder im Browser anklicken. Sie bewegen sich gemeinsam als ein starres Stück.",
+    "scan_align.primary_plane_tip": "Die ebene Bezugsfläche des Scans, die auf der XY-Ebene des Zielsystems landet; ihre Normale wird Z. Eine Ebene oder ebene Fläche wählen oder mindestens 3 Punkte, die nicht auf einer Linie liegen (durch mehr Punkte wird eine Ebene eingepasst).",
+    "scan_align.direction_tip": "Die Richtung am Scan, die zur X-Achse des Zielsystems wird, nachdem sie in die Primärebene projiziert wurde. Eine Achse oder gerade Kante wählen oder 2 Punkte (vom ersten zum zweiten).",
+    "scan_align.origin_tip": "Der Punkt des Scans, der auf dem Ursprung des Zielsystems landet. Einen Punkt wählen; er wird zuerst auf die Primärebene projiziert.",
+    "scan_align.target_tip": "Was ausgerichtet wird: eine Punktwolke der Konstruktion oder Netzteile, die Sie auswählen.",
+    "scan_align.target_frame_tip": "Wohin der Scan kommt: das System, auf das Primärebene, Richtung und Ursprung gelegt werden. Weltursprung ist die XY-Ebene der Konstruktion im Ursprung; XZ, YZ oder eine Konstruktionsebene legt die Primärebene auf diese Ebene.",
+    "scan_align.flip_normal_tip": "Die Normale der Primärebene umkehren, wenn der Scan sonst kopfüber landet.",
+    "scan_align.flip_direction_tip": "Die Richtung umkehren, wenn der Scan sonst entlang X rückwärts zeigt."
+  },
+  "nb": {
+    "scan_align.mesh_occurrences_tip": "De skannede delene som skal flyttes: klikk én eller flere nettdeler i visningen eller i Browseren. De flyttes sammen som ett stivt stykke.",
+    "scan_align.primary_plane_tip": "Den plane referansen på skanningen, som havner på målrammens XY-plan; normalen blir Z. Velg et plan eller en plan flate, eller minst 3 punkter som ikke ligger på én linje (med flere punkter tilpasses et plan gjennom dem).",
+    "scan_align.direction_tip": "Retningen på skanningen som blir målrammens X-akse, etter at den er projisert inn i primærplanet. Velg en akse eller en rett kant, eller 2 punkter (fra det første til det andre).",
+    "scan_align.origin_tip": "Punktet på skanningen som havner i målrammens origo. Velg ett punkt; det projiseres først ned på primærplanet.",
+    "scan_align.target_tip": "Hva som skal justeres: en punktsky i designet, eller nettdeler du velger.",
+    "scan_align.target_frame_tip": "Hvor skanningen skal: rammen som primærplan, retning og origo flyttes til. Verdensorigo er designets XY-plan i origo; XZ, YZ eller et konstruksjonsplan legger primærplanet på det planet.",
+    "scan_align.flip_normal_tip": "Snu normalen til primærplanet, når skanningen ellers havner opp ned.",
+    "scan_align.flip_direction_tip": "Snu retningen, når skanningen ellers peker bakover langs X."
+  }
+}
