@@ -5780,7 +5780,10 @@ impl Body {
         const WHAT: &str = "contact test";
         let a = self.exact_form(WHAT)?;
         let b = other.exact_form(WHAT)?;
-        crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| ops_failure(WHAT, e))
+        crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| match e {
+            e @ solidcore_ops::Error::ContactUndecided { .. } => KernelError::Failed(format!("{WHAT} at {reach} mm: {e}")),
+            e => ops_failure(WHAT, e),
+        })
     }
 
     /// Contact with several tools, reusing this unchanged body's fine mesh
