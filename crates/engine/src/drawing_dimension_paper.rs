@@ -671,6 +671,14 @@ impl Drag {
             Drag::Line(p) => Drag::Line(p - origin),
         }
     }
+
+    /// The same drag `by` further on.
+    pub(crate) fn moved_by(self, by: Vec2) -> Drag {
+        match self {
+            Drag::Text(p) => Drag::Text(p + by),
+            Drag::Line(p) => Drag::Line(p + by),
+        }
+    }
 }
 
 /// Why a dimension can't be laid out where it is dragged.

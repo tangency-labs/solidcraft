@@ -3718,6 +3718,90 @@ fn a_selection_of_a_view_and_its_dimension_drags_the_dimension_with_the_view() {
     assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move of both by its way gives");
 }
 
+/// The plate sheet with a horizontal chain across the front view's bottom corners and its top
+/// middle: the harness and the chain.
+fn plate_chain_sheet() -> (Harness, u64) {
+    let (mut h, front) = plate_sheet();
+    let kind = json!({"chain": {"points": [[0, 0, 0], [50, 0, 20], [100, 0, 0]], "direction": "horizontal"}});
+    let added = h.app.run("drawing.dimension.add", json!({"view": front, "kind": kind})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    (h, id)
+}
+
+/// A chain's texts sit on its members, so a drag from one of them moves its line: shown laid out
+/// where it goes while nothing runs, then one move by the whole way on release, one undo step.
+#[test]
+fn a_chains_line_drags_live_and_moves_once_on_release() {
+    let (mut h, id) = plate_chain_sheet();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: id }];
+    let (text, _) = text_of(&mut h, id);
+    let [x, y] = on_screen(text.x, text.y);
+    let from = pos2(x, y);
+    let (original, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
+    let by = egui::vec2(20.0, 30.0);
+    drag_in_frames(&mut h, from, by, 60);
+    assert!(crate::dim_view::preview().is_some(), "the drag shows where it goes");
+    assert_eq!(h.app.session.doc.to_json(), original, "nothing has moved before the pointer lets go");
+    assert_eq!((h.app.session.undo.len(), h.app.session.revision), (undo, revision), "no command has run");
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let way = at.paper(from + by) - at.paper(from);
+    {
+        let (shown, live) = h.app.drawing_workspace.page.view_tools.live_shown(id).expect("the chain is laid out where it goes");
+        assert!((shown - way).len() * at.scale <= 1.0, "laid out within a point of the pointer: {shown:?}, {way:?}");
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let scene = solidcraft_engine::cmd::DimensionDrag::new(&h.app.session, id).unwrap().scene(shown).unwrap();
+        let laid = Marks::of(&scene, 0, marks.tolerance);
+        assert!(live.expect("a chain's line goes anywhere").iter().eq(laid.iter()), "the frame shows the chain laid out there");
+    }
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one command, one undo step");
+    let moved = h.app.session.doc.to_json();
+    assert_ne!(moved, original, "its line moved on release");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
+    h.app.run("drawing.object.move", json!({"objects": [solidcraft_engine::doc::ids::encode(id)], "by_mm": [way.x, way.y]})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move by its way gives");
+}
+
+/// With the Dimension tool in hand a chain drags by its members' texts, as any dimension drags by its
+/// text: a press on a member's text drags its whole line, in one undo step, and the tool stays in
+/// hand. A press on its extension line is the tool's, and drags nothing.
+#[test]
+fn a_chains_line_drag_with_the_dimension_tool_in_hand_starts_on_a_members_text() {
+    let (mut h, id) = plate_chain_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let (text, read) = text_of(&mut h, id);
+    let offset = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimension(id).unwrap().offset_mm;
+    let by = egui::vec2(20.0, 30.0);
+
+    let extension: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["extension_lines"][0].clone()).unwrap();
+    let (Some(start), Some(end)) = (extension.first(), extension.last()) else { panic!("an extension line: {read}") };
+    let [x, y] = on_screen((start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5);
+    let press = pos2(x, y);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.frame_with(vec![egui::Event::PointerMoved(press)]);
+    h.frames(2);
+    drag_in_frames(&mut h, press, by, 20);
+    assert!(crate::dim_view::dragged().is_none(), "a press on its extension line drags nothing");
+    release(&mut h, press + by);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "nothing moved");
+
+    let [x, y] = on_screen(text.x, text.y);
+    let from = pos2(x, y);
+    let before = offset(&h);
+    h.frame_with(vec![egui::Event::PointerMoved(from)]);
+    h.frames(2);
+    drag_in_frames(&mut h, from, by, 20);
+    assert_eq!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Drawing(id)), "a press on a member's text drags the chain");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!((offset(&h) - before).abs() > 5.0, "its line moved across: {before} -> {}", offset(&h));
+    assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool is still in hand");
+}
+
 /// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
 /// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
 /// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name

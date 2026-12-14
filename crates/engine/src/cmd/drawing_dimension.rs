@@ -1167,8 +1167,9 @@ pub struct DimensionDrag {
     text: Text,
     /// A chain's or a set's members' texts and an ordinate set's origin's, each by what it reads.
     members: Vec<(String, Text)>,
-    /// Where its text's centre is on the sheet now, or why it has none to move, in inspect's words.
-    text_at: std::result::Result<Vec2, String>,
+    /// Where a drag holds it on the sheet now ([`DimensionDrag::grip`]), or why it has nothing to hold,
+    /// in inspect's words.
+    grip: std::result::Result<Drag, String>,
 }
 
 impl DimensionDrag {
@@ -1196,8 +1197,8 @@ impl DimensionDrag {
                 (said, set)
             })
             .collect();
-        let mut drag = DimensionDrag { ready, text, members, text_at: Err(String::new()) };
-        drag.text_at = drag.text_centre();
+        let mut drag = DimensionDrag { ready, text, members, grip: Err(String::new()) };
+        drag.grip = drag.grip();
         Ok(drag)
     }
 
@@ -1214,21 +1215,34 @@ impl DimensionDrag {
         laid_out(dimension, &r.read, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, r.direction, shape, r.text_height_mm, &set, &text)
     }
 
-    /// Where its text's centre is on the sheet as it is laid out now, or why it has none to move, as
-    /// inspect's layout says it ([`alone_on_sheet`]).
-    fn text_centre(&self) -> std::result::Result<Vec2, String> {
+    /// Where a drag holds it on the sheet as it is laid out now, or why it has nothing to hold, as
+    /// inspect's layout says it ([`alone_on_sheet`]). A chain's or a set's texts sit on their members,
+    /// so it is held by its line: a chain's shared line, or a baseline set's nearest one (each the
+    /// first dimension line it lays out), or the end of an ordinate set's leaders. Anything else is
+    /// held by its text's centre.
+    fn grip(&self) -> std::result::Result<Drag, String> {
+        let centre = self.ready.on.centre;
         let paper = self.laid(&self.ready.dimension).ok_or_else(|| NO_PLACE.to_owned())?;
-        alone_scene(&paper, self.ready.on.centre, self.ready.on.size)?;
-        let corners = paper.layout.text_boxes.first().ok_or_else(|| "its text has no box on the sheet to move".to_owned())?;
-        Ok(corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + self.ready.on.centre)
+        alone_scene(&paper, centre, self.ready.on.size)?;
+        let first = |role: LineRole| paper.layout.lines.iter().find(|(of, _)| *of == role).map(|(_, line)| line.as_slice());
+        let line = match self.ready.dimension.kind {
+            DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } => first(LineRole::Dimension).and_then(|line| line.first()),
+            DimensionKind::Ordinate { .. } => first(LineRole::Extension).and_then(|line| line.last()),
+            _ => {
+                let corners = paper.layout.text_boxes.first().ok_or_else(|| "its text has no box on the sheet to move".to_owned())?;
+                return Ok(Drag::Text(corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + centre));
+            }
+        };
+        line.map(|p| Drag::Line(*p + centre)).ok_or_else(|| "its line has no place on the sheet to move".to_owned())
     }
 
-    /// The offset and text place that move its text by `by` on paper from where it is now, by the drag
-    /// that `drawing.dimension.edit`'s `text_to_mm` is. Refused in the drag's words where it can't go,
-    /// such as a chain's texts, which sit on its members.
+    /// The offset and text place that move it by `by` on paper from where it is now: its text, by the
+    /// drag that `drawing.dimension.edit`'s `text_to_mm` is, or a chain's or a set's line, by the drag
+    /// that `line_through_mm` is, which only the way across its line moves ([`DimensionDrag::grip`]).
+    /// Refused in the drag's words where it can't go, such as a set's line inside what it measures.
     pub fn place(&self, by: Vec2) -> Result<(f64, TextPlace)> {
-        match &self.text_at {
-            Ok(at) => self.ready.at(Drag::Text(*at + by), Some(&self.text)),
+        match &self.grip {
+            Ok(held) => self.ready.at(held.moved_by(by), Some(&self.text)),
             Err(why) => Err(bad(self.ready.cmd, why.clone())),
         }
     }

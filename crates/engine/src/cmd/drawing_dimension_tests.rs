@@ -4726,6 +4726,91 @@ fn a_text_waiting_for_its_font_is_not_dragged() {
     drop(hold);
 }
 
+/// The set kinds a drag holds by their line, each `(kind, what)`, on the front view of [`front_view`]'s box.
+fn sets_on_the_front() -> [(Value, &'static str); 3] {
+    [
+        (json!({"chain": {"points": [[0, 0, 0], [40, 0, 30], [80, 0, 0]], "direction": "horizontal"}}), "a chain"),
+        (json!({"baseline": {"origin": [0, 0, 0], "targets": [[40, 0, 30], [80, 0, 30]], "direction": "horizontal"}}), "a baseline set"),
+        (json!({"ordinate": {"origin": [0, 0, 0], "targets": [[40, 0, 30], [80, 0, 30]], "direction": "horizontal"}}), "an ordinate set"),
+    ]
+}
+
+/// A chain's, a baseline set's and an ordinate set's texts sit on their members, so a drag holds
+/// each by its line: a chain's shared line, a baseline set's nearest one, an ordinate set's leaders'
+/// end. Held there, a drag by nothing lays it out where it is. Moved a way out from its view, on a
+/// plain view and on one turned 30°, it is laid out byte for byte as `drawing.object.move` draws it,
+/// and the move puts it where `drawing.dimension.edit`'s `line_through_mm` through that line's point
+/// moved the same way does.
+#[test]
+fn a_chains_line_drags_to_where_its_move_puts_it() {
+    fn alone(s: &Session, id: u64, view: u64) -> Value {
+        let d = s.drawing("test").unwrap().clone();
+        let read = crate::drawing_view::ViewSessions::new(s).read_on(&d, &[(id, view)], solidcraft_doc::Document::resolve_dimensions).unwrap();
+        let (.., scene) = alone_on_sheet(s, &d, d.dimension(id).unwrap(), &read[0]).unwrap_or_else(|why| panic!("{why:?}"));
+        serde_json::to_value(scene).unwrap()
+    }
+    for turned in [0.0, 30.0] {
+        for (kind, what) in sets_on_the_front() {
+            let (mut s, view) = front_view();
+            if turned != 0.0 {
+                run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turned}}));
+            }
+            let added = add(&mut s, view, kind);
+            let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+            let drag = DimensionDrag::new(&s, id).unwrap_or_else(|e| panic!("{what}, turned {turned}: {e}"));
+            let Ok(Drag::Line(at)) = drag.grip.clone() else { panic!("{what}, turned {turned}: held by its line: {:?}", drag.grip) };
+            let still = serde_json::to_value(drag.scene(Vec2::ZERO).unwrap_or_else(|e| panic!("{what}, turned {turned}: {e}"))).unwrap();
+            assert!(near_json(&still, &alone(&s, id, view)), "{what}, turned {turned}: held where it is, a drag by nothing leaves it there");
+            // Out from its view's centre, so a set stays outside what it measures.
+            let out = at - s.drawing("test").unwrap().view_centre(view).unwrap();
+            let by = out * (8.0 / out.len());
+            let shown = serde_json::to_value(drag.scene(by).unwrap_or_else(|e| panic!("{what}, turned {turned}: {e}"))).unwrap();
+            let reply = run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [by.x, by.y]}));
+            assert!(reply.get("not_moved").is_none(), "{what}, turned {turned}: {reply}");
+            assert_eq!(shown, alone(&s, id, view), "{what}, turned {turned}: the drag shows what the move draws");
+            let moved = serde_json::to_value(s.drawing("test").unwrap().dimension(id).unwrap()).unwrap();
+            run(&mut s, "edit.undo", json!({}));
+            edit(&mut s, &added["dimension"], json!({"line_through_mm": [at.x + by.x, at.y + by.y]}));
+            let edited = serde_json::to_value(s.drawing("test").unwrap().dimension(id).unwrap()).unwrap();
+            assert_eq!(moved, edited, "{what}, turned {turned}: the move and the edit's line drag agree");
+        }
+    }
+}
+
+/// A chain's line moves only across: a way along the line leaves its offset as it was, and a way
+/// across it changes the offset by that much.
+#[test]
+fn moving_a_chain_moves_its_line_across_only() {
+    let (mut s, view) = front_view();
+    let [(chain, _), ..] = sets_on_the_front();
+    let added = add(&mut s, view, chain);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let offset = |s: &Session| s.drawing("test").unwrap().dimension(id).unwrap().offset_mm;
+    let before = offset(&s);
+    run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [7, 0]}));
+    assert!((offset(&s) - before).abs() < 1e-9, "along the line: {before} -> {}", offset(&s));
+    run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [0, -6]}));
+    assert!(((offset(&s) - before).abs() - 6.0).abs() < 1e-9, "across it, by 6: {before} -> {}", offset(&s));
+}
+
+/// A set moved to a line inside what it measures stays where it is: the move says why in the set's
+/// own words, changes nothing and adds no undo step.
+#[test]
+fn a_set_moved_inside_what_it_measures_stays_in_its_own_words() {
+    let (mut s, view) = front_view();
+    let [_, (baseline, _), _] = sets_on_the_front();
+    let added = add(&mut s, view, baseline);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let Ok(Drag::Line(at)) = DimensionDrag::new(&s, id).unwrap().grip else { panic!("held by its line") };
+    // Its nearest line moved through the view's centre: halfway up the box, between its outermost points.
+    let by = s.drawing("test").unwrap().view_centre(view).unwrap() - at;
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [by.x, by.y]}));
+    let why = reply["not_moved"][0]["why"].as_str().unwrap_or_default();
+    assert!(why.contains("outside what it measures"), "{reply}");
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before, "nothing moved, no undo step");
+}
+
 /// A dimension on a view turned 90° keeps reading the same value (#13044's acceptance): the box's 80
 /// mm width, measured horizontally on the view's own axes. Its line turns with the view, so it runs up
 /// the sheet, and its text reads along it, up. Turned 180°, its line is horizontal again on the other
