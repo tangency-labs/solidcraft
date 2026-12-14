@@ -1220,6 +1220,13 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
+        // Only ask when the design has a face group to name. Otherwise go straight to Save.
+        "step" if app.session.named_face_selections().next().is_some() => {
+            if app.dialog.is_some() {
+                crate::dialogs::cancel(app);
+            }
+            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
+        }
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
         // SDF asks whether gravity pulls on the links first, then for the model's folder
@@ -1273,10 +1280,28 @@ pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value)
     }
 }
 
+fn export_filename(app: &SolveApp, ext: &str) -> String {
+    let body = crate::export_name::first_body(app);
+    format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name))
+}
+
+/// Only SolidCraft's STEP writer supports named faces. Leave the user's usual writer
+/// and assembly structure alone when the box is clear.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool) {
+    if !named_selections {
+        return export_as(app, "step", None);
+    }
+    let name = export_filename(app, "step");
+    app.pick_save(&name, &["step"], |app, path| {
+        if let Some(path) = path {
+            crate::file_load::export_command(app, &path, "file.export_step", json!({"named_selections": true}), true);
+        }
+    });
+}
+
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
-    let body = crate::export_name::first_body(app);
-    let name = format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name));
+    let name = export_filename(app, ext);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
     // (`.usdz`).
@@ -4280,6 +4305,40 @@ mod header_report_tests {
         crate::keymap::press(&mut h.app, "Alt+Shift+F8", false);
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.save_mesh"), "STL opens Save As Mesh");
         crate::dialogs::cancel(&mut h.app);
+    }
+
+    #[test]
+    fn step_export_offers_saved_face_names_only_when_available() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
+        h.app.session.doc_mut().name = "Airbox".into();
+        h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
+        let path = h.dir.join("Airbox.step");
+        run_file_row(&mut h.app, "file.export_step");
+        h.frames(3);
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        assert!(path.is_file());
+
+        let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
+        h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
+        for (width, height, checked) in [(1280, 720, true), (640, 480, false)] {
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            run_file_row(&mut h.app, "file.export_step");
+            h.frames(3);
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false })));
+            assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
+            if checked {
+                h.step(&json!({"click":{"handle":"dialog:step:named_selections"}})).unwrap();
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), if checked { 6 } else { 0 });
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), if checked { 0 } else { 6 });
+        }
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a

@@ -257,7 +257,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports with several bodies in components, list the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5476,7 +5476,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
-    let names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
+    let mut names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
         None => solidcraft_io::StepFaceNames::new(),
     };
@@ -5485,8 +5485,16 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
     };
+    let selections = match p.get("named_selections") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`named_selections` must be true or false")),
+    };
+    if selections {
+        super::named_selection::step_face_names(s, &bodies, &mut names)?;
+    }
     if pmi {
-        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
@@ -5523,7 +5531,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
     let state = s.doc.painted(&*s.world_state()?);
-    if bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
+    // Opting into saved face names explicitly requests a flat file of all placed bodies.
+    if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
         let mut listed = state.bodies.iter().take(LISTED).map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
         if state.bodies.len() > LISTED {
@@ -7081,6 +7090,63 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn step_named_selections_resolve_saved_faces_and_refuse_conflicts_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("air.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
+        let face = json!({"type":"face","body":"Air","index":0});
+        let body = json!({"type":"body","name":"Air"});
+        s.execute("named_selection.save", &json!({"name":"outer","items":[face,{"type":"face","body":"Air","index":1}]})).unwrap();
+        s.execute("named_selection.save", &json!({"name":"mixed","items":[face,body]})).unwrap();
+        s.execute("select.set", &json!({"items":[body]})).unwrap();
+        let selection = s.selection.clone();
+        // A saved index can refer to a different face after an edit. The name still resolves.
+        s.doc_mut().named_selections[0].items[0]["index"] = json!(1);
+        let params = json!({"path":path,"named_selections":true});
+        s.execute("file.export_step", &params).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), 2);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 4);
+        assert_eq!(s.selection, selection);
+
+        let reference = s.doc.named_selections[0].items[0]["name"].as_str().unwrap();
+        let manual = json!({"path":path,"named_selections":true,"face_names":{"Air":{(reference):"wall"}}});
+        let error = s.execute("file.export_step", &manual).unwrap_err().to_string();
+        assert!(error.contains("wall") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        s.execute("named_selection.save", &json!({"name":"inlet","items":[face]})).unwrap();
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("inlet") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        s.doc_mut().named_selections[0].items[0]["gone"] = json!(true);
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("missing") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn step_named_selections_export_placed_bodies_flat_and_respect_the_body_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts.step");
+        let mut s = Session::default();
+        for x in [0, 20] {
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_component"})).unwrap();
+        }
+        let bodies: Vec<_> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies.len(), 2);
+        let faces: Vec<_> = bodies.iter().map(|body| json!({"type":"face","body":body,"index":0})).collect();
+        s.execute("named_selection.save", &json!({"name":"ends","items":faces})).unwrap();
+        for (filter, count) in [(json!([]), 2), (json!([bodies[0]]), 1)] {
+            s.execute("file.export_step", &json!({"path":path,"named_selections":true,"bodies":filter})).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("ADVANCED_FACE('ends',").count(), count);
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), 5 * count);
+        }
     }
 
     /// `persistent_face_names` names every face of a STEP export by its persistent name, the one
