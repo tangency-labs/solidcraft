@@ -2145,7 +2145,7 @@ fn offset_plane_through_a_point_follows_the_point() {
 /// `v` turned by `deg` degrees about the unit axis `d` (right hand), worked out by hand for the
 /// tilt tests: Rodrigues' formula.
 fn turn(v: Vec3, d: Vec3, deg: f64) -> Vec3 {
-    let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+    let (c, s) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
     v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c))
 }
 
@@ -2160,12 +2160,13 @@ fn offset_plane_tilts_about_its_own_x_then_its_own_y() {
     let mut s = Session::default();
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "tilt_x": "30 deg", "name": "TiltX"}));
     let x = plane(&s, "TiltX");
-    assert!(close(x.normal(), Vec3::new(0.0, -30_f64.to_radians().sin(), 30_f64.to_radians().cos())), "{x:?}");
+    assert!(close(x.normal(), Vec3::new(0.0, -30_f64.to_radians().det_sin(), 30_f64.to_radians().det_cos())), "{x:?}");
     assert!(close(x.x, Vec3::X) && close(x.origin, Vec3::Z * 20.0), "{x:?}");
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "tilt_x": "30 deg", "tilt_y": "20 deg", "name": "TiltXY"}));
     let xy = plane(&s, "TiltXY");
     // About X by 30, then about the turned y by 20: the same as R_x(30) R_y(20) taken on Z and X.
-    let (c20, s20, c30, s30) = (20_f64.to_radians().cos(), 20_f64.to_radians().sin(), 30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c20, s20, c30, s30) =
+        (20_f64.to_radians().det_cos(), 20_f64.to_radians().det_sin(), 30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     assert!(close(xy.normal(), Vec3::new(s20, -c20 * s30, c20 * c30)), "{xy:?}");
     assert!(close(xy.x, Vec3::new(c20, s20 * s30, -s20 * c30)), "{xy:?}");
     assert!(close(xy.origin, Vec3::Z * 20.0), "{xy:?}");
@@ -2213,7 +2214,8 @@ fn offset_plane_tilts_follow_a_base_that_turns_and_survive_undo_and_reopen() {
     // XY turned about Z by `a`: the same plane, its x axis turned by `a`.
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "Z", "angle": "a", "name": "B"}));
     run(&mut s, "construct.plane.offset", json!({"base": "B", "offset": 5, "tilt_x": "30 deg", "tilt_y": "20 deg", "name": "T"}));
-    let (c20, s20, c30, s30) = (20_f64.to_radians().cos(), 20_f64.to_radians().sin(), 30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c20, s20, c30, s30) =
+        (20_f64.to_radians().det_cos(), 20_f64.to_radians().det_sin(), 30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     let expected = |a: f64| turn(Vec3::new(s20, -c20 * s30, c20 * c30), Vec3::Z, a);
     let tilted = |s: &Session, a: f64| {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);

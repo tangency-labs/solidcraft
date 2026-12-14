@@ -113,7 +113,7 @@ fn offset_plane_from_a_planar_face_tilts_about_the_face_plane_axes() {
         json!({"base": {"face": [5, 5, 20]}, "offset": 5, "tilt_x": "30 deg", "tilt_y": "-15 deg", "name": "Tilted"}),
     );
     let turn = |v: Vec3, d: Vec3, deg: f64| {
-        let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, s) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c))
     };
     let check = |s: &Session, z: f64| {

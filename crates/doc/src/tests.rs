@@ -3888,16 +3888,17 @@ fn an_at_angle_plane_about_its_base_axis_round_trips() {
 /// that, through the pivot; the resolver's two `about` layers give the same plane.
 #[test]
 fn tilted_turns_about_its_own_x_then_its_own_y() {
+    use cad_geom::det::DetMath;
     use solidcraft_geom::PlaneGeom;
     let base = Plane::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
     let pivot = Vec3::new(1.0, 7.0, 4.0);
     let t = crate::tilted(&base, 30_f64.to_radians(), -50_f64.to_radians(), pivot).unwrap();
     assert!(t.normal().dot(pivot - t.origin).abs() < 1e-12, "the pivot stays on the plane: {t:?}");
-    let (c, s) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c, s) = (30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     // About x (+Y) by 30: the normal +X turns to (c, 0, -s); y (+Z) to (s, 0, c).
     let y = Vec3::new(s, 0.0, c);
     assert!(t.y.dist(y) < 1e-12, "{t:?}");
-    let (c5, s5) = ((-50_f64).to_radians().cos(), (-50_f64).to_radians().sin());
+    let (c5, s5) = ((-50_f64).to_radians().det_cos(), (-50_f64).to_radians().det_sin());
     let n = Vec3::new(c, 0.0, -s) * c5 + y.cross(Vec3::new(c, 0.0, -s)) * s5;
     assert!(t.normal().dist(n) < 1e-12, "{t:?}");
     let layer = |base: PlaneRef, about, angle: &str| PlaneRef::AtAngle {
