@@ -818,9 +818,9 @@ mod tests {
     /// A reflection keeps each face's UV domain, as a rotation does. A box (x 6 to 8, y ±0.25,
     /// z 2 to 4.5) less a whole torus (radii 7 and 1 about z, its centre circle at z = 4)
     /// leaves the torus a face over a sliver of its surface; mirrored in y = 0
-    /// (`SmBrep::Transform` of diag(1, −1, 1)), its surface is the torus's NURB with its
-    /// control points reflected, in the same parameters, so the face's rectangle is the same
-    /// one. `SetSurface` gave it the new surface's whole natural domain.
+    /// (`SmBrep::Transform` of diag(1, −1, 1)), its surface is a torus on the torus's NURB
+    /// with its control points reflected, in the same parameters, so the face's rectangle is
+    /// the same one. `SetSurface` gave it the new surface's whole natural domain.
     #[test]
     fn a_reflection_keeps_each_faces_uv_domain() {
         use crate::boolean::api_brep::boolean_difference;
@@ -904,7 +904,7 @@ mod tests {
             let face = b.face(f).unwrap();
             let surface = face.surface.as_ref().unwrap();
             let SurfaceKind::Torus(torus) = surface.kind() else {
-                panic!("face {f:?} is not held as a torus: {:?}", surface.kind());
+                panic!("face {f:?} is held as {}", surface.type_string());
             };
             assert!(
                 (torus.major_radius() - 40.0).abs() < 1e-9
