@@ -3281,6 +3281,11 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per body named by a `{body, index}` pick, its edges' midpoints, listed on its first such pick
     // (where a failure to list them is still met) and kept for the rest.
     let mut mids: std::collections::BTreeMap<&str, Vec<Vec3>> = std::collections::BTreeMap::new();
+    // Each body's whole-edge table, read once for this command: a table a held body could not
+    // finish is not kept on the body ([`solidcraft_doc::ModelBody::running_on`]), and up to 1000
+    // picks would each work it out again (#30729 review). Not kept past the command, so a later
+    // one still reads the missing answers again.
+    let mut running_on = std::collections::BTreeMap::new();
     for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
@@ -3458,7 +3463,9 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             if wholes.iter().any(|w| w.contains(i)) {
                 continue;
             }
-            wholes.push(st.bodies.get(row.body).map_or_else(|| vec![*i], |b| b.whole_edge(*i)));
+            wholes.push(
+                st.bodies.get(row.body).map_or_else(|| vec![*i], |b| running_on.entry(row.body).or_insert_with(|| b.running_on()).whole_edge(*i)),
+            );
             meeting.push(*dir);
         }
         let mut chains = 0usize;
