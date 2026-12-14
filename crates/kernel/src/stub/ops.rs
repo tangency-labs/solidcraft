@@ -1400,6 +1400,22 @@ pub fn offset_on_face(
     refused("offset on face")
 }
 
+/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_on_face_to(
+    _body: &Body,
+    _face: usize,
+    _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
+    _distance: f64,
+    _toward: Vec3,
+    _tolerance: f64,
+    _flip: bool,
+) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
+    refused("offset on face")
+}
+
 /// Where a loft end's arrows point: unanswered in the stub build.
 #[must_use]
 pub fn loft_end_arrows(_given: &solidcraft_kernel_api::op_values::LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
@@ -1714,6 +1730,16 @@ pub mod loft_blend {
     /// Always, in the stub build.
     pub fn section_frames(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
         refused("loft blend section frames")
+    }
+
+    /// The frames of the chain of `edges` of `body` at the stations [`section_frames`] puts on it,
+    /// `stations` of them, each leaving along `leave`, for a section the blend holds by position
+    /// alone.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_positions(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
+        refused("loft blend section positions")
     }
 }
 

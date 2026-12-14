@@ -412,6 +412,15 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// The faces among `among` flush with face `face`: one plane, their outward sides the same way
+    /// round.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn faces_flush_with(&self, _face: usize, _among: &[usize]) -> Result<Vec<usize>> {
+        refused("the faces flush with a face")
+    }
+
     /// The surface and trims of face `face`, read once for `measure`.
     ///
     /// # Errors
@@ -1619,6 +1628,15 @@ pub fn edge_comb(_body: &Body, _edge: usize, _density: usize) -> Result<Vec<Comb
     refused("a curvature comb")
 }
 
+/// The smallest radius of curvature of face `face` and where it is, or `None` for a face that
+/// does not bend.
+///
+/// # Errors
+/// Always, in the stub build: it reads no curvature.
+pub fn face_min_radius(_body: &Body, _face: usize) -> Result<Option<(f64, Vec3)>> {
+    refused("a face's smallest radius")
+}
+
 /// The curvature comb of face `face` along the iso line `line`, `density` teeth along it.
 ///
 /// # Errors
@@ -2417,6 +2435,33 @@ mod tests {
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());
+    }
+
+    /// An offset on a face to the flipped side, a loft blend's section positions and the faces
+    /// flush with a face are refused as their unflipped, framed and single reads are, and so is a
+    /// face's smallest radius and a bead's holes under its toes; a bead's legs read from a plain
+    /// sagitta are unanswered as from a bead face, and the stretches of joints already read are
+    /// counted.
+    #[test]
+    fn flipped_offsets_section_positions_and_flush_faces_refuse() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let curves = solidcraft_kernel_api::op_values::OffsetFrom::Curves(&[]);
+        assert!(crate::offset_on_face_to(&body, 0, curves, 1.0, up, 1e-6, true).is_err());
+        let edge = solidcraft_kernel_api::op_values::OffsetFrom::Edge(up);
+        assert!(crate::offset_on_face_to(&body, 0, edge, 1.0, up, 1e-6, false).is_err());
+        assert!(crate::loft_blend::section_positions(&body, &[up], up, 3).is_err());
+        assert!(crate::loft_blend::section_frames(&body, &[up], up, 3).is_err());
+        assert!(body.faces_flush_with(0, &[1, 2]).is_err());
+        assert!(face_min_radius(&body, 0).is_err());
+        let size = crate::bead::Size::Legs([2.0, 2.0]);
+        assert!(crate::bead::legs_and_throat(size, 1.0, 0.0).is_none());
+        assert!(crate::bead::holes_under(&[&body], &[], 0.0, &[]).is_err());
+        // Two joints end to end are one stretch; a 2 mm gap between them makes two. The lengths
+        // add up either way: plain maths on read values, answered as in the solidcore build.
+        let joint = |a: f64, b: f64| crate::bead::JointRead { ends: [[a, 0.0, 0.0], [b, 0.0, 0.0]], length: b - a };
+        assert_eq!(crate::bead::stretches(&[joint(0.0, 10.0), joint(10.0, 25.0)], 1e-3), (1, 25.0));
+        assert_eq!(crate::bead::stretches(&[joint(0.0, 10.0), joint(12.0, 25.0)], 1e-3), (2, 23.0));
     }
 
     fn export_mesh_refuses(body: &Body) -> bool {
