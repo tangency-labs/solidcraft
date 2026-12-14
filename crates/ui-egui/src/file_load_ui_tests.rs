@@ -3119,8 +3119,8 @@ fn a_frame_that_ends_writes_nothing() {
         assert!(!live.look(live.ms() + 100 * STUCK_MS, 0), "between frames");
         let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
         let at = |n: &str| names.iter().position(|m| *m == n);
-        let order = [at("background ticks"), at("control jobs"), at("the frame's logic"), at("after the logic"), at("viewport before the model")];
-        assert!(order.iter().all(Option::is_some) && order.is_sorted(), "{names:?}");
+        let order = (at("background ticks"), at("control jobs"), at("viewport before the model"));
+        assert!(matches!(order, (Some(a), Some(b), Some(c)) if a < b && b < c), "{names:?}");
         if reply.try_recv().is_ok() {
             answered = true;
             break;

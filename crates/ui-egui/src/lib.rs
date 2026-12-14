@@ -6013,8 +6013,6 @@ impl SolveApp {
                 }
             }
         }
-        // The rest of the logic, then what the panels draw: steps of their own (#29140).
-        frame_watch::step(self, "the frame's logic");
         let watch = self.design_watch;
         control::publish_design(self, watch);
         // The end of the logic (requests followed, updates, the design published) is a step of
