@@ -18,8 +18,8 @@
 //! # The geometry
 //!
 //! A tack is a dome lying in the joint's corner: an ellipsoid centred on the joint at the
-//! tack's middle, `l / 2` along the joint's tangent there and `r = l / 2.25`
-//! ([`LENGTH_OVER_RADIUS`]) across it, with both parts taken away, then kept on the inner side
+//! tack's middle, `l / 2` along the joint's tangent there and [`RADIUS`] across it, whatever
+//! the length, with both parts taken away, then kept on the inner side
 //! of each flat face's plane, so it stays in the angle between the faces (a thin plate does not
 //! let it through to the far side). A curved face gets no such plane, which would leave a gap
 //! where the face curves away from it: the dome keeps the face itself, and of what is left only
@@ -63,8 +63,11 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, a
 use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
 
-/// A tack's length over the radius of its section: the dome chosen for the tack.
-pub const LENGTH_OVER_RADIUS: f64 = 2.25;
+/// The radius of a tack's section, whatever its length (12 Dec: changing the length does not change
+/// the height; it was the length / 2.25): the legs of the fillet the tool opens with, throat 3 mm
+/// at a right angle (3·√2). No standard on hand sizes a tack's section (BS EN 1090-2:2008 7.5.7 and
+/// AWS D1.1:2025 7.17 set its length and quality only).
+pub const RADIUS: f64 = 3.0 * std::f64::consts::SQRT_2;
 
 /// The most tacks one weld makes, as the saved spans allow ([`crate::weld::WeldSpans`]).
 pub const MAX_TACKS: usize = 10_000;
@@ -399,7 +402,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
         }
         _ => tack_spans(path.length, placement)?,
     };
-    let r = l / LENGTH_OVER_RADIUS;
+    let r = RADIUS;
     let mut bodies = Vec::new();
     for (i, &[a, b]) in spans.iter().enumerate() {
         let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, b - a, r, tol, true)?;

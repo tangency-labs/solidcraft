@@ -178,6 +178,10 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     if let Some((weld, source)) = solidcraft_doc::weld::source_taken(&s.doc.welds, &settings) {
         return Err(bad(CMD, format!("the source id {source} is already on a point of weld {}", weld.name())));
     }
+    // two welds in exactly the same place (pg2-1 #4): the one there is edited instead
+    if let Some(weld) = solidcraft_doc::weld::place_taken(&s.doc.welds, &settings) {
+        return Err(bad(CMD, format!("weld {} is already here, on the same side: edit it instead", weld.name())));
+    }
     let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
     if s.doc.next_item_id()? > solidcraft_doc::MAX_FEATURE_ID {
         return Err(bad(CMD, "too many document identities"));

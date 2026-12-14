@@ -1185,7 +1185,7 @@ fn aws_min_leg(t: f64) -> f64 {
 /// (mm): the plate's thickness under 1/4 in (6 mm); 1/16 in less from 6 mm, taken as 1.6 mm, the
 /// inch value, as the fillet gap's row in [`crate::weld_tolerance`] takes it (not D1.1's metric 2
 /// mm). A weld the drawing builds out to full throat is not told apart.
-fn aws_edge_leg(t: f64) -> f64 {
+pub(crate) fn aws_edge_leg(t: f64) -> f64 {
     if t < 6.0 { t } else { t - 1.6 }
 }
 

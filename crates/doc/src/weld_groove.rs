@@ -176,6 +176,14 @@ pub enum GrooveRefusal {
     /// (brett19 on #18500).
     #[error("the groove is a sliver {gap:.6} mm wide: too thin to fill")]
     Sliver { gap: f64 },
+    /// Butt plates `opening` apart at the root, past `limit`, the widest root opening that may be
+    /// built up by welding before the plates are joined: twice the thinner plate, at most 20 mm
+    /// (AWS D1.1:2025 7.21.4.2, also for ISO documents; pg2-1 #3, W30).
+    #[error(
+        "the plates stand {opening:.2} mm apart at the root, past the {limit:.2} mm a groove weld can bridge (AWS D1.1:2025 7.21.4.2: twice the thinner plate, at most 20 mm): move them {by:.2} mm closer",
+        by = .opening - .limit
+    )]
+    RootOpeningPastLimit { opening: f64, limit: f64 },
     /// The search for a direction the faces all run straight along was not decided (the kernel's
     /// [`Straight::Undecided`]: too many faces for its budget, or bands it cannot reach): the
     /// joint may run straight, but no direction is proved. Not a fault of the picks.
@@ -1341,6 +1349,19 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
         // within the zone tolerance plus the fill's depth margin, as the kernel's fill keeps
         // it ([`fill_margin`]; brett19's point 5 on #22504)
         return Err(GrooveRefusal::Sliver { gap });
+    }
+    // butt plates too far apart at the root to be a groove weld (a plate moved 1 m away): past
+    // W30's butt gap band; under it the gap is kept as modelled and filled
+    if butt
+        && !joint.through
+        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last())
+        && let Some(opening) = span(ends(ll).1, ends(rl).1)
+    {
+        let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
+        let limit = crate::weld_tolerance::butt_gap_past(thinner);
+        if opening > limit + tol {
+            return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
+        }
     }
     let fill = fill_of(left_wall, right_wall, depth_normal, options)?;
     let mut own: Vec<WeldNote> = Vec::new();

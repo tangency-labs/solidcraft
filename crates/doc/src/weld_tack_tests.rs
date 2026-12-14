@@ -38,9 +38,10 @@ fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
 }
 
-/// A quarter of the tack's ellipsoid: `length` long, radius L / 2.25 across.
+/// A quarter of the tack's ellipsoid: `length` long, [`RADIUS`] across whatever its length
+/// (Test change: the section no longer grows with the length, 12 Dec).
 fn quarter(length: f64) -> f64 {
-    let r = L / LENGTH_OVER_RADIUS;
+    let r = RADIUS;
     PI * (length / 2.0) * r * r / 3.0
 }
 
@@ -153,7 +154,7 @@ fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
     let tol = profiles::zone_tolerance().unwrap();
     for (joint, s) in [(&tee_joint, 30.0), (&butt, 20.0)] {
         let path = Path::new(&joint.path, tol).unwrap();
-        let built = |quick: bool| dome(joint, &path, 0, s, L, L / LENGTH_OVER_RADIUS, tol, quick).unwrap().0;
+        let built = |quick: bool| dome(joint, &path, 0, s, L, RADIUS, tol, quick).unwrap().0;
         let (turned, cut) = (built(true), built(false));
         near(vol(&turned), vol(&cut), "volume");
         let (bt, bc) = (turned.exact_bounds().unwrap(), cut.exact_bounds().unwrap());
@@ -185,6 +186,19 @@ fn a_thin_stem_does_not_let_the_tack_through_to_its_far_side() {
 }
 
 #[test]
+fn a_tack_s_height_stays_whatever_its_length() {
+    // 12 Dec (pg2-1 #5): a longer tack is longer, not higher
+    let (plate, stem, path) = tee(8.0);
+    let joint = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let high = |length: f64| {
+        let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length }).unwrap();
+        tacks.bodies[0].exact_bounds().unwrap().max.z
+    };
+    let (short, long) = (high(10.0), high(30.0));
+    assert!((short - RADIUS).abs() < 1e-6 && (long - RADIUS).abs() < 1e-6, "10 long: {short}, 30 long: {long}");
+}
+
+#[test]
 fn a_tack_on_a_butt_joint_is_half_a_dome() {
     let a = bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]);
     let b = bx([0.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
@@ -209,7 +223,7 @@ fn a_tack_across_a_root_gap_is_the_slab_of_the_dome_between_the_faces() {
     };
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
     // the ellipsoid's section at x across the gap is an ellipse of area π (L/2) r (1 - x²/r²)
-    let r = L / LENGTH_OVER_RADIUS;
+    let r = RADIUS;
     near(vol(&tacks.bodies[0]), PI * (L / 2.0) * r * (g - g.powi(3) / (12.0 * r * r)), "the tack in the gap");
 }
 
@@ -238,7 +252,7 @@ fn tacks_follow_a_tube_standing_on_a_plate() {
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 3, length: 10.0 }).unwrap();
     assert_eq!(tacks.bodies.len(), 3);
     // no closed form: the tube curving away leaves a little more room than a flat wall
-    let flat = PI * 5.0 * (10.0 / LENGTH_OVER_RADIUS).powi(2) / 3.0;
+    let flat = PI * 5.0 * RADIUS.powi(2) / 3.0;
     for b in &tacks.bodies {
         let v = vol(b);
         assert!(v > 0.5 * flat && v < 1.5 * flat, "a tack by the tube: {v} against {flat}");
@@ -393,14 +407,14 @@ fn a_tack_bridges_a_butt_joint_s_gap_evenly() {
 
 #[test]
 fn a_gap_wider_than_the_tack_or_a_part_reaching_into_the_other_is_refused() {
-    // 10 apart: wider than a 20 long tack's radius 20 / 2.25
+    // 10 apart: wider than a tack's radius
     let (plate, stem) = lifted(10.0);
     let joint = TackJoint {
         path: vec![line([-100.0, -4.0, 10.0], [100.0, -4.0, 10.0])],
         faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 30.0]))],
     };
     let got = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L });
-    let r = L / LENGTH_OVER_RADIUS;
+    let r = RADIUS;
     assert!(matches!(got, Err(TackRefusal::Gap { tack: 0, gap, bridges }) if (gap - 10.0).abs() < 1e-6 && (bridges - r).abs() < 1e-12), "{got:?}");
     // the stem sunk 1 into the plate, its run on the stem's edge inside the plate
     let (plate, stem) = lifted(-1.0);
@@ -439,13 +453,14 @@ fn tacks_across_a_gap_follow_the_parts_turned_and_read_back() {
 
 #[test]
 fn the_gap_is_the_parts_distance_wherever_the_path_is_drawn() {
-    // the stem 7 above the plate (a 20 long tack's radius is 8.89), the path drawn off the corner:
-    // 6 out from the stem, halfway up the gap; from there the faces lie 3.5 and 6.9 away
-    let (plate, stem) = lifted(7.0);
+    // the stem 3 above the plate (under the tack's radius 4.24), the path drawn off the corner: 6
+    // out from the stem, halfway up the gap; from there the faces lie 1.5 and 6.2 away
+    // (Test change: the gap was 7, past the fixed radius since 12 Dec)
+    let (plate, stem) = lifted(3.0);
     let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
     let placement = TackPlacement::Count { count: 1, length: L };
-    let off = tack_weld(&TackJoint { path: vec![line([-100.0, -10.0, 3.5], [100.0, -10.0, 3.5])], faces }, &placement).unwrap();
-    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 7.0).abs() < 1e-6), "{:?}", off.notices);
+    let off = tack_weld(&TackJoint { path: vec![line([-100.0, -10.0, 1.5], [100.0, -10.0, 1.5])], faces }, &placement).unwrap();
+    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 3.0).abs() < 1e-6), "{:?}", off.notices);
     let at_corner = tack_weld(&TackJoint { path: vec![line([-100.0, -4.0, 0.0], [100.0, -4.0, 0.0])], faces }, &placement).unwrap();
     near(vol(&off.bodies[0]), vol(&at_corner.bodies[0]), "the tack drawn off the corner");
 }
@@ -455,20 +470,23 @@ const SLOPE: [f64; 2] = [0.970_142_500_145_332, 0.242_535_625_036_333];
 
 #[test]
 fn a_tack_stays_at_its_place_where_the_gap_widens_along_the_joint() {
-    // a stem whose lower edge rises 1 in 4 along x (z = 8 + x / 4), its -y side at y = -4, over a
-    // plate; the path on that edge, one tack in its middle at (0, -4, 8). In the section there the
-    // plate lies at (2, -4, 0), 2√17 away: the gap, under the tack's radius 8.89. Nearest points
-    // free to move along the joint would draw the tack 13 down the slope, off its place.
+    // a stem whose lower edge rises 1 in 4 along x (z = 3 + x / 4), its -y side at y = -4, over a
+    // plate; the path on that edge, one tack 10 long in its middle at (0, -4, 3). In the section
+    // there the plate lies at (0.75, -4, 0), 3√17 / 4 away: the gap, under the tack's radius 4.24.
+    // Nearest points free to move along the joint would draw the tack down the slope, off its place.
+    // (Test change: the edge was 8 up, a gap of 2√17 past the fixed radius since 12 Dec; the stem
+    // 22 long, its lowest corner 0.33 above the plate)
     let [c, s] = SLOPE;
-    let turned = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [0.0, 0.0, 8.0, 1.0]];
-    let stem = solidcraft_kernel::transform_matrix(&bx([-24.0, -4.0, 0.0], [24.0, 4.0, 40.0]), turned).unwrap();
+    let turned = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [0.0, 0.0, 3.0, 1.0]];
+    let stem = solidcraft_kernel::transform_matrix(&bx([-11.0, -4.0, 0.0], [11.0, 4.0, 40.0]), turned).unwrap();
     let plate = bx([-100.0, -30.0, -8.0], [100.0, 30.0, 0.0]);
     let joint = TackJoint {
-        path: vec![line([-20.0, -4.0, 3.0], [20.0, -4.0, 13.0])],
+        path: vec![line([-10.0, -4.0, 0.5], [10.0, -4.0, 5.5])],
         faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))],
     };
-    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
-    assert!(matches!(tacks.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 8.246_211_251_235_321).abs() < 1e-6), "{:?}", tacks.notices);
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: 10.0 }).unwrap();
+    let want = 3.0 * 17f64.sqrt() / 4.0;
+    assert!(matches!(tacks.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - want).abs() < 1e-6), "{:?}", tacks.notices);
     assert_eq!(tacks.bodies[0].lumps().unwrap().len(), 1);
     // under the tack's middle, between the plate and the stem's side
     let under = tacks.bodies[0].classify_point(Vec3::new(1.0, -4.5, 0.5)).unwrap();

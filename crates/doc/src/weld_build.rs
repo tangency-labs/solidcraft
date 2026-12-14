@@ -182,6 +182,21 @@ pub enum WeldNotice {
         asked: f64,
         height: f64,
     },
+    /// A fillet's legs `asked` run past the edge of a face of the part named `part` (`rising`: the
+    /// face rising from the joint, else the face along it): built with legs `legs`, the largest
+    /// a fillet along that edge takes (Q135, AWS D1.1:2025 4.5.2.9).
+    LegCapped {
+        part: String,
+        rising: bool,
+        asked: f64,
+        legs: f64,
+    },
+    /// A fillet's legs `legs` are longer than the thinner of its parts is thick (`thinner`, mm),
+    /// which no standard on hand asks of a fillet (AWS D1.1:2025 Table 7.7 note b): built as asked.
+    LargerThanParts {
+        legs: f64,
+        thinner: f64,
+    },
 }
 
 impl WeldNotice {
@@ -207,6 +222,16 @@ impl WeldNotice {
             Self::PicksSkipped { count } => Some(format!("{count} of the picks name no inside corner and were left out.")),
             Self::FaceHeightReduced { asked, height } => Some(format!(
                 "A convex face {asked:.2} mm high does not fit on this narrow fillet: it is drawn {height:.2} mm high, the most that fits."
+            )),
+            Self::LegCapped { part, rising, asked, legs } => {
+                let face = if *rising { "the face rising from the joint" } else { "the face along the joint" };
+                Some(format!(
+                    "Legs of {asked:.2} mm run past the edge of {part} ({face}): the fillet is built with legs of {legs:.2} mm, {short:.2} mm short, the largest a fillet along that edge takes (AWS D1.1:2025 4.5.2.9).",
+                    short = asked - legs
+                ))
+            }
+            Self::LargerThanParts { legs, thinner } => Some(format!(
+                "Legs of {legs:.2} mm are longer than the thinner part is thick ({thinner:.2} mm): no fillet needs to be larger than that (AWS D1.1:2025 Table 7.7 note b). Built as asked."
             )),
             Self::PassesNotShown => Some("Passes are shown on straight grooves only for now.".to_owned()),
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
@@ -371,7 +396,8 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
     let mut start = None;
     let mut built = match s.weld_type.as_str() {
         "fillet" => {
-            let (built, chosen) = fillet(s, parts, level)?;
+            let (mut built, chosen) = fillet(s, parts, level)?;
+            larger_than_parts(s, parts, &mut built);
             start = chosen;
             built
         }
@@ -905,7 +931,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
 
 /// A bead across each end of a round bar lying on a flat face (a rod on a plate), for a fillet
 /// all around: in the corner between the bar's flat end and the face, square to the axis, as
-/// wide as the beads along its sides reach out (the leg on the face either way), so the three
+/// wide as the beads along its sides reach out (the bar's width and the leg on the face either way), so the three
 /// meet. Only at an end that is a flat face square to the axis, with the face running on under
 /// the bead; none for any other joint.
 fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<Body> {
@@ -960,14 +986,40 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
             .flatten()
             .is_some_and(|f| bar.face_plane_normal(f).ok().flatten().is_some_and(|m| dot(m.value, x) > 1.0 - 1e-6));
         let on_plate = |q: [f64; 3]| plate.face_within(q.into(), TOUCH).ok().flatten().is_some();
-        let reaches = [vscale(x, on_flat * 0.98), vadd(vscale(x, on_flat * 0.98), vscale(cross(n, a), on_flat))];
+        // as wide as the side beads reach out: the bar's width and the leg on the face each side
+        let wide = radius + on_flat;
+        let reaches = [vscale(x, on_flat * 0.98), vadd(vscale(x, on_flat * 0.98), vscale(cross(n, a), wide))];
         if !end_is_flat || !reaches.iter().all(|&d| on_plate(vadd(root, d))) {
             continue;
         }
         let Some(region) = straight_section(Vec2::new(0.0, 0.0), [Vec2::new(on_flat, 0.0), Vec2::new(0.0, on_end)], face) else { continue };
         let frame = Plane { origin: Vec3::from(root), x: Vec3::from(x), y: Vec3::from(n) };
-        if let Ok(bead) = extrude_planar_regions(&frame, &[region], -on_flat, on_flat) {
-            beads.push(bead);
+        // (wider than it ends up, so the outline alone sets its width: no edges in common)
+        let Ok(bead) = extrude_planar_regions(&frame, &[region], -wide - on_flat, wide + on_flat) else { continue };
+        // kept inside the side beads' outline seen along the axis, so the three meet with hips
+        // and nothing stands above their faces past the end (pg2-1: a 30 mm wall in the air
+        // beyond the end disc): from the toes on the face (±wide) to the toes up the bar's side
+        // (shortcut: straight sides, exact for a flat face; a convex or concave face leaves the
+        // hips a little low or proud, fit its arc here if that shows)
+        let top = on_end.min(2.0 * radius);
+        let half = (radius * radius - (top - radius).powi(2)).max(0.0).sqrt();
+        if top <= 1e-6 {
+            continue;
+        }
+        // the line from toe to toe each side, run on a little below the face and above the end
+        // leg's toe (no face or edge in common with the bead)
+        let side_at = |v: f64| (wide - (wide - half) * v / top).max(1e-3);
+        let (low, high) = (-0.1 * top, 1.1 * top);
+        let outline = Loop2::polygon(&[
+            Vec2::new(-side_at(low), low),
+            Vec2::new(side_at(low), low),
+            Vec2::new(side_at(high), high),
+            Vec2::new(-side_at(high), high),
+        ]);
+        let view = Plane { origin: Vec3::from(root), x: Vec3::from(cross(n, a)), y: Vec3::from(n) };
+        let clip = extrude_planar_regions(&view, &[Region2 { outer: outline, holes: Vec::new() }], -2.0 * on_flat, 2.0 * on_flat);
+        if let Some(Ok(Some(kept))) = clip.ok().map(|clip| solidcraft_kernel::boolean(&bead, &clip, BoolOp::Intersect)) {
+            beads.push(kept);
         }
     }
     beads
@@ -1642,7 +1694,21 @@ fn fillet_side(
             let Some(legs) = apart_legs(pair, joint, size, face) else {
                 return Err(e.into());
             };
-            fillet_apart(s, parts, &order, joint, legs, level, row.as_ref(), start, second)
+            let mut built = fillet_apart(s, parts, &order, joint, legs, level, row.as_ref(), start, second)?;
+            // pg2-1 #6: a penetration on a fillet across a gap, fused past the corner of the two
+            // faces' planes as the direct build draws it, across the root opening as well
+            if let Some(&deep) = s.size.get("s") {
+                let roots = if other_side {
+                    Err(WeldNotice::PenetrationNotDrawn)
+                } else {
+                    fused_roots(&picks, parts, &built.0.bodies, FilletSize::Legs([legs; 2]), deep, ends != [End::Square; 2])
+                };
+                match roots {
+                    Ok(roots) => built.0.bodies.extend(roots),
+                    Err(notice) => built.0.notices.push(notice),
+                }
+            }
+            Ok(built)
         }
         Err(e) => Err(e.into()),
     }
@@ -1695,13 +1761,27 @@ fn fillet_apart(
     // a convex face too high for a sharp corner's narrow face: built at the height that fits, the
     // user told (Q135)
     let one = |joint: &FoundJoint, notices: &mut Vec<WeldNotice>| -> Result<Body> {
-        let f = match (fillet_weld_between(pair, joint, legs, &options, s, level), options.face) {
+        let mut used = legs;
+        let mut built = fillet_weld_between(pair, joint, legs, &options, s, level);
+        // a leg past the edge of its face (pg2-3: a tab 3 mm proud of its slot, legs of 4.24):
+        // built with the legs that end on it, the user told (Q135, AWS D1.1:2025 4.5.2.9)
+        if let Err(crate::weld_fillet_apart::FilletRefusal::LegPastFace { part, fits: Some(fits), .. }) = built
+            && let Ok(f) = fillet_weld_between(pair, joint, fits, &options, s, level)
+        {
+            let name = joint.faces.get(part).and_then(|face| order.get(face.part)).map(|&i| parts[i].0.to_owned()).unwrap_or_default();
+            let notice = WeldNotice::LegCapped { part: name, rising: part == 1, asked: legs, legs: fits };
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+            (used, built) = (fits, Ok(f));
+        }
+        let f = match (built, options.face) {
             (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked }) if height > 0.0 && height < asked => {
                 let notice = WeldNotice::FaceHeightReduced { asked, height };
                 if !notices.contains(&notice) {
                     notices.push(notice);
                 }
-                fillet_weld_between(pair, joint, legs, &FillOptions { face: Contour::Convex { height }, ..options }, s, level)?
+                fillet_weld_between(pair, joint, used, &FillOptions { face: Contour::Convex { height }, ..options }, s, level)?
             }
             (built, _) => built?,
         };
@@ -2241,7 +2321,10 @@ const ROOT_GAP: f64 = 0.02;
 /// lies along it (its axis `axis` through `o`, parallel to the face): a round bar lying on a
 /// plate, a sheet's straight end on a curved sheet, a web standing along a pipe. The section is
 /// the same all along, so it is extruded: the leg on the flat face (`flat`: which of the
-/// joint's two faces it is), the leg on the cylinder measured along its arc, and the face.
+/// joint's two faces it is), the leg on the cylinder, and the face. Round a bar that only touches
+/// the face the legs run from the corner under its widest point (out along the face, up the
+/// side), the groove under it filled; elsewhere (inside a tube, a bar sunk into the face) from
+/// the root, the leg on the cylinder along its arc.
 /// The side of the cylinder is the one the flat face was picked on. `None` where the two do not
 /// meet, a leg runs off its part, or the face cannot be built.
 fn lying_fillet(
@@ -2283,21 +2366,39 @@ fn lying_fillet(
         FilletFace::Concave { depth } => depth,
         _ => 0.0,
     };
+    // a cylinder that only touches the face (a round bar lying on a plate) meets it at no angle:
+    // the wedge between them closes to nothing at the line of contact (here under 18°), so legs
+    // measured from there leave a sliver (a3 on a 20 mm rod: 1.2 mm high). Round a bar the legs
+    // are then read as a leg gauge reads them, from the corner the face makes with the bar's side
+    // where it is widest, out along the face and up the side, a throat's legs those of that right
+    // angle (a·√2); the groove under that corner, a flare-bevel groove (AWS D1.1:2025 clause 3),
+    // is filled flush (4.5.1.4). A bar sunk deeper meets the face at a real angle: legs from its root.
+    let touching = out * height / radius > 0.95;
+    let gauge = touching && out > 0.0;
     let legs = match size {
         FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(a) if gauge => [(a + dip) * std::f64::consts::SQRT_2; 2],
         FilletSize::Throat(_) if half < 1e-6 => return None,
         FilletSize::Throat(a) => [(a + dip) / half; 2],
     };
     let (on_flat, on_round) = (legs[flat], legs[round]);
-    // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
-    // flat leg stays inside it
-    let turn = on_round / radius;
-    if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
-        return None;
-    }
     let on_circle = |angle: f64| Vec2::new(radius * angle.cos(), height + radius * angle.sin());
-    let toe_flat = Vec2::new(root_x + out * side * on_flat, 0.0);
-    let toe_angle = root_angle + side * turn;
+    let (toe_flat, toe_angle) = if gauge {
+        // the toe up the side: the bar's point that high above the face, below its top
+        let up = on_round - height;
+        if up >= radius {
+            return None;
+        }
+        (Vec2::new(side * (radius + on_flat), 0.0), up.atan2(side * (radius * radius - up * up).sqrt()))
+    } else {
+        // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
+        // flat leg stays inside it
+        let turn = on_round / radius;
+        if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
+            return None;
+        }
+        (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
+    };
     let toe_round = on_circle(toe_angle);
     // round a bar the face from toe to toe clears the bar
     if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
@@ -2305,7 +2406,7 @@ fn lying_fillet(
     }
     // where the legs start: at the root, or (a cylinder that only touches the face meets it at
     // no angle) where the two are ROOT_GAP apart
-    let (start_flat, start_angle) = if out * height / radius > 0.95 {
+    let (start_flat, start_angle) = if touching {
         if out < 0.0 {
             return None;
         }
@@ -2315,8 +2416,15 @@ fn lying_fillet(
     } else {
         (Vec2::new(root_x, 0.0), root_angle)
     };
+    // the bar's wall from the toe down to where the section starts, the short way round
+    let mut sweep = start_angle - toe_angle;
+    if sweep > std::f64::consts::PI {
+        sweep -= std::f64::consts::TAU;
+    } else if sweep <= -std::f64::consts::PI {
+        sweep += std::f64::consts::TAU;
+    }
     // each leg reaches past where the section starts
-    if (toe_flat.x - start_flat.x) * out * side <= 0.05 || (toe_angle - start_angle) * side * radius <= 0.05 {
+    if (toe_flat.x - start_flat.x) * out * side <= 0.05 || -sweep * side * radius <= 0.05 {
         return None;
     }
     // how far along the corner both faces reach
@@ -2345,14 +2453,14 @@ fn lying_fillet(
     for t in [from + 0.05, (from + to) / 2.0, to - 0.05] {
         let meets = touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
             && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t));
-        let legs_lie = touches(flat, place(Vec2::new(root_x + out * side * on_flat * 0.98, 0.0), t))
-            && touches(round, place(on_circle(root_angle + side * turn * 0.98), t));
+        let legs_lie = touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
+            && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t));
         if !meets || !legs_lie {
             return None;
         }
     }
     let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
-    let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep: start_angle - toe_angle }];
+    let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
     let region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], face)?;
     let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
     extrude_planar_regions(&frame, &[region], from, to).ok()
@@ -2383,12 +2491,35 @@ fn thinner_sheet(picks: &[FilletPick], parts: &[(&str, &Body)]) -> Option<f64> {
         let inside = vsub(pair[i], vscale(n, OFF));
         // in from the face: from just under it to the face behind
         let through = first(body, inside, vscale(n, -1.0)).map(|d| d + OFF);
-        let high = first(body, inside, across).zip(first(body, inside, vscale(across, -1.0))).map(|(up, down)| up + down);
+        // how high a face is only on a flat one: under a curved face (a rod's side) these rays
+        // cut a chord just under it (2·√(2·r·OFF), 2.0 on a 20 mm rod), not the part
+        let flat = body.face_plane_normal(on[i].1).ok().flatten().is_some();
+        let high = flat.then(|| first(body, inside, across).zip(first(body, inside, vscale(across, -1.0))).map(|(up, down)| up + down)).flatten();
         for t in [through, high].into_iter().flatten() {
             thinnest = Some(thinnest.map_or(t, |least| least.min(t)));
         }
     }
     thinnest.map(|t| (t * 100.0).round() / 100.0).filter(|t| *t > 0.0)
+}
+
+/// The user told where a fillet built at the size asked has legs longer than the thinner of its
+/// parts is thick (pg2-1 #2: no upper limit). No standard on hand sets a fillet's largest size
+/// away from a part's edge (there: AWS D1.1:2025 4.5.2.9, where the bead is cut back), and none
+/// asks for one larger than that part (Table 7.7 note b), so it builds (Q135) with the notice.
+fn larger_than_parts(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    if built.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. })) {
+        return;
+    }
+    let (Ok(size), Ok(line)) = (fillet_size(s), picked(s, "line", parts)) else { return };
+    let legs = match size {
+        FilletSize::Legs([z1, z2]) => z1.max(z2),
+        FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
+    };
+    if let Some(thinner) = thinner_sheet(&fillet_joints(&line, parts).0, parts)
+        && legs > thinner + TOUCH
+    {
+        built.notices.push(WeldNotice::LargerThanParts { legs, thinner });
+    }
 }
 
 /// The metal a deep penetration fillet fuses past its corner, one body for each joint: under the

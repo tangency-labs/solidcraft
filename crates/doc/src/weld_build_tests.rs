@@ -399,8 +399,24 @@ fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
             s.size_by_leg = true;
         })
     };
-    assert!(build_weld(&fillet(good.to_vec()), &parts).is_ok());
+    assert!(!build_weld(&fillet(good.to_vec()), &parts).unwrap().notices.contains(&WeldNotice::PenetrationNotDrawn));
     assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
+    // pg2-1 #6: a penetration across the gap is drawn as the fused zone past the corner of the
+    // tab's side and the plate's top (legs 2.5, throat 1.77, s 4: 2.23 past the corner along the
+    // throat), into the tab and across the 0.3 opening
+    // (Test change: it was not drawn, with a notice)
+    let mut deep = fillet(good.to_vec());
+    deep.size.insert("s".into(), 4.0);
+    let got = build_weld(&deep, &parts).unwrap();
+    assert!(!got.notices.contains(&WeldNotice::PenetrationNotDrawn), "{:?}", got.notices);
+    assert_eq!(got.bodies.len(), 2);
+    use solidcraft_kernel::PointClass;
+    for (p, what) in [([9.5, 0.0, -0.5], "in the tab"), ([10.15, 0.0, -0.5], "across the opening")] {
+        let fused = got.bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
+        assert!(fused, "nothing fused {what} at {p:?}");
+    }
+    let past = got.bodies.iter().any(|b| b.classify_point([8.0, 0.0, -2.0].into()).unwrap() == PointClass::Inside);
+    assert!(!past, "fused deeper than s");
 }
 
 #[test]
@@ -1034,17 +1050,34 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
         assert!(!super::fillet_runs_closed(&s, &parts));
         built(&s, &parts)
     };
-    // the arrow side: beside the rod where it was picked, as long as the rod, a leg of 5 on the plate
+    // the arrow side: beside the rod where it was picked, as long as the rod, its legs of 5 from
+    // the corner under the rod's side (pg2-1: from the line of contact they made a sliver 1.3 mm
+    // high): 5 out on the plate past the rod's side, 5 up the rod, the groove under it filled
+    // (Test change: the legs are read from the rod's side, not the line of contact)
     let arrow = beads(&|_| ());
     assert_eq!(arrow.len(), 1);
     let on = arrow[0].exact_bounds().unwrap();
-    assert!(on.min.y > 0.0 && (on.max.y - 5.0).abs() < 1e-6, "{on:?}");
+    assert!(on.min.y > 0.0 && on.min.y < 1.0 && (on.max.y - 15.0).abs() < 1e-6 && (on.max.z - 5.0).abs() < 1e-6, "{on:?}");
     assert!((on.min.x + 30.0).abs() < 1e-6 && (on.max.x - 30.0).abs() < 1e-6 && on.min.z.abs() < 1e-6, "{on:?}");
+    // its section: under the rod (centre 10 up, radius 10) from where it stands 0.02 off the
+    // plate to the toe up its side at (8.66, 5), then the flat face down to the toe on the plate
+    // at 15; along the rod's 60
+    let (from, toe) = ((100.0 - 9.98_f64 * 9.98).sqrt(), 75.0_f64.sqrt());
+    let steps = 20_000;
+    let under_rod: f64 = (0..steps)
+        .map(|i| {
+            let x = from + (toe - from) * (f64::from(i) + 0.5) / f64::from(steps);
+            (10.0 - (100.0 - x * x).sqrt()) * (toe - from) / f64::from(steps)
+        })
+        .sum();
+    let area = under_rod + 0.5 * 5.0 * (15.0 - toe);
+    let volume = arrow[0].volume_at(1e-9).unwrap();
+    assert!((volume - 60.0 * area).abs() < 1e-3 * volume, "{volume} against {}", 60.0 * area);
     // the other side: the same bead on the rod's far side
     let other = beads(&|s| s.side = "other".into());
     assert_eq!(other.len(), 1);
     let off = other[0].exact_bounds().unwrap();
-    assert!(off.max.y < 0.0 && (off.min.y + 5.0).abs() < 1e-6, "{off:?}");
+    assert!(off.max.y < 0.0 && (off.min.y + 15.0).abs() < 1e-6, "{off:?}");
     let (here, there) = (arrow[0].volume_at(1e-9).unwrap(), other[0].volume_at(1e-9).unwrap());
     assert!(here > 0.0 && (here - there).abs() < 1e-6 * here, "{here} on the arrow side, {there} on the other");
     // both sides: one bead on each side
@@ -1057,9 +1090,25 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
         let end = around.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| (bb.min.x + bb.max.x) / 2.0 * x > 31.0);
         let bb = end.unwrap_or_else(|| panic!("no bead past the rod's end at x {}", 30.0 * x));
         let got = [bb.min.x.abs().min(bb.max.x.abs()), bb.min.x.abs().max(bb.max.x.abs()), bb.min.y, bb.max.y, bb.min.z, bb.max.z];
-        let want = [30.0, 35.0, -5.0, 5.0, 0.0, 5.0];
+        let want = [30.0, 35.0, -15.0, 15.0, 0.0, 5.0];
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "end at x {}: {got:?}", 30.0 * x);
+        // kept inside the side beads seen along the rod (toes ±15 on the plate, ±8.66 at 5 up
+        // the rod), so it meets them with hips: no wall in the air beside the end disc (pg2-1)
+        use solidcraft_kernel::PointClass;
+        let bead = around.iter().find(|b| b.exact_bounds().is_ok_and(|bb| (bb.min.x + bb.max.x) / 2.0 * x > 31.0)).unwrap();
+        let inside = |p: [f64; 3]| bead.classify_point([p[0] * x, p[1], p[2]].into()).unwrap() == PointClass::Inside;
+        // (y, z) 1 past the end disc, and whether the bead is there
+        for (y, z, want) in [(0.0, 2.0, true), (12.0, 1.0, true), (-12.0, 1.0, true), (14.0, 2.0, false), (-11.0, 3.5, false)] {
+            assert_eq!(inside([31.0, y, z]), want, "end at x {}: y {y} z {z}", 30.0 * x);
+        }
     }
+    // a rod 20 thick on a plate 8 thick takes legs of 5: nothing too large (pg2-1: the rays
+    // under the rod's curved side read a 2.0 chord as its thickness)
+    let line = vec![pick_by_ray("rod", &rod, [0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let told = build_weld(&s, &parts).unwrap().notices;
+    assert!(!told.iter().any(|n| matches!(n, WeldNotice::LargerThanParts { .. })), "{told:?}");
+    assert_eq!(super::thinner_sheet(&super::fillet_joints(&super::picked(&s, "line", &parts).unwrap(), &parts).0, &parts), Some(8.0));
     // both sides, each its own size (ISO 2553:2019 5.5.1): a leg of 5 here, of 3 on the far side
     let other = |s: &mut WeldSettings, weld_type: &str, size: (&str, f64)| {
         s.both_sides = true;
@@ -1069,7 +1118,7 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
     let apart = beads(&|s| other(s, "fillet", ("z", 3.0)));
     assert_eq!(apart.len(), 2);
     let (near, far) = (apart[0].exact_bounds().unwrap(), apart[1].exact_bounds().unwrap());
-    assert!((near.max.y - 5.0).abs() < 1e-6 && (far.min.y + 3.0).abs() < 1e-6, "{near:?} {far:?}");
+    assert!((near.max.y - 15.0).abs() < 1e-6 && (far.min.y + 13.0).abs() < 1e-6, "{near:?} {far:?}");
     // an other side these parts cannot take (a plug weld, with no hole): the arrow side is built
     // and the user is told why
     let line = vec![pick_by_ray("rod", &rod, [0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
@@ -1092,6 +1141,86 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
     let symbol = s.symbol().unwrap();
     let kind = |side: Option<&solidcraft_feature_weld::symbol_drawing::WeldSide>| side.map(|side| side.kind);
     assert_eq!((kind(symbol.arrow_side.as_ref()), kind(symbol.other_side.as_ref())), (Some(Kind::Fillet), Some(Kind::SingleBevelButt)));
+}
+
+#[test]
+fn a_fillet_whose_leg_runs_past_a_tab_s_top_is_built_to_it_and_says_so() {
+    // pg2-3: a tab standing 3 mm proud of the plate, 0.3 mm off the slot's wall; a3 has legs of
+    // 4.24, past the tab's top
+    let plate = block([0.0, -20.0, -10.0], [40.0, 20.0, 0.0]);
+    let tab = block([-8.3, -20.0, -20.0], [-0.3, 20.0, 3.0]);
+    let parts = [("tab", &tab), ("plate", &plate)];
+    let (t, p) = ([-0.3, 0.0, 1.5], [10.0, 0.0, 0.0]);
+    let line = vec![face("tab", face_at(&tab, [1.0, 0.0, 0.0], t), t), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let got = build_weld(&s, &parts).unwrap();
+    let capped = got.notices.iter().find_map(|n| match n {
+        WeldNotice::LegCapped { part, rising, asked, legs } => Some((part.clone(), *rising, *asked, *legs)),
+        _ => None,
+    });
+    let (part, rising, asked, legs) = capped.unwrap_or_else(|| panic!("no capped legs: {:?}", got.notices));
+    // legs of 3 at most, the tab's height above the plate (under 6 mm: AWS D1.1:2025 4.5.2.9)
+    assert!(part == "tab" && !rising && (asked - 3.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "{part} {rising} {asked}");
+    assert!(legs > 2.5 && legs <= 3.0 + 1e-6, "{legs}");
+    // its toe on the tab at the tab's top
+    let top = got.bodies.iter().map(|b| b.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max);
+    assert!((top - 3.0).abs() < 1e-6, "{top}");
+    // told in words: the part, the legs asked and built, the clause; no field's raw numbers
+    let text = got.notices.iter().find(|n| matches!(n, WeldNotice::LegCapped { .. })).and_then(WeldNotice::text).unwrap();
+    assert!(text.contains("tab") && text.contains("4.24") && text.contains(&format!("{legs:.2}")) && text.contains("4.5.2.9"), "{text}");
+    assert!(!text.contains("(0:") && !text.contains(", 1:"), "{text}");
+    // a 6 mm leg on a face 4.5 mm free: built to 4.5, the 1.5 mm shortfall told, not passed
+    // because the bead built
+    let tall = block([-8.3, -20.0, -20.0], [-0.3, 20.0, 4.5]);
+    let (t, p) = ([-0.3, 0.0, 2.0], [10.0, 0.0, 0.0]);
+    let line = vec![face("tab", face_at(&tall, [1.0, 0.0, 0.0], t), t), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let got = build_weld(&s, &[("tab", &tall), ("plate", &plate)]).unwrap();
+    let told = got.notices.iter().find(|n| matches!(n, WeldNotice::LegCapped { .. })).and_then(WeldNotice::text);
+    assert!(told.as_deref().is_some_and(|t| t.contains("4.50 mm") && t.contains("1.50 mm short")), "{:?}", got.notices);
+    // the refusal, where nothing builds, says which face in words too
+    let words = crate::weld_fillet_apart::FilletRefusal::LegPastFace { part: 1, legs: 4.24, fits: Some(3.0) }.to_string();
+    assert_eq!(words, "the fillet's leg 4.24 mm runs past the end of the face rising from the joint: legs up to 3.00 mm fit");
+}
+
+#[test]
+fn a_fillet_larger_than_its_thinner_part_builds_and_says_so() {
+    // pg2-1 #2: legs of 12 on a web 8 thick standing on a base 10 thick
+    let (web, base) = (block([-4.0, -20.0, 10.0], [4.0, 20.0, 60.0]), block([-40.0, -20.0, 0.0], [40.0, 20.0, 10.0]));
+    let parts = [("web", &web), ("base", &base)];
+    let (w, b) = ([4.0, 0.0, 30.0], [20.0, 0.0, 10.0]);
+    let notices = |z: f64| {
+        let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+        build_weld(&saved("fillet", &[("z", z)], vec![("line", line)], |s| s.face = "flat".into()), &parts).unwrap().notices
+    };
+    let told = notices(12.0);
+    assert!(told.contains(&WeldNotice::LargerThanParts { legs: 12.0, thinner: 8.0 }), "{told:?}");
+    let text = WeldNotice::LargerThanParts { legs: 12.0, thinner: 8.0 }.text().unwrap();
+    assert!(text.contains("Table 7.7") && text.contains("8.00"), "{text}");
+    // legs within the web's thickness: nothing to say
+    assert!(!notices(6.0).iter().any(|n| matches!(n, WeldNotice::LargerThanParts { .. })));
+}
+
+#[test]
+fn a_butt_weld_between_plates_far_apart_is_refused_naming_the_gap() {
+    use crate::weld_groove::GrooveRefusal;
+    // pg2-1 #3: the other plate moved 1 m away still got a groove 1 m wide
+    let weld = |g: f64| {
+        let (left, right) = (block([-g / 2.0 - 40.0, -20.0, 0.0], [-g / 2.0, 20.0, 8.0]), block([g / 2.0, -20.0, 0.0], [g / 2.0 + 40.0, 20.0, 8.0]));
+        let x = [1.0, 0.0, 0.0];
+        let (lw, rw, lo, ro) = ([-g / 2.0, 0.0, 4.0], [g / 2.0, 0.0, 4.0], [-g / 2.0 - 20.0, 0.0, 8.0], [g / 2.0 + 20.0, 0.0, 8.0]);
+        let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+        let area = vec![face("left", face_at(&left, UP, lo), lo), face("right", face_at(&right, UP, ro), ro)];
+        build_weld(&saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |_| ()), &[("left", &left), ("right", &right)])
+    };
+    // 4 apart: filled, within twice the 8 mm plates (AWS D1.1:2025 7.21.4.2)
+    assert!(weld(4.0).is_ok());
+    let far = weld(1000.0).err();
+    let refused = matches!(&far, Some(WeldBuildRefusal::Groove(GrooveRefusal::RootOpeningPastLimit { opening, limit }))
+        if (opening - 1000.0).abs() < 1e-6 && (limit - 16.0).abs() < 1e-9);
+    assert!(refused, "{far:?}");
+    let words = far.map(|e| e.to_string()).unwrap_or_default();
+    assert!(words.contains("1000.00 mm apart") && words.contains("984.00 mm closer"), "{words}");
 }
 
 #[test]

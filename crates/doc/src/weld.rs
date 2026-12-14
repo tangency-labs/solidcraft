@@ -964,6 +964,59 @@ pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opt
     }
     welds.iter().find_map(|weld| weld.settings.sources().find(|source| wanted.contains(source)).map(|source| (weld, source)))
 }
+/// The weld among `welds` that already lies where `settings` would (pg2-1 #4: two welds in exactly
+/// the same place were both kept), so a new one is refused: of the same type, picking the same
+/// faces and edges of the same parts in each pick group (wherever on them it was clicked) and the
+/// same fixed points, on a side the other one also covers, their footprints along the joint
+/// overlapping. A weld of another type on the same joint (a fillet over a groove) is not one, nor
+/// two intermittent welds of different lengths (they may interleave), nor a weld with no picks
+/// (a symbol only).
+pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<&'a WeldRecord> {
+    // each pick by its part and face or edge; a place on it (a spot's, a stud's, a tack's point)
+    // and a pick on no part by where it is too (to 0.001 mm)
+    let place = |s: &WeldSettings| -> BTreeSet<String> {
+        let at = |p: Option<[f64; 3]>| p.map(|p| format!("{:.3},{:.3},{:.3}", p[0], p[1], p[2])).unwrap_or_default();
+        s.picks
+            .iter()
+            .filter(|(group, _)| group.as_str() != "start")
+            .flat_map(|(group, picks)| {
+                picks.iter().map(move |p| match (&p.body, p.index) {
+                    (Some(body), Some(index)) if group != "point" && p.point.is_none() => format!("{group}|{body}|{index}|{}", p.edge.is_some()),
+                    _ => format!("{group}|{:?}|{:?}|{}|{}|{}", p.body, p.index, at(p.point), at(p.edge), at(p.face)),
+                })
+            })
+            .collect()
+    };
+    let wanted = place(settings);
+    if wanted.is_empty() {
+        return None;
+    }
+    let sides = |s: &WeldSettings| match (s.both_sides, s.side == "other") {
+        (true, _) => [true, true],
+        (false, true) => [false, true],
+        (false, false) => [true, false],
+    };
+    let mine = sides(settings);
+    // along the joint: the whole of it, or a From/To from the same start; two footprints overlap
+    // where the clearance between them, c = d − (a + b), is below zero (d between their middles,
+    // a and b their half lengths)
+    let overlap = |w: &WeldSettings| match (w.extent, settings.extent) {
+        (Some(p), Some(q)) => {
+            let (d, a, b) = (((p[0] + p[1]) - (q[0] + q[1])).abs() / 2.0, (p[1] - p[0]).abs() / 2.0, (q[1] - q[0]).abs() / 2.0);
+            w.picks.get("start") == settings.picks.get("start") && d - (a + b) < 0.0
+        }
+        _ => true,
+    };
+    welds.iter().find(|weld| {
+        let w = &weld.settings;
+        let theirs = sides(w);
+        w.weld_type == settings.weld_type
+            && ((mine[0] && theirs[0]) || (mine[1] && theirs[1]))
+            && (w.spans.is_none() || settings.spans.is_none() || w.spans == settings.spans)
+            && overlap(w)
+            && place(w) == wanted
+    })
+}
 /// The number a new weld gets: one past the highest; None past the limit.
 pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
     welds.iter().map(|w| w.number).max().unwrap_or(0).checked_add(1).filter(|n| *n <= MAX_NUMBER)
