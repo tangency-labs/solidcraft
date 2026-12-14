@@ -90,9 +90,13 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 // The name is the rest of the line as written, with its own spacing: `A  B` and
                 // `A B` are two names. A `#` in it is part of the name (`o Part #2`, as this
                 // crate's writer names a body called that), not a comment. A `#` right after the
-                // keyword (`o# note`) leaves no name at all.
+                // keyword (`o# note`) leaves no name at all. A tab or other control character
+                // becomes a space, as this crate's writer writes one: a body's name holds none.
                 let name = match raw.trim_start().split_once(char::is_whitespace) {
-                    Some(("o" | "g", rest)) => rest.trim().to_string(),
+                    Some(("o" | "g", rest)) => {
+                        let spaced: String = rest.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        spaced.trim().to_string()
+                    }
                     _ => String::new(),
                 };
                 if name.is_empty() || (!is_o && named_by_o) {
@@ -305,9 +309,10 @@ mod tests {
         let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), names);
-        let src = " \to \t Spaced \t out \t\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        // A tab or other control character in a name is one space, one at its edge none.
+        let src = " \to \t Spaced \t out\u{1}of\tdoors \u{1}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
         let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
-        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Spaced \t out"]);
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Spaced   out of doors"]);
     }
 
     #[test]
