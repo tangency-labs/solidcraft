@@ -1,6 +1,9 @@
 {
   "tabs": {
     "ASSEMBLE": {
+      "assemble.begin": {
+        "text_only": "Switches the workspace into Assemble mode; no model geometry changes."
+      },
       "assembly.constraint.create": {
         "text_only": "Chooses a mating relation and references; each relation depends on the selected assembly geometry."
       },

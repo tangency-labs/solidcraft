@@ -17652,9 +17652,17 @@ mod tests {
         let sources: Vec<_> = solidcraft_look::themes::BUILTIN.iter().copied().filter(|(id, _)| matches!(*id, "1-bit" | "1-bit-dark")).collect();
         assert_eq!(sources.len(), 2, "both 1-bit palettes are embedded");
         let monochrome = solidcraft_ui_kit::theme_files::read_builtin(&sources).unwrap();
-        for t in [Tokens::light(), Tokens::dark()].into_iter().chain(monochrome.iter().map(solidcraft_ui_kit::theme_files::resolve)) {
+        let colour = [Tokens::light(), Tokens::dark()].into_iter().map(|t| (t, false));
+        for (t, one_bit) in colour.chain(monochrome.iter().map(|f| (solidcraft_ui_kit::theme_files::resolve(f), true))) {
             let (ordinary_fill, ordinary_edge) = construction_plane_capture_style(&t, false, false);
-            assert!(ordinary_fill.a() > 0 && ordinary_fill.a() < 255);
+            if one_bit {
+                // One-bit themes use only opaque black and white (theme_files_tests::
+                // one_bit_themes_are_complete_opaque_black_and_white), and their ordinary
+                // construction planes are drawn opaque too, so the capture plane is opaque there.
+                assert_eq!(ordinary_fill.a(), 255);
+            } else {
+                assert!(ordinary_fill.a() > 0 && ordinary_fill.a() < 255);
+            }
             for (selected, hovered) in [(true, false), (false, true)] {
                 let (fill, edge) = construction_plane_capture_style(&t, selected, hovered);
                 assert_eq!(fill.a(), ordinary_fill.a(), "picks keep the same transparency");
