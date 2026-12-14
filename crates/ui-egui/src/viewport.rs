@@ -11357,6 +11357,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.tool.is_none()
             && app.dialog.is_none()
             && !joint_handle_pointer
+            // Edit Canvas owns a press on its image or grips and the drag that follows, release
+            // frame included: ink under the image stays still. An ink move already under way may
+            // still pass over the image.
+            && !canvas_dragging
+            && (!canvas_handle_pointer || app.viewport.ink_move.is_some())
             && ui.is_enabled()
             && !held
             && primary_nav.is_none()
@@ -11374,6 +11379,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !layered
         && !held
         && !ink_drag
+        // A pointer moving onto Edit Canvas's image draws a frame, which sets the move cursor.
+        && !crate::browser_canvas::grips_shown(app)
         && !flat
         && !corner_hovered
         && !manipulator_dragging

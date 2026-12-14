@@ -3526,7 +3526,13 @@ pub(crate) enum CanvasGripKind {
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasEditDrag {
     pub(crate) kind: CanvasGripKind,
-    pub(crate) depth: usize,
+    /// The design when the grip was pressed: the drag's one undo step holds it, so the step is
+    /// found by this, not by the undo stack's length (which stays at its limit when full).
+    pub(crate) start: std::sync::Arc<Document>,
+    /// Whether the drag has made its undo step yet.
+    pub(crate) stepped: bool,
+    /// The redo steps at the press, put back when Esc cancels the drag.
+    pub(crate) redo: Vec<solidcraft_engine::Snapshot>,
     pub(crate) pointer: [f64; 2],
     pub(crate) center: [f64; 2],
     pub(crate) width: f64,
