@@ -14000,3 +14000,164 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
         failures.join("\n")
     );
 }
+
+/// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
+/// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
+/// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
+#[test]
+fn a_loft_cut_to_a_nearly_centred_tangent_tip_keeps_the_pole() {
+    all_fixes();
+    // Both fits used to change the tip's chart. The first opened the pole into a
+    // revolution's small ring. The second kept the net but gave it a sphere definition.
+    for ([x, z], [dx, dz]) in [([7.0, 3.0], [-1e-10, -2e-10]), ([0.0, 0.0], [2e-10, 1e-10])] {
+        let block = make_box([x - 3.0, 0.0, z - 3.0], [6.0, 4.0, 6.0]).unwrap();
+        let tip = [x + dx, 1.0, z + dz];
+        let loft = solidcore_ops::sweep::loft_to_point_tangent(
+            &[Curve::Arc {
+                center: [x, 0.0, z],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 1.0,
+                start: 0.0,
+                end: TAU,
+            }],
+            tip,
+        )
+        .unwrap();
+        assert!(loft.check(CheckLevel::All).unwrap().is_valid());
+        let cut = boolean(block, loft, BooleanOp::Subtract).unwrap().unwrap();
+
+        // The box keeps its six faces, twelve edges and eight vertices. The pocket adds
+        // one wall, a rim and a seam, and two vertices (the seam's ends on rim and tip).
+        one_valid_solid_of_volume(&cut, [7, 14, 10], 144.0 - 2.0 * PI / 3.0, 1e-9);
+        let record = cut.to_record().unwrap().0;
+        assert_eq!(record.shells.len(), 1);
+        assert_eq!(
+            record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, Surface::RationalSpline { .. }))
+                .count(),
+            1,
+            "the wall keeps its rational spline at {tip:?}"
+        );
+        assert!(
+            record.vertices.iter().any(|v| v.point == tip),
+            "the cut keeps the exact pole at {tip:?}"
+        );
+    }
+}
+
+/// #32155: two linked tori (A about Z at origin with R=30*s, r=15*s; B revolved from the
+/// circle at (60*s, 0, 0) in XY around (30*s, 0, 0) along +Y) touch tangentially along two
+/// circles and share no volume. Their intersection must come back empty (`Ok(None)`) at every
+/// scale and pose, even though B's seam circle meets the first contact circle at (45*s, 0, 0)
+/// and starts/ends at (75*s, 0, 0).
+#[test]
+fn issue_32155_linked_tori_touching_along_two_circles_intersect_empty() {
+    use solidcore::math::det::DetMath;
+    use solidcore_ops::make_torus;
+    use solidcore_ops::sweep::{revolve, Curve};
+
+    let turn_xf = |shift: [f64; 3], turned: bool| -> [[f64; 4]; 4] {
+        if !turned {
+            return [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [shift[0], shift[1], shift[2], 1.0],
+            ];
+        }
+        // Rigid rotation about (1, 2, 2)/3 by 0.7 rad, followed by translation `shift`.
+        let (ux, uy, uz) = (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0);
+        let (c, s) = (0.7_f64.det_cos(), 0.7_f64.det_sin());
+        let t = 1.0 - c;
+        [
+            [
+                t * ux * ux + c,
+                t * ux * uy + s * uz,
+                t * ux * uz - s * uy,
+                0.0,
+            ],
+            [
+                t * uy * ux - s * uz,
+                t * uy * uy + c,
+                t * uy * uz + s * ux,
+                0.0,
+            ],
+            [
+                t * uz * ux + s * uy,
+                t * uz * uy - s * ux,
+                t * uz * uz + c,
+                0.0,
+            ],
+            [shift[0], shift[1], shift[2], 1.0],
+        ]
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases: &[(&str, f64, bool, [f64; 3])] = &[
+        ("scale 0.01 origin", 0.01, false, [0.0; 3]),
+        ("scale 0.01 turned", 0.01, true, [0.0; 3]),
+        ("scale 0.01 far", 0.01, false, far),
+        ("scale 0.01 turned+far", 0.01, true, far),
+        ("scale 1 origin", 1.0, false, [0.0; 3]),
+        ("scale 1 turned", 1.0, true, [0.0; 3]),
+        ("scale 1 far", 1.0, false, far),
+        ("scale 1 turned+far", 1.0, true, far),
+        ("scale 1000 origin", 1000.0, false, [0.0; 3]),
+        ("scale 1000 turned", 1000.0, true, [0.0; 3]),
+        ("scale 1000 far", 1000.0, false, far),
+        ("scale 1000 turned+far", 1000.0, true, far),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for &(label, s, turned, shift) in cases {
+            let a = make_torus([0.0; 3], 30.0 * s, 15.0 * s).unwrap();
+            let b = revolve(
+                &[Curve::Arc {
+                    center: [60.0 * s, 0.0, 0.0],
+                    axis: [0.0, 0.0, -1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 15.0 * s,
+                    start: 0.0,
+                    end: 2.0 * PI,
+                }],
+                [30.0 * s, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                2.0 * PI,
+                true,
+            )
+            .unwrap();
+            if turned || shift != [0.0; 3] {
+                let xf = turn_xf(shift, turned);
+                a.transform(&xf).unwrap();
+                b.transform(&xf).unwrap();
+            }
+            match boolean(a, b, BooleanOp::Intersect) {
+                Ok(None) => {}
+                Ok(Some(res)) => {
+                    let vol = res.volume(1e-7).unwrap_or(f64::NAN);
+                    failures.push(format!(
+                        "{label} all_on={all_on}: expected empty intersection, got body vol={vol}"
+                    ));
+                }
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32155 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

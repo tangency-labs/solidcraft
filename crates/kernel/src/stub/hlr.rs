@@ -90,6 +90,14 @@ pub fn prepare_unless_freeform(b: &Brep, opts: &Options, cancel: &dyn Fn() -> bo
     Err(REFUSED)
 }
 
+/// [`prepare_unless_freeform`] of a body: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<Prepared>, HlrError> {
+    Err(REFUSED)
+}
+
 /// Apply the clips: no prepared body exists to clip.
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
     match *prepared {}
