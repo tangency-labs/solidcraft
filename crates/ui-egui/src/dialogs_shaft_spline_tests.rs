@@ -289,7 +289,7 @@ fn the_painter_draws_the_outline_circles_and_master_arc_inside_its_rectangle() {
 /// A 30 mm shaft, 60 mm long, a pick on its outside near the top, and a pick on its top end, the face the teeth
 /// start from.
 fn picked_shaft() -> (Session, Sel, Sel) {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.cylinder", &json!({"radius": 15, "height": 60, "body_name": "Shaft"})).unwrap();
     let face = |index: usize, point: Vec3| Sel::Face { body: "Shaft".into(), index, point };
     (s, face(0, Vec3::new(15.0, 0.0, 55.0)), face(1, Vec3::new(5.0, 0.0, 60.0)))
@@ -519,7 +519,7 @@ fn the_rows_start_from_a_picked_shaft_and_a_typed_size_stays() {
 /// negative size is sent too, and the command refuses it.
 #[test]
 fn a_chamfer_given_by_an_expression_is_sent_even_where_it_comes_to_zero() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("parameters.add", &json!({"name": "c", "expression": "0 mm"})).unwrap();
     let doc = &session.doc;
     let typed = |text: &str| json!(crate::length_input::expression(doc, text, ValueKind::Length));

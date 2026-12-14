@@ -1,11 +1,12 @@
 # SolidCraft: instructions for agents
 
-SolidCraft: clean-room Rust parametric CAD (sketch solver, timeline, B-rep, egui). Hard rules and skill router. Humans: CONTRIBUTING.md.
+SolidCraft: clean-room Rust parametric CAD. Hard rules and skill router. Humans: CONTRIBUTING.md.
 
 ## Start here
 Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, `good first issue`, `needs-triage`. Architecture: `docs/architecture.md`.
 
 ## Hard rules (what enforces each)
+- Title-bar items, new modes, non-kit UI, gamed checks: never accepted; ask the owner first: `.agents/skills/solidcraft-contributing/SKILL.md`.
 - Platform integrations need maintainer approval: `.agents/skills/solidcraft-packaging/SKILL.md`.
 - Never copy other products' code, icons, text or templates; never drive or take data from commercial CAD. `.agents/skills/solidcraft-ground-rules/SKILL.md`.
 - No GPL/LGPL/AGPL code, not even reading it (OpenCASCADE, FreeCAD, SolveSpace, CadQuery, LibreCAD, QCAD): `cargo xtask licences --check`.
@@ -13,8 +14,8 @@ Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, 
 - Never crash: no unwrap/expect/panic/unsafe outside tests; errors use `Result`; input is hostile: clippy `-D warnings`, `hostile_params_never_panic`.
 - Model decisions (operations, bodies, face/edge picks and names, depths, nearness) use exact geometry; meshes only for display, export, previews, mesh bodies (`xtask/mesh-decisions/` only shrinks): `cargo xtask mesh-decisions`.
 - Everything is a command; programmatic calls never open dialogs: `.agents/skills/solidcraft-commands/SKILL.md`.
-- Kernel operations (any CAD app needs them) go in `solidcore/`; one feature's math goes in a `crates/feature-*` crate that uses `crates/math` and reaches the kernel only through `kernel-api` (no `solidcore*` dependency): `.agents/skills/solidcraft-layers/SKILL.md`.
-- Only `crates/kernel` uses truck; solidcore only via `solidcore-ops`/`-tess`/`-record` (`xtask/solidcore-seam.txt`): `cargo xtask layers`/`app-geometry`, `docs/layers.md`.
+- All geometry maths goes in `solidcore/`, from every crate; feature crates keep only choices: `.agents/skills/solidcraft-layers/SKILL.md`.
+- Only `crates/kernel` uses truck; solidcore only via the adapter, except `cad-values`, `cad-mesh` and its open maths crates: `cargo xtask layers`/`app-geometry`, `solidcore/docs/layers.md`.
 - One outer UI container, one camera path (`navigation::handle`), colours from theme tokens: `cargo xtask ui-containers`.
 - Rust-only app code; builds for wasm: `cargo xtask wasm`, `cargo xtask web-offline-test`.
 - Name: SolidCraft; old name: `docs/compatibility.md`.

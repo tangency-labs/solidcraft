@@ -5,6 +5,7 @@
 //! compliant stop's half period, and hostile input.
 
 use crate::*;
+use cad_geom::det::DetMath;
 
 const G: f64 = STANDARD_GRAVITY;
 
@@ -361,8 +362,8 @@ fn a_linear_damper_with_a_return_spring_is_a_damped_oscillator_and_gives_the_spr
     let traj = ok(simulate(&model, &Settings::rk4(1.0, 1e-4, 0.05)));
     let (w0, zeta) = ((k / m).sqrt(), c / (2.0 * (k * m).sqrt()));
     let (sigma, wd) = (zeta * w0, w0 * (1.0 - zeta * zeta).sqrt());
-    let t_peak = (wd / sigma).atan() / wd;
-    let x_max = v0 / wd * (-sigma * t_peak).exp() * (wd * t_peak).sin();
+    let t_peak = (wd / sigma).det_atan() / wd;
+    let x_max = v0 / wd * (-sigma * t_peak).det_exp() * (wd * t_peak).det_sin();
     assert_eq!(traj.impacts.len(), 1, "{:?}", traj.impacts);
     let hit = impact(&traj, 0);
     assert_eq!((hit.on, hit.bound), (ImpactOn::EndStop(0), Bound::Max));
@@ -374,7 +375,7 @@ fn a_linear_damper_with_a_return_spring_is_a_damped_oscillator_and_gives_the_spr
     // It leaves backwards at ω₀·x_max, and the damper took the kinetic energy it did not give back.
     let end = last(&traj);
     near(rate(end), -w0 * x_max, 1e-3, "rate on leaving");
-    near(hit.absorbed_energy, 0.5 * m * (v0 * v0 - rate(end).powi(2)), 0.5, "absorbed");
+    near(hit.absorbed_energy, 0.5 * m * (v0 * v0 - rate(end).det_powi(2)), 0.5, "absorbed");
     near(books(end), books(&traj.samples[0]), 0.5, "energy books");
     near(traj.stop_energy.first().copied().unwrap_or(f64::NAN), hit.absorbed_energy, 1e-6, "the element's own energy");
 }
@@ -398,10 +399,10 @@ fn a_quadratic_damper_bottoms_out_on_the_stop_behind_it() {
     near(soft.peak_force.unwrap_or(f64::NAN), c * v0 * v0, 1e-2, "peak force c·v²");
     assert!(soft.bottomed_out, "{soft:?}");
     near(soft.stroke_used.unwrap_or(f64::NAN), stroke, 1e-6, "stroke used");
-    let v_end = v0 * (-c * stroke / m).exp();
+    let v_end = v0 * (-c * stroke / m).det_exp();
     near(soft.absorbed_energy, 0.5 * m * (v0 * v0 - v_end * v_end), 1.0, "damper energy");
     // The stop meets it at 60.65 mm/s, after (e^(½) − 1)/(0.05·v₀) s of stroke.
-    near(hard.time, 0.5 + ((c * stroke / m).exp() - 1.0) / (c / m * v0), 1e-4, "stop time");
+    near(hard.time, 0.5 + ((c * stroke / m).det_exp() - 1.0) / (c / m * v0), 1e-4, "stop time");
     near(hard.arrival_speed, v_end, 1e-3, "stop arrival");
     near(hard.absorbed_energy, 0.5 * m * v_end * v_end, 0.5, "stop energy");
     let end = last(&traj);
@@ -480,7 +481,7 @@ fn a_damped_compliant_stop_dissipates_what_it_does_not_give_back() {
     let hit = impact(&traj, 0);
     let end = last(&traj);
     assert!(rate(end) < 0.0 && rate(end).abs() < 100.0, "{}", rate(end));
-    near(hit.absorbed_energy, 1e4 - 0.5 * 2.0 * rate(end).powi(2), 0.5, "absorbed");
+    near(hit.absorbed_energy, 1e4 - 0.5 * 2.0 * rate(end).det_powi(2), 0.5, "absorbed");
     near(books(end), books(&traj.samples[0]), 0.5, "energy books");
 }
 
@@ -617,7 +618,7 @@ fn a_tabulated_damper_under_a_steady_push_creeps_without_chattering() {
     // 1000 mN.
     let arrival = (2.0 * 1000.0 * 80.0_f64).sqrt();
     near(hit.arrival_speed, arrival, 1e-3, "arrival");
-    near(hit.stroke_used.unwrap_or(f64::NAN), arrival.powi(2) / (2.0 * 7000.0), 0.1, "stroke used");
+    near(hit.stroke_used.unwrap_or(f64::NAN), arrival.det_powi(2) / (2.0 * 7000.0), 0.1, "stroke used");
     near(rate(last(&traj)), 0.125, 0.01, "creep speed");
     assert!(traj.samples.iter().filter(|s| s.time >= 0.5).all(|s| rate(s) > 0.0), "the speed changed sign");
 }

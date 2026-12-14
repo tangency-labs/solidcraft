@@ -182,6 +182,31 @@ pub struct Project {
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
+/// Which side of the mirror plane keeps its shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorKeep {
+    /// The side the plane normal points to.
+    #[default]
+    Positive,
+    /// The side opposite the plane normal.
+    Negative,
+    /// Both sides meet halfway.
+    Average,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MakeSymmetric {
+    /// One of the Form's own mirror planes: 0 (YZ), 1 (XZ), 2 (XY). Give this or `plane`.
+    pub axis: Option<usize>,
+    /// Any other plane: an origin plane, a construction plane, {origin?, normal} or a picked
+    /// planar face {face, body?, index?}.
+    pub plane: Option<super::types::PlaneOrFace>,
+    #[serde(default)]
+    pub keep: MirrorKeep,
+    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    pub tolerance: Option<f64>,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
@@ -190,6 +215,11 @@ pub struct Empty {}
 pub struct Commit {
     pub name: Option<String>,
     pub operation: Option<String>,
+    /// `true` makes the Form in its own component; `false` takes an edited Form out of the
+    /// component it started.
+    pub new_component: Option<bool>,
+    /// The name of the component `new_component` makes.
+    pub component_name: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,
@@ -284,6 +314,7 @@ pub struct ToolPreview {
     pub matching: Option<Match>,
     pub topology: Option<Topology>,
     pub project: Option<Project>,
+    pub make_symmetric: Option<MakeSymmetric>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
 }
@@ -402,6 +433,10 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Retained authoring data whose external support needs explicit reattachment (null when
+    /// there is none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<String>,
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,
@@ -429,8 +464,18 @@ pub struct Reply {
     pub tool_preview: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<serde_json::Value>,
+    /// The Form's own mirror plane through its origin (0 YZ, 1 XZ, 2 XY); null with symmetry off,
+    /// but also with a mirror about another plane, an offset one included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<usize>,
+    /// The mirror plane whenever the Form is mirrored: {origin, normal} in mm in the editor's
+    /// frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_plane: Option<serde_json::Value>,
+    /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
+    /// largest_move, mismatched, deviation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub make_symmetric: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

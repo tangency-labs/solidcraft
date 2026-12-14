@@ -19,7 +19,7 @@ use crate::bspline::{HPoint, SplineError, SplineResult};
 use cad_values::Vec3;
 
 /// Most basis functions a space used for interpolation may have (its systems are solved densely).
-pub const MAX_SPACE_DIMENSION: usize = cad_nurbs::spline_space::MAX_SPACE_DIMENSION;
+pub const MAX_SPACE_DIMENSION: usize = solidcore_nurbs::spline_space::MAX_SPACE_DIMENSION;
 
 /// Values a spline can carry: numbers and points (vectors).
 pub trait Linear: Copy {
@@ -112,8 +112,8 @@ impl Linear for HPoint {
 /// The application's error for a spline-space refusal: the words it gave through the kernel's
 /// spline-space categories (degree -> unsupported, storage and memory -> too large, the rest
 /// invalid by kind).
-pub(crate) fn failure(error: cad_nurbs::spline_space::Refusal) -> SplineError {
-    use cad_nurbs::spline_space::Refusal;
+pub(crate) fn failure(error: solidcore_nurbs::spline_space::Refusal) -> SplineError {
+    use solidcore_nurbs::spline_space::Refusal;
     match error {
         Refusal::Input | Refusal::Index => SplineError::Invalid("spline-space arguments are invalid".into()),
         Refusal::Knots => SplineError::Invalid("the knot spaces are invalid or incompatible".into()),
@@ -133,18 +133,18 @@ fn value<T: Linear>([x, y, z, w]: [f64; 4]) -> T {
     T::from_h(HPoint { x, y, z, w })
 }
 
-/// Opaque clamped space; its numerical operators are cad-nurbs'.
+/// Opaque clamped space; its numerical operators are solidcore-nurbs'.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Space(cad_nurbs::spline_space::Space);
+pub struct Space(solidcore_nurbs::spline_space::Space);
 impl Space {
     pub fn new(degree: usize, knots: Vec<f64>) -> SplineResult<Self> {
-        cad_nurbs::spline_space::Space::new(degree, knots).map(Self).map_err(failure)
+        solidcore_nurbs::spline_space::Space::new(degree, knots).map(Self).map_err(failure)
     }
     pub fn polynomial(degree: usize, a: f64, b: f64) -> SplineResult<Self> {
-        cad_nurbs::spline_space::Space::polynomial(degree, a, b).map(Self).map_err(failure)
+        solidcore_nurbs::spline_space::Space::polynomial(degree, a, b).map(Self).map_err(failure)
     }
     pub fn with_breaks(degree: usize, breaks: &[f64]) -> SplineResult<Self> {
-        cad_nurbs::spline_space::Space::with_breaks(degree, breaks).map(Self).map_err(failure)
+        solidcore_nurbs::spline_space::Space::with_breaks(degree, breaks).map(Self).map_err(failure)
     }
     pub fn degree(&self) -> usize {
         self.0.degree()
@@ -171,20 +171,20 @@ impl Space {
         self.0.refined(breaks).map(Self).map_err(failure)
     }
 }
-pub use cad_nurbs::spline_space::Cond;
+pub use solidcore_nurbs::spline_space::Cond;
 /// A factored interpolation operator retaining the application's borrowed-space interface.
 #[derive(Clone, Debug)]
 pub struct Interpolant {
     space: Space,
-    operator: cad_nurbs::spline_space::Interpolant,
+    operator: solidcore_nurbs::spline_space::Interpolant,
 }
 impl Interpolant {
     pub fn new(space: Space, conds: Vec<Cond>) -> SplineResult<Self> {
-        let operator = cad_nurbs::spline_space::Interpolant::new(space.0.clone(), conds).map_err(failure)?;
+        let operator = solidcore_nurbs::spline_space::Interpolant::new(space.0.clone(), conds).map_err(failure)?;
         Ok(Self { space, operator })
     }
     pub fn lowest(conds: Vec<Cond>, a: f64, b: f64) -> SplineResult<Self> {
-        let operator = cad_nurbs::spline_space::Interpolant::lowest(conds, a, b).map_err(failure)?;
+        let operator = solidcore_nurbs::spline_space::Interpolant::lowest(conds, a, b).map_err(failure)?;
         let space = Space(operator.space().clone());
         Ok(Self { space, operator })
     }
@@ -196,23 +196,24 @@ impl Interpolant {
     }
     pub fn fit<T: Linear>(&self, data: &[T]) -> SplineResult<Vec<T>> {
         if data.len() != self.conds().len() {
-            return Err(failure(cad_nurbs::spline_space::Refusal::CurveDefinition));
+            return Err(failure(solidcore_nurbs::spline_space::Refusal::CurveDefinition));
         }
         self.operator.fit(&raw(data)).map(|v| v.into_iter().map(value).collect()).map_err(failure)
     }
 }
-/// Carry values into an exactly containing spline space (cad-nurbs).
+/// Carry values into an exactly containing spline space (solidcore-nurbs).
 pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Vec<T>> {
     if ctrl.len() != from.count() {
-        return Err(failure(cad_nurbs::spline_space::Refusal::CurveDefinition));
+        return Err(failure(solidcore_nurbs::spline_space::Refusal::CurveDefinition));
     }
-    cad_nurbs::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
+    solidcore_nurbs::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prelude::*;
+    use cad_geom::det::DetMath;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-10
@@ -244,8 +245,8 @@ mod tests {
     /// with derivative conditions at both ends (values exact at the samples).
     #[test]
     fn spline_interpolation_with_end_derivatives() {
-        let f = |t: f64| (2.0 * t).sin();
-        let df = |t: f64| 2.0 * (2.0 * t).cos();
+        let f = |t: f64| (2.0 * t).det_sin();
+        let df = |t: f64| 2.0 * (2.0 * t).det_cos();
         let ts: Vec<f64> = (0..=8).map(|k| k as f64 / 8.0).collect();
         let mut conds: Vec<Cond> = ts.iter().map(|&t| Cond { t, der: 0 }).collect();
         conds.push(Cond { t: 0.0, der: 1 });
@@ -273,7 +274,7 @@ mod tests {
         let to = Space::with_breaks(3, &[0.0, 0.2, 0.5, 0.7, 1.0]).unwrap();
         let out = embed(&from, &ctrl, &to).unwrap();
         let spline = Space::with_breaks(3, &[0.0, 0.5, 1.0]).unwrap();
-        let sctrl: Vec<f64> = (0..spline.count()).map(|i| (i as f64 * 1.7).sin()).collect();
+        let sctrl: Vec<f64> = (0..spline.count()).map(|i| (i as f64 * 1.7).det_sin()).collect();
         let finer = spline.refined(&[0.25, 0.5, 0.8]).unwrap();
         let sout = embed(&spline, &sctrl, &finer).unwrap();
         for k in 0..=20 {

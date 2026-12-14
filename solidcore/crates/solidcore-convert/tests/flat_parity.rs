@@ -188,7 +188,7 @@ fn kind(face: &Value) -> String {
     face["surface"]["kind"].as_str().unwrap_or("?").to_owned()
 }
 
-fn one(name: &str, record: &Record, trusted: bool, fixes: &UpstreamFixes, t: &mut Tally) {
+fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut Tally) {
     t.bodies += 1;
     // a sheet face used on its reverse side: the kernel uses each face of a sheet forward and
     // turns that face's surface over instead (#13640), so the record comes back with the face
@@ -208,7 +208,7 @@ fn one(name: &str, record: &Record, trusted: bool, fixes: &UpstreamFixes, t: &mu
         _ => false,
     });
     let mut k = Kernel::new(&KernelOptions::default());
-    k.fixes = *fixes;
+    k.fixes = fixes;
     let built = match to_kernel(&mut k, record, trusted) {
         Ok((b, _)) => Ok(b),
         Err(Unsupported::NotYet(w)) if w.contains("healer") => {
@@ -536,7 +536,7 @@ fn parity(stride: usize) {
                 &format!("{short}:{id}"),
                 &record,
                 how["trusted"].as_bool().unwrap_or(true),
-                &fixes,
+                fixes,
                 &mut t,
             );
         }
@@ -607,7 +607,7 @@ fn parity(stride: usize) {
         // differs is pinned above, and the rest must be identical or within rounding.
         assert_eq!(
             (t.bodies - t.identical - t.rounding_only, t.rounding_only),
-            (pinned.len(), 38), // 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding
+            (pinned.len(), 41), // 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding; 41 with the cabin block of #26766's last slice, whose 3, 5 and 8 mm cases each hold it (shell/26766-shell-cabin-block-with-two-rear-rounds-*)
             "bodies that differ, bodies within rounding"
         );
         // the largest rounding difference, relative (#3137: 4.885e-16)
