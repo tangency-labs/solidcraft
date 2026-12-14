@@ -614,7 +614,7 @@ fn link_source_bodies_only(src: &LinkSource) -> bool {
 }
 
 fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
-    let vals = if sketch_plane_needs_params(doc, id) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
+    let vals = if sketch_plane_needs_params(doc, id) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     sketch_plane_with(doc, &vals, id, st)
 }
 
@@ -795,7 +795,7 @@ pub(super) fn wire_context(
     named: &[&str],
 ) -> Option<(std::collections::BTreeMap<String, solidcraft_doc::expr::Value>, solidcraft_doc::ModelState, Plane, (u64, solidcraft_doc::Mat))> {
     let doc = placed_candidate(s, &s.doc);
-    let (vals, _) = doc.param_values();
+    let vals = doc.evaluation_values();
     let before = s.model.state_before(id);
     let mut bodies = super::sketch_store::read(&doc, id).ok()?.linked_bodies();
     bodies.extend_from_slice(named);
@@ -874,7 +874,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         || !sk.patterns.is_empty()
         || sk.points.iter().any(|p| p.exprs.is_some())
         || sk.links.iter().any(|l| link_source_needs_params(&l.source));
-    let vals = if needs_params { doc.param_values().0 } else { std::collections::BTreeMap::new() };
+    let vals = if needs_params { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     // A text's outlines are rebuilt from its numbers: the ones its expressions give come first
     // (an expression that cannot be evaluated leaves the text as it was).
     let _ = doc.apply_text_values(&vals, sk);
@@ -949,7 +949,7 @@ pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) 
     if !matches!(src, LinkSource::Axis { .. } | LinkSource::ConstructionAxis { .. }) {
         return Err(bad(cmd, "the mirror line must be a straight sketch curve or an axis"));
     }
-    let (vals, _) = doc.param_values();
+    let vals = doc.evaluation_values();
     // In the sketch's frame, as every projection resolves (a sketch of a placed part).
     let frame = sketch_frame(s, &doc, id);
     let r = resolve_at(&doc, &vals, &st, &plane, LinkKind::Project, &src, frame.as_ref())?;
@@ -980,7 +980,7 @@ pub(super) fn resolve_new_placed(
     placement: &LinkPlacement,
 ) -> Result<NewLink> {
     let vals =
-        if sketch_plane_needs_params(doc, id) || link_source_needs_params(src) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
+        if sketch_plane_needs_params(doc, id) || link_source_needs_params(src) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     let raw = s.model.state_before(id);
     let shown = placed_candidate(s, doc);
     let framed = state_for_sketch_scoped(s, &shown, id, &raw, &[], true)?;
@@ -1079,8 +1079,11 @@ fn add_link_unless_present(
         return Ok(Some(link));
     }
     let doc = placed_candidate(s, doc);
-    let vals =
-        if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
+    let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
+        doc.evaluation_values()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let st = s.model.state_before(id);
     // The model as the sketch's component sees it.
     let st = state_for_sketch_scoped(s, &doc, id, &st, &src.bodies(), link_source_bodies_only(&src))?;
