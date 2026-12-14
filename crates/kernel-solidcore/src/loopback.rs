@@ -983,6 +983,16 @@ impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
         let (hits, untested) = self.0.ray_known(v3(origin), v3(direction), accept, reach);
         (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect(), untested.map(|f| f as u64))
     }
+
+    fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+        self.0.cylinder_angle_in_v(usize::try_from(face).ok()?)
+    }
+
+    fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<solidcraft_kernel_api::query::AxialExtent> {
+        self.0
+            .cylinder_axial_extent(usize::try_from(face).ok()?, tolerance)
+            .map(|e| solidcraft_kernel_api::query::AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
+    }
 }
 
 fn v3(a: [f64; 3]) -> solidcore_record::Vec3 {
