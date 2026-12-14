@@ -705,6 +705,12 @@ impl ModelBody {
     /// Display mesh, computed once: chord tolerance 1/1000 of the body size, and no facet of a
     /// curved face or edge turning more than [`kernel::DISPLAY_ANGLE`], so that a bend or a
     /// hole that is small beside the body is still drawn round.
+    #[cfg(test)]
+    pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
+        self.mesh = Arc::new(OnceLock::from(Arc::new(mesh)));
+        self
+    }
+
     pub fn mesh(&self) -> Arc<Mesh> {
         // From the reference mesher, not the display plan: the model reads this mesh (holes
         // finding their surface, picks naming their face, sketch planes), and a different

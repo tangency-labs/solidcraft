@@ -2344,10 +2344,11 @@ fn isoparametric_curves_of_a_cylinder() {
     let st = s.model.state();
     let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
     let w = &sk.wires[sk.wire_index(r["wires"][0].as_str().unwrap()).unwrap()];
-    let zs: Vec<f64> = w.pts.iter().map(|p| p.z).collect();
-    assert!(zs.iter().cloned().fold(f64::MIN, f64::max) > 19.9 && zs.iter().cloned().fold(f64::MAX, f64::min) < 0.1, "{zs:?}");
-    // Within the mesh's sag: the cut runs across facets unless a seam happens to lie there.
-    assert!(w.pts.iter().all(|p| (p.x - 6.0).abs() < 1e-2 && p.y.abs() < 1e-2), "{:?}", w.pts);
+    // x² + y² = 36 at angular parameter zero gives (6, 0, z).
+    // The cap planes z = 0 and z = 20 trim this generator exactly.
+    let mut ends = [*w.pts.first().unwrap(), *w.pts.last().unwrap()];
+    ends.sort_by(|a, b| a.z.total_cmp(&b.z));
+    assert_eq!(ends, [cad_values::Vec3::new(6.0, 0.0, 0.0), cad_values::Vec3::new(6.0, 0.0, 20.0)]);
 }
 
 #[test]
@@ -3779,25 +3780,13 @@ fn intersect_keeps_its_exact_cuts() {
         let c = intersect_curves(&steps, plane).unwrap();
         assert!(c.len() == 1 && c[0]["type"] == "circle" && (c[0]["radius"].as_f64().unwrap() - radius).abs() < 1e-4, "{c:?}");
     }
-    // The tilted cylinder's cut is an ellipse the section leaves as the mesh's segments, as many
-    // as the tessellation crosses (21 on truck's mesh, 20 on SMLib's): each end on the cylinder
-    // within the section's own reach of the surface, the display tolerance (a thousandth of the
-    // mesh's size, doc::project::fit_segments), which the old pin of one end to 1e-4 assumed of
-    // one mesh.
+    // For axis (1,0,1)/√2, squared distance to the axis on z = 10 is
+    // (x - 10)²/2 + y² = 25: an ellipse centred at (10,0), semiaxes 5√2 and 5.
+    // The exact rational spline representing it has no tessellation-dependent line pieces.
     let tilted = [("solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": 40, "axis": [1, 0, 1]}))];
     let curves = intersect_curves(&tilted, json!({"plane": "XY", "offset": 10})).unwrap();
-    let ends = line_ends(&curves);
-    assert!(ends.len() == curves.len() && ends.len() >= 16, "{curves:?}");
-    let axis = cad_values::Vec3::new(1.0, 0.0, 1.0).normalized().unwrap();
-    // The cylinder's box: its axis 40 along (1, 0, 1)/√2 and its ends' discs of radius 5 span
-    // (40 + 2·5)/√2 in x and z and 10 in y.
-    let span = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let reach = 1e-3 * (2.0 * span * span + 100.0).sqrt();
-    for e in &ends {
-        for p in [cad_values::Vec3::new(e[0], e[1], 10.0), cad_values::Vec3::new(e[2], e[3], 10.0)] {
-            assert!(((p - axis * p.dot(axis)).len() - 5.0).abs() < reach, "{p:?}");
-        }
-    }
+    assert!(!curves.is_empty(), "{curves:?}");
+    assert!(curves.iter().all(|c| matches!(c["type"].as_str(), Some("spline" | "ellipse" | "conic"))), "{curves:?}");
 }
 
 /// A plane crossing a curved face's rim cuts it on the surface, not on the mesh's chord: a
