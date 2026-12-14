@@ -205,7 +205,7 @@ fn laid_out(s: &mut Session, options: Value) -> String {
 
 /// The file's unit code, and the layer and kind of each entity in the file's order.
 fn entities(text: &str) -> (String, Vec<(String, String)>) {
-    let pairs: Vec<(&str, &str)> = text.lines().map(str::trim).collect::<Vec<_>>().chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let pairs: Vec<(&str, &str)> = text.lines().map(str::trim).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
     let unit = pairs.iter().skip_while(|p| p.1 != "$INSUNITS").nth(1).unwrap().1.to_string();
     let mut out = Vec::new();
     for (code, value) in pairs.iter().skip_while(|p| **p != ("2", "ENTITIES")).skip(1).take_while(|p| **p != ("0", "ENDSEC")) {
