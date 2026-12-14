@@ -480,7 +480,7 @@ pub(super) fn recover_lost_joint_faces(s: &mut Session, old: &ModelState, import
 }
 
 /// [`rename_joint_faces`] onto the bodies `new` picks; with `lost_only`, only for the origins that
-/// no longer resolve. Returns the joints (and joint origins) whose names changed.
+/// no longer resolve. Returns the joints, joint origins and motion links whose names changed.
 fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelBody) -> bool, own: &BTreeSet<u64>, lost_only: bool) -> Vec<String> {
     use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap, cam::CamProfile};
     let state = s.model.state();
@@ -536,7 +536,15 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
     }
     let joints = asm.joints.iter().filter(|j| doc.assembly.joints.iter().any(|was| was.id == j.id && was != *j)).map(|j| format!("joint {}", j.name));
     let origins = asm.origins.iter().filter(|o| !doc.assembly.origins.iter().any(|was| was == *o)).map(|o| format!("joint origin {}", o.name));
-    let moved: Vec<String> = joints.chain(origins).collect();
+    // A motion link whose gear or rack circle, cam tip or cam profile was renamed, by its joints.
+    let joint_name = |id: u64| asm.joints.iter().find(|j| j.id == id).map_or_else(|| format!("#{id}"), |j| j.name.clone());
+    let links = asm
+        .links
+        .iter()
+        .zip(&doc.assembly.links)
+        .filter(|(now, was)| now != was)
+        .map(|(l, _)| format!("motion link {} -> {}", joint_name(l.a), joint_name(l.b)));
+    let moved: Vec<String> = joints.chain(origins).chain(links).collect();
     // Let go of the copy before the design is written, so it is not copied again.
     drop(doc);
     if asm != s.doc.assembly {

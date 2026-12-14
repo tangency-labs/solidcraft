@@ -5012,6 +5012,51 @@ fn relink_finds_again_a_joint_face_whose_feature_was_made_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A gear's pitch circle picked on a linked wheel names the wheel's round face. When the wheel is
+/// made again (a new feature, the same cylinder), a relink finds that face again where it was,
+/// and the warning names the motion link it did that for, as it names a joint.
+#[test]
+fn relink_names_a_motion_link_whose_gear_circle_was_found_again() {
+    let dir = folder("remade-wheel-gear-circle");
+    let (before, after) = (dir.join("wheel-v1.sc"), dir.join("wheel-v2.sc"));
+    let wheel = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "body_name": "Wheel"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.cylinder", wheel.clone());
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let made = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": made}));
+    run(&mut part_doc, "solid.cylinder", wheel);
+    run(&mut part_doc, "file.save", json!({"path": after}));
+
+    let mut asm = Session::default();
+    run(&mut asm, "component.create", json!({"name": "Base"}));
+    run(&mut asm, "solid.box", json!({"length": 80, "width": 60, "height": 5, "corner": [-20, -30, -10]}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    run(&mut asm, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+    run(&mut asm, "component.create", json!({"name": "Mate", "grounded": false}));
+    run(&mut asm, "solid.cylinder", json!({"base": [30, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Wheel"}));
+    let (comp, wheel) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut asm, "occurrence.ground", json!({"occurrence": wheel, "grounded": false}));
+    let axis = |occurrence: Value, x: f64| json!({"occurrence": occurrence, "point": [x, 0, 0], "z": [0, 0, 1]});
+    run(&mut asm, "joint.create", json!({"type": "revolute", "name": "Drive", "a": axis(json!("Base"), 0.0), "b": axis(json!(wheel), 0.0)}));
+    run(&mut asm, "joint.create", json!({"type": "revolute", "name": "Driven", "a": axis(json!("Base"), 30.0), "b": axis(json!("Mate"), 30.0)}));
+    let gear = run(&mut asm, "joint.gear", json!({"a": "Drive", "b": "Driven", "ra": {"occurrence": wheel, "circle": [10, 0, 2.5]}, "rb": 20}));
+    assert_eq!(gear["link"], json!(0), "{gear}");
+    let coupling = |s: &Session| s.doc.assembly.links.first().and_then(|l| l.coupling.clone());
+    let picked = coupling(&asm);
+
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    // The circle names the wheel's round face as it is called now, and the link still works.
+    assert_ne!(coupling(&asm), picked, "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert!(listed["links"][0].get("error").is_none_or(Value::is_null), "{listed}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("motion link Drive -> Driven named a face the new design calls otherwise")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Bodies the design left unnamed take the file's name, numbered in build order (`src`,
 /// `src (2)`). Deleting one in the design passes its number on, so the numbers say nothing about
 /// which body is which: the host's references must stay on the bodies their faces and design
