@@ -5323,7 +5323,10 @@ fn apply_evaluated_link(
                     renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
                     old.1.as_deref(),
-                    None,
+                    match &eval.kind {
+                        FeatureKind::Import { records, .. } => records.as_deref(),
+                        _ => None,
+                    },
                     &file.display().to_string(),
                     naming,
                     flat_names,
@@ -6540,6 +6543,11 @@ fn name_family(name: &str) -> &str {
     base
 }
 
+/// The design's own names for the bodies `records` hold, in order; none without records.
+fn record_names(records: Option<&solidcraft_kernel::ImportRecords>) -> Vec<&str> {
+    records.map_or_else(Vec::new, |r| r.bodies.iter().map(|b| b.name.as_str()).collect())
+}
+
 /// For each body of a linked design's new version, the body of the old version that is the same
 /// body, told by the names the design gives their faces (`old_faces` / `new_faces`, by body).
 /// Those names hold the numbers of the design's features, so they follow a body whatever name or
@@ -6547,8 +6555,17 @@ fn name_family(name: &str) -> &str {
 /// names that only one body has on each side, and both bodies' names are the same but for such
 /// a suffix: two unrelated designs number their features alike, so their faces alone prove
 /// nothing. For the same reason a pair yields to an exact name still carried by an unpaired body
-/// on the other side. Nothing is paired where either side has no face names.
-fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], old_source: &[String], new_names: &[String]) -> Vec<Option<usize>> {
+/// on the other side, unless the design's own name for the body (`old_raw` / `new_raw`, as its
+/// records hold it) is the same on both and no other body's: that number passed to it when a body
+/// before it was deleted. Nothing is paired where either side has no face names.
+fn same_bodies_by_faces(
+    old_faces: &[Vec<String>],
+    new_faces: &[Vec<String>],
+    old_source: &[String],
+    new_names: &[String],
+    old_raw: &[&str],
+    new_raw: &[&str],
+) -> Vec<Option<usize>> {
     use std::collections::{HashMap, HashSet};
     if old_faces.len() != old_source.len() || new_faces.len() != new_names.len() || old_faces.is_empty() || new_faces.is_empty() {
         return Vec::new();
@@ -6591,6 +6608,15 @@ fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], ol
             (back == Some(j) && !family.is_empty() && family == name_family(&old_source[k])).then_some(k)
         })
         .collect();
+    let only = |names: &[&str], name: &str| names.iter().filter(|n| **n == name).count() == 1;
+    let confirmed: Vec<bool> = pairs
+        .iter()
+        .enumerate()
+        .map(|(j, pair)| {
+            let was = pair.and_then(|k| old_raw.get(k)).filter(|was| !was.is_empty() && old_raw.len() == old_source.len());
+            was.is_some_and(|was| new_raw.len() == new_names.len() && new_raw.get(j) == Some(was) && only(old_raw, was) && only(new_raw, was))
+        })
+        .collect();
     // A name that a body left unpaired still carries on the other side is the better witness:
     // the old body's exact name on a new body the faces don't pair (a body added in place of
     // it, or another design whose features happen to be numbered alike), or the new body's
@@ -6603,6 +6629,7 @@ fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], ol
         let mut dropped = false;
         for (j, pair) in pairs.iter_mut().enumerate() {
             if let Some(k) = *pair
+                && confirmed.get(j) != Some(&true)
                 && (unpaired_new.contains(old_source[k].as_str()) || unpaired_old.contains(new_names[j].as_str()))
             {
                 *pair = None;
@@ -6650,7 +6677,9 @@ fn realign_linked_bodies_with_records(
         parsed_source = old_source_body_names(old_step, old_records, file, naming, flat_names).filter(|was| was.len() == old_names.len());
         parsed_source.as_deref()
     };
-    let same_bodies = old_source.map(|src| same_bodies_by_faces(old_faces, new_faces, src, new_names)).unwrap_or_default();
+    let same_bodies = old_source
+        .map(|src| same_bodies_by_faces(old_faces, new_faces, src, new_names, &record_names(old_records), &record_names(new_records)))
+        .unwrap_or_default();
     let same_body = |j: usize| same_bodies.get(j).copied().flatten();
 
     if let Some(src) = old_source

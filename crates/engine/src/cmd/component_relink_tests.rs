@@ -4989,3 +4989,44 @@ fn relink_finds_again_a_joint_face_whose_feature_was_made_again() {
     assert!(warnings.iter().any(|w| w.starts_with("joint TopSeat named a face the new design calls otherwise")), "{warnings:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Bodies the design left unnamed take the file's name, numbered in build order (`src`,
+/// `src (2)`). Deleting one in the design passes its number on, so the numbers say nothing about
+/// which body is which: the host's references must stay on the bodies their faces and design
+/// names show, and one to the deleted body must fail instead of taking its neighbour.
+#[test]
+fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number() {
+    for deleted in [0, 1] {
+        let dir = folder(&format!("renumbered-{deleted}"));
+        let src = dir.join("src.sc");
+        let mut source = Session::default();
+        for i in 0..3 {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "operation": "new"}));
+        }
+        run(&mut source, "file.save", json!({"path": src}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": src, "name": "L"}));
+        run(&mut s, "component.activate", json!({"component": linked["component"]}));
+        let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["src", "src (2)", "src (3)"]);
+        let picked = names(&s)[deleted].clone();
+        run(&mut s, "solid.move", json!({"bodies": [picked], "translate": [0, 0, 50]}));
+
+        let first = source.doc.features[deleted].id;
+        run(&mut source, "timeline.delete", json!({"features": [first.to_string()]}));
+        run(&mut source, "file.save", json!({"path": src}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+
+        let mut left = vec!["src", "src (2)", "src (3)"];
+        let gone = left.remove(deleted);
+        assert_eq!(names(&s), left, "deleted {deleted}");
+        let warnings = updated["warnings"].to_string();
+        assert!(warnings.contains(&format!("unknown body `{gone}`")), "deleted {deleted}: {warnings}");
+        // Neither surviving body was moved in the deleted one's place.
+        for b in s.model.state().bodies.iter() {
+            let z = solidcraft_kernel::measure(&b.body).unwrap().centroid.z;
+            assert!((z - 5.0).abs() < 1e-6, "deleted {deleted}: {} at z {z}", b.name);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
