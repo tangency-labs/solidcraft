@@ -47,6 +47,10 @@
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
 //! where the two faces meet, and its piece over the lens goes (`cut_passing_walls`).
+//! Where the walls meet from this face's crossings through to another face's
+//! (solidcraft#32075: a bore's wall moved through a side meets it along lines from the top to
+//! the bottom), each wall is cut along both meetings, and the other face's lens finds its
+//! walls cut already.
 //! Where such loops cross at an angle below the tolerance for parallel directions (a hole
 //! whose rim touched the outer rim, the two split apart before the offset), they still cross
 //! where each passes through the other and they meet again away from there
@@ -2418,7 +2422,13 @@ impl OffsetExecutive {
     /// crossing (the intersection of the two faces, ending on both their edges at the
     /// crossings, which `split_walls_at_crossings` made vertices of). Each wall is split
     /// along that curve (`cut_wall`), and its piece bounded by the lens's stretch, the
-    /// part beyond the other wall, goes; the stitch joins the two cut edges. A region that
+    /// part beyond the other wall, goes; the stitch joins the two cut edges.
+    /// (solidcraft#32075) Where the meeting from one crossing leaves both walls before it
+    /// reaches the other (a bore's wall moved through a side: the two meet along lines from
+    /// the top to the bottom), the meeting from the other crossing must leave them too,
+    /// elsewhere and at no crossing of `f`: each wall is split along both, the part between
+    /// them beyond the other wall goes, and the region of the face where the two end, whose
+    /// walls are these, is left as cut (`walls_cut_through`). A region that
     /// is the cavity's floor ([`Self::floor_is_cavity`]), or any other shape, is not this
     /// case and is refused as before ([`LoopCrossing::Unmerged`]).
     ///
@@ -2510,6 +2520,37 @@ impl OffsetExecutive {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
             let (from, to) = (crossing_at(s.start)?.point, crossing_at(s_last.end)?.point);
+            // the curves where the walls meet, joined from crossing to crossing (more than
+            // one where the meeting passes a seam of a wall's surface, or crosses from one
+            // wall to the next at a corner). Each joint and each end at a crossing must hold
+            // within the B-rep's tolerance: there the two walls and the face meet in one
+            // point, as the body's tolerance requires of a vertex. A meeting that reaches a
+            // crossing only within the wider tolerance the crossings were found at is not
+            // proved to close the body there (its end and the crossing are found by different
+            // solves whose gap then decides the cut's topology), and is refused as before.
+            // (solidcraft#18301) The tolerance is the body's the cut is made for, the input's,
+            // which its vertices are held to: the offset's own is the approximation tolerance,
+            // half of it. A meeting that leaves the moved face almost along it (a hole's wall
+            // that touched the rim) ends at it with its error along the face magnified, and
+            // still within the body's tolerance
+            let fit = original.tolerance().max(b.tolerance());
+            // (a NaN distance is never within the fit: a walk that cannot place its end stops
+            // there, and the cut refuses at it)
+            let near = |p: Point3, q: Point3| {
+                matches!(
+                    p.distance(q).partial_cmp(&fit),
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                )
+            };
+            // (solidcraft#32075) a region whose crossings are the far ends of a meeting walked
+            // through from another face: its walls were cut along it there
+            if self
+                .walls_cut_through
+                .iter()
+                .any(|&[p, q]| (near(p, from) && near(q, to)) || (near(p, to) && near(q, from)))
+            {
+                continue;
+            }
             let mut walls_s: Vec<(FaceId, Point3)> = Vec::new();
             for &r in run_s {
                 let w = self.wall_through(kernel, original, b, f, r, tol_3d)?;
@@ -2538,20 +2579,6 @@ impl OffsetExecutive {
             {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
-            // the curves where the walls meet, joined from crossing to crossing (more than
-            // one where the meeting passes a seam of a wall's surface, or crosses from one
-            // wall to the next at a corner). Each joint and each end at a crossing must hold
-            // within the B-rep's tolerance: there the two walls and the face meet in one
-            // point, as the body's tolerance requires of a vertex. A meeting that reaches a
-            // crossing only within the wider tolerance the crossings were found at is not
-            // proved to close the body there (its end and the crossing are found by different
-            // solves whose gap then decides the cut's topology), and is refused as before.
-            // (solidcraft#18301) The tolerance is the body's the cut is made for, the input's,
-            // which its vertices are held to: the offset's own is the approximation tolerance,
-            // half of it. A meeting that leaves the moved face almost along it (a hole's wall
-            // that touched the rim) ends at it with its error along the face magnified, and
-            // still within the body's tolerance
-            let fit = original.tolerance().max(b.tolerance());
             let mut pool: Vec<(Meeting, usize, usize)> = Vec::new();
             for (si, &(wall_s, _)) in walls_s.iter().enumerate() {
                 for (ti, &(wall_t, _)) in walls_t.iter().enumerate() {
@@ -2568,82 +2595,116 @@ impl OffsetExecutive {
                 }
             }
             let mut used = vec![false; pool.len()];
-            let mut path: Vec<usize> = Vec::new();
-            let mut here = from;
-            // (a NaN distance never reaches `to`: the walk refuses when no curve goes on)
-            while path.is_empty()
-                || !matches!(
-                    here.distance(to).partial_cmp(&fit),
-                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-                )
-            {
-                let next: Vec<usize> = (0..pool.len())
-                    .filter(|&i| {
-                        !used.get(i).copied().unwrap_or(true)
-                            && pool.get(i).is_some_and(|(m, _, _)| {
-                                m.ends.iter().any(|p| p.distance(here) <= fit)
-                            })
-                    })
-                    .collect();
-                let [i] = next.as_slice() else {
+            // the walk along the meeting from `start`, over curves not walked yet, to `stop`
+            // or, where no curve goes on, to the last curve's end: one way only, never two
+            let mut walk = |start: Point3, stop: Option<Point3>| -> Result<(Vec<usize>, Point3)> {
+                let mut path: Vec<usize> = Vec::new();
+                let mut here = start;
+                while path.is_empty() || !stop.is_some_and(|s| near(here, s)) {
+                    let next: Vec<usize> = (0..pool.len())
+                        .filter(|&i| {
+                            !used.get(i).copied().unwrap_or(true)
+                                && pool
+                                    .get(i)
+                                    .is_some_and(|(m, _, _)| m.ends.iter().any(|&p| near(p, here)))
+                        })
+                        .collect();
+                    let i = match next.as_slice() {
+                        [i] => *i,
+                        [] if !path.is_empty() => break,
+                        _ => return Err(unresolved(LoopCrossing::Unmerged)),
+                    };
+                    *at_mut(&mut used, i)? = true;
+                    let [p0, p1] = at(&pool, i)?.0.ends;
+                    here = if p0.distance(here) <= p1.distance(here) {
+                        p1
+                    } else {
+                        p0
+                    };
+                    path.push(i);
+                }
+                Ok((path, here))
+            };
+            let (path, end) = walk(from, Some(to))?;
+            let mut paths = vec![path];
+            if !near(end, to) {
+                // (solidcraft#32075) the meeting leaves both walls before it comes back to `f`:
+                // it runs through to another face's crossings (a bore's wall moved through a
+                // side meets the side along two lines from the top to the bottom). The meeting
+                // from the other crossing must leave them too, elsewhere; each wall is cut
+                // along both, and the region between their far ends, on the other face, has
+                // its walls cut with them
+                let (path, far) = walk(to, None)?;
+                if near(far, end)
+                    || [end, far]
+                        .iter()
+                        .any(|&p| crossings.iter().any(|c| near(c.point, p)))
+                {
                     return Err(unresolved(LoopCrossing::Unmerged));
-                };
-                *at_mut(&mut used, *i)? = true;
-                let [p0, p1] = at(&pool, *i)?.0.ends;
-                here = if p0.distance(here) <= p1.distance(here) {
-                    p1
-                } else {
-                    p0
-                };
-                path.push(*i);
+                }
+                paths.push(path);
+                self.walls_cut_through.push([end, far]);
             }
-            let contiguous_for = |want_s: Option<usize>,
-                                  want_t: Option<usize>|
-             -> Result<Vec<usize>> {
-                let mut indices = Vec::new();
-                let mut started = false;
-                let mut ended = false;
-                for &i in &path {
-                    let &(_, si, ti) = at(&pool, i)?;
-                    let matches = want_s.is_none_or(|s| s == si) && want_t.is_none_or(|t| t == ti);
-                    if matches {
-                        if ended {
-                            return Err(unresolved(LoopCrossing::Unmerged));
+            // of each path, the run along the walls that `want` picks: one run or none
+            let run_for =
+                |path: &[usize], want: &dyn Fn(usize, usize) -> bool| -> Result<Vec<usize>> {
+                    let mut indices = Vec::new();
+                    let mut started = false;
+                    let mut ended = false;
+                    for &i in path {
+                        let &(_, si, ti) = at(&pool, i)?;
+                        if want(si, ti) {
+                            if ended {
+                                return Err(unresolved(LoopCrossing::Unmerged));
+                            }
+                            started = true;
+                            indices.push(i);
+                        } else if started {
+                            ended = true;
                         }
-                        started = true;
-                        indices.push(i);
-                    } else if started {
-                        ended = true;
+                    }
+                    Ok(indices)
+                };
+            let runs_for = |want: &dyn Fn(usize, usize) -> bool| -> Result<Vec<Vec<usize>>> {
+                let mut runs = Vec::new();
+                for path in &paths {
+                    let run = run_for(path, want)?;
+                    if !run.is_empty() {
+                        runs.push(run);
                     }
                 }
-                if indices.is_empty() {
+                if runs.is_empty() {
                     return Err(unresolved(LoopCrossing::Unmerged));
                 }
-                Ok(indices)
+                Ok(runs)
             };
-            let mut cuts_to_make: Vec<(FaceId, Point3, Vec<usize>)> = Vec::new();
+            let mut cuts_to_make: Vec<(FaceId, Point3, Vec<Vec<usize>>)> = Vec::new();
             for (si, &(wall_s, beyond)) in walls_s.iter().enumerate() {
-                cuts_to_make.push((wall_s, beyond, contiguous_for(Some(si), None)?));
+                cuts_to_make.push((wall_s, beyond, runs_for(&|s, _| s == si)?));
             }
             for (ti, &(wall_t, beyond)) in walls_t.iter().enumerate() {
-                cuts_to_make.push((wall_t, beyond, contiguous_for(None, Some(ti))?));
+                cuts_to_make.push((wall_t, beyond, runs_for(&|_, t| t == ti)?));
             }
-            for (wall, beyond, indices) in cuts_to_make {
-                let mut meeting = Vec::new();
-                for i in indices {
-                    let (m, _, _) = at(&pool, i)?;
-                    meeting.push(Meeting {
-                        curve: m.curve.copy(kernel)?,
-                        ivl: m.ivl,
-                        ends: m.ends,
-                    });
+            for (wall, beyond, runs) in cuts_to_make {
+                let mut meetings = Vec::new();
+                for run in runs {
+                    let mut meeting = Vec::new();
+                    for i in run {
+                        let (m, _, _) = at(&pool, i)?;
+                        meeting.push(Meeting {
+                            curve: m.curve.copy(kernel)?,
+                            ivl: m.ivl,
+                            ends: m.ends,
+                        });
+                    }
+                    meetings.push(meeting);
                 }
                 self.cut_wall(
                     kernel,
                     original,
                     b,
                     wall,
-                    &meeting,
+                    &meetings,
                     beyond,
                     tol_3d,
                     notifications,
@@ -2691,7 +2752,8 @@ impl OffsetExecutive {
     }
 
     /// (not in the fork, solidcraft#18301) Splits offset face `wall` along the curves of
-    /// `meeting`, in the order they run (each from its vertex at one end to its vertex at
+    /// each meeting of `meetings` (solidcraft#32075: more than one where the wall is cut
+    /// through), in the order they run (each from its vertex at one end to its vertex at
     /// the other; a point of the curves that is no vertex of the wall is one once the wall's
     /// edge through it, a seam, is split there, and a joint of two curves on neither, where
     /// the other wall's seam crosses the meeting inside this one, is a vertex made there
@@ -2715,7 +2777,7 @@ impl OffsetExecutive {
         original: &Brep,
         b: &mut Brep,
         wall: FaceId,
-        meeting: &[Meeting],
+        meetings: &[Vec<Meeting>],
         beyond: Point3,
         tol_3d: f64,
         notifications: &mut OffsetNotifications<'_>,
@@ -2723,12 +2785,25 @@ impl OffsetExecutive {
         let key_of = notifications.result_key_of;
         let mut pieces = vec![wall];
         let mut cuts: Vec<EdgeId> = Vec::new();
-        // each curve's way along the meeting, `true` where it runs from its end to its start:
+        // (solidcraft#32075) the meetings' curves in one list, each meeting's first marked: a
+        // wall cut through along two (a bore's wall moved through a side) has its pieces told
+        // apart only once both are cut
+        let meeting: Vec<&Meeting> = meetings.iter().flatten().collect();
+        let mut opens: Vec<bool> = Vec::new();
+        for m in meetings {
+            opens.extend((0..m.len()).map(|i| i == 0));
+        }
+        let opens_at = |i: usize| opens.get(i).copied().unwrap_or(true);
+        // each curve's way along its meeting, `true` where it runs from its end to its start:
         // the first from its end away from the second, each next from its end at the last
         let mut reversed: Vec<bool> = Vec::new();
         let mut here: Option<Point3> = None;
         for (i, m) in meeting.iter().enumerate() {
-            let back = match (here, meeting.get(i + 1)) {
+            if opens_at(i) {
+                here = None;
+            }
+            let next = meeting.get(i + 1).filter(|_| !opens_at(i + 1));
+            let back = match (here, next) {
                 (Some(p), _) => m.ends[1].distance(p) < m.ends[0].distance(p),
                 (None, Some(next)) => {
                     let near = |q: Point3| {
@@ -2750,7 +2825,7 @@ impl OffsetExecutive {
         let mut first = 0usize;
         while first < meeting.len() {
             let ends_of = |i: usize| -> Result<[Point3; 2]> {
-                let m = at(meeting, i)?;
+                let m = at(&meeting, i)?;
                 Ok(if *at(&reversed, i)? {
                     [m.ends[1], m.ends[0]]
                 } else {
@@ -2772,7 +2847,7 @@ impl OffsetExecutive {
                 }
                 inner.push(exit);
                 last += 1;
-                if last >= meeting.len() {
+                if last >= meeting.len() || opens_at(last) {
                     return Err(unresolved(LoopCrossing::Unmerged));
                 }
             };
@@ -2802,7 +2877,7 @@ impl OffsetExecutive {
             }
             joints.push(to);
             for (j, i) in (first..=last).enumerate() {
-                let m = at(meeting, i)?;
+                let m = at(&meeting, i)?;
                 let (start, end) = (*at(&joints, j)?, *at(&joints, j + 1)?);
                 let (v0, v1) = if *at(&reversed, i)? {
                     (end, start)

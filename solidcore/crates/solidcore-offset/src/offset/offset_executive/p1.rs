@@ -330,6 +330,11 @@ pub struct OffsetExecutive {
     /// loops wind round the other way within a wall, and the strip that carries it on
     /// (`resolve_crossing_loops`); the merge does not intersect the two.
     pub(super) wall_extensions: Vec<(FaceId, FaceId)>,
+    /// Not in the fork (solidcraft#32075): the two ends, on another face, of walls cut where
+    /// they pass through each other along a meeting that runs from one face's crossings to
+    /// another's (`cut_passing_walls`): that face's region between the two has its walls cut
+    /// already.
+    pub(super) walls_cut_through: Vec<[crate::math::Point3; 2]>,
     /// Not upstream (WR-344 refinement, tangency-labs/solidcore#1795): the original edge
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
@@ -447,6 +452,7 @@ impl OffsetExecutive {
             inverted_faces: BTreeSet::new(),
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
+            walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
