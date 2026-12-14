@@ -4392,7 +4392,8 @@ fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
 /// #32076 (cads-last-stand `edit.move_face`): the block and bore of
 /// [`a_bores_wall_moved_through_a_side_leaves_a_slot`] at scale 1000, a 60000 x 40000 x 25000
 /// block with a through bore r 5000 about (30000, 20000), its wall moved `m` along -x and
-/// staying inside the block (by 0.00002 at the largest move): its axis to x = 30000 - m. Only
+/// staying inside the block (by 0.00002 at the largest move): its axis to x = 30000 - m. From
+/// a move of 6000 on, past the radius, the old wall's middle lies across the new axis. Only
 /// the bore's place changes, so the body is the block less the bore,
 /// 6e13 - 25000 * pi * 5000^2, with the bored block's 7 faces, 15 edges and 10 vertices, and
 /// the material is outside the bore's new place and inside its old one. The moved wall keeps
@@ -4409,7 +4410,7 @@ fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
             let [x, y, z] = turned(p);
             [x + far[0], y + far[1], z + far[2]]
         };
-        for m in [8000.0, 10000.0, 24999.99998] {
+        for m in [6000.0, 8000.0, 10000.0, 24999.99998] {
             let drill = make_cylinder([30000.0, 20000.0, 0.0], 5000.0, 25000.0).unwrap();
             let b = crate::boolean::boolean(
                 make_box([0.0; 3], [60000.0, 40000.0, 25000.0]).unwrap(),
