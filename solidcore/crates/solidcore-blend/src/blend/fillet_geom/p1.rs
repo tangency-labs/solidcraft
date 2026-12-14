@@ -3210,16 +3210,9 @@ impl FaceDomains {
 
 /// The face's UV domain from its trim curves, as [`classify_face_point`] reads it.
 fn face_trim_domain(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
-    #[cfg(test)]
-    FACE_TRIM_DOMAINS.with(|n| n.set(n.get() + 1));
+    k.work_counters.add_face_trim_domain();
     let domain = face2::uv_domain(brep, face)?;
     uv_domain_from_uv_trim_curves(k, brep, face, domain)
-}
-
-#[cfg(test)]
-std::thread_local! {
-    /// Face trim domains worked out by [`face_trim_domain`] on this thread (a test's).
-    pub(crate) static FACE_TRIM_DOMAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `sm_ClassifyFacePoint`: which of two faces that were one face before a split

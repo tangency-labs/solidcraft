@@ -787,17 +787,18 @@ mod tests {
 
     /// A chamfer and a round of a plate with two holes, made with each split's face domains
     /// kept for all its classifications and with each one worked out per point as before
-    /// (#6478): the same body and volume bits, with fewer domains worked out. The splits of the
-    /// top face classify several rails and corners each, so a split that keeps its domains
-    /// works out each face's once.
+    /// (#6478; the kernel's `memoize_curve_caches` off runs every such shortcut in full): the
+    /// same body and volume bits, with fewer domains worked out
+    /// ([`WorkCounters::face_trim_domains`](crate::kernel::WorkCounters::face_trim_domains)).
+    /// The splits of the top face classify several rails and corners each, so a split that
+    /// keeps its domains works out each face's once.
     #[test]
     fn keeping_a_splits_face_domains_gives_the_body_of_working_them_out_per_point() {
-        use crate::blend::fillet_executive::session::insertion::SPLIT_DOMAINS_OFF;
-        use crate::blend::fillet_geom::p1::FACE_TRIM_DOMAINS;
         let made = |off: bool, round: bool| {
-            SPLIT_DOMAINS_OFF.with(|c| c.set(off));
-            FACE_TRIM_DOMAINS.with(|c| c.set(0));
-            let mut k = Kernel::default();
+            let mut k = Kernel {
+                memoize_curve_caches: !off,
+                ..Default::default()
+            };
             let mut body =
                 crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 60.0, 30.0, 5.0)
                     .unwrap();
@@ -816,9 +817,8 @@ mod tests {
             } else {
                 chamfer_fillet(&mut k, &mut body, 1.0).unwrap();
             }
-            SPLIT_DOMAINS_OFF.with(|c| c.set(false));
+            let worked_out = k.work_counters.face_trim_domains();
             crate::topology::integrity::check(&body).unwrap();
-            let worked_out = FACE_TRIM_DOMAINS.with(std::cell::Cell::get);
             (shape(&body), volume(&k, &mut body).to_bits(), worked_out)
         };
         for round in [false, true] {

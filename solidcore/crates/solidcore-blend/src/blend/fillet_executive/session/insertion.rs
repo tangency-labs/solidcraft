@@ -279,21 +279,11 @@ pub struct TargetTopologyChanges<'a> {
     /// The split's faces' UV domains, worked out once for all its classifications (#6478).
     domains: FaceDomains,
 }
-/// The split's kept face domains for its classifications: `None` in a test that turns
-/// them off ([`SPLIT_DOMAINS_OFF`]), to compare with working each one out per point.
-fn kept_domains(domains: &FaceDomains) -> Option<&FaceDomains> {
-    #[cfg(test)]
-    let off = SPLIT_DOMAINS_OFF.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let off = false;
-    (!off).then_some(domains)
-}
-
-#[cfg(test)]
-std::thread_local! {
-    /// Whether this thread's (a test's) splits work out each classification's face domains
-    /// afresh, as before #6478.
-    pub(crate) static SPLIT_DOMAINS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// The split's kept face domains for its classifications. `None` when the kernel runs every
+/// result-invariant shortcut in full (`memoize_curve_caches` off), so each one is worked out
+/// per point as before #6478, to check that keeping them changes nothing.
+fn kept_domains<'d>(k: &Kernel, domains: &'d FaceDomains) -> Option<&'d FaceDomains> {
+    k.memoize_curve_caches.then_some(domains)
 }
 
 impl<'a> TargetTopologyChanges<'a> {
@@ -547,7 +537,7 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             self.corners,
             SplitHints {
                 new_face_box: new_face_box.as_ref(),
-                domains: kept_domains(&self.domains),
+                domains: kept_domains(k, &self.domains),
             },
         );
         for (rail, face) in withheld {
@@ -585,7 +575,7 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             self.corners,
             SplitHints {
                 new_face_box: new_face_box.as_ref(),
-                domains: kept_domains(&self.domains),
+                domains: kept_domains(k, &self.domains),
             },
         )
     }

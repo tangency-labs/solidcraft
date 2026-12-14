@@ -1838,7 +1838,7 @@ impl FilletBrep {
     }
 
     /// Whether every point of rail `e`'s curve lies farther from `new_box` (a proved box
-    /// holding the split-off face) than the zone tolerance [`classify_face_point`] allows,
+    /// holding the split-off face) than the zone tolerance [`classify_face_point`](super::p1::classify_face_point) allows,
     /// so that none of its points can be classified as on `new_face`. `false` when the
     /// curve has no proved box, and then the point is classified as upstream.
     fn rail_is_apart_from(
