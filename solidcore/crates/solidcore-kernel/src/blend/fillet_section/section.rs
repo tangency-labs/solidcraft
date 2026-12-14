@@ -52,7 +52,9 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::procedural_blend::chamfer::ChamferDefinition;
-use crate::surface::procedural_blend::{count_area_root, BlendDefinitionInput, ProceduralBlend};
+use crate::surface::procedural_blend::{
+    count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
@@ -2572,6 +2574,7 @@ impl GnSectionFsg {
         // enclose (whose faces keep what they solved, as the pieces worked out ahead)
         let ahead_on = !uncertified && !any_defs;
         let certify_ahead = |wk: &Kernel, a: &GnStation, b: &GnStation, item: &AheadItem<'_>| {
+            let before = wk.blend_counts.get();
             let mut copy = equal_area.then(|| item.vary.clone());
             let mut reuse = SpanReuse {
                 inherit: item.inherit,
@@ -2602,6 +2605,7 @@ impl GnSectionFsg {
                 first: reuse.first,
                 kept: reuse.kept,
                 vary: copy,
+                counts: counts_since(before, wk.blend_counts.get()),
             }
         };
         let mut bounds = vec![-1.0_f64; stations.len().saturating_sub(1)];
@@ -2987,6 +2991,8 @@ struct SpanAhead {
     kept: Option<CertifiedLevel>,
     /// Its copy of the varying thumbweight, where the section's varies.
     vary: Option<GnVarying>,
+    /// The blend counts its worker's kernel added while working it out ([`BlendCounts`]).
+    counts: BlendCounts,
 }
 
 /// One span to work out ahead: the level it inherits, the start guessed and the
@@ -3093,14 +3099,47 @@ fn work_ahead(
             first: None,
             kept: None,
             vary: None,
+            counts: BlendCounts::default(),
         },
     }) else {
         return false;
     };
+    // the blend counts of every span worked out, taken or not: they count the work the
+    // operation did (each area sum is worked out once, in the store its copies share, by
+    // whichever span asked first), as the walk's own kernel counts the spans it certifies
     for ((i, ..), made) in items.iter().zip(worked) {
+        add_counts(k, &made.0.counts);
         ahead.entry(*i).or_default().push(made);
     }
     true
+}
+
+/// The blend counts a worker's kernel added from `before` (its copy of the caller's, as
+/// [`Kernel::metadata_view`] starts it) to `after`; the most Newton steps of one solve is
+/// `after`'s.
+fn counts_since(before: BlendCounts, after: BlendCounts) -> BlendCounts {
+    BlendCounts {
+        evaluations: after.evaluations.wrapping_sub(before.evaluations),
+        solves: after.solves.wrapping_sub(before.solves),
+        newton_steps: after.newton_steps.wrapping_sub(before.newton_steps),
+        most_newton_steps: after.most_newton_steps,
+        area_sums: after.area_sums.wrapping_sub(before.area_sums),
+        area_roots: after.area_roots.wrapping_sub(before.area_roots),
+        net_evaluations: after.net_evaluations.wrapping_sub(before.net_evaluations),
+    }
+}
+
+/// Adds `more`, a worker's blend counts ([`counts_since`]), to `k`'s.
+fn add_counts(k: &Kernel, more: &BlendCounts) {
+    let mut c = k.blend_counts.get();
+    c.evaluations = c.evaluations.wrapping_add(more.evaluations);
+    c.solves = c.solves.wrapping_add(more.solves);
+    c.newton_steps = c.newton_steps.wrapping_add(more.newton_steps);
+    c.most_newton_steps = c.most_newton_steps.max(more.most_newton_steps);
+    c.area_sums = c.area_sums.wrapping_add(more.area_sums);
+    c.area_roots = c.area_roots.wrapping_add(more.area_roots);
+    c.net_evaluations = c.net_evaluations.wrapping_add(more.net_evaluations);
+    k.blend_counts.set(c);
 }
 
 #[cfg(test)]
@@ -3636,6 +3675,7 @@ mod tests {
                     first: Some(start + 1),
                     kept: None,
                     vary: None,
+                    counts: BlendCounts::default(),
                 },
                 Counted::default(),
             )

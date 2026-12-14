@@ -12,7 +12,7 @@
 use crate::math::det;
 use core::ops::{Add, Div, Mul, Sub};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::interval::Ivl;
 use super::series::{GnScalar, VSer};
@@ -413,27 +413,57 @@ pub struct GnAreaCells {
     pub order: usize,
     /// `sE`: the cells' ends.
     pub ends: Vec<f64>,
-    /// `sHave`, `sI`, `sOff`, `sAt`: the enclosures computed so far, one store shared by this
-    /// one's copies (not upstream: the section build's spans certified beside each other
-    /// read and add to one store, [`super::section`]'s `SpanAhead`). Each is worked out
-    /// from its cell, its interval or its point alone, so which copy computed it first
-    /// changes no bit of it; two copies that compute one at once keep the first.
+    /// `sHave`, `sI`, `sOff`, `sAt`: the enclosures, one store shared by this one's copies
+    /// (not upstream: the section build's spans certified beside each other read and add to
+    /// one store, [`super::section`]'s `SpanAhead`). Each is worked out once, by the first
+    /// copy that asks for it, from its cell, its interval or its point alone, so which copy
+    /// that was changes no bit of it; a copy asking while another works it out waits for it.
     memo: Arc<Mutex<AreaMemo>>,
 }
 
-/// [`GnAreaCells`]' enclosures computed so far.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// One enclosure of [`GnAreaCells`]: empty until the first copy that asks works it out.
+type Slot<T> = Arc<OnceLock<T>>;
+
+/// [`GnAreaCells`]' enclosures, each a slot taken out under the store's lock and filled
+/// outside it.
+#[derive(Debug, Default)]
 struct AreaMemo {
-    /// `sHave`, `sI`: the cells' series, once computed.
-    series: Vec<Option<Tay<Ivl>>>,
+    /// `sHave`, `sI`: the cells' series.
+    series: Vec<Slot<Tay<Ivl>>>,
     /// `sOff`: the intervals off the grid, by their ends' bits.
-    off: BTreeMap<(u64, u64), Tay<Ivl>>,
+    off: BTreeMap<(u64, u64), Slot<Tay<Ivl>>>,
     /// `sAt`: I at points of w, by their bits.
-    at: BTreeMap<u64, Ivl>,
+    at: BTreeMap<u64, Slot<Ivl>>,
+}
+
+/// The enclosures a store holds: the cells' series (each or none) and those off the grid
+/// and at points, by their keys.
+type AreaValues = (
+    Vec<Option<Tay<Ivl>>>,
+    BTreeMap<(u64, u64), Tay<Ivl>>,
+    BTreeMap<u64, Ivl>,
+);
+
+impl AreaMemo {
+    /// The enclosures worked out so far.
+    fn values(&self) -> AreaValues {
+        (
+            self.series.iter().map(|s| s.get().copied()).collect(),
+            self.off
+                .iter()
+                .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
+                .collect(),
+            self.at
+                .iter()
+                .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
+                .collect(),
+        )
+    }
 }
 
 impl PartialEq for GnAreaCells {
-    /// The same grid and the same enclosures computed (one store, or two that hold the same).
+    /// The same grid and the same enclosures worked out (one store, or two that hold the
+    /// same).
     fn eq(&self, other: &Self) -> bool {
         if self.order != other.order || self.ends != other.ends {
             return false;
@@ -441,14 +471,14 @@ impl PartialEq for GnAreaCells {
         if Arc::ptr_eq(&self.memo, &other.memo) {
             return true;
         }
-        let mine = self.memo().clone();
-        mine == *other.memo()
+        let mine = self.memo().values();
+        mine == other.memo().values()
     }
 }
 
 impl GnAreaCells {
-    /// The store, also after a panic on another thread that held it (every entry in it was
-    /// whole when put there).
+    /// The store, also after a panic on another thread that held it (its lock is only held
+    /// to take out or add a slot).
     fn memo(&self) -> MutexGuard<'_, AreaMemo> {
         self.memo.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -463,12 +493,12 @@ impl GnAreaCells {
                 .push(lo + (hi - lo) * f64::from(k) / f64::from(cells));
         }
         self.memo = Arc::new(Mutex::new(AreaMemo {
-            series: vec![None; usize::from(cells)],
+            series: (0..cells).map(|_| Slot::default()).collect(),
             ..AreaMemo::default()
         }));
     }
 
-    /// Takes in the enclosures `other`, cells on the same grid, computed and this one has
+    /// Takes in the enclosures `other`, cells on the same grid, worked out and this one has
     /// not (nothing where they share this one's store). Each is worked out from its cell,
     /// its interval or its point alone, so either one's is the other's: what this one holds
     /// afterwards only saves work. Another grid's are left out. Not upstream.
@@ -479,38 +509,36 @@ impl GnAreaCells {
         {
             return;
         }
-        let theirs = other.memo().clone();
+        let (series, off, at) = other.memo().values();
         let mut mine = self.memo();
-        for (m, t) in mine.series.iter_mut().zip(theirs.series) {
-            if m.is_none() {
-                *m = t;
+        for (slot, theirs) in mine.series.iter().zip(series) {
+            if let Some(v) = theirs {
+                let _ = slot.set(v);
             }
         }
-        for (key, series) in theirs.off {
-            mine.off.entry(key).or_insert(series);
+        for (key, v) in off {
+            let _ = mine.off.entry(key).or_default().set(v);
         }
-        for (key, value) in theirs.at {
-            mine.at.entry(key).or_insert(value);
+        for (key, v) in at {
+            let _ = mine.at.entry(key).or_default().set(v);
         }
     }
 
-    /// How many cells, intervals off the grid and points have their enclosures kept.
+    /// How many cells, intervals off the grid and points have their enclosures worked out.
     #[cfg(test)]
     fn kept(&self) -> (usize, usize, usize) {
-        let m = self.memo();
-        (m.series.iter().flatten().count(), m.off.len(), m.at.len())
+        let (series, off, at) = self.memo().values();
+        (series.iter().flatten().count(), off.len(), at.len())
     }
 
     /// `At`: I at `w`, an enclosure.
     pub fn at(&mut self, k: &Kernel, w: f64) -> Ivl {
-        let key = w.to_bits();
-        let kept = self.memo().at.get(&key).copied();
-        if let Some(value) = kept {
-            return value;
-        }
-        count_area_sum(k);
-        let value = gn_area_sum::<Ivl>(self.order, Ivl::from(w));
-        *self.memo().at.entry(key).or_insert(value)
+        let order = self.order;
+        let slot = Arc::clone(self.memo().at.entry(w.to_bits()).or_default());
+        *slot.get_or_init(|| {
+            count_area_sum(k);
+            gn_area_sum::<Ivl>(order, Ivl::from(w))
+        })
     }
 
     /// `Over`'s interval off the grid, taken on its own once, and the interval it is summed
@@ -526,14 +554,11 @@ impl GnAreaCells {
             wide
         };
         let key = (w.lo.to_bits(), w.hi.to_bits());
-        let kept = self.memo().off.get(&key).copied();
-        let series = if let Some(series) = kept {
-            series
-        } else {
+        let slot = Arc::clone(self.memo().off.entry(key).or_default());
+        let series = *slot.get_or_init(|| {
             count_area_sum(k);
-            let series = gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)));
-            *self.memo().off.entry(key).or_insert(series)
-        };
+            gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)))
+        });
         (series, w)
     }
 
@@ -565,19 +590,12 @@ impl GnAreaCells {
                 continue;
             };
             let order = self.order;
-            let Some(kept) = self.memo().series.get(k).copied() else {
+            let Some(slot) = self.memo().series.get(k).map(Arc::clone) else {
                 continue;
             };
-            let sk = if let Some(sk) = kept {
-                sk
-            } else {
-                let sk = gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)));
-                let mut memo = self.memo();
-                match memo.series.get_mut(k) {
-                    Some(slot) => *slot.get_or_insert(sk),
-                    None => sk,
-                }
-            };
+            let sk = *slot.get_or_init(|| {
+                gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
+            });
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
             }
