@@ -1262,6 +1262,21 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A tool grown for a cut's clearance: the faces of the closed solid `body` (every face, or
+    /// the faces nearest the points `faces`) moved `distance` along their outward normals
+    /// (negative: in), the faces around them extended or trimmed to meet them; with `round`,
+    /// each edge the move opens rounded with that radius. Held by this kernel, with its history
+    /// over `[body]`. `None`: the router runs solidcore's.
+    fn offset_tool(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: Option<&[crate::Vec3]>,
+        _distance: f64,
+        _round: Option<f64>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
     /// onto its surface's offset by `distance` along its outward normal and stitched where the
     /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
@@ -1561,6 +1576,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _face: u64,
         _faces: &[u64],
     ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The surface body `body` split by every face of the surface body `sheet` as it is (never
+    /// extended) into its regions, each its own body (both bodies this kernel holds): together
+    /// the whole of `body`, each part with its history over `[body]` (each face the face it is a
+    /// piece of). `Ok(None)` where the sheet separates no region. `None`: the router runs
+    /// solidcore's.
+    fn split_sheet_where_it_cuts(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+    ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
         None
     }
 
