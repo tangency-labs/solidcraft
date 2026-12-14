@@ -28,7 +28,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::{HeightFrom, WHOLE_EDGE};
 use crate::sheet_surface::{RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
-use crate::sheet_surface_convert::SheetPart;
+use crate::sheet_surface_convert::{PanelMade, SheetPart};
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 
 // Observe only metadata storage/work. Failure keeps the same geometry-only call.
@@ -3842,19 +3842,29 @@ impl SurfaceSheet {
         Ok(FreeEdge { a: a + d * lo, b: a + d * hi, ..edge })
     }
 
-    /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a bend of
-    /// the sheet that runs across the edge's line at that end starts: its tangent line on the
-    /// edge's panel, its setback in from the sharp the panel's outline runs to (measured along
-    /// the edge). 0 at an end no bend crosses, and for a hem's own half turns, which have no sharp.
+    /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a bend
+    /// between two walls of one contour flange that runs across the edge's line at that end
+    /// starts: its tangent line on the edge's panel, its setback in from the sharp the panel's
+    /// outline runs to (measured along the edge). 0 at an end no such bend crosses.
+    ///
+    /// Only a contour flange's own bends count: its walls are made together, so a hem on one is
+    /// always made after them. An edge flange's bend does not: a flange made after a hem does not
+    /// shorten it, so one made before must not either, or the part would depend on the order the
+    /// two were made in.
     pub fn bend_setbacks_at_ends(&self, edge: &FreeEdge) -> [f64; 2] {
         let Ok((a, b, d)) = straight(edge) else { return [0.0; 2] };
         let t = self.sheet.thickness;
+        let made = |k: usize| self.sheet.panels.get(k).and_then(|p| self.recipes.iter().find(|(key, _)| *key == p.name)).map(|(_, m)| m);
+        let one_contour = |x: usize, y: usize| match (made(x), made(y)) {
+            (Some(PanelMade::Contour { feature: f, .. }), Some(PanelMade::Contour { feature: g, .. })) => f == g,
+            _ => false,
+        };
         let back = |p: Vec2| {
             self.sheet
                 .joints
                 .iter()
                 .filter_map(|j| match &j.kind {
-                    JointKind::Bend(bend) if bend.datum == Datum::Sharp => [&j.a, &j.b]
+                    JointKind::Bend(bend) if bend.datum == Datum::Sharp && one_contour(j.a.panel, j.b.panel) => [&j.a, &j.b]
                         .into_iter()
                         .find(|an| {
                             let along = (p - an.origin).dot(an.dir);
