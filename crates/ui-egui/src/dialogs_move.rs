@@ -1736,6 +1736,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
         let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
         d.extra.insert("drag0".into(), json!(v));
+        d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
     if g.started || !d.extra.contains_key("drag0") {
         snapshot(d);
@@ -1756,21 +1757,37 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     // Once the ring has turned, a drag back to where it started is a real zero.
     let turning = d.extra.contains_key("ring_set");
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            crate::length_input::model(&app.session.doc, mm)
+        } else {
+            crate::canvas::format_len_triad_drag(
+                &app.session.doc,
+                mm,
+                crate::canvas::snap_step(app.cam.half_height()),
+                app.preferences.length_decimals,
+            )
+        }
+    };
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
             let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
-            if let Some(idx) = j.free_translate[0] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[0] + proj(j.frame[0]));
-                *x = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[1] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[1] + proj(j.frame[1]));
-                *y = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[2] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[2] + proj(j.frame[2]));
-                *z = crate::length_input::model(&app.session.doc, d_val);
+            for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
+                let Some(idx) = free else { continue };
+                let delta = proj(j.frame[i]);
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                    continue;
+                }
+                let requested = v0[i] + delta;
+                let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
+                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
@@ -1784,9 +1801,17 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
             }
         }
         (Change::Translate(t), _) => {
-            *x = crate::length_input::model(&app.session.doc, v0[0] + t.x);
-            *y = crate::length_input::model(&app.session.doc, v0[1] + t.y);
-            *z = crate::length_input::model(&app.session.doc, v0[2] + t.z);
+            for (i, (slot, delta)) in [x, y, z].into_iter().zip([t.x, t.y, t.z]).enumerate() {
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            }
         }
         (Change::Rotate { axis, angle }, _) => {
             let i = axis.min(2);
@@ -1798,7 +1823,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
     }
     if g.done {
-        for key in ["drag0", "ring_set"] {
+        for key in ["drag0", "drag0_fields", "ring_set"] {
             d.extra.remove(key);
         }
     }
