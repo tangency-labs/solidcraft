@@ -4675,7 +4675,7 @@ impl PatchContinuity {
         let mut edges = self.edges.iter().filter(|setting| !picks.contains(&setting.edge)).cloned().collect::<Vec<_>>();
         edges.extend(picks.iter().zip(&self.groups).filter_map(|(pick, number)| {
             let &(g, strength) = order.get(number)?;
-            Some(EdgeContinuity { edge: pick.clone(), g, strength: strength.cloned() })
+            Some(EdgeContinuity { edge: *pick, g, strength: strength.cloned() })
         }));
         edges
     }
