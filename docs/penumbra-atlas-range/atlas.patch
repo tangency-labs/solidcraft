@@ -1,0 +1,72 @@
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+index 5e75263..c371ae2 100644
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -406,6 +406,7 @@ pub fn install_private_rt_token(value:wgpu::ExperimentalFeatures)->bool {
+     PRIVATE_RT_TOKEN.set(value).is_ok()
+ }
+ pub(super) struct Device {
++    tex: Mutex<Option<(Vec<u8>,wgpu::Buffer)>>,
+     resident: Mutex<Option<Arc<resident::Scene>>>,
+     private_rt_mode:u32,
+     private_pipeline_reuse: bool,
+@@ -520,7 +521,7 @@ impl Device {
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { resident:Mutex::new(None),private_rt_mode, private_pipeline_reuse: std::env::var("SOLIDCRAFT_PRIVATE_PIPELINE_REUSE").as_deref()==Ok("1"), private_pipeline_last:Default::default(),info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
++        Ok(Self { tex:Mutex::new(None),resident:Mutex::new(None),private_rt_mode, private_pipeline_reuse: std::env::var("SOLIDCRAFT_PRIVATE_PIPELINE_REUSE").as_deref()==Ok("1"), private_pipeline_last:Default::default(),info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+     }
+     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
+@@ -844,7 +845,18 @@ impl RunPipelines {
+     }
+ }
+
++impl Drop for Run {
++    fn drop(&mut self) {
++        if self.gpu.available()
++            && let Some(texture) = self.lease.take()
++            && let Ok(mut slot) = self.gpu.tex.lock()
++        {
++            *slot = Some(texture);
++        }
++    }
++}
+ pub(super) struct Run {
++    lease: Option<(Vec<u8>, wgpu::Buffer)>,
+     _private_rt:Option<Arc<wgpu::Tlas>>,
+     gpu: Arc<Device>,
+     params: wgpu::Buffer,
+@@ -1114,10 +1126,22 @@ impl Run {
+         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
+         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
+         let lights = init("studio lights", &light_data, B::UNIFORM);
++        let mut lease=None;
+         let auxiliary = caustic_data
+             .as_ref()
+             .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
+-            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
++            .or_else(|| texture_data.as_ref().map(|data| {
++ if persistent && data.len()<=128*1024*1024 && let Ok(mut t)=gpu.tex.lock(){
++ if let Some((old,b))=t.take().filter(|(o,_)|o.len()==data.len() && data.len()%4==0){
++ let mut ranges=old.chunks_exact(4).zip(data.chunks_exact(4)).enumerate().filter_map(|(i,(a,b))|(a!=b).then_some(i));
++ let first=ranges.next().unwrap_or(0);
++ let end=if old==*data {0} else {ranges.next_back().unwrap_or(first)+1};
++ if end>0 {gpu.queue.write_buffer(&b,(first*4) as u64,&data[first*4..end*4]);}
++ eprintln!("atlas delta={} first={} bytes={}",(end-first)*4,first*4,data.len());
++ lease=Some((data.to_vec(),b.clone())); b
++ }else{let b=init("atlas",data,B::STORAGE|B::COPY_DST);lease=Some((data.to_vec(),b.clone()));b}
++ }else{init("immutable planar textures",data,B::STORAGE)}
++}));
+         let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", &data.bytes, B::STORAGE));
+         let bind_entries=8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some());
+         let replay_enabled=retained_crossing && std::env::var("SOLIDCRAFT_PRIVATE_PAIR_REPLAY").as_deref()==Ok("1");
+@@ -1154,6 +1178,7 @@ impl Run {
+         }
+         super::film::stage_stamp("validation-fence-return");
+         Ok(Self {
++            lease,
+             _private_rt:private_rt,
+             gpu,
+             params,
