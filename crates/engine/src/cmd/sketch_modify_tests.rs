@@ -1656,6 +1656,34 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     assert_eq!(bend, end, "the shared corner moves with the end");
 }
 
+// Refs #5152: Extend must continue past its previous stop and from a joined L corner.
+#[test]
+fn extend_continues_past_a_previous_stop_and_from_a_joined_corner() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [30, 30]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [40, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+    // The intersections with the two vertical supports are (40,30) and (60,30).
+    for (at, expected) in [(30, 40), (40, 60)] {
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [at, 30]}));
+        let sk = sketch(&s);
+        let end = sk.resolve_point(&format!("{line}.end")).and_then(|i| sk.point(i)).unwrap();
+        assert!(end.dist(Vec2::new(f64::from(expected), 30.0)) < 1e-7, "{end:?}");
+    }
+
+    let mut s = new_sketch();
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[50, -10], [50, 10]]}));
+    run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [30, 0]}));
+    let sk = sketch(&s);
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).and_then(|i| sk.point(i)).unwrap();
+    let bend = sk.resolve_point(&format!("{}.start", lines[1])).expect("the joined line start");
+    let extended_end = sk.resolve_point(&format!("{}.end", lines[0])).expect("the extended end");
+    assert_eq!(bend, extended_end, "the corner stays shared after extending");
+    // The horizontal support y=0 meets the wall x=50 at (50,0).
+    assert!(end.dist(Vec2::new(50.0, 0.0)) < 1e-7, "{end:?}");
+}
+
 #[test]
 fn line_extend_joins_a_stop_that_is_another_curves_end() {
     // The end being extended is shared with a horizontal stub. The first stop on the way is
@@ -4182,6 +4210,17 @@ fn fillet_a_corner_a_construction_diagonal_ends_in() {
     run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 20]]}));
     let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 2})).unwrap_err().to_string();
     assert!(e.contains("exactly two lines") && e.contains("`a` and `b`"), "{e}");
+}
+
+/// A refusal names the curves it left out of the corner (#31467).
+#[test]
+fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [50, 30]], "construction": true, "ids": ["c1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 30]], "construction": true, "ids": ["c2"]}));
+    let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 3})).unwrap_err().to_string();
+    assert!(e.contains("exactly two lines") && e.contains("`c1`") && e.contains("`c2`") && e.contains("construction"), "{e}");
 }
 
 #[test]
@@ -10068,8 +10107,41 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     let square = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}))];
     // Each was refused: "radius must be positive", "`width` must be positive", "`height` ...".
     drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "1 - w"}));
+    // A bare area beside one is in square inches, as the radius's parameter reads it:
+    // sqrt(0.04 in² + 1 in²) - 0.5 in is 13.2 mm, where 1 mm² gave -7.5 mm and a refusal.
+    let s = drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "sqrt(w*w + 1) - 0.5"}));
+    let radius = (1.04f64.sqrt() - 0.5) * 25.4;
+    let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+    let state = s.model.state();
+    let curves = &state.sketch(id).expect("evaluated").sketch.curves;
+    assert!(
+        curves.iter().any(|c| matches!(c.kind, CurveKind::Circle { r, .. } if (r - radius).abs() < 1e-6)),
+        "{:?}",
+        curves.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()
+    );
     drawn(&[], "sketch.slot.center_point", json!({"center": [0, 0], "end": [90, 0], "width": "1 - w"}));
     drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "height": "1 - w"}));
+    // A text's numbers are kept on the text and read again by the rebuild: each is drawn at the
+    // value the rebuild reads (its x and angle as created, then rebuilt from their expressions
+    // with `w` moved and back).
+    let text_read = |mut s: Session| {
+        let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+        let text =
+            |sk: &Sketch| sk.links.iter().find_map(|l| if let LinkSource::Text { at, angle, .. } = &l.source { Some((at.x, *angle)) } else { None });
+        let created = text(s.doc.sketch(id).expect("stored")).expect("a text");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.3"}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.2"}));
+        let state = s.model.state();
+        let rebuilt = text(&state.sketch(id).expect("evaluated").sketch).expect("a text");
+        (created, rebuilt)
+    };
+    // An angle beside a parameter.
+    let ((_, created), (_, rebuilt)) = text_read(drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "angle": "atan(w / (1 - w))"})));
+    assert!(created.abs() > 1e-6 && (created - rebuilt).abs() < 1e-12, "created {created}, rebuilt {rebuilt}");
+    // A bare area beside one: the text's x is not a radius's parameter, so 1 stays 1 mm² there.
+    let ((created, _), (rebuilt, _)) = text_read(drawn(&[], "sketch.text", json!({"text": "I", "at": ["sqrt(w*w + 1)", 0]})));
+    assert!(created.abs() > 1e-6 && (created - rebuilt).abs() < 1e-9, "created {created}, rebuilt {rebuilt}");
     drawn(&[], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": "1 - w"}));
     drawn(&square, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 - w"}));
     // The offset went 4.08 mm outward; it is 20.32 mm inward.
