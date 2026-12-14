@@ -288,7 +288,44 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     }
     let wanted = without_face_ties(name)?;
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
-    (without_face_ties(naming::edge_name_index(b).names.get(j)?)? == wanted).then_some(j)
+    let current = naming::edge_name_index(b);
+    let now = current.names.get(j)?;
+    (without_face_ties(now).is_some_and(|now| now == wanted) || old_numbered_cap_edge(b, name, now, near)).then_some(j)
+}
+
+/// Older offset cuts called both caps `top#k` and numbered their round wall too.
+/// The ordinal cannot select a cap: only an exact, unique edge at the saved pick can.
+/// Called only for a blend whose saved body has not moved.
+fn old_numbered_cap_edge(b: &ModelBody, saved: &str, now: &str, near: Vec3) -> bool {
+    let Some(parts) = numbered_edge_whole_faces(saved) else { return false };
+    let [a, z] = parts.as_slice() else { return false };
+    let (side, cap) = if a.contains(":side:") { (*a, *z) } else { (*z, *a) };
+    let Some(producer) = side.split_once(":side:").map(|(f, _)| f) else { return false };
+    if cap != format!("{producer}:top") || !saved.contains(&format!("{cap}#")) || !saved.contains(&format!("{side}#")) {
+        return false;
+    }
+    let faces = naming::names(b);
+    let whole = |name: &str| {
+        let mut hits = faces.faces.iter().enumerate().filter(|(_, n)| n.as_str() == name);
+        matches!((hits.next(), hits.next()), (Some((i, _)), None) if faces.verified(i))
+    };
+    let bottom = format!("{producer}:bottom");
+    if !whole(side) || !whole(cap) || !whole(&bottom) {
+        return false;
+    }
+    let mut parts = split_top_level_bars(now);
+    parts.sort_unstable();
+    let matches = [cap, bottom.as_str()].iter().any(|end| {
+        let mut wanted = vec![side, *end];
+        wanted.sort_unstable();
+        parts == wanted
+    });
+    let reach = pick_reach(b);
+    matches
+        && (0..b.body.topology().edge_count())
+            .filter(|&i| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach))
+            .count()
+            == 1
 }
 
 /// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
