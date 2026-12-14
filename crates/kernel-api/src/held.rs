@@ -280,6 +280,24 @@ pub trait HeldQueries {
     /// As [`HeldQueries::ray`], answering what it can: every meeting it is sure of, nearest
     /// first, and the first face it could not test, if any.
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
+
+    /// Whether cylinder face `face`'s parameters put the angle round its axis in `v` and its
+    /// axial coordinate in `u`. `None` when `face` is not a cylinder or cannot be read.
+    fn cylinder_angle_in_v(&self, face: u64) -> Option<bool>;
+
+    /// The axial extent of cylinder face `face`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm, with whether every edge met `tolerance`
+    /// ([`crate::Queries::query_cylinder_axial_extent`]).
+    fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<crate::query::AxialExtent>;
+}
+
+/// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
+/// constructions read it: its line (a point on it and its unit direction) when it is straight,
+/// its circle (centre, unit axis, radius) when it is one; `None` for what it is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDatum {
+    pub line: Option<crate::datum::Line>,
+    pub circle: Option<(crate::Vec3, crate::Vec3, f64)>,
 }
 
 /// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
@@ -633,6 +651,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
     /// every position is a lump before it asks. `None`: the router cuts the record.
     fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// Edge `edge`'s curve as a datum: its line, its circle ([`EdgeDatum`]). What a datum
+    /// axis or point on a model edge reads. `None`: the router reads the record's.
+    fn edge_datum(&self, _edge: u64) -> Option<Result<EdgeDatum, BackendError>> {
         None
     }
 
@@ -1280,6 +1304,24 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _faces: Option<&[crate::Vec3]>,
         _distance: f64,
         _round: Option<f64>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Face `face` of `body` (an id in its topology) untrimmed: the inner loops `holes` names
+    /// taken away and, with `outer`, its outer boundary restored to its surface's natural bounds
+    /// (an analytic surface's: the face's own span), the restored boundary along the surface's
+    /// parameter lines. A surface body: the untrimmed face on its own, or, with `in_place` and a
+    /// surface `body`, the body with that face untrimmed (a solid's face is always copied out).
+    /// Held by this kernel, with its history over `[body]` (the untrimmed face is the face it
+    /// came from, trimmed differently). `None`: the router runs solidcore's.
+    fn untrim(
+        &self,
+        _body: &dyn HeldBody,
+        _face: u64,
+        _holes: crate::UntrimHoles<'_>,
+        _outer: bool,
+        _in_place: bool,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

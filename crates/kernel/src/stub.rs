@@ -6,6 +6,8 @@
 
 /// The stub build's bodies built face by face: the assembly is kernel-api's, its body refused.
 pub mod assemble;
+/// The stub build's weld beads, under the solidcore build's names, each refused.
+pub mod bead;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
 /// The stub build's exact face and edge reads, each refused.
