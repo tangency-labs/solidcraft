@@ -1,6 +1,6 @@
 # SolidCraft command reference for agents
 
-These are the shapes of the commands a part build needs, so an agent rarely has to call `list_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
+These are the shapes of the commands a part build needs, so an agent rarely has to call `find_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.
 - Lengths take a unit suffix, in parameters and in feature fields: `"16 in"` is 406.4 mm, and `length:"1 in"` works in `solid.box`. `measure` still reports mm.
@@ -173,7 +173,7 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 | `inspect_design {"measure":false,"sketches":false}` | 4 KB for one part: parameters, timeline errors, bodies. About 65 B more per body (14 KB at 210 bodies) |
 | `sketch.inspect` | 5 KB per small sketch |
 | `parameters.list {"filter":"feature"}` | 3 KB |
-| `measure {}` | about 0.9 KB per body: volume, bbox, COM, face/edge/vertex counts. On a large design, `execute inspect.measure {"bodies":[...]}` measures only the listed bodies |
+| `measure {}` | about 0.9 KB per body: volume, bbox, COM, face/edge/vertex counts. On a large design, `call_command inspect.measure {"bodies":[...]}` measures only the listed bodies |
 | `sketch.solve` | under 100 B: dof, status, profile count |
 | `screenshot {"source":"model","width":480,"height":320}` | one small image. Without `source`, a bridged server returns the whole app window and ignores the size. |
 
