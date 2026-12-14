@@ -9244,6 +9244,26 @@ fn meeting_two_lines_keeps_a_driving_pin_over_a_suppressed_twin() {
     assert!(pins.len() <= 1 || pins.iter().filter(|k| !k.suppressed).count() == 1, "{pins:?}");
 }
 
+/// Bringing two lines to their meeting point makes their moved ends one corner: a suppressed
+/// distance between those two ends would then measure from the corner to itself, which could never
+/// be unsuppressed, so it goes, as a deleted one would (#26053).
+#[test]
+fn meeting_two_lines_drops_a_suppressed_distance_between_their_ends() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["la"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 2], [12, 10]], "ids": ["lb"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["la.end", "lb.start"], "value": 3}));
+    let gap = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Distance { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [gap.clone()], "suppressed": true}));
+    let mut sk = sketch(&s);
+    super::meet_lines(&mut sk, &json!({"a": "la", "b": "lb"}), "sketch.fillet").unwrap();
+    assert!(!sk.constraints.iter().any(|k| k.id == gap), "{:?}", sk.constraints);
+    for k in &sk.constraints {
+        let points = k.kind.indices().0;
+        assert!(points.iter().enumerate().all(|(i, p)| !points[..i].contains(p)), "{k:?} names a point twice");
+    }
+}
+
 /// A suppressed Horizontal or Vertical is as if deleted (#26053): turning a rectangle whose four
 /// are all suppressed asks for no parallel or perpendicular in their place, and leaves the four
 /// kept, listed and still suppressed.

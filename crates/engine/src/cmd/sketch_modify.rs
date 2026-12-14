@@ -3019,6 +3019,9 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     for c in sk.curves.iter_mut() {
         c.kind.map_points(&|x| if x == gone { keep } else { x });
     }
+    // A suppressed constraint naming both ends would name the corner twice and could not be
+    // restored: it goes, as a deleted one would.
+    super::sketch::drop_suppressed_between(sk, keep, gone);
     // Only a constraint the move changed can now repeat another: such a repeat is said once. Equal
     // constraints elsewhere in the sketch are not this fillet's to touch.
     let mut moved: Vec<(solidcraft_sketch::Constraint, bool)> = Vec::with_capacity(sk.constraints.len());
