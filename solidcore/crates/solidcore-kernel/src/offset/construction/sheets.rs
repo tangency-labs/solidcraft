@@ -3603,14 +3603,9 @@ fn certify_regular_counted(
             return Ok(Regularity::NotCertified);
         }
         let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
-        if !split_u && !split_v {
-            // The parameters cannot split the box in either direction, and it is searched no
-            // further (#3447: where a round runs out its net has no normal, and 59,868 copies
-            // of that one patch spent the budget, 12 s a proof). It stays uncertified, so the
-            // face is not proved regular; the other patches are still searched for a fold.
-            unsplittable = true;
-            continue;
-        }
+        // A box the parameters cannot split in one direction or in both is narrow: its forms
+        // are still quartered, under its narrow patch's cap (#3447: where a round runs out its
+        // net has no normal, and 59,868 copies of that one patch spent the budget, 12 s a proof).
         let narrow = !(split_u && split_v);
         // the narrow patch this box is a half of, or a new one where it first became narrow
         let patch = if narrow {
@@ -5493,9 +5488,10 @@ mod tests {
     /// and such a box was put back to search as a copy of itself, again and again (on the
     /// issue's round, 59,868 copies of one patch, 12 s a proof). Here the patch is one step of
     /// the parameters wide in both directions, so its first box is already one the parameters
-    /// cannot split: it is examined once, left uncertified, and the face is not proved regular.
-    /// The old search, which quartered every box, put back copies of it until its 20,000-patch
-    /// budget was spent, so the count of boxes examined fails there.
+    /// cannot split: its forms are quartered under the narrow patch's cap, the quarter holding
+    /// the corner never certifies, and the face is not proved regular after at most the root and
+    /// four quarters a split. The old search, which quartered every box with no cap, put back
+    /// copies of it until its 20,000-patch budget was spent, so the bound fails there.
     #[test]
     fn a_box_the_parameters_cannot_split_is_not_searched_again() {
         // u² and v² in the quadratic Bernstein basis are [0, 0, 1]; u and v are [0, 1/2, 1]
@@ -5519,7 +5515,10 @@ mod tests {
             certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut examined).unwrap(),
             Regularity::NotCertified
         );
-        assert_eq!(examined, 1, "{examined} boxes examined");
+        assert!(
+            examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
+            "{examined} boxes examined"
+        );
     }
 
     /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
@@ -5634,6 +5633,26 @@ mod tests {
             .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
             .collect();
         let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![0., 0., 1., 1.]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &narrow, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// #3447 review (bherbruck): the patch above made one parameter step wide in v as well. Its
+    /// root box cannot be split by the parameters in either direction, yet its forms vary along u
+    /// and prove positive once quartered in their own parameters, as on `main`: the offset at 9.5
+    /// proves `Regular`. A search that left such a box at once answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_both_directions_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![1., 1., h, h]).unwrap();
         let k = Kernel::default();
         assert_eq!(
             certify_regular(&k, &narrow, 9.5, None).unwrap(),
