@@ -985,10 +985,38 @@ impl Document {
         seeded.or_else(|| self.occurrence_of(component))
     }
 
+    /// The placement a chained pattern (a pattern of the component patterns `features`) copies
+    /// `component` from, when the first of those patterns that places it names one in its
+    /// `seeds`: the lineage its copies' origin is read through. `None` when that pattern copies
+    /// the component from its first placement, or none places it.
+    fn chained_pattern_seed(&self, features: &[crate::FeatureId], component: u64) -> Option<u64> {
+        let mut stack: Vec<crate::FeatureId> = features.iter().rev().copied().collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.0) {
+                continue;
+            }
+            let Some(f) = self.feature(id.0) else { continue };
+            match &f.kind {
+                crate::FeatureKind::Pattern { components, seeds, .. } if !components.is_empty() => {
+                    if components.contains(&component) {
+                        return self.occurrences.iter().find(|o| o.component == component && seeds.contains(&o.id)).map(|o| o.id);
+                    }
+                }
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    stack.extend(inner.iter().rev().copied());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
-    /// component, else the first placement of its component.
+    /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
+    /// pattern it copies names; else the first placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1005,7 +1033,7 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { occurrences, seeds, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
@@ -1014,6 +1042,8 @@ impl Document {
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
                 let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                // A chained pattern's copies follow the placement its source pattern copies.
+                let named = named.or_else(|| if components.is_empty() { self.chained_pattern_seed(features, comp) } else { None });
                 let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
                 if seed_id != copy_id {
                     out.entry(copy_id).or_insert(seed_id);
