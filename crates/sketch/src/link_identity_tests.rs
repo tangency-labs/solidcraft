@@ -2406,7 +2406,7 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         .iter()
         .map(|g| match *g {
             LinkGeom::Arc { c, a, b } => LinkGeom::Arc { c, a: a * 2., b: b * 2. },
-            _ => unreachable!(),
+            _ => panic!("arc fixture"),
         })
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
