@@ -187,6 +187,7 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_beads;
 pub mod weld_build;
+pub mod weld_copy;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;

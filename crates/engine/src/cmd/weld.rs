@@ -3,9 +3,9 @@
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams,
-    WeldSymbolPlaced,
+    WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass,
+    WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses,
+    WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -13,6 +13,7 @@ use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
+const COPY: TypedContract<WeldCopyParams> = TypedContract::new();
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
@@ -24,6 +25,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
         .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
+    CommandSpec::new("weld.copy", "Copy Weld", crate::checked!("weld.copy", copy))
+        .icon("weld").contract(&COPY).output(output_schema_for::<WeldCopied>)
+        .params("id: the weld to copy; parts?: {old part name: new part name}, a part not named stays; offset?: [x,y,z] mm, the copy moved; mirror?: {point: [x,y,z], normal: [x,y,z]}, the copy mirrored about that plane (offset or mirror, or neither with parts: in place on other parts) → id, number. Each pick is found again where its point lands on its part; one undo step"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
     CommandSpec::new("weld.edit", "Edit Welds", crate::checked!("weld.edit", edit))
@@ -67,20 +71,50 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let (id, number) = add(s, CMD, settings, symbol)?;
+    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// A new weld with `settings` and `symbol` added to the design, its id and number: weld.create's
+/// and weld.copy's checks on the design's limits and on spot ids.
+fn add(s: &mut Session, cmd: &str, settings: WeldSettings, symbol: Option<solidcraft_feature_weld::symbol_drawing::Weld>) -> Result<(u64, u32)> {
     if s.doc.welds.len() >= MAX_WELDS {
-        return Err(bad(CMD, "too many weld graphics"));
+        return Err(bad(cmd, "too many weld graphics"));
     }
     // A source id names one spot in the design: existing welds stay as they are.
     if let Some((weld, source)) = solidcraft_doc::weld::source_taken(&s.doc.welds, &settings) {
-        return Err(bad(CMD, format!("the source id {source} is already on a point of weld {}", weld.name())));
+        return Err(bad(cmd, format!("the source id {source} is already on a point of weld {}", weld.name())));
     }
-    let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
+    let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(cmd, "too many weld numbers"))?;
     if s.doc.next_item_id()? > solidcraft_doc::MAX_FEATURE_ID {
-        return Err(bad(CMD, "too many document identities"));
+        return Err(bad(cmd, "too many document identities"));
     }
     let id = s.doc_mut().allocate_id()?;
     s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None });
-    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    Ok((id, number))
+}
+/// Copy a weld moved by an offset or mirrored about a plane, onto the same or other parts
+/// (#24180 W59): its settings and symbol, each pick found again where its point lands
+/// ([`solidcraft_doc::weld_copy`]). The copy gets the next number; one undo step.
+fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::weld_copy::{Placing, copied};
+    const CMD: &str = "weld.copy";
+    let params: WeldCopyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let record = s.doc.welds.iter().find(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
+    let (settings, symbol) = (record.settings.clone(), record.symbol.clone());
+    let xyz = |p: &crate::schema::types::Point3| [p.0.x, p.0.y, p.0.z];
+    let placing = match (&params.offset, &params.mirror) {
+        (Some(d), None) => Placing::Offset(xyz(d)),
+        (None, Some(m)) => Placing::Mirror { point: xyz(&m.point), normal: [m.normal.0.x, m.normal.0.y, m.normal.0.z] },
+        (None, None) if !params.parts.is_empty() => Placing::Offset([0.0; 3]),
+        (None, None) => {
+            return Err(bad(CMD, "give an offset, a mirror plane or other parts: a copy in place on its own parts welds the joint twice"));
+        }
+        (Some(_), Some(_)) => return Err(bad(CMD, "give an offset or a mirror plane, not both")),
+    };
+    let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+    let settings = copied(&settings, &params.parts, placing, &state).map_err(|e| bad(CMD, e))?;
+    let (id, number) = add(s, CMD, settings, symbol)?;
+    serde_json::to_value(WeldCopied { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// A fillet weld's size measured up to a picked edge, face or vertex (T355, the Size tab's "Up to"
 /// button): once, as a number the panel writes into the size field. Nothing is saved; a refusal
