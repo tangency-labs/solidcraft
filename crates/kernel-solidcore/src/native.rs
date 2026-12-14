@@ -155,9 +155,7 @@ fn check_held_metadata(saved: &solidcore_record::brep::envelope::Metadata, faces
 #[track_caller]
 pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
-    if body.mesh.is_some() {
-        return Err(invalid("mesh bodies are source blobs, not B-rep"));
-    }
+    refuse_mesh(body)?;
     #[cfg(test)]
     RECORD_COPIES.with(|n| n.set(n.get() + 1));
     Ok(body.record().clone())
@@ -169,24 +167,20 @@ thread_local! {
     static RECORD_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`brep_record`] borrowed from the body rather than copied, for a caller that only reads it:
-/// the same record, the same refusal, and the read counted where it was asked, as there.
-#[track_caller]
-pub(crate) fn brep_record_ref(body: &Body) -> Result<&solidcore_record::brep::Brep> {
-    let _span = solidcraft_profile::span("kernel", "brep_record");
-    if body.mesh.is_some() {
-        return Err(invalid("mesh bodies are source blobs, not B-rep"));
-    }
-    Ok(body.record())
-}
-
 /// [`brep_record`] shared with the body rather than copied: the record the body holds.
 pub fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record::brep::Brep>> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
+    refuse_mesh(body)?;
+    Ok(body.kernel_record().clone())
+}
+
+/// A mesh body has no B-rep record: the refusal [`brep_record`] and [`shared_brep_record`] give,
+/// for a query that reads the body's record itself ([`Body::try_record`]).
+pub(crate) fn refuse_mesh(body: &Body) -> Result<()> {
     if body.mesh.is_some() {
         return Err(invalid("mesh bodies are source blobs, not B-rep"));
     }
-    Ok(body.kernel_record().clone())
+    Ok(())
 }
 
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
@@ -767,7 +761,7 @@ mod tests {
         equal(&body, &restored);
     }
 
-    /// #28645: the callers that only read a body's record borrow it ([`brep_record_ref`]) where
+    /// #28645: the queries that only read a body's record borrow it ([`Body::try_record`]) where
     /// they copied it ([`brep_record`]).
     mod borrowed_record {
         use super::*;
@@ -830,11 +824,6 @@ mod tests {
                 // A copy per edge read and one per check; none of a mesh body, refused first.
                 if !body.is_mesh() {
                     expected += body.record().edges.len() + 2;
-                }
-                // The body's own record, not a copy; a mesh body refused in the same words.
-                match (brep_record_ref(body), brep_record(body)) {
-                    (Ok(r), Ok(copy)) => assert!(std::ptr::eq(r, body.record()) && *r == copy),
-                    (r, copy) => assert_eq!(format!("{:?}", r.map(|_| ())), format!("{:?}", copy.map(|_| ()))),
                 }
                 // Every edge, and one past the last.
                 for e in 0..=body.record().edges.len() {

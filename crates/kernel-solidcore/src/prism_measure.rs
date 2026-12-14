@@ -635,7 +635,7 @@ pub fn certified_prism_equivalent(a: &crate::Body, b: &crate::Body) -> crate::Re
         if a.is_mesh() || b.is_mesh() || !a.size().is_finite() || !b.size().is_finite() {
             return Ok(None);
         }
-        let (ra, rb) = (crate::native::brep_record_ref(a)?, crate::native::brep_record_ref(b)?);
+        let (ra, rb) = (a.try_record()?, b.try_record()?);
         Ok(equivalent(ra, a.size(), rb, b.size()))
     })
 }
