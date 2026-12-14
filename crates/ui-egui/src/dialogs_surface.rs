@@ -1567,12 +1567,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace => {
             need(0, "the faces to split")?;
-            need(1, "the splitting tool")?;
-            let faces: Vec<Value> = items(inputs, 0).face_points().into_iter().map(pt).collect();
-            let body = items(inputs, 0).iter().find_map(|x| if let Sel::Face { body, .. } = x { Some(body.clone()) } else { None });
-            let mut p = json!({"faces": faces, "body": body});
+            let mut p = json!({});
+            let tool_items = items(inputs, 1);
             // A sketch: its curves divide the faces (#17555).
-            match tool_sketch(app, items(inputs, 1)) {
+            match tool_sketch(app, tool_items) {
                 Some(sketch) => {
                     p["sketch"] = json!(sketch);
                     // A split that is edited keeps the `loops` it was made with.
@@ -1580,8 +1578,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                         p["loops"] = json!(true);
                     }
                 }
+                None if tool_items.is_empty() && extra.contains_key("plane") => {}
                 None => {
-                    let (key, t) = tool(app, items(inputs, 1).first())?;
+                    let (key, t) = tool(app, tool_items.first())?;
                     p[key] = t;
                 }
             }
@@ -1597,6 +1596,34 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+    }
+    if matches!(k, Surf::SplitFace) {
+        let mut targets: Vec<(&str, Vec<Value>)> = Vec::new();
+        for pick in items(inputs, 0) {
+            if let Sel::Face { body, point, .. } = pick {
+                if let Some((_, faces)) = targets.iter_mut().find(|(name, _)| *name == body.as_str()) {
+                    faces.push(pt(*point));
+                } else {
+                    targets.push((body.as_str(), vec![pt(*point)]));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err("select the faces to split first".into());
+        }
+        // A non-planar tool face must still be intact when splitting the other bodies.
+        if let Some(tool_body) = p.pointer("/tool/body").and_then(Value::as_str) {
+            targets.sort_by_key(|(name, _)| *name == tool_body);
+        }
+        return Ok(targets
+            .into_iter()
+            .map(|(body, faces)| {
+                let mut params = p.clone();
+                params["body"] = json!(body);
+                params["faces"] = json!(faces);
+                (cmd.to_string(), params)
+            })
+            .collect());
     }
     Ok(vec![(cmd.to_string(), p)])
 }
@@ -2068,7 +2095,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, .. } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, .. } => {
             // The splitting tool: a plane, a face, or the sketch whose curves divide the face
             // (#17555). A sketch that is gone keeps its place in the kept values, as before.
             let tool_pick = sketch.and_then(|sketch| sketch_tool(app, sketch.0));
@@ -2079,12 +2106,33 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
-            let tool_items: Vec<Sel> = match tool_pick {
-                Some(sel) => vec![sel],
-                None => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+            let tool_item = tool_pick.or_else(|| {
+                if !face_bodies.is_empty() {
+                    if let Some(tool) = tool {
+                        return crate::dialogs::face_sel_on(s, Some(tool.body.as_ref()), tool.point.0);
+                    }
+                    if let PlaneRef::Custom { plane } = plane {
+                        kept.insert(
+                            "plane".into(),
+                            json!({
+                                "origin": pt(solidcraft_engine::doc::apply_point(frame, plane.origin)),
+                                "x_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.x)),
+                                "y_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.y)),
+                            }),
+                        );
+                        return None;
+                    }
+                }
+                tool_sel(app, plane, tool.as_ref())
+            });
+            let tool_items = tool_item.into_iter().collect();
+            let face_items = if face_bodies.is_empty() {
+                let on = body.as_ref().map(|b| b.as_ref());
+                faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()
+            } else {
+                faces.iter().zip(face_bodies).filter_map(|(face, name)| crate::dialogs::face_sel_on(s, Some(name.as_ref()), face.0)).collect()
             };
-            let on = body.as_ref().map(|b| b.as_ref());
-            (Surf::SplitFace, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect(), tool_items])
+            (Surf::SplitFace, vec![face_items, tool_items])
         }
         _ => return None,
     };

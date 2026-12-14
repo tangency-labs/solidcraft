@@ -1145,6 +1145,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+        prepared.coalesce_undo("Split Face");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     app.big_operation = true;
@@ -9856,6 +9858,21 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
         // added to a hole at sketch points) is refused, not applied by its first command alone.
         if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
             return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
+        }
+        if cmds.len() > 1 && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+            // An edit keeps the existing feature and gives each picked face its own body.
+            let mut faces = Vec::new();
+            let mut face_bodies = Vec::new();
+            for (_, group) in &cmds {
+                let body = group.get("body").and_then(Value::as_str).ok_or("the picked faces need a body")?;
+                let picked = group.get("faces").and_then(Value::as_array).ok_or("pick faces to split")?;
+                faces.extend(picked.iter().cloned());
+                face_bodies.extend(std::iter::repeat_n(body.to_owned(), picked.len()));
+            }
+            let params = cmds.first_mut().and_then(|(_, params)| params.as_object_mut()).ok_or("missing split parameters")?;
+            params.remove("body");
+            params.insert("faces".into(), json!(faces));
+            params.insert("face_bodies".into(), json!(face_bodies));
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {

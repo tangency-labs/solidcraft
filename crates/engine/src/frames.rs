@@ -185,7 +185,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // faces (a tool on a part placed apart is refused, as it was, rather than cutting where
         // that part was made). The sketch it may split with is read in the sketch's own
         // component.
-        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)],
+        "solid.split_face" => {
+            &[("faces", Picks), ("face_bodies", Body), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)]
+        }
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -1647,7 +1649,9 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // removals must not hide an owner, or force its points into the active component's frame.
     let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
         && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
-    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
+    let split_face_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_face")
+        && params.pointer("/params/face_bodies").and_then(Value::as_array).is_some_and(|bodies| !bodies.is_empty());
+    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit || split_face_edit) {
         edit_target().map(|feature| s.model.state_before(feature.id))
     } else {
         None
@@ -2099,6 +2103,7 @@ fn map_local_with_input(
             m.changed = true;
         }
     }
+    let split_face_bodies = (id == "solid.split_face").then(|| obj.get("face_bodies")?.as_array()).flatten().filter(|bodies| !bodies.is_empty());
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
@@ -2150,6 +2155,15 @@ fn map_local_with_input(
                     local
                 }
                 Pick => m.pick(v, body.as_deref()),
+                Picks
+                    if let Some(bodies) = split_face_bodies
+                        && let Some(faces) = v.as_array()
+                        && faces.len() == bodies.len() =>
+                {
+                    Some(Value::Array(
+                        faces.iter().zip(bodies).map(|(face, name)| m.picks(face, name.as_str()).unwrap_or_else(|| face.clone())).collect(),
+                    ))
+                }
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
                 ActiveTool => m.active_tool(v),
@@ -2239,6 +2253,20 @@ fn map_local_with_input(
                     } else {
                         None
                     }
+                }
+                // A shared plane is authored once, in the feature frame. A shared tool-face
+                // point is likewise kept in its own body's frame for each target's evaluation.
+                Plane if split_face_bodies.is_some() => {
+                    let first = m.first.replace(m.f.active);
+                    let plane = m.limit(v, None);
+                    m.first = first;
+                    plane
+                }
+                ToolFace if split_face_bodies.is_some() => {
+                    let first = m.first.take();
+                    let tool = m.tool_face(v, v.get("body").and_then(Value::as_str));
+                    m.first = first;
+                    tool
                 }
                 Plane => m.limit(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
