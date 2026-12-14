@@ -2005,4 +2005,33 @@ mod tests {
             Err(SolidError::Unsupported { .. })
         ));
     }
+
+    /// A moved edge whose bound the bisection stops open (its budget, forced here with
+    /// [`crate::query::curve_surface_gap::with_depth_cap`]) is not enclosed: taken on its
+    /// measured gaps and counted, not refused as proved off the surface (#32004 review). The arch
+    /// `z = h - c (x - 8)^2` over x 0..16 at y = 7 on the flat [`narrow_bump_sheet`], its top a
+    /// picometre under the tolerance, is proved within it; stopped at the first pieces, each still
+    /// open past the tolerance, it is `None`, counted once.
+    #[test]
+    fn a_moved_edge_whose_bound_is_stopped_open_is_unproved_not_refused() {
+        let k = Kernel::default();
+        let flat = narrow_bump_sheet(0.0);
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let (h, c) = (TOL - 1e-12, 1e-9);
+        let net = [
+            CPoint::new(0.0, 7.0, h - 64.0 * c, 1.0),
+            CPoint::new(8.0, 7.0, h + 64.0 * c, 1.0),
+            CPoint::new(16.0, 7.0, h - 64.0 * c, 1.0),
+        ];
+        let arch =
+            BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let proved = moved_edge_gap(&k, &flat, &dom, &arch, TOL).unwrap();
+        assert!(proved.is_some_and(|g| g <= TOL), "{proved:?}");
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
+        let stopped = crate::query::curve_surface_gap::with_depth_cap(0, || {
+            moved_edge_gap(&k, &flat, &dom, &arch, TOL)
+        });
+        assert_eq!(stopped.unwrap(), None);
+        assert_eq!(k.work_counters.moved_edges_unproved(), 1);
+    }
 }
