@@ -3272,8 +3272,19 @@ fn publish_radio(r: &Hit, key: &str) {
     }
 }
 
+/// Whether a motion dialog (Exploded View or Motion Study) is open: it shows its own preview in
+/// place of the occurrences' placements and puts back what was shown when it is cancelled, so
+/// the Exploded Views folder shows no view meanwhile (#26898).
+fn motion_preview_open(app: &SolveApp) -> bool {
+    use crate::dialogs_motion::Mo;
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Motion(Mo::Explode { .. } | Mo::MotionStudy { .. })))
+}
+
 /// Show exploded view `id`, or the design's own placements (None), as Show Exploded View does.
 pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
+    if motion_preview_open(app) {
+        return;
+    }
     if let Err(e) = app.run("explode.show", json!({ "view": id })) {
         app.set_status(e, true);
     }
@@ -3285,7 +3296,7 @@ pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
     let apart = !app.session.exploded.is_empty();
     vec![
         crate::context_menu::cmd(app, "explode.create", "Exploded View"),
-        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart && !motion_preview_open(app)),
     ]
 }
 
@@ -3293,7 +3304,7 @@ pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
 pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let shown = solidcraft_engine::shown_exploded_view(&app.session) == Some(id);
     vec![
-        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown),
+        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown && !motion_preview_open(app)),
         Item::sep(),
         Item::action("explode.delete", "Delete", "delete").with(json!({ "view": id })),
     ]

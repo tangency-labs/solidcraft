@@ -3516,3 +3516,29 @@ fn exploded_views_folder_shows_switches_and_collapses_views() {
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty());
     assert!(handle_at("row:Exploded Views").is_none(), "no view and nothing apart: no folder");
 }
+
+/// #26898: while the Exploded View dialog shows its preview, the folder's rows and menus show no
+/// view, so cancelling the dialog puts back exactly what was shown before it.
+#[test]
+fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
+    use crate::context_menu::{self, Target};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let up =
+        h.app.run("explode.create", json!({"name":"Up","moves":[{"occurrence":"Right","translate":[0,0,30]}]})).unwrap()["view"].as_u64().unwrap();
+    h.app.start("explode.create");
+    h.settle();
+    assert!(h.app.dialog.is_some(), "the Exploded View dialog is open");
+    let show = context_menu::items(&h.app, &Target::ExplodedView { id: up }).into_iter().find(|i| i.id == "explode.show").unwrap();
+    assert!(!show.enabled, "no Show while the dialog previews");
+    crate::browser::show_exploded_view(&mut h.app, Some(up));
+    assert!(h.app.session.exploded.is_empty(), "the row's click shows nothing meanwhile");
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
+}

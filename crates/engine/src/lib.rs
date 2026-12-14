@@ -1661,6 +1661,9 @@ pub struct Session {
     /// not a move of the design's, so the placements the design reports and Capture Position
     /// keeps leave it out ([`Session::uncaptured_moves`]).
     pub exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The exploded view `explode.show` showed last, by id, while `exploded` holds its placements:
+    /// it tells apart views that move the same way ([`shown_exploded_view`], #26898).
+    pub exploded_view: Option<u64>,
     /// The poses shown in place of the design's own (`Assembly::poses`) for the copies that
     /// flexible occurrences of linked subassemblies have of their parts: display only, as an
     /// entry of `pending_moves` is for an occurrence. Such a copy is no occurrence, so no move
@@ -2676,6 +2679,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -6319,6 +6323,7 @@ impl Session {
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
@@ -6565,6 +6570,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -7488,6 +7494,7 @@ impl Session {
         self.pending_joint_bases = computed.pending_joint_bases;
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
+        self.exploded_view = computed.exploded_view;
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;

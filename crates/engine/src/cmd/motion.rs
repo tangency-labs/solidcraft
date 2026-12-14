@@ -2427,6 +2427,7 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("view").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|x| x.eq_ignore_ascii_case("none"))) {
         s.clear_pending_moves();
         s.exploded.clear();
+        s.exploded_view = None;
         s.revision += 1;
         return typed_reply(cmd, ExplodeShown { view: None, name: None, param_warnings: Vec::new() });
     }
@@ -2438,6 +2439,7 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Shown only: `exploded` marks these as the view's, so the design's placements leave them out.
     s.exploded.clone_from(&moves);
+    s.exploded_view = Some(v.id);
     s.pending_moves = moves;
     s.pending_move_records.clear();
     s.revision += 1;
@@ -2509,14 +2511,19 @@ fn explode_list(s: &mut Session, _p: &Value) -> Result<Value> {
     typed_reply("explode.list", ExplodeViews { views, shown: shown_exploded_view(s), param_warnings: Vec::new() })
 }
 
-/// The exploded view shown now, by id: the first whose placements are the ones `explode.show`
-/// left pending. None once the assembled placement is back, the view was deleted, or its parts
-/// were moved since.
+/// The exploded view shown now, by id: the one `explode.show` showed last while its placements
+/// are still the ones pending, so of two views that move the same way it is the one picked. None
+/// once the assembled placement is back, the view was deleted (its placements stay shown) or its
+/// parts were moved since. Placements shown with no view picked are the first matching view's.
 pub fn shown_exploded_view(s: &Session) -> Option<u64> {
     if s.exploded.is_empty() || s.exploded != s.pending_moves {
         return None;
     }
-    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.exploded).map(|v| v.id)
+    let shows = |v: &ExplodedView| exploded_at(&explode_moves(s, v), 1.0) == s.exploded;
+    match s.exploded_view {
+        Some(id) => s.doc.assembly.exploded.iter().find(|v| v.id == id).filter(|v| shows(v)).map(|v| v.id),
+        None => s.doc.assembly.exploded.iter().find(|v| shows(v)).map(|v| v.id),
+    }
 }
 
 fn explode_delete(s: &mut Session, p: &Value) -> Result<Value> {

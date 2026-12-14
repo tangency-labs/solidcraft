@@ -6113,3 +6113,21 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #26898: of two exploded views that move the same way, `explode.list` reports the one shown,
+/// and deleting it leaves no view reported (its placements stay shown, #30315), not its twin.
+#[test]
+fn the_view_shown_is_the_one_picked_among_twins() {
+    let mut s = rail();
+    let moves = json!([{"occurrence": "B", "translate": [0, 0, 40]}]);
+    let first = run(&mut s, "explode.create", json!({"name": "Twin1", "moves": moves}))["view"].clone();
+    let second = run(&mut s, "explode.create", json!({"name": "Twin2", "moves": moves}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "explode.show", json!({"view": "Twin1"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], first);
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    run(&mut s, "explode.delete", json!({"view": "Twin2"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "not the twin");
+    assert!(!s.exploded.is_empty(), "the placements stay shown");
+}
