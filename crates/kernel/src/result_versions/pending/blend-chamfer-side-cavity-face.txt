@@ -1,0 +1,1 @@
+blend: a chamfer or round on an edge of an internal cavity reads each face's outward normal by which side is void, where a face built by a join could lean the wrong way: a two-sided chamfer's first distance goes on the face that faces the direction most, and the wedge and carried-face reads agree with it (solidcore#3715)

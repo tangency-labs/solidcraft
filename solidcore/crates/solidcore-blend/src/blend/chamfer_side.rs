@@ -4,7 +4,8 @@
 //!
 //! Not upstream (solidcore's). The normals are the faces' surfaces' at the binormal points of
 //! the edge's blend edge use and its radial mate at the middle of the edge's interval, signed
-//! by the face's outer face use (its side facing the body's outside). Evaluated, not
+//! by the face's use that faces out of its material (an internal cavity's face toward the
+//! cavity, solidcore#3715; the outer face use where the regions do not tell). Evaluated, not
 //! certified: the leans are for a preference between the two faces, not a decision at a
 //! tolerance.
 //!
@@ -36,7 +37,7 @@ use crate::query::brep::evaluate_surface_normal;
 use crate::query::edge_turn::turn_at;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::p2::outward_faceuse;
 use crate::topology::{edge, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{Brep, Kernel, Result, SolidError, Vec3};
 
@@ -53,8 +54,9 @@ pub(crate) fn outward(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<
         None => None,
     }
     .ok_or_else(|| invalid("an edge use of the edge bounds no face"))?;
+    // the use facing into void, a cavity's face too (solidcore#3715)
     let fu =
-        outer_faceuse(b, face)?.ok_or_else(|| invalid("a face of the edge has no face use"))?;
+        outward_faceuse(b, face)?.ok_or_else(|| invalid("a face of the edge has no face use"))?;
     let at = evaluate_binormal(k, b, u, t, false, &BinormalOptions::default())?;
     let normal = evaluate_surface_normal(k, b.face(face)?.surface.as_ref(), at.uv)?;
     let len = normal.length();

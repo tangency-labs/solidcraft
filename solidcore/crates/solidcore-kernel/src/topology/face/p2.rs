@@ -13,6 +13,7 @@
 //! | [`set_uv_domain`], [`set_faceuse`]      | `SmFace::SetUVDomain`, `SetFaceuse`               |
 //! | [`faceuses`], [`upward_faceuse`]        | `SmFace::GetFaceuses`, `GetUpwardFaceuse`         |
 //! | [`outer_faceuse`]                       | `sm_OuterFaceuse` (static in the fork's `SmOffsetFaces.cpp`) |
+//! | [`void_side_faceuse`], [`outward_faceuse`] | not upstream (the use facing into void, a cavity's too) |
 //! | [`loops`], [`outer_loops`]              | `SmFace::GetLoops`, `GetOuterLoops`               |
 //! | [`check_seam_crossing`]                 | `sm_CheckSeamCrossing` (static)                   |
 //! | [`calculate_an_internal_point`]         | `SmFace::CalculateAnInternalPoint`                |
@@ -365,6 +366,47 @@ pub fn face_side_regions(b: &Brep, f: FaceId) -> Result<[Option<RegionId>; 2]> {
     };
     let (x, y) = faceuses(b, f)?;
     Ok([side(x)?, side(y)?])
+}
+
+/// The use of face `f` that faces out of its material, into void: the use on the side whose
+/// region is void where the other side's region is material, an internal cavity's face
+/// included. [`outer_faceuse`] tells the outside only by the infinite region, so on a
+/// cavity's face (neither side the infinite region) it gives the mate of the primary use,
+/// whichever side that is (solidcore#3715). Not upstream. `None` for material on both sides
+/// or on neither (a partition, a sheet), or a side without use or region.
+///
+/// # Errors
+///
+/// [`SolidError::UnsureRegion`] for a side's region the kernel is unsure of
+/// ([`crate::mass::integrator::properties::region_material`]); [`SolidError::NotFound`] for a
+/// dangling id.
+pub fn void_side_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
+    use crate::mass::integrator::properties::region_material;
+    let (fu0, fu1) = faceuses(b, f)?;
+    let [Some(r0), Some(r1)] = face_side_regions(b, f)? else {
+        return Ok(None);
+    };
+    let (m0, m1) = (region_material(b, r0)?, region_material(b, r1)?);
+    if m0 == m1 {
+        return Ok(None);
+    }
+    Ok(if m0 { fu1 } else { fu0 })
+}
+
+/// The use of face `f` whose orientation signs its outward normal: [`void_side_faceuse`], and
+/// [`outer_faceuse`] where the regions do not tell (a sheet, a partition, a side without use
+/// or region, or a region the kernel is unsure of, as before solidcore#3715). Not upstream.
+/// `None` without face use.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn outward_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
+    match void_side_faceuse(b, f) {
+        Ok(Some(fu)) => Ok(Some(fu)),
+        Ok(None) | Err(SolidError::UnsureRegion { .. }) => outer_faceuse(b, f),
+        Err(e) => Err(e),
+    }
 }
 
 /// `GetLoops`: the loops of the primary face use's loop uses selected as
