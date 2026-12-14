@@ -3311,7 +3311,9 @@ fn write(
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
     // An exploded view shown saves as before: its placements aren't the design's.
     if s.moved_uncaptured() {
-        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| s.pending_moves.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+        // Not the parts a shown view moves beside them.
+        let own = s.uncaptured_moves();
+        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
         return Err(EngineError::Other(format!(
             "{path}: {} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then save",
             moved.join(", ")

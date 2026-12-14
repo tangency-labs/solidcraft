@@ -2425,7 +2425,10 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
 fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.show";
     if p.get("view").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|x| x.eq_ignore_ascii_case("none"))) {
-        s.clear_pending_moves();
+        // Only the view's placements go: moves not captured yet are the user's.
+        let own = moves_not_of_a_view(s);
+        s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
+        s.pending_moves = own;
         s.exploded.clear();
         s.revision += 1;
         return typed_reply(cmd, ExplodeShown { view: None, name: None, param_warnings: Vec::new() });
@@ -2436,12 +2439,41 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     if !moves.values().all(solidcraft_doc::is_placement) {
         return Err(bad(cmd, format!("exploded view `{}` moves an occurrence out of range", v.name)));
     }
+    // A move not captured yet stays beside the view. The view can't be shown over one: its
+    // placement would take the move's place, and nothing would bring the move back.
+    let mut own = moves_not_of_a_view(s);
+    let over: Vec<&str> =
+        s.doc.occurrences.iter().filter(|o| moves.contains_key(&o.id) && own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+    if !over.is_empty() {
+        let over = over.join(", ");
+        let why = format!(
+            "{over} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then show the view"
+        );
+        return Err(bad(cmd, why));
+    }
+    s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
     // Shown only: `exploded` marks these as the view's, so the design's placements leave them out.
     s.exploded.clone_from(&moves);
-    s.pending_moves = moves;
-    s.pending_move_records.clear();
+    own.extend(moves);
+    s.pending_moves = own;
     s.revision += 1;
     typed_reply(cmd, ExplodeShown { view: Some(v.id), name: Some(v.name), param_warnings: Vec::new() })
+}
+
+/// The pending moves that no exploded view put there: the user's own, not captured yet.
+fn moves_not_of_a_view(s: &Session) -> BTreeMap<u64, Mat> {
+    if !s.moved_uncaptured() {
+        return BTreeMap::new();
+    }
+    let mut own = s.uncaptured_moves().into_owned();
+    // Undo puts a shown view's placements back without `exploded`: they are the saved view's.
+    if s.exploded.is_empty() {
+        for view in &s.doc.assembly.exploded {
+            let shown = exploded_at(&explode_moves(s, view), 1.0);
+            own.retain(|id, m| shown.get(id) != Some(m));
+        }
+    }
+    own
 }
 
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the
