@@ -347,14 +347,9 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
 /// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
 /// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
-/// Never for a loop with an offset's output, and only while a feature is evaluated: a command's
-/// pick is checked by the exact rule.
+/// Only while a feature is evaluated: a command's pick is checked by the exact rule.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
     if curves.len() > 512 || ss.profiles.len() > 10_000 {
-        return None;
-    }
-    // An offset's outputs keep their exact meaning.
-    if curves.iter().any(|id| is_offset_output(&ss.sketch, id)) {
         return None;
     }
     let saved = curve_runs(curves);
