@@ -67,11 +67,14 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (WeldType::Seam, "s") => "Depth into the web",
         (_, "s") => "Depth",
         (_, "d") => "Diameter",
-        (WeldType::Surfacing, "w") => "Row width",
+        // a surfacing job's own words: each bead's width, how far it laps the one before, and
+        // the height of a layer of beads
+        (WeldType::Surfacing, "w") => "Bead width",
         (WeldType::Surfacing, "n") => "Layers (multiple passes)",
         (_, "w") => "Width",
-        (WeldType::Surfacing, "o") => "Overlap between rows",
+        (WeldType::Surfacing, "o") => "Bead overlap",
         (_, "o") => "Toe overlap",
+        (WeldType::Surfacing, "t") => "Layer height",
         (_, "t") => "Layer thickness",
         (_, "l") => "Tack length",
         (_, "e") => "Spacing",
@@ -284,7 +287,19 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 render(sink, [Field::hint("size_stud", "No stud part picked: a stud of this diameter is placed at the click.")]);
             }
             WeldType::Surfacing if state.surfacing_rows => {
-                render(sink, [Field::hint("rows_hint", "Rows of this width lie side by side, each lapping over the one before.")]);
+                // what one bead lays with this process and position, from the standard
+                let position = (!state.position.trim().is_empty()).then_some(state.position.trim());
+                let limits = solidcraft_engine::doc::weld_passes::pass_limits(Some(&state.process), position, false);
+                let hint = match limits {
+                    Some(l) => format!(
+                        "Beads of this width lie side by side, each lapping over the one before. One bead lays up to {:.0} mm high{} ({}).",
+                        l.fill,
+                        l.width.map(|w| format!(" and {w:.0} mm wide")).unwrap_or_default(),
+                        l.table
+                    ),
+                    None => "Beads of this width lie side by side, each lapping over the one before.".to_owned(),
+                };
+                render(sink, [Field::hint("rows_hint", &hint)]);
             }
             WeldType::Surfacing => {
                 render(sink, [Field::hint("rows_hint", "One smooth layer over the faces picked.")]);

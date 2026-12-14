@@ -290,6 +290,15 @@ pub struct WeldSettings {
     /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<u32>,
+    /// Each layer of passes no taller than this (mm), which sets the layers where no `passes` are
+    /// saved; none: from the standard, where the weld is taller than one pass lays
+    /// ([`crate::weld_passes::auto_layout`]). Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_height: Option<f64>,
+    /// The layers of passes stand side by side across the joint instead of stacked up out of it.
+    /// Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub passes_vertical: bool,
     pub penetration_shown: bool,
     pub side: String,
     /// The shape of the weld's start end (square, tapered or rounded), and of its last end too
@@ -407,6 +416,8 @@ impl Default for WeldSettings {
             all_around_kept_off: false,
             passes_shown: false,
             passes: Vec::new(),
+            pass_height: None,
+            passes_vertical: false,
             penetration_shown: false,
             side: "arrow".into(),
             ends: "square".into(),
@@ -798,6 +809,9 @@ impl WeldSettings {
                 return Err("pass layouts are for fillet, butt, edge, plug and surfacing welds".into());
             }
             crate::weld_passes::check_layout(&self.passes).map_err(|e| e.to_string())?;
+        }
+        if self.pass_height.is_some_and(|h| !h.is_finite() || h <= 0.0 || h > MAX_DIMENSION_MM) {
+            return Err("pass height must be finite, over 0 and at most 100000 mm".into());
         }
         if self.root_gap.is_some_and(|v| !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(&v)) {
             return Err("root gap must be finite and between 0 and 100000 mm".into());

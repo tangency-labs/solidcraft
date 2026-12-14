@@ -123,8 +123,10 @@ mod tests {
                 "nugget_depth",
                 "other_side",
                 "overlap",
+                "pass_height",
                 "passes",
                 "passes_shown",
+                "passes_vertical",
                 "penetration",
                 "penetration_shown",
                 "picks",
@@ -571,6 +573,13 @@ pub struct WeldCreateParams {
     /// Passes per layer, root first, shown with passes_shown. Default: one pass.
     #[serde(default)]
     pub passes: Option<Vec<u32>>,
+    /// The height of each layer of passes (length expression), which sets how many layers the
+    /// weld is laid in. Omitted: from the standard where the weld is taller than one pass lays.
+    #[serde(default)]
+    pub pass_height: Option<LengthExpr>,
+    /// The layers stand side by side (a weld built up sideways) instead of stacked. Default: false.
+    #[serde(default)]
+    pub passes_vertical: Option<bool>,
     /// penetration shown. Default: false.
     #[serde(default)]
     pub penetration_shown: Option<bool>,

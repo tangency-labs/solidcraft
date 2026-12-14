@@ -787,6 +787,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "all_around":p.all_around,
         "passes_shown":p.passes_shown,
         "passes":passes(p)?,
+        // how the passes are laid: fillet and butt welds only (the section shows for those)
+        "pass_height":(p.passes_shown_for() && !p.pass_height.trim().is_empty()).then_some(&p.pass_height),
+        "passes_vertical":(p.passes_shown_for() && p.passes_vertical == 1).then_some(true),
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
         "ends":ends,
@@ -1092,6 +1095,13 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     if let Some(process) = &s.process {
         p.process = process.clone();
     }
+    // the Multiple passes section as saved (pg2 group 5b)
+    p.passes_shown = s.passes_shown;
+    // shortcut: one layer of several passes ([3]) reads back as "3", three layers of one, as the
+    // field types no other form for it; give the field a form for it if a one-layer layout is asked
+    p.passes_layout = s.passes.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    p.pass_height = s.pass_height.map(|h| h.to_string()).unwrap_or_default();
+    p.passes_vertical = usize::from(s.passes_vertical);
     // what the Symbol section edits
     p.symbol_standard = s.symbol_standard.clone();
     p.field_weld = s.field_weld;

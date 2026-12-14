@@ -813,10 +813,17 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     state.add_fillet = false;
     // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
+    // (a butt weld's passes have a section of their own: [`passes`])
     let inside = match state.weld_type {
         WeldType::Fillet => "Penetration",
-        WeldType::Butt => "Multiple passes",
-        WeldType::Edge | WeldType::Plug | WeldType::Surfacing | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => return,
+        WeldType::Butt
+        | WeldType::Edge
+        | WeldType::Plug
+        | WeldType::Surfacing
+        | WeldType::Spot
+        | WeldType::Seam
+        | WeldType::Stud
+        | WeldType::Tack => return,
     };
     group(host, "advanced", |sink| {
         render(
@@ -825,12 +832,6 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 .target("weld:advanced")],
         );
         if !state.advanced_open {
-            return;
-        }
-        if state.weld_type == WeldType::Butt {
-            look::passes(sink, state);
-        }
-        if state.weld_type != WeldType::Fillet {
             return;
         }
         let rows = vec![SizeRow {
@@ -1007,6 +1008,7 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     length(host, state);
     finish(host, state);
     advanced(host, state);
+    look::passes(host, state);
     notices(host, state, &mut event);
     // how it looks and how it is made, last (the symbol has a window of its own)
     look::show(host, state);

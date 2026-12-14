@@ -939,7 +939,7 @@ fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
     let mut host = Host::default();
     assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
     // (the extent and look sections are gone; notices show only when there is one)
-    assert_eq!(host.groups, ["type", "where", "size", "face", "advanced", "process"]);
+    assert_eq!(host.groups, ["type", "where", "size", "length", "face", "advanced", "passes", "process"]);
     assert_eq!(host.dimensions, ["a"]);
     state.size_by_leg = true;
     assert_eq!(
@@ -1008,8 +1008,9 @@ fn weld_advanced_has_no_density() {
         let mut host = Host::default();
         let _event = show_body(&mut host, &mut state);
         assert!(!host.0.iter().any(|id| id == "density"), "{weld_type:?}: {:?}", host.0);
-        // only a fillet's penetration and a groove's passes are left there
-        assert_eq!(host.0.iter().any(|id| id == "advanced"), matches!(weld_type, WeldType::Fillet | WeldType::Butt), "{weld_type:?}");
+        // only a fillet's penetration is left there; fillet and groove passes have their own section
+        assert_eq!(host.0.iter().any(|id| id == "advanced"), weld_type == WeldType::Fillet, "{weld_type:?}");
+        assert_eq!(host.0.iter().any(|id| id == "passes_open"), matches!(weld_type, WeldType::Fillet | WeldType::Butt), "{weld_type:?}");
     }
 }
 

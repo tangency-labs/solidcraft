@@ -9,8 +9,10 @@
 //! 4063 process picks among the welds a spot or a seam can be: none or 2x a resistance weld, 23 a
 //! projection weld, 1x (arc), 51 (electron beam) and 52 (laser) a fusion weld, tapered for the
 //! beams and straight for arc (Q132–Q134); a fusion seam on a skin over a web is a stake weld.
-//! Passes are shown on straight grooves; on other welds the weld builds with
-//! [`WeldNotice::PassesNotShown`].
+//! Passes are shown on straight grooves, on fillet beads along straight joints (in lengths, on
+//! both sides, the far side all around) and on fillet rings round a tube or a stud; on other
+//! welds the weld builds with [`WeldNotice::PassesNotShown`]. A weld taller than
+//! one pass lays is laid in passes by itself ([`WeldNotice::PassesByThemselves`]).
 //!
 //! How each type reads its picks (an edge or face pick names its part, the part's record index
 //! and the point picked; a fixed point names none):
@@ -53,7 +55,7 @@ use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroo
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints};
-use crate::weld_passes::{PassRefusal, weld_passes};
+use crate::weld_passes::{PassRefusal, Section, auto_layout, check_layout, pass_limits};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
 use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site_as_found, seam_weld_fitted};
@@ -115,8 +117,21 @@ pub enum WeldNotice {
         joint: usize,
         part: String,
     },
-    /// The weld asks for its passes, which are shown on straight grooves only for now.
+    /// The weld asks for its passes, which are shown on straight grooves, straight fillets and
+    /// fillet rings only for now.
     PassesNotShown,
+    /// The weld is taller than one pass lays, so it is laid in `passes` passes without being
+    /// asked: past `limit` mm (a groove's root bead, a fillet's leg) as `table` gives it (12 Dec).
+    PassesByThemselves {
+        passes: u32,
+        limit: f64,
+        table: &'static str,
+    },
+    /// The weld is drawn as its passes, `layout` (passes per layer, root first): the one saved or
+    /// the one laid by itself. For the weld list (`weld.export`), so it has no text of its own.
+    PassLayout {
+        layout: Vec<u32>,
+    },
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
     /// name among the weld's parts) lies apart from or is pressed into the sheet before it along
     /// the weld's line, or one of its faces (a record face of that part) is tilted off square to
@@ -247,7 +262,12 @@ impl WeldNotice {
             Self::LargerThanParts { legs, thinner } => Some(format!(
                 "Legs of {legs:.2} mm are longer than the thinner part is thick ({thinner:.2} mm): no fillet needs to be larger than that (AWS D1.1:2025 Table 7.7 note b). Built as asked."
             )),
-            Self::PassesNotShown => Some("Passes are shown on straight grooves only for now.".to_owned()),
+            Self::PassesNotShown => {
+                Some("Passes are shown on straight grooves, straight fillets and fillet rings only for now: this weld is drawn whole.".to_owned())
+            }
+            Self::PassesByThemselves { passes, limit, table } => Some(format!(
+                "One pass lays at most {limit:.0} mm here ({table}): the weld is laid in {passes} passes. Set the passes under Multiple passes."
+            )),
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::AllAround => Some("The picked edges close a loop: the weld runs all around and has no ends.".to_owned()),
             Self::OtherSideNotBuilt { why } => Some(format!(
@@ -445,11 +465,14 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
     }
     let level = level(s);
     let mut start = None;
+    // a weld whose passes are drawn (or told why not) has no "not shown" notice
+    let mut passes_done = false;
     let mut built = match s.weld_type.as_str() {
         "fillet" => {
             let (mut built, chosen) = fillet(s, parts, level)?;
             larger_than_parts(s, parts, &mut built);
             start = chosen;
+            passes_done = fillet_passes(s, parts, &mut built)?;
             built
         }
         "butt" => {
@@ -477,7 +500,7 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
     if s.extent.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
         built.notices.push(WeldNotice::ExtentNotShown);
     }
-    if wants_passes(s) {
+    if wants_passes(s) && !passes_done && !built.notices.contains(&WeldNotice::PassesNotShown) {
         built.notices.push(WeldNotice::PassesNotShown);
     }
     if s.spans.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
@@ -711,6 +734,206 @@ pub fn level(s: &WeldSettings) -> Level {
 /// "Passes shown" is on; a weld with no layout saved shows one pass.
 fn wants_passes(s: &WeldSettings) -> bool {
     s.passes_shown
+}
+
+/// The passes weld `s`'s bead is shown as, its section read in `frame` by `section`
+/// ([`crate::weld_passes`]), kept to the bead; none where it is one pass. The layout saved with
+/// "passes shown" on; else laid out by itself ([`auto_layout`]) from its pass height, or from the
+/// standard's single-pass limits where the bead is taller than one pass lays (12 Dec), which
+/// `notices` is told (once, for a weld of several beads). `leg`: a fillet's larger leg; none for
+/// a groove. A bead whose section cannot be read (it does not run as its frame says) is drawn
+/// whole, with the notice.
+fn passes_of(
+    s: &WeldSettings,
+    frame: &Plane,
+    section: &dyn Fn(&Plane) -> std::result::Result<Section, PassRefusal>,
+    leg: Option<f64>,
+    notices: &mut Vec<WeldNotice>,
+) -> Result<Option<Vec<Body>>> {
+    let mut tell = |notice: WeldNotice| {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    };
+    // layers side by side: the frame turned a quarter about its normal (the normal kept)
+    let frame = if s.passes_vertical {
+        let x = frame.x;
+        Plane::new(frame.origin, frame.y, Vec3::new(-x.x, -x.y, -x.z)).ok_or(WeldBuildRefusal::Picks("a joint whose frame cannot be turned"))?
+    } else {
+        *frame
+    };
+    let asked = s.passes_shown && !s.passes.is_empty();
+    let section = match section(&frame) {
+        Ok(section) => section,
+        Err(_) if asked || s.pass_height.is_some() || pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some()).is_some() => {
+            tell(WeldNotice::PassesNotShown);
+            return Ok(None);
+        }
+        Err(_) => return Ok(None),
+    };
+    let layout = if asked {
+        s.passes.clone()
+    } else {
+        let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some());
+        let (height, width, area) = section.size()?;
+        let Some(layout) = auto_layout(leg.is_some(), height, width, area, leg.unwrap_or(0.0), limits.as_ref(), s.pass_height) else {
+            return Ok(None);
+        };
+        if let (None, Some(l)) = (s.pass_height, limits) {
+            let passes = layout.iter().sum::<u32>();
+            tell(WeldNotice::PassesByThemselves { passes, limit: if leg.is_some() { l.fillet } else { l.root }, table: l.table });
+        }
+        layout
+    };
+    if layout.iter().sum::<u32>() <= 1 {
+        return Ok(None);
+    }
+    match check_layout(&layout).and_then(|()| section.passes(&[], &layout)) {
+        Ok(passes) => {
+            tell(WeldNotice::PassLayout { layout });
+            Ok(Some(passes.into_iter().map(|p| p.body).collect()))
+        }
+        // a layout the user saved is refused in its own words; passes laid by themselves never
+        // stop the weld: it is drawn whole, with the notice
+        Err(e) if asked => Err(e.into()),
+        Err(_) => {
+            tell(WeldNotice::PassesNotShown);
+            Ok(None)
+        }
+    }
+}
+
+/// A joint a fillet's beads lie along, as its passes are read ([`crate::weld_passes`]): the
+/// frame (y halving the angle between the faces' outward normals, out of the corner, the way the
+/// passes are built up; x across the joint) and a point at the joint's root. A straight joint
+/// runs along the frame's normal; a ring turns about `axis` through the frame's origin.
+struct PassJoint {
+    frame: Plane,
+    root: [f64; 3],
+    /// A ring's axis and the direction out to the joint from it, square to each other.
+    ring: Option<([f64; 3], [f64; 3])>,
+}
+
+impl PassJoint {
+    /// The joint named by `pair` (its two points, each on the part, face and normal `on`).
+    fn of(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<Self> {
+        if let Some(ring) = ring_joint(pair, on, parts) {
+            // in the plane through the axis and the joint: the flat face's normal is the axis, the
+            // round face's normal the way out from it (in to it on a hole's wall)
+            let out = vscale(ring.y, ring.out);
+            let frame = Plane::new(Vec3::from(ring.centre), Vec3::from(vsub(ring.n, out)), Vec3::from(vadd(ring.n, out)))?;
+            return Some(Self { frame, root: vadd(ring.centre, vscale(ring.y, ring.radius)), ring: Some((ring.n, ring.y)) });
+        }
+        let (n1, n2) = (on[0].2, on[1].2);
+        // the root: from the first point along its face, square to the joint, onto the second
+        // face's plane (as `quick_fillet` finds it; the picks may lie anywhere on the faces)
+        let t1 = vunit(vsub(n2, vscale(n1, dot(n1, n2))))?;
+        let slope = dot(t1, n2);
+        if slope.abs() < 1e-6 {
+            return None;
+        }
+        let root = vadd(pair[0], vscale(t1, dot(vsub(pair[1], pair[0]), n2) / slope));
+        // n1 − n2 and n1 + n2 are square to each other (unit normals), and their cross product
+        // runs along the joint
+        let frame = Plane::new(Vec3::new(0.0, 0.0, 0.0), Vec3::from(vsub(n1, n2)), Vec3::from(vadd(n1, n2)))?;
+        Some(Self { frame, root, ring: None })
+    }
+
+    /// Bead `bead`'s section read in `frame` (this joint's, or it turned), as this joint runs.
+    fn section(&self, bead: &Body, frame: &Plane) -> std::result::Result<Section, PassRefusal> {
+        match self.ring {
+            None => Section::straight(bead, frame),
+            Some((axis, out)) => {
+                let at = |v: [f64; 3]| Vec2::new(dot(v, [frame.x.x, frame.x.y, frame.x.z]), dot(v, [frame.y.x, frame.y.y, frame.y.z]));
+                Section::ring(bead, frame, Vec2::new(0.0, 0.0), at(axis), at(out))
+            }
+        }
+    }
+}
+
+/// The joints a fillet's beads lie along ([`PassJoint`]): each joint its picks name and, for a
+/// weld on the other side, on both sides or all around, each one's far side as well.
+fn pass_joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<PassJoint> {
+    let Ok(line) = picked(s, "line", parts) else { return Vec::new() };
+    let far = s.both_sides || s.all_around || s.side == "other";
+    let mut joints = Vec::new();
+    for pick in fillet_joints(&line, parts).0 {
+        let picks = [Some(pick), if far { far_pick(&pick, parts) } else { None }];
+        for pick in picks.iter().flatten() {
+            if let Some(joint) = joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)) {
+                joints.push(joint);
+            }
+        }
+    }
+    joints
+}
+
+/// A fillet's beads laid in their passes ([`passes_of`]), each read along the joint it lies on
+/// ([`pass_joints`]): one bead or several (intermittent lengths, both sides, the far side all
+/// around), straight or a ring; all around a foot with its corners wrapped, swept round the
+/// foot's loop ([`around_run`]); along an open run of a foot's edges, swept along them
+/// ([`open_run`]). True when every bead lies on one of these; a bead that lies on none (a bar's
+/// ends) is drawn whole.
+fn fillet_passes(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) -> Result<bool> {
+    // no layout saved, no pass height and no standard's limit: one pass, nothing to read
+    let asked = s.passes_shown && !s.passes.is_empty();
+    if !asked && s.pass_height.is_none() && pass_limits(s.process.as_deref(), s.position.as_deref(), true).is_none() {
+        return Ok(true);
+    }
+    let joints = pass_joints(s, parts);
+    let Ok(size) = fillet_size(s) else { return Ok(false) };
+    if joints.is_empty() {
+        return Ok(false);
+    }
+    let leg = match size {
+        FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
+        FilletSize::Legs([z1, z2]) => z1.max(z2),
+    };
+    // all around a foot, its corners wrapped: the passes swept round the loop
+    let around = around_run(s, parts);
+    let (mut bodies, mut every) = (Vec::new(), true);
+    for body in std::mem::take(&mut built.bodies) {
+        // each piece on its own: intermittent lengths come as one body of several pieces; a body
+        // none of whose pieces is laid in passes stays as it was
+        let pieces = match body.lumps() {
+            Ok(pieces) if pieces.len() > 1 => pieces,
+            _ => vec![body.clone()],
+        };
+        let mut laid = Vec::new();
+        let mut any = false;
+        for bead in pieces {
+            // the joint whose root lies on this piece's section
+            let on = joints.iter().find(|j| j.section(&bead, &j.frame).is_ok_and(|sec| sec.near(Vec3::from(j.root), OFF_JOINT + 0.1)));
+            // (a bead all around whose section is refused is drawn whole, `passes_of` telling why)
+            let made = match (on, around.as_ref()) {
+                (Some(joint), _) => passes_of(s, &joint.frame, &|frame| joint.section(&bead, frame), Some(leg), &mut built.notices)?,
+                (None, Some(run)) => passes_of(s, &run.start.frame, &|frame| run.section(&bead, frame), Some(leg), &mut built.notices)?,
+                // along an open run of a foot's edges (one curved edge, or edges meeting tangent)
+                (None, None) => match open_run(s, parts, &bead) {
+                    Some(run) => passes_of(s, &run.start.frame, &|frame| run.section(&bead, frame), Some(leg), &mut built.notices)?,
+                    None => {
+                        every = false;
+                        laid.push(bead);
+                        continue;
+                    }
+                },
+            };
+            match made {
+                Some(passes) if !passes.is_empty() => {
+                    any = true;
+                    laid.extend(passes);
+                }
+                _ => laid.push(bead),
+            }
+        }
+        if any {
+            bodies.extend(laid);
+        } else {
+            bodies.push(body);
+        }
+    }
+    built.bodies = bodies;
+    Ok(every)
 }
 
 /// A fillet weld's size `key` (z, a, z1 or z2) taken up to `target` (T355, the "Up to" button under
@@ -1536,6 +1759,21 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
 /// standing part has no flat face lying on the other part's face next to the joint, or an edge
 /// of the loop has no joint there (the foot flush with the other part's end).
 fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
+    foot_loop(pick, parts).map(|l| l.picks)
+}
+
+/// The loop of a foot's edges all around ([`around_foot`]): the standing part, the other part's
+/// face normal `m` (up off it), each edge of the loop (the side face it meets, its points along
+/// it) and its joint.
+struct FootLoop {
+    part: usize,
+    m: [f64; 3],
+    edges: Vec<(usize, Vec<[f64; 3]>)>,
+    picks: Vec<FilletPick>,
+}
+
+/// [`around_foot`]'s loop, with its edges.
+fn foot_loop(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FootLoop> {
     let (_, on) = joint_faces(pick, parts)?;
     for wall in [0, 1] {
         let (part, side, _) = on[wall];
@@ -1552,8 +1790,8 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
         else {
             continue;
         };
-        // the foot's edges: the side face each meets, its two ends and its middle
-        let edges: Vec<(usize, [[f64; 3]; 2], [f64; 3])> = adjacency
+        // the foot's edges: the side face each meets, its two ends, its middle and its points
+        let edges: Vec<(usize, [[f64; 3]; 2], [f64; 3], Vec<[f64; 3]>)> = adjacency
             .iter()
             .filter(|(fs, pts)| fs.len() == 2 && pts.len() >= 2 && fs.contains(&(foot as u32)))
             .filter_map(|(fs, pts)| {
@@ -1561,7 +1799,7 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
                 let pts: Vec<[f64; 3]> = pts.iter().map(|v| [v.x, v.y, v.z]).collect();
                 let ends = [*pts.first()?, *pts.last()?];
                 let mid = if pts.len() == 2 { vscale(vadd(ends[0], ends[1]), 0.5) } else { *pts.get(pts.len() / 2)? };
-                Some((g, ends, mid))
+                Some((g, ends, mid, pts))
             })
             .collect();
         // the loop of the picked side's edge: the edges meeting end to end from it
@@ -1584,7 +1822,7 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
         let picks: Option<Vec<FilletPick>> = chain
             .iter()
             .map(|&k| {
-                let (g, _, mid) = edges[k];
+                let (g, _, mid, _) = edges[k];
                 let (_, ng) = on_face(body, g, mid, 0.05)?;
                 let up = vunit(vsub(m, vscale(ng, dot(m, ng))))?;
                 let (a, _) = on_face(body, g, vadd(mid, vscale(up, OFF_JOINT)), 0.05)?;
@@ -1594,10 +1832,276 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
             })
             .collect();
         if chain.len() >= 3 {
-            return picks;
+            let edges: Vec<(usize, Vec<[f64; 3]>)> = chain.iter().map(|&k| (edges[k].0, edges[k].3.clone())).collect();
+            return picks.map(|picks| FootLoop { part, m, edges, picks });
         }
     }
     None
+}
+
+/// A bead swept along a foot's edges, as its passes are swept ([`Section::swept`]): all around
+/// the foot ([`around_run`], its corners wrapped) or along an open run of its edges
+/// ([`open_run`]). The frame and root where the path starts; the path, the foot's edges moved
+/// `OFF_JOINT` out from the root (each straight edge along itself, each rounded corner about its
+/// centre, all around each sharp corner turned about the corner's line up the floor's normal, as
+/// the kernel wraps the bead); every station's frame and root, where the bead's section must be
+/// the one read; and where it is read when not at the start (an open run's start is the bead's
+/// end).
+struct SweptRun {
+    start: PassJoint,
+    path: Vec<solidcraft_kernel::PathSeg>,
+    stations: Vec<PassJoint>,
+    read: Option<PassJoint>,
+}
+
+/// A foot's edge as a swept bead's path runs along it: a line, or an arc about `center`.
+enum Span {
+    Line([f64; 3], [f64; 3]),
+    Arc { a: [f64; 3], center: [f64; 3], angle: f64 },
+}
+
+/// The spans of a foot's `edges` (each its side face of `body` and its points, walked end to end)
+/// on a floor of normal `m`: a line, or an arc about the centre of the circle through its ends and
+/// middle; with the way out from the standing part at its start and its end. `None` for an arc
+/// that does not turn one way, or one the standing part lies outside of (an inside curve).
+fn spans_of<'a>(edges: impl IntoIterator<Item = (usize, &'a [[f64; 3]])>, body: &Body, m: [f64; 3]) -> Option<Vec<(Span, [f64; 3], [f64; 3])>> {
+    let flat = |v: [f64; 3]| vsub(v, vscale(m, dot(v, m)));
+    let mut spans = Vec::new();
+    for (g, pts) in edges {
+        let (a, b) = (*pts.first()?, *pts.last()?);
+        let mid = *pts.get(pts.len() / 2)?;
+        let out_at = |p: [f64; 3]| on_face(body, g, p, 0.05).and_then(|(_, n)| vunit(flat(n)));
+        // the circle through a, mid and b in the floor's plane; none for a line
+        let (u, w) = (flat(vsub(mid, a)), flat(vsub(b, a)));
+        let uxw = cross(u, w);
+        let d = 2.0 * dot(uxw, uxw);
+        if pts.len() == 2 || d <= 1e-12 * dot(w, w) * dot(w, w) {
+            spans.push((Span::Line(a, b), out_at(a)?, out_at(b)?));
+            continue;
+        }
+        let center = vadd(a, vscale(vadd(vscale(cross(uxw, u), dot(w, w)), vscale(cross(w, uxw), dot(u, u))), 1.0 / d));
+        let turn = |from: [f64; 3], to: [f64; 3]| {
+            let (p, q) = (flat(vsub(from, center)), flat(vsub(to, center)));
+            dot(cross(p, q), m).atan2(dot(p, q))
+        };
+        let (half, rest) = (turn(a, mid), turn(mid, b));
+        if half * rest <= 0.0 {
+            return None;
+        }
+        let (oa, ob) = (out_at(a)?, out_at(b)?);
+        // an outside corner: out from the standing part is away from the centre
+        if dot(oa, flat(vsub(a, center))) <= 0.0 {
+            return None;
+        }
+        spans.push((Span::Arc { a, center, angle: half + rest }, oa, ob));
+    }
+    Some(spans)
+}
+
+/// The run all around weld `s`'s foot ([`SweptRun`]), when `s` is welded all around a foot whose
+/// loop is lines and arcs turning one way (outside corners only); `None` otherwise.
+fn around_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<SweptRun> {
+    use solidcraft_kernel::PathSeg;
+    if !s.all_around {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let pick = fillet_joints(&line, parts).0.into_iter().next()?;
+    let foot = foot_loop(&pick, parts)?;
+    let body = parts[foot.part].1;
+    let m = foot.m;
+    let close = |a: [f64; 3], b: [f64; 3]| dot(vsub(a, b), vsub(a, b)) < 1e-6;
+    // the edges end to end, each from its start to its end: (side face, points, joint)
+    let mut left: Vec<usize> = (1..foot.edges.len()).collect();
+    let mut walk = vec![(foot.edges[0].0, foot.edges[0].1.clone(), foot.picks[0])];
+    while !left.is_empty() {
+        let end = *walk.last()?.1.last()?;
+        let meets = |k: usize| foot.edges[k].1.first().is_some_and(|&p| close(p, end)) || foot.edges[k].1.last().is_some_and(|&p| close(p, end));
+        let k = left.iter().position(|&k| meets(k))?;
+        let k = left.remove(k);
+        let mut pts = foot.edges[k].1.clone();
+        if !close(*pts.first()?, end) {
+            pts.reverse();
+        }
+        walk.push((foot.edges[k].0, pts, foot.picks[k]));
+    }
+    if !close(*walk.last()?.1.last()?, *walk[0].1.first()?) {
+        return None;
+    }
+    let spans = spans_of(walk.iter().map(|(g, pts, _)| (*g, pts.as_slice())), body, m)?;
+    // the travel's turn about m along each arc and at each sharp corner: all one way, and the
+    // way out turning with it (an outside corner)
+    let c = OFF_JOINT;
+    let moved = |p: [f64; 3], o: [f64; 3]| Vec3::from(vadd(p, vscale(o, c)));
+    let mut path = Vec::new();
+    let mut sense: Option<bool> = None;
+    let mut one_way = |turn: f64| turn.abs() < 1e-9 || *sense.get_or_insert(turn > 0.0) == (turn > 0.0);
+    for (i, (span, oa, ob)) in spans.iter().enumerate() {
+        match *span {
+            Span::Line(a, b) => path.push(PathSeg::Line { a: moved(a, *oa), b: moved(b, *ob) }),
+            Span::Arc { a, center, angle } => {
+                if !one_way(angle) {
+                    return None;
+                }
+                path.push(PathSeg::Arc { a: moved(a, *oa), center: Vec3::from(center), axis: Vec3::from(m), angle });
+            }
+        }
+        // the sharp corner to the next edge, turned about the corner's line up m
+        let (next, on) = (&spans[(i + 1) % spans.len()], *ob);
+        let corner = match *span {
+            Span::Line(_, b) => b,
+            Span::Arc { a, center, angle } => vadd(center, rotate_about_m(vsub(a, center), m, angle)),
+        };
+        let angle = dot(cross(on, next.1), m).atan2(dot(on, next.1));
+        if angle.abs() > 1e-6 {
+            if !one_way(angle) {
+                return None;
+            }
+            path.push(PathSeg::Arc { a: moved(corner, on), center: Vec3::from(corner), axis: Vec3::from(m), angle });
+        }
+    }
+    // the path starts half way along the first straight edge, at its joint's root
+    let first = spans.iter().position(|(span, ..)| matches!(span, Span::Line(..)))?;
+    let joint = |pick: &FilletPick| joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)).filter(|j| j.ring.is_none());
+    let start = joint(&walk[first].2)?;
+    // (the path's first line is the first straight edge's: the spans in order, corners between)
+    let k = path.iter().position(|p| matches!(p, PathSeg::Line { .. }))?;
+    let PathSeg::Line { a, b } = path[k] else { return None };
+    let root = moved(start.root, spans[first].1);
+    // the line split where the root is: from there round the loop and back to it
+    let mut run: Vec<PathSeg> = vec![PathSeg::Line { a: root, b }];
+    run.extend(path[k + 1..].iter().copied());
+    run.extend(path[..k].iter().copied());
+    run.push(PathSeg::Line { a, b: root });
+    // leaving the section's plane along its normal
+    let n = start.frame.normal();
+    if dot(vsub([b.x, b.y, b.z], [a.x, a.y, a.z]), [n.x, n.y, n.z]) < 0.0 {
+        run = run.iter().rev().map(PathSeg::reversed).collect();
+    }
+    let stations =
+        walk.iter().zip(&spans).filter(|(_, (span, ..))| matches!(span, Span::Line(..))).filter_map(|((_, _, pick), _)| joint(pick)).collect();
+    Some(SweptRun { start, path: run, stations, read: None })
+}
+
+/// The run of fillet `s`'s bead `bead` along an open run of a foot's edges ([`SweptRun`]): one
+/// curved edge, or a chain of edges meeting tangent that is not closed (a side and a rounded
+/// corner). The path runs along the picked edges the bead lies on, from one end, `OFF_JOINT` out
+/// as [`around_run`]'s; the section is read half way along the first edge, each edge's middle a
+/// station. `None` for any other bead (drawn whole).
+fn open_run(s: &WeldSettings, parts: &[(&str, &Body)], bead: &Body) -> Option<SweptRun> {
+    use solidcraft_kernel::PathSeg;
+    // shortcut: square ends on the arrow side, whole; tapered ends need each pass cut to the bead
+    // (as a straight weld's are), the other side and lengths their own edges
+    if s.all_around || s.both_sides || s.side == "other" || row_of(s, 0.0, false).is_some() || end_shapes(s) != [End::Square; 2] {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let picks = fillet_joints(&line, parts).0;
+    let foot = foot_loop(picks.first()?, parts)?;
+    let (body, m) = (parts[foot.part].1, foot.m);
+    // the standing part's faces picked, and the foot's edges along them the bead lies on (it
+    // touches the root half way along)
+    let sides: Vec<usize> =
+        picks.iter().filter_map(|p| joint_faces(p, parts)).filter_map(|(_, on)| on.iter().find(|o| o.0 == foot.part).map(|o| o.1)).collect();
+    let middle = |pts: &[[f64; 3]]| match pts {
+        [a, b] => Some(vscale(vadd(*a, *b), 0.5)),
+        _ => pts.get(pts.len() / 2).copied(),
+    };
+    let mut left: Vec<(usize, Vec<[f64; 3]>)> = foot
+        .edges
+        .iter()
+        .filter(|(g, pts)| sides.contains(g) && middle(pts).is_some_and(|q| distance_within(bead, q, OFF_JOINT) <= OFF_JOINT))
+        .cloned()
+        .collect();
+    // walked end to end from an edge with an end no other edge meets (none: a closed loop)
+    let close = |a: [f64; 3], b: [f64; 3]| dot(vsub(a, b), vsub(a, b)) < 1e-6;
+    let meets = |e: &[[f64; 3]], p: [f64; 3]| e.first().is_some_and(|&q| close(p, q)) || e.last().is_some_and(|&q| close(p, q));
+    let (k, flip) = (0..left.len()).find_map(|k| {
+        let free = |p: [f64; 3]| !left.iter().enumerate().any(|(j, (_, e))| j != k && meets(e, p));
+        let (a, b) = (*left[k].1.first()?, *left[k].1.last()?);
+        if free(a) { Some((k, false)) } else { free(b).then_some((k, true)) }
+    })?;
+    let (g, mut pts) = left.remove(k);
+    if flip {
+        pts.reverse();
+    }
+    let mut walk = vec![(g, pts)];
+    while !left.is_empty() {
+        let end = *walk.last()?.1.last()?;
+        let k = left.iter().position(|(_, e)| meets(e, end))?;
+        let (g, mut pts) = left.remove(k);
+        if !pts.first().is_some_and(|&p| close(p, end)) {
+            pts.reverse();
+        }
+        walk.push((g, pts));
+    }
+    let spans = spans_of(walk.iter().map(|(g, pts)| (*g, pts.as_slice())), body, m)?;
+    // edges meeting tangent: the way out the same where one ends and the next starts
+    if spans.windows(2).any(|w| dot(w[0].2, w[1].1) < 1.0 - 1e-9) {
+        return None;
+    }
+    let moved = |p: [f64; 3], o: [f64; 3]| Vec3::from(vadd(p, vscale(o, OFF_JOINT)));
+    let mut path: Vec<PathSeg> = spans
+        .iter()
+        .map(|(span, oa, ob)| match *span {
+            Span::Line(a, b) => PathSeg::Line { a: moved(a, *oa), b: moved(b, *ob) },
+            Span::Arc { a, center, angle } => PathSeg::Arc { a: moved(a, *oa), center: Vec3::from(center), axis: Vec3::from(m), angle },
+        })
+        .collect();
+    // the joint at a point of the foot's edge on side face g: its frame as `PassJoint::of` makes
+    // it (the side's normal there, the floor's), its root the point
+    let joint_at = |g: usize, p: [f64; 3]| -> Option<PassJoint> {
+        let (_, n) = on_face(body, g, p, 0.05)?;
+        let frame = Plane::new(Vec3::new(0.0, 0.0, 0.0), Vec3::from(vsub(n, m)), Vec3::from(vadd(n, m)))?;
+        Some(PassJoint { frame, root: p, ring: None })
+    };
+    let (first, last) = (walk.first()?, walk.last()?);
+    let mut start = joint_at(first.0, *first.1.first()?)?;
+    // leaving the start's plane along its normal; else from the other end, the path reversed
+    let along = match spans.first()?.0 {
+        Span::Line(a, b) => vsub(b, a),
+        Span::Arc { a, center, angle } => vscale(cross(m, vsub(a, center)), angle),
+    };
+    let n = start.frame.normal();
+    if dot(along, [n.x, n.y, n.z]) < 0.0 {
+        start = joint_at(last.0, *last.1.last()?)?;
+        path = path.iter().rev().map(PathSeg::reversed).collect();
+    }
+    let stations: Vec<PassJoint> = walk.iter().map(|(g, pts)| joint_at(*g, middle(pts)?)).collect::<Option<_>>()?;
+    let read = joint_at(first.0, middle(&first.1)?)?;
+    Some(SweptRun { start, path, stations, read: Some(read) })
+}
+
+impl SweptRun {
+    /// Bead `bead`'s section read in `frame` (the start's, or it turned), swept along the path:
+    /// read at the start, or inside the run and laid at the start; refused where the bead's
+    /// section at a station is not the one read (to the weld's fit tolerance, area and size).
+    fn section(&self, bead: &Body, frame: &Plane) -> std::result::Result<Section, PassRefusal> {
+        let margin = OFF_JOINT + 0.1;
+        let at = |j: &PassJoint, frame: &Plane| Section::swept(bead, frame, Vec3::from(j.root), self.path.clone(), margin);
+        let read = self.read.as_ref().unwrap_or(&self.start);
+        // (each station in its own frame, made as the one read: their heights and widths compare)
+        let (h, w, area) = at(read, &read.frame)?.size()?;
+        for station in &self.stations {
+            let (sh, sw, sa) = at(station, &station.frame)?.size()?;
+            if (sa - area).abs() > 1e-4 * area.abs().max(1e-9) || (sh - h).abs() > 1e-4 || (sw - w).abs() > 1e-4 {
+                return Err(PassRefusal::Invalid("a swept bead whose section changes along it"));
+            }
+        }
+        let Some(read) = &self.read else { return at(&self.start, frame) };
+        // `frame` turned from the start's frame as it is, the read frame turned alike
+        let s = &self.start.frame;
+        let arr = |v: Vec3| [v.x, v.y, v.z];
+        let turned = |v: Vec3| Vec3::from(vadd(vscale(arr(read.frame.x), dot(arr(v), arr(s.x))), vscale(arr(read.frame.y), dot(arr(v), arr(s.y)))));
+        let there = Plane { origin: read.frame.origin, x: turned(frame.x), y: turned(frame.y) };
+        Ok(at(read, &there)?.placed(Plane { origin: Vec3::from(self.start.root), x: frame.x, y: frame.y }))
+    }
+}
+
+/// `v` turned by `angle` about the unit `m` (right hand).
+fn rotate_about_m(v: [f64; 3], m: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = angle.sin_cos();
+    vadd(vadd(vscale(v, c), vscale(cross(m, v), s)), vscale(m, dot(m, v) * (1.0 - c)))
 }
 
 /// A fillet's joints all around ([`around_foot`] for each joint picked, each joint once), where
@@ -1854,10 +2358,6 @@ fn fillet_side(
         built = attempt_with(&picks, size, other_side);
     }
     let attempt = |size: FilletSize| attempt_with(&picks, size, other_side);
-    // the joints made directly stand even where the rest make no bead
-    if built.is_err() && !quick_bodies.is_empty() {
-        return Ok((BuiltWeld { bodies: quick_bodies, notices: vec![WeldNotice::PicksSkipped { count: skipped + picks.len() }] }, None));
-    }
     // a convex face too high for a sharp corner's narrow face: the kernel names the highest crest
     // that fits ("the largest Sagitta that fits is 0.1"); built a little under it, the user told
     // (Q135)
@@ -1913,6 +2413,11 @@ fn fillet_side(
             built = Ok(fits);
             shrunk = Some(k);
         }
+    }
+    // the joints made directly stand even where the rest make no bead, at any size tried above
+    // (a rounded corner next to a straight side, turned and read back, builds only smaller: pg2-5c)
+    if built.is_err() && !quick_bodies.is_empty() {
+        return Ok((BuiltWeld { bodies: quick_bodies, notices: vec![WeldNotice::PicksSkipped { count: skipped + picks.len() }] }, None));
     }
     match built {
         Ok(f) => {
@@ -2465,12 +2970,14 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
     let y = vunit(cross(n, [1.0, 0.0, 0.0])).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
     let z = cross(n, y);
     let touches = |i: usize, p: [f64; 3]| parts[on[i].0].1.face_within(p.into(), TOUCH).ok().flatten().is_some();
-    // all the way round: the parts meet
+    // all the way round: the parts meet; the round part's wall read twice TOUCH up from the
+    // foot, so the face found is its wall and not the face it stands on (a rounded corner of a
+    // box is not a ring: at 0.02 up, its foot answered all the way round, pg2-5c)
     for k in 0..8 {
         let angle = std::f64::consts::TAU * f64::from(k) / 8.0;
         let radial = vadd(vscale(y, angle.cos()), vscale(z, angle.sin()));
         let foot = vadd(centre, vscale(radial, radius));
-        if !touches(flat, vadd(foot, vscale(radial, out * 0.02))) || !touches(round, vadd(foot, vscale(n, 0.02))) {
+        if !touches(flat, vadd(foot, vscale(radial, out * 0.02))) || !touches(round, vadd(foot, vscale(n, 2.0 * TOUCH))) {
             return None;
         }
     }
@@ -3395,10 +3902,8 @@ fn butt_bead(
         return Err(WeldBuildRefusal::Picks("a butt weld needs each plate's face on the arrow side"));
     };
     let (left, right) = (GroovePick { part: parts[a].1, faces: fa, outer: oa0 }, GroovePick { part: parts[b].1, faces: fb, outer: ob0 });
-    let mut touching = vec![parts[a].1, parts[b].1];
     let g = match backing.first() {
         Some(strip) => {
-            touching.push(parts[strip.part].1);
             let body = parts[strip.part].1;
             // the strip's face under the root: the one clicked, else its first flat face the root lies on
             let faces = std::iter::once(strip.index).chain((0..body.face_count()).filter(|&f| f != strip.index && body.planar_face(f).is_some()));
@@ -3439,24 +3944,14 @@ fn butt_bead(
             Err(e) => return Err(e.into()),
         },
     };
-    let notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
-    // no layout saved, or one pass: the bead itself (one pass drawn as a single round bar through
-    // the whole section's corners bulges far out of the groove)
-    if wants_passes(s) && s.passes.iter().sum::<u32>() > 1 {
-        let layout: &[u32] = &s.passes;
-        // each pass kept to the bead itself: no bulge under the root, over the plates or past the ends
-        let mut bodies = Vec::new();
-        for pass in weld_passes(&g.body, &g.frame, &touching, layout)? {
-            if let Some(kept) = solidcraft_kernel::boolean(&pass.body, &g.body, BoolOp::Intersect)? {
-                bodies.push(kept);
-            }
-        }
-        if bodies.is_empty() {
-            bodies.push(g.body);
-        }
-        return Ok(BuiltWeld { bodies, notices });
+    let mut notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
+    // one pass: the bead itself (one pass drawn as a single round bar through the whole section's
+    // corners bulges far out of the groove); each pass kept to the bead: no bulge under the root,
+    // over the plates or past the ends
+    match passes_of(s, &g.frame, &|frame| Section::straight(&g.body, frame), None, &mut notices)? {
+        Some(bodies) if !bodies.is_empty() => Ok(BuiltWeld { bodies, notices }),
+        _ => Ok(BuiltWeld { bodies: vec![g.body], notices }),
     }
-    Ok(BuiltWeld { bodies: vec![g.body], notices })
 }
 
 /// One plate of a groove, part `part`, from its picks in `groove` (faces or edges, any order) and
