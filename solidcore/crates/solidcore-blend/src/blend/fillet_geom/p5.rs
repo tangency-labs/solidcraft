@@ -145,6 +145,7 @@
 //! - **Arguments.** Out-params become return values; `iDebugLevel` and debug drawing
 //!   are dropped. No recursion.
 
+use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::{ExecutiveErrorObject, FilletCorner};
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGenerator};
@@ -155,7 +156,6 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -855,10 +855,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
-    new_face_box: Option<&Extent3d>,
+    split: SplitHints<'_>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, split)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -3962,7 +3962,15 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
-        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+        self.update_geom_split_face_apart_from(
+            k,
+            g,
+            orig_face,
+            new_face,
+            target,
+            corners,
+            SplitHints::default(),
+        )
     }
 
     /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
@@ -3976,7 +3984,7 @@ impl FilletBrep {
         new_face: Option<FaceId>,
         target: &mut Brep,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
@@ -3992,14 +4000,7 @@ impl FilletBrep {
             });
             for rail in all_rails {
                 fillet_edge_update_split_face(
-                    self,
-                    k,
-                    rail,
-                    orig_face,
-                    new_face,
-                    target,
-                    corners,
-                    new_face_box,
+                    self, k, rail, orig_face, new_face, target, corners, split,
                 )?;
             }
         }
@@ -4009,14 +4010,7 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self,
-                        k,
-                        fe,
-                        orig_face,
-                        new_face,
-                        target,
-                        corners,
-                        new_face_box,
+                        self, k, fe, orig_face, new_face, target, corners, split,
                     )?;
                 }
             }
