@@ -260,9 +260,7 @@ impl Headless {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let empty = json!({});
-            let params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
-            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, params));
+            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, &call_params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) if method == "engine.batch" => return Ok(commands::sequential_failure(i, step_command(step), error, results)),
@@ -281,6 +279,13 @@ fn step_command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// A call's or step's `params` as its command takes them: none is an empty object, and text or a
+/// list is refused, as a script step's is.
+fn call_params(step: &Value) -> Result<Value, String> {
+    let params = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if params.is_null() { json!({}) } else { params })
+}
+
 fn dim(p: &Value, k: &str, default: f64) -> u32 {
     p.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default).clamp(16.0, 4096.0) as u32
 }
@@ -288,8 +293,7 @@ fn dim(p: &Value, k: &str, default: f64) -> u32 {
 impl Headless {
     fn call_at_current_level(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if matches!(method, "engine.execute" | "command") && step_command(&p).is_some_and(solidcraft_engine::panels::commands::is_command) {
-            let empty = json!({});
-            return self.execute_command(step_command(&p).unwrap_or_default(), p.get("params").filter(|p| !p.is_null()).unwrap_or(&empty));
+            return self.execute_command(step_command(&p).unwrap_or_default(), &call_params(&p)?);
         }
         if matches!(method, "engine.script" | "engine.batch")
             && let Some(steps) = p
@@ -304,8 +308,7 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = str_p("command").ok_or("missing `command`")?;
-                let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
-                s.execute(id, &params).map_err(|e| e.to_string())
+                s.execute(id, &call_params(&p)?).map_err(|e| e.to_string())
             }
             "engine.script" => s.run_script(&p).map(Value::from).map_err(|e| e.to_string()),
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),

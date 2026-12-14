@@ -2529,7 +2529,7 @@ fn bench_ops(mut s: Session, script: &str) -> Result<Session, String> {
     };
     for op in ops {
         let id = op.get("command").and_then(Value::as_str).ok_or("--ops: each step needs a `command`")?;
-        let p = op.get("params").cloned().unwrap_or(Value::Null);
+        let p = solidcraft_engine::step_params(op).map_err(|e| format!("{id}: {e}"))?;
         let steps = s.undo.len();
         time(&mut s, id, &p)?;
         // Commands that are no undo step (showing and hiding) have nothing to undo.
