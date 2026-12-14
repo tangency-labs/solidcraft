@@ -260,6 +260,10 @@ impl Harness {
         // do. No test here is about the time limit; the engine's and the runtime's tests are.
         #[cfg(test)]
         h.app.session.plugin_state.set_time_limit_clock_stopped(true);
+        // Test-owned plugins folder, empty until a test fills it: never the plugins the developer
+        // has installed, which would join every test's Plugins menu, ribbon and panels. A test
+        // with plugins of its own names their folder (`use_plugins_dir`).
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();

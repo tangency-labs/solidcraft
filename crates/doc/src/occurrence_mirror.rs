@@ -380,16 +380,13 @@ mod tests {
         let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
         doc.occurrences.iter_mut().filter(|o| o.component == sub).for_each(|o| o.transform = turned);
         let first = doc.occurrences.iter().find(|o| o.component == a).cloned().unwrap();
-        let mut next = doc.next_id.max(1);
         while doc.occurrences.len() < 100_000 {
             let k = doc.occurrences.len();
             let mut o = first.clone();
-            (o.id, o.name, o.parent) = (next, format!("A:{k}"), if k.is_multiple_of(2) { sub } else { 0 });
+            (o.id, o.name, o.parent) = (doc.allocate_model_id().unwrap(), format!("A:{k}"), if k.is_multiple_of(2) { sub } else { 0 });
             o.transform[3][0] = k as f64;
             doc.occurrences.push(o);
-            next += 1;
         }
-        doc.next_id = next;
         let plane = PlaneRef::Custom { plane: Plane::from_normal(Vec3::new(-7.0, 0.0, 0.0), Vec3::new(1.0, 0.2, 0.0)).unwrap() };
         let local = reflection(&Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
         let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();
@@ -429,16 +426,13 @@ mod tests {
             });
         }
         let first = doc.occurrences.iter().find(|o| o.component == a).cloned().unwrap();
-        let mut next = doc.next_id.max(1);
         while doc.occurrences.len() < 2 * MAX_MIRRORS {
             let k = doc.occurrences.len();
             let mut o = first.clone();
-            (o.id, o.name) = (next, format!("A:{k}"));
+            (o.id, o.name) = (doc.allocate_model_id().unwrap(), format!("A:{k}"));
             o.transform[3][0] = k as f64;
             doc.occurrences.push(o);
-            next += 1;
         }
-        doc.next_id = next;
         let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: crate::Expr::new("p19999") };
         let local = reflection(&Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
         let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();

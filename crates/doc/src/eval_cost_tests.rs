@@ -251,6 +251,22 @@ pub(super) fn planned_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, PLANNED_MESHES.with(Cell::get) - before)
 }
 
+thread_local! {
+    static EVAL_KEYS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A feature's cache key worked out on this thread ([`super::EvalKey`]).
+pub(super) fn count_eval_key() {
+    EVAL_KEYS.with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and return its result alongside the cache keys worked out on this thread while it ran.
+fn eval_keys<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = EVAL_KEYS.with(Cell::get);
+    let result = f();
+    (result, EVAL_KEYS.with(Cell::get) - before)
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -6151,12 +6167,12 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Over".into(), kernel::box_solid(Vec3::new(-5.0, -5.0, 0.5), Vec3::new(5.0, 5.0, 2.0)).unwrap(), 0));
     for reach in [0.0, f64::NAN] {
-        let (top, near) = super::hole_run_on(&state, &Plane::XY, reach, 1.0);
+        let (top, near) = super::hole_run_on(&state, &Plane::XY, reach, 1.0, &[]);
         assert_eq!(top, 1.0, "reach {reach}");
         assert!(near.is_empty(), "reach {reach}");
     }
     // With a column, the body 0.5 over the face halves the run-on to its gap.
-    let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0);
+    let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0, &[]);
     assert!((top - 0.25).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
@@ -6224,7 +6240,8 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None).unwrap();
+    let reach =
+        super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None, &[]).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -8945,7 +8962,14 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
     let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
     let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
     let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
-    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+    let offset = LinkSource::FaceOffset {
+        body: housing_body,
+        at: Vec3::new(1.0, 1.0, 0.0),
+        from: Box::new(from),
+        distance: 2.0,
+        tolerance: None,
+        flip: false,
+    };
 
     let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
         let mut sk = Sketch::new();
@@ -13044,12 +13068,12 @@ fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
     state.bodies.push(ModelBody::new("Part".into(), part, 0));
     // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
     let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
-    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5, &[]));
     assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
     assert_eq!(work.run_on_frames, 0, "{work:?}");
     // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
     let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
-    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5, &[]));
     assert_eq!(work.run_on_frames, 1, "{work:?}");
 }
 
@@ -13813,6 +13837,92 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+// Based on the public reproduction and regression in #27073 by aw113sgte.
+fn independent_blocks_for_replay() -> Document {
+    let mut doc = Document::new("replays");
+    doc.set_param("L", "10 mm", None, None).unwrap();
+    let first = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-50.0, 0.0, 0.0)),
+                length: "L".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("First"),
+        )
+        .unwrap();
+    doc.feature_mut(first).unwrap().body_names = vec!["First".into()];
+    for i in 0..5 {
+        block(&mut doc, &format!("Block{i}"), Vec3::new(20.0 * i as f64, 0.0, 0.0), [5.0, 5.0, 5.0]);
+    }
+    doc
+}
+
+/// A replay already has its change in the cache. Storing another whole model after every
+/// replay costs a pass over all bodies and consumes the budget for no new computation.
+#[test]
+fn replayed_features_are_not_kept_again_as_whole_models() {
+    let mut doc = independent_blocks_for_replay();
+    let n = doc.features.len();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.cache.lock().unwrap().len(), n);
+
+    for (edit, length) in [12.0, 10.0, 12.0].into_iter().enumerate() {
+        doc.set_param("L", &format!("{length} mm"), None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let recomputed = usize::from(edit == 0);
+        assert_eq!((model.last_recomputed, model.last_restored), (recomputed, n - recomputed));
+        assert_eq!(model.cache.lock().unwrap().len(), n + 1, "only the changed first box adds a whole model");
+
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert!(fresh.results.iter().all(|r| r.error.is_none()), "{:?}", fresh.results);
+        let state = model.state();
+        let fresh_state = fresh.state();
+        assert_eq!(state.bodies.len(), n);
+        assert_eq!(state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>(), fresh_state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        for body in &state.bodies {
+            let expected = if body.name == "First" { length * 10.0 * 10.0 } else { 5.0 * 5.0 * 5.0 };
+            assert!((volume(&model, &body.name) - expected).abs() < 1e-6, "{} at L={length}", body.name);
+            assert!((volume(&model, &body.name) - volume(&fresh, &body.name)).abs() < 1e-6, "{} at L={length}", body.name);
+        }
+    }
+}
+
+/// An evaluation ahead still holds whole replay results for its following run. Their
+/// added bodies must remain charged even when the ordinary cache stores no new whole model.
+#[test]
+fn replayed_features_kept_for_the_next_run_are_charged() {
+    let mut doc = independent_blocks_for_replay();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let kept = Arc::new(KeptResults::default());
+    model.keep(Some(kept.clone()));
+    doc.set_param("L", "12 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 5));
+    assert_eq!(kept.len(), 6);
+    let mut before = Arc::new(ModelState::default());
+    let mut expected = 0;
+    for result in &model.results {
+        let added = result.state.added_bytes(&before);
+        assert!(added > 0, "each box adds a body, including a replayed box");
+        expected += added;
+        before = result.state.clone();
+    }
+    assert_eq!(kept.bytes(), expected, "replayed bodies count against the ahead-run byte budget");
+    assert_eq!(model.cache.lock().unwrap().len(), 7, "keeping an ahead-run result does not duplicate it in the ordinary cache");
+}
+
 /// A plate, a block away from it, and a rectangle (`y[0]` to `y[1]` across the plate) of a sketch
 /// under it extruded Through All with no target bodies: the plate, the block, the sketch and the
 /// extrude, in this order.
@@ -14546,6 +14656,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         fitted: None,
         tapered: None,
         kept_separate: None,
+        split_off: None,
         cut_split: None,
         grown: None,
         tab_slot: None,
@@ -17856,6 +17967,95 @@ fn sheets_held_by_the_timeline_cost() {
         model.results.len(),
         h.finish()
     );
+}
+
+/// `n` boxes, each its own body, evaluated and saved, and the model saved again with the state of
+/// feature `unkept` left out, as a thinned file leaves it out.
+fn boxes_saved_without_one_state(n: usize, unkept: usize) -> (Document, SavedModel, SavedModel) {
+    let mut doc = Document::new("thinned boxes");
+    for i in 0..n {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(4.0 * i as f64, 0.0, 0.0)),
+            length: "2".into(),
+            width: "2".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let whole = model.saved(&doc).expect("saved model");
+    let mut thinned = SavedModel { records: whole.records.clone(), bodies: whole.bodies.clone() };
+    thinned.records["features"][unkept].as_object_mut().unwrap().remove("state");
+    (doc, whole, thinned)
+}
+
+/// What an opened model caches: its results, the keys its features reached and the keys of its
+/// cached states.
+fn opened_cache(model: &Model) -> (Vec<(u64, u64, bool)>, Vec<(u64, u64)>, Vec<u64>) {
+    let results = model.results.iter().map(|r| (r.fingerprint, r.state.digest(), r.error.is_some())).collect();
+    let mut reached: Vec<(u64, u64)> = model.component_keys.iter().map(|(f, k)| (*f, *k)).collect();
+    reached.sort_unstable();
+    let mut states: Vec<u64> = model.cache.lock().unwrap().states.map.keys().copied().collect();
+    states.sort_unstable();
+    (results, reached, states)
+}
+
+/// A saved model missing a state is evaluated again where it is missing, and every result is
+/// cached after that: the features before it are not keyed beforehand only to be dropped, and
+/// taking just the final state keys none of them. Its results and cached states are the whole
+/// model's.
+#[test]
+fn a_thinned_model_keys_its_features_only_where_it_caches_them() {
+    let (doc, whole, thinned) = boxes_saved_without_one_state(6, 4);
+    let (fast, keys) = eval_keys(|| Model::adopt_final_only(&doc, &thinned).unwrap());
+    assert_eq!(fast.last_recomputed, 0);
+    assert!(fast.has_unkept());
+    assert_eq!(keys, 0, "the features before the missing state were keyed for nothing");
+
+    let reference = Model::adopt(&doc, &whole).unwrap();
+    assert_eq!(reference.last_recomputed, 0);
+    let (reopened, keys) = eval_keys(|| Model::adopt(&doc, &thinned).unwrap());
+    assert_eq!(reopened.last_recomputed, 1);
+    assert!(!reopened.has_unkept());
+    assert_eq!(opened_cache(&reopened), opened_cache(&reference));
+    // The missing feature keyed by its evaluation, then each feature once as it is cached.
+    let (_, evaluation) = eval_keys(|| {
+        let mut again = Model::adopt_final_only(&doc, &thinned).unwrap();
+        again.evaluate(&doc);
+    });
+    assert_eq!(keys, evaluation + doc.features.len());
+}
+
+/// Opening a saved model of many bodies missing one state: the cache keys worked out and the
+/// time taken, for a state missing halfway and one missing just before the final state.
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn thinned_model_opening_cost() {
+    let n = 240;
+    for unkept in [n / 2, n - 2] {
+        let (doc, _, thinned) = boxes_saved_without_one_state(n, unkept);
+        let (reopened, adopt_keys) = eval_keys(|| Model::adopt(&doc, &thinned).unwrap());
+        assert!(!reopened.has_unkept());
+        let (_, final_only_keys) = eval_keys(|| Model::adopt_final_only(&doc, &thinned).unwrap());
+        let (mut adopt_ms, mut final_only_ms) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let model = Model::adopt(&doc, &thinned).unwrap();
+            adopt_ms = adopt_ms.min(started.elapsed().as_secs_f64() * 1e3);
+            drop(model);
+            let started = std::time::Instant::now();
+            let model = Model::adopt_final_only(&doc, &thinned).unwrap();
+            final_only_ms = final_only_ms.min(started.elapsed().as_secs_f64() * 1e3);
+            drop(model);
+        }
+        println!(
+            "THINPASS n={n} unkept_at={unkept} adopt_keys={adopt_keys} final_only_keys={final_only_keys} adopt_ms={adopt_ms:.2} final_only_ms={final_only_ms:.2}"
+        );
+    }
 }
 
 /// A stack of parts on face-to-face joints, each part's sketch projecting a plane of the part
