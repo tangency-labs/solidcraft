@@ -3358,9 +3358,7 @@ impl Dialog {
         // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
         // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
         // and the input takes several picks while they are its picks.
-        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
-            && self.active == crate::dialogs_surface::SPLIT_TOOL
-        {
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) && self.active == crate::dialogs_surface::SPLIT_TOOL {
             // Curves of the open sketch named by its id, as the view names them.
             let mut picked = picked;
             crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut picked);
