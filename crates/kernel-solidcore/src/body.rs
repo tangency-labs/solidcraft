@@ -628,6 +628,19 @@ impl SharedDisplay {
             plans: std::sync::Mutex::new(Vec::new()),
         }
     }
+
+    /// The original's mesh at `t`. When its plan at `t` is made already (the viewport asks for
+    /// a copy's display plan before its mesh), the mesh is that plan's, to the bit the one
+    /// planning the original again gives: the part is planned once, not a second time for its
+    /// mesh. A plan being made meanwhile (its lock held) is not waited for.
+    fn original_mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
+        let key = t.key();
+        let planned = self.plans.try_lock().ok().and_then(|made| made.iter().find(|(k, _)| *k == key).map(|(_, plan)| plan.clone()));
+        match planned {
+            Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)),
+            None => self.original.mesh_untimed(t),
+        }
+    }
 }
 
 /// The display one body shares with its placed copies (see [`Body::display_share`]), so a
@@ -3519,7 +3532,7 @@ impl Body {
         }
         // A placed copy shows its original's mesh, moved: the part is meshed once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref() {
-            let made = remembered(&shared.meshes, t, || shared.original.mesh_untimed(t))?;
+            let made = remembered(&shared.meshes, t, || shared.original_mesh(t))?;
             if let Some(placed) = placed_mesh(&made, m) {
                 return Ok(placed);
             }
