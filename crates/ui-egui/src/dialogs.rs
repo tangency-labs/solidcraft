@@ -9757,6 +9757,14 @@ pub(crate) fn feature_frame(s: &Session, component: u64) -> solidcraft_engine::d
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
+/// The dialog and command receive world geometry, while a saved rectangular or circular pattern
+/// is in its component's frame.
+fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
+    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
+        f.kind.transform_geometry(&feature_frame(s, f.component));
+    }
+}
+
 /// The feature dialog's current operation name for a reviewed issue draft.
 pub(crate) fn report_title(d: &Dialog) -> String {
     title_of(d).to_string()
@@ -12291,7 +12299,10 @@ pub(crate) fn axis_param(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
 /// following the edge. A straight edge picked new stays a fixed line (`axis_param`).
 fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Value> {
     let (id, _) = d.editing?;
-    let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &app.session.doc.feature(id)?.kind else {
+    // In the world, as the form was filled: the pick is compared with where the form found it.
+    let mut f = app.session.doc.feature(id)?.clone();
+    pattern_to_world(&app.session, &mut f);
+    let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
         return None;
     };
     (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel)).then(|| construct_ref(app, sel).ok()).flatten()
@@ -13243,10 +13254,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
-    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
-        // The dialog and command receive world geometry, while the saved pattern is local.
-        f.kind.transform_geometry(&feature_frame(s, f.component));
-    }
+    pattern_to_world(s, &mut f);
     // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
     // is in the design's unit. In a design whose unit has changed since the feature was made, every
     // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
