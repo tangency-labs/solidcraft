@@ -2,7 +2,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -149,7 +149,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -1927,7 +1927,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             step,
             stopped_by_contact: r.stopped_by_contact,
             stopped_by_loop: r.stopped_by_loop,
-            positions: positions(&t).iter().map(|(n, x)| part_pose(n, x)).collect(),
+            positions: export_positions(&t, samples, cmd)?.iter().map(|(n, x)| part_pose(n, x)).collect(),
         });
     }
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
@@ -1974,6 +1974,41 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
     )
+}
+
+/// Most rows (samples × placements) of an export that lists a part more than once: a few
+/// sub-assemblies placed again and again inside each other give many placements.
+const MAX_EXPORT_ROWS: usize = 1_000_000;
+
+/// [`positions`], and every other placement of the parts of a sub-assembly placed more than once:
+/// each named by its path of occurrences (`Sub:2/Part:1`), as the copies of a flexible occurrence
+/// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first.
+fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<Vec<(String, Mat)>> {
+    let mut all = positions(s);
+    let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    let posed = s.doc.posed_worlds();
+    let mut first: HashMap<u64, Vec<u64>> = HashMap::new();
+    if !s.doc.placements_complete() {
+        return Err(bad(cmd, "the assembly has too many placements to list"));
+    }
+    for (_, path, world) in s.doc.placements() {
+        let Some((leaf, above)) = path.split_last() else { continue };
+        let Some(occurrence) = occurrences.get(leaf) else { continue };
+        if first.entry(occurrence.parent).or_insert_with(|| s.doc.first_path(occurrence.parent)).as_slice() == above {
+            continue;
+        }
+        // A flexible copy that [`positions`] already names.
+        let same = |m: &Mat| m.iter().flatten().zip(world.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+        if posed.iter().any(|c| c.inner == *leaf && path.contains(&c.occurrence) && same(&c.world)) {
+            continue;
+        }
+        let names: Vec<&str> = path.iter().filter_map(|id| occurrences.get(id).map(|o| o.name.as_str())).collect();
+        all.push((names.join("/"), world));
+        if all.len().saturating_mul(samples) > MAX_EXPORT_ROWS {
+            return Err(bad(cmd, format!("more than {MAX_EXPORT_ROWS} rows (samples × placements): give fewer `samples`")));
+        }
+    }
+    Ok(all)
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit

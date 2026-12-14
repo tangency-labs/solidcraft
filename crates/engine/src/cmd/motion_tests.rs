@@ -6102,3 +6102,57 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A part of a sub-assembly placed twice is in the export once for each placement, and each
+/// follows its own sub-assembly.
+#[test]
+fn motion_export_lists_each_placement_of_a_shared_part() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    for sample in e["samples"].as_array().unwrap() {
+        let rows: Vec<(&str, f64)> = sample["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["occurrence"].as_str().unwrap(), p["pose"]["origin"][1].as_f64().unwrap().round()))
+            .filter(|(n, _)| n.contains("Part") || n.contains("Sub"))
+            .collect();
+        assert_eq!(rows, [("Sub:1", 0.0), ("Part:1", 0.0), ("Sub:2", 40.0), ("Sub:2/Part:1", 40.0)]);
+    }
+}
+
+/// Sub-assemblies placed twice inside each other give many placements from few occurrences: an
+/// export with too many rows is refused.
+#[test]
+fn motion_export_refuses_more_rows_than_it_can_hold() {
+    let mut s = rail();
+    for level in 0..8 {
+        run(&mut s, "component.create", json!({"name": format!("L{level}")}));
+    }
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    for level in (0..8).rev() {
+        let parent = (level > 0).then(|| s.doc.find_component(&format!("L{}", level - 1)).unwrap());
+        run(&mut s, "component.activate", json!({"component": parent.unwrap_or(0)}));
+        let o = occ(&s, &format!("L{level}"));
+        run(&mut s, "occurrence.copy", json!({"occurrence": o, "translate": [0, 10, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = s.execute("motion.export", &json!({"study": "Push", "samples": 10_000})).unwrap_err().to_string();
+    assert!(e.contains("give fewer `samples`"), "{e}");
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    let leaves = e["samples"][0]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["occurrence"].as_str().is_some_and(|n| n.rsplit('/').next().unwrap().starts_with("L7:")))
+        .count();
+    assert_eq!(leaves, 256);
+}
