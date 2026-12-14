@@ -12353,6 +12353,54 @@ fn panel_run_actions_defers_dedicated_view_switch_after_same_frame_send() {
     assert_eq!(ded_script.prompts().len(), 1, "Dedicated must receive its own same-frame prompt");
 }
 
+/// Main's New chat cancels Main's turn only: a Dedicated assistant's calls queued on linked tabs
+/// that have no Dedicated conversation of their own, the one shown and one behind, survive it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_new_chat_keeps_dedicated_calls_queued_on_tabs_without_dedicated() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "OwnerAsm".into();
+    let owner_tab = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the children".into());
+    let ded_turn = app.agent_chat.active_turn().expect("Dedicated turn");
+
+    // Two linked children with no Dedicated of their own: Main is shown on one, the other is behind.
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::switch(&mut app, 1);
+    assert!(!app.docs.active_dedicated_chat && !app.agent_chat.dedicated);
+    let behind = app.docs.slot(2).unwrap().tab;
+    send(&mut app, &ctx, "main work".into());
+    let main_turn = app.agent_chat.active_turn().expect("Main turn");
+
+    let queued = |turn: &Arc<std::sync::atomic::AtomicBool>| {
+        let (mut req, reply) = ControlRequest::new("engine.execute", boxed(0.0));
+        req.chat_turn = Some(Arc::clone(turn));
+        (req, reply)
+    };
+    let (req, ded_shown) = queued(&ded_turn);
+    app.chat_jobs.held.push_back(req);
+    let (req, ded_behind) = queued(&ded_turn);
+    app.docs.slot_for_tab_mut(behind).unwrap().jobs.chat_jobs.held.push_back(req);
+    let (req, main_behind) = queued(&main_turn);
+    app.docs.slot_for_tab_mut(behind).unwrap().jobs.chat_jobs.held.push_back(req);
+
+    new_chat(&mut app);
+
+    assert_eq!(main_behind.try_recv().expect("Main's call is refused")["ok"], false);
+    assert!(ded_shown.try_recv().is_err(), "Dedicated's call on the shown tab must survive Main's new chat");
+    assert!(ded_behind.try_recv().is_err(), "Dedicated's call behind must survive Main's new chat");
+    assert_eq!(app.chat_jobs.held.len(), 1);
+    assert_eq!(app.docs.slot_for_tab(behind).unwrap().jobs.chat_jobs.held.len(), 1);
+    assert!(app.docs.slot_for_tab(owner_tab).unwrap().agent_chat.has_active_turn(), "Dedicated's turn goes on");
+    assert!(!ded_script.calls().iter().any(|c| c == "cancel"), "Main's new chat must not stop Dedicated");
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]

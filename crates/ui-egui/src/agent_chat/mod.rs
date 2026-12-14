@@ -4076,17 +4076,11 @@ pub fn new_chat(app: &mut SolveApp) {
             crate::documents::release_background_forms_for_tab(app, tab);
         }
     } else if app.preferences.agent_shared_session {
-        if app.docs.active_dedicated_chat {
-            if let Some(turn) = current_turn.as_ref() {
-                app.chat_jobs.cancel_turn(turn);
-            }
-        } else {
-            app.chat_jobs.cancel_all();
-        }
-        for slot in app.docs.background_mut() {
-            if !slot.dedicated_chat {
-                slot.jobs.chat_jobs.cancel_all();
-            } else if let Some(turn) = current_turn.as_ref() {
+        // A Dedicated assistant may have calls queued on a tab with no Dedicated conversation of
+        // its own (a linked child it works on): only Main's turn is cancelled, in every queue.
+        if let Some(turn) = current_turn.as_ref() {
+            app.chat_jobs.cancel_turn(turn);
+            for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_turn(turn);
             }
         }
