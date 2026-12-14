@@ -51,7 +51,7 @@ mod component;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
-mod construct;
+pub(crate) mod construct;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;

@@ -239,6 +239,15 @@ enum PlacementRemap<'a> {
 }
 
 impl PlacementRemap<'_> {
+    /// Whether the copy goes into another design, where nothing outside it can be named. A copy
+    /// given no placements (a sketch pasted on its own) may be going there, so it counts as one.
+    fn leaves_the_design(self) -> bool {
+        match self {
+            Self::InPlace => false,
+            Self::Clone(placements) => placements.is_none_or(|p| !p.same_document),
+        }
+    }
+
     fn remap(self, path: &mut Vec<u64>, keep_external: bool) -> crate::Result<()> {
         match self {
             Self::InPlace => Ok(()),
@@ -251,8 +260,13 @@ impl PlacementRemap<'_> {
 /// (#14644). A coordinate system at the top has no placement to map.
 fn remap_datum(datum: &mut crate::construct::DatumRef, ids: &BTreeMap<u64, u64>, placements: PlacementRemap<'_>) -> crate::Result<()> {
     if let crate::construct::DatumSource::Frame(id) = &mut datum.source {
-        if let Some(new) = ids.get(id) {
-            *id = *new;
+        match ids.get(id) {
+            Some(new) => *id = *new,
+            // Another design has no such coordinate system, or an unrelated one of that id.
+            None if placements.leaves_the_design() => {
+                return Err(crate::DocError::Invalid("the copied reference names a coordinate system outside the copied tree".into()));
+            }
+            None => {}
         }
         if datum.path.is_empty() {
             return Ok(());
@@ -1035,22 +1049,31 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 mod clone_tests {
     use super::*;
 
-    /// A reference to a coordinate system follows its copy (#14644), one at the top needs no
-    /// placement, and one that isn't copied keeps the original; an origin datum still needs one.
+    /// A reference to a coordinate system follows its copy (#14644) and one at the top needs no
+    /// placement. One that isn't copied keeps the original in the same design, and is refused in
+    /// another, where that id names nothing or something else; an origin datum still needs a placement.
     #[test]
     fn a_copied_datum_follows_its_copied_coordinate_system() {
         use crate::construct::{DatumItem, DatumRef, DatumSource};
-        let datum = |source| DatumRef { path: Vec::new(), source, item: DatumItem::XY };
+        let datum = |source| PlaneRef::Datum { datum: DatumRef { path: Vec::new(), source, item: DatumItem::XY } };
         let ids = BTreeMap::from([(7, 17)]);
-        for (from, to) in [(7, 17), (8, 8)] {
-            for placements in [PlacementRemap::InPlace, PlacementRemap::Clone(None)] {
-                let mut plane = PlaneRef::Datum { datum: datum(DatumSource::Frame(from)) };
-                remap_plane(&mut plane, &ids, &BTreeMap::new(), 0, placements).unwrap();
-                assert_eq!(plane, PlaneRef::Datum { datum: datum(DatumSource::Frame(to)) });
-            }
+        let (occurrences, source_roots, doc) = (BTreeMap::new(), BTreeSet::new(), crate::Document::new("copy"));
+        let copy =
+            |same_document| ClonePlacements { occurrences: &occurrences, source_roots: &source_roots, root_path: &[], doc: &doc, same_document };
+        let (same, other) = (copy(true), copy(false));
+        let remap = |source, placements| {
+            let mut plane = datum(source);
+            remap_plane(&mut plane, &ids, &BTreeMap::new(), 0, placements, &BTreeMap::new(), &BTreeMap::new()).map(|()| plane)
+        };
+        for placements in [PlacementRemap::InPlace, PlacementRemap::Clone(Some(&same))] {
+            assert_eq!(remap(DatumSource::Frame(7), placements).unwrap(), datum(DatumSource::Frame(17)));
+            assert_eq!(remap(DatumSource::Frame(8), placements).unwrap(), datum(DatumSource::Frame(8)));
         }
-        let mut origin = PlaneRef::Datum { datum: datum(DatumSource::Origin) };
-        assert!(remap_plane(&mut origin, &ids, &BTreeMap::new(), 0, PlacementRemap::Clone(None)).is_err());
+        for placements in [PlacementRemap::Clone(Some(&other)), PlacementRemap::Clone(None)] {
+            assert_eq!(remap(DatumSource::Frame(7), placements).unwrap(), datum(DatumSource::Frame(17)));
+            assert!(remap(DatumSource::Frame(8), placements).unwrap_err().to_string().contains("outside the copied tree"));
+        }
+        assert!(remap(DatumSource::Origin, PlacementRemap::Clone(None)).is_err());
     }
 
     #[test]

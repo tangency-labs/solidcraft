@@ -32302,8 +32302,7 @@ fn eval_feature_kind(
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let (origin, [x, y, z]) = crate::construct::resolve_frame(&ctx, &f.kind)?;
-            let refs = crate::construct::frame_refs(&f.kind);
-            let bodies = crate::construct::source_bodies(&ctx, &refs);
+            let bodies = crate::construct::frame_bodies(&ctx, &f.kind);
             st.frames.insert(f.id, crate::construct::frame_matrix(origin, [x, y, z]));
             st.construct.push(crate::construct::Construct {
                 feature: f.id,

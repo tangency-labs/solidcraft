@@ -1906,18 +1906,13 @@ fn face_normal_near(b: &ModelBody, face: usize, at: Vec3) -> Result<(Vec3, Vec3)
     Ok((on, n))
 }
 
-/// The bodies a construction built from `refs` lies on: each face, edge and vertex pick's body,
-/// and the bodies of the constructions it is built from. Empty when any pick is not on a body
-/// (a fixed point, the origin, a plane, a world axis, a sketch) or is not found: such a
-/// construction is held by something a move of the bodies leaves where it is, so it stays.
 /// The model references a coordinate system reads: its origin and its Z and X references.
 pub(crate) fn frame_refs(kind: &crate::FeatureKind) -> Vec<&GeoRef> {
     match kind {
-        // One also held by typed coordinates or a typed direction is not carried by a Move of
-        // the bodies it is on (`source_bodies`): that part of it stays where it was typed.
-        crate::FeatureKind::CoordinateSystem { origin: GeoRef::Point { .. }, .. }
-        | crate::FeatureKind::CoordinateSystem { z_dir: Some(_), .. }
-        | crate::FeatureKind::CoordinateSystem { x_dir: Some(_), .. } => vec![&GeoRef::Origin],
+        // One at typed coordinates is not carried by a Move of a body its axes read
+        // (`source_bodies`): it stays where it was typed. A typed direction holds it no more than
+        // the component's own axes do: its origin's body still carries it.
+        crate::FeatureKind::CoordinateSystem { origin: GeoRef::Point { .. }, .. } => vec![&GeoRef::Origin],
         crate::FeatureKind::CoordinateSystem { origin, z, x, .. } => std::iter::once(origin).chain(z.as_ref()).chain(x.as_ref()).collect(),
         _ => Vec::new(),
     }
@@ -1959,11 +1954,14 @@ pub(crate) fn resolve_frame(ctx: &Ctx, kind: &crate::FeatureKind) -> Result<(Vec
 /// A coordinate system's origin: any point reference, or the point picked on a face that has
 /// no centre (a flat one), kept on the face as the face is now.
 fn frame_origin(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    if let GeoRef::Vertex { at, edges } = g
+        && let Some((_, p)) = mesh_corner_pick(ctx, *at, edges.as_deref())
+    {
+        return Ok(p);
+    }
     match point(ctx, g) {
         Ok(p) => Ok(p),
         Err(e) => match g {
-            // An imported mesh has no B-rep vertices: its triangles' corner nearest the pick.
-            GeoRef::Vertex { at, .. } => mesh_vertex(ctx.st, *at).ok_or(e),
             GeoRef::Face { at, .. } => match plane(ctx, g) {
                 Ok(pl) => {
                     let on = OutwardPlane { point: pl.origin.into(), outward: pl.normal().into() };
@@ -1990,7 +1988,9 @@ fn frame_direction(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             _ => Err(bad("the datum is no direction (pick an axis or a plane)")),
         },
         // An imported mesh has no B-rep edges: the straight run of its outline nearest the pick.
-        GeoRef::Edge { at, .. } => line(ctx, g).map(|(_, d)| d).or_else(|e| mesh_edge_direction(ctx.st, *at).ok_or(e)).map(edge_sense),
+        GeoRef::Edge { at, .. } => {
+            line(ctx, g).map(|(_, d)| d).or_else(|e| mesh_edge_direction(ctx.st, *at).map(|(_, d)| d).ok_or(e)).map(edge_sense)
+        }
         _ => line(ctx, g).map(|(_, d)| edge_sense(d)),
     }
 }
@@ -2008,25 +2008,37 @@ fn mesh_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-3).max(1e-3) * 10.0
 }
 
-/// The corner of an imported mesh's triangles nearest `at`, when one is near it.
-fn mesh_vertex(st: &ModelState, at: Vec3) -> Option<Vec3> {
-    let mut best: Option<(f64, Vec3)> = None;
+/// The mesh corner a vertex pick is on, with its body: an imported mesh has no B-rep vertices, so
+/// its triangles' corner near the pick. None when the pick names a B-rep vertex that is there, or
+/// a B-rep vertex is as near: [`point`] takes the nearest of those however far away it is.
+fn mesh_corner_pick<'a>(ctx: &Ctx<'a>, at: Vec3, names: Option<&[String]>) -> Option<(&'a ModelBody, Vec3)> {
+    if names.is_some_and(|names| named_vertex(ctx.st, at, names).is_some()) {
+        return None;
+    }
+    let (body, corner) = mesh_vertex(ctx.st, at)?;
+    let solid = point(ctx, &GeoRef::Vertex { at, edges: None }).ok();
+    solid.is_none_or(|v| corner.dist(at) < v.dist(at)).then_some((body, corner))
+}
+
+/// The corner of an imported mesh's triangles nearest `at`, when one is near it, and its body.
+fn mesh_vertex(st: &ModelState, at: Vec3) -> Option<(&ModelBody, Vec3)> {
+    let mut best: Option<(f64, (&ModelBody, Vec3))> = None;
     for b in st.bodies.iter().filter(|b| b.body.is_mesh()) {
         let tol = mesh_tolerance(b);
         for p in &b.mesh().positions {
             let d = p.dist(at);
             if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, *p));
+                best = Some((d, (b, *p)));
             }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, found)| found)
 }
 
 /// The direction of the piece of an imported mesh's outline (the edges it draws) nearest `at`,
-/// when one is near it.
-fn mesh_edge_direction(st: &ModelState, at: Vec3) -> Option<Vec3> {
-    let mut best: Option<(f64, Vec3)> = None;
+/// when one is near it, and its body.
+fn mesh_edge_direction(st: &ModelState, at: Vec3) -> Option<(&ModelBody, Vec3)> {
+    let mut best: Option<(f64, (&ModelBody, Vec3))> = None;
     for b in st.bodies.iter().filter(|b| b.body.is_mesh()) {
         let tol = mesh_tolerance(b);
         let m = b.mesh();
@@ -2036,17 +2048,33 @@ fn mesh_edge_direction(st: &ModelState, at: Vec3) -> Option<Vec3> {
                 && dist <= tol
                 && best.is_none_or(|(bd, _)| dist < bd)
             {
-                best = Some((dist, Vec3::from(d)));
+                best = Some((dist, (b, Vec3::from(d))));
             }
         }
     }
     best.map(|(_, d)| d)
 }
 
+/// The bodies a coordinate system lies on, as [`source_bodies`]: an imported mesh's corner and
+/// outline, which its picks can be on, are that mesh's.
+pub(crate) fn frame_bodies(ctx: &Ctx, kind: &crate::FeatureKind) -> Vec<String> {
+    bodies_under(&frame_refs(kind), |g| {
+        let mesh = match g {
+            GeoRef::Vertex { at, edges } => mesh_corner_pick(ctx, *at, edges.as_deref()).map(|(b, _)| b),
+            GeoRef::Edge { at, .. } if line(ctx, g).is_err() => mesh_edge_direction(ctx.st, *at).map(|(b, _)| b),
+            _ => None,
+        };
+        mesh.map_or_else(|| source_bodies(ctx, &[g]), |b| vec![b.definition_name().to_string()])
+    })
+}
+
+/// The bodies a construction built from `refs` lies on: each face, edge and vertex pick's body,
+/// and the bodies of the constructions it is built from. Empty when any pick is not on a body
+/// (a fixed point, the origin, a plane, a world axis, a sketch) or is not found: such a
+/// construction is held by something a move of the bodies leaves where it is, so it stays.
 pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for g in refs {
-        let found: Vec<String> = match g {
+    bodies_under(refs, |g| {
+        match g {
             GeoRef::Face { at, name, body } => {
                 face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
@@ -2058,8 +2086,22 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
             GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
                 ctx.st.construct.iter().find(|c| c.feature == feature.0).map(|c| c.bodies.clone()).unwrap_or_default()
             }
+            // A coordinate system of the same component goes where its own bodies go.
+            GeoRef::Datum { datum: DatumRef { source: DatumSource::Frame(id), .. } }
+                if ctx.doc.feature(*id).is_some_and(|f| f.component == ctx.component) =>
+            {
+                ctx.st.construct.iter().find(|c| c.feature == *id).map(|c| c.bodies.clone()).unwrap_or_default()
+            }
             _ => Vec::new(),
-        };
+        }
+    })
+}
+
+/// Every body `one` finds for `refs`, each once; none when it finds none for one of them.
+fn bodies_under(refs: &[&GeoRef], one: impl Fn(&GeoRef) -> Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in refs {
+        let found = one(g);
         if found.is_empty() {
             return Vec::new();
         }

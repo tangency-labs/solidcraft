@@ -721,7 +721,8 @@ way of its own, so it is taken with its largest component positive (an upright e
 and outline edges can be picked too.
 
 It follows what it is built on: on a corner of a part, it moves with the corner when the part
-changes size. It is hidden until shown in the Browser, where it sits with the component's
+changes size or a Move takes the part along. One at typed coordinates stays where it was typed;
+Move's `carry` takes it along too, and `leave` keeps one back. It is hidden until shown in the Browser, where it sits with the component's
 construction geometry, and it is drawn as a small triad.
 
 Its point, axes and planes are datums, like a component's origin's:
@@ -734,7 +735,8 @@ Its point, axes and planes are datums, like a component's origin's:
   and the `file.export_*` commands) writes the bodies in its coordinates, a STEP of a design with
   components as an assembly.
 
-Names are looked up when a command runs and saved as the coordinate system's id with the exact
+Names are looked up when a command runs (the active component's own coordinate system first, so two
+components may each have a `CS1`) and saved as the coordinate system's id with the exact
 placement it is seen through (`o:2/3/cs:17/XY`, `cs:17/XY` for one of the design's own), so
 renaming it keeps everything that uses it, and a part placed twice has a coordinate system in
 each placement.

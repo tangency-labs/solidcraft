@@ -361,11 +361,11 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
                 None => GeoRef::Plane { plane: plane_param(s, Some(plane), cmd)? },
             }
         }
-        Ok(GeoForm::Axis(a)) if frame_datum_param(s, a, DatumItem::Z).is_some_and(|d| is_axis(d.item)) => {
-            GeoRef::Datum { datum: frame_datum_param(s, a, DatumItem::Z).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))? }
+        Ok(GeoForm::Axis(a)) if frame_datum_param(s, a, DatumItem::Z, cmd)?.is_some_and(|d| is_axis(d.item)) => {
+            GeoRef::Datum { datum: frame_datum_param(s, a, DatumItem::Z, cmd)?.ok_or_else(|| bad(cmd, format!("no axis `{a}`")))? }
         }
-        Ok(GeoForm::ConstructPoint(n)) if frame_datum_param(s, n, DatumItem::O).is_some_and(|d| d.item == DatumItem::O) => {
-            GeoRef::Datum { datum: frame_datum_param(s, n, DatumItem::O).ok_or_else(|| bad(cmd, format!("no construction point `{n}`")))? }
+        Ok(GeoForm::ConstructPoint(n)) if frame_datum_param(s, n, DatumItem::O, cmd)?.is_some_and(|d| d.item == DatumItem::O) => {
+            GeoRef::Datum { datum: frame_datum_param(s, n, DatumItem::O, cmd)?.ok_or_else(|| bad(cmd, format!("no construction point `{n}`")))? }
         }
         Ok(GeoForm::Axis(a)) => {
             if ["x", "y", "z"].contains(&a.to_ascii_lowercase().as_str()) {
@@ -431,17 +431,38 @@ pub(crate) fn is_plane(item: DatumItem) -> bool {
 /// (`CS1/XZ`). The name is looked up now and saved as the feature's id, so renaming it keeps
 /// what uses it. `path` is the placement it is seen through (a joint side's); without one, the
 /// active placement when its component is the active one, else that component's first.
-pub(crate) fn datum_param(s: &Session, text: &str, default: DatumItem, path: Option<Vec<u64>>) -> Option<DatumRef> {
+///
+/// A name is found by the one rule every name lookup follows (#11258, #28953): the component's own
+/// first (`path`'s, else the active one), then any. One several coordinate systems share is refused.
+pub(crate) fn datum_param(s: &Session, text: &str, default: DatumItem, path: Option<Vec<u64>>, cmd: &str) -> Result<Option<DatumRef>> {
     let text = text.trim();
     if let Some(d) = DatumRef::parse_key(text) {
-        return Some(d);
+        return Ok(Some(d));
     }
-    let named = |name: &str| s.doc.find_feature(name).filter(|f| matches!(f.kind, FeatureKind::CoordinateSystem { .. }));
-    let (f, item) = match named(text) {
+    let component = match path.as_deref() {
+        None => s.active_component,
+        Some([]) => 0,
+        Some(path) => s.doc.path_placement(path).map_or(0, |(component, _)| component),
+    };
+    let is_frame = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::CoordinateSystem { .. });
+    let named = |name: &str| -> Result<Option<&solidcraft_doc::Feature>> {
+        // Found among all the construction features: the component's own plane of this name comes
+        // before another component's coordinate system.
+        match s.doc.find_one_feature_in(name, Some(component), |f| f.kind.is_construction()) {
+            Ok(f) => Ok(f.filter(|f| is_frame(f))),
+            Err(ids) if ids.iter().any(|id| s.doc.feature(*id).is_some_and(is_frame)) => {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                Err(bad(cmd, format!("several construction features are called `{name}` (ids {ids}): rename one, or give its key, `cs:<id>/XY`")))
+            }
+            Err(_) => Ok(None),
+        }
+    };
+    let (f, item) = match named(text)? {
         Some(f) => (f, default),
         None => {
-            let (name, item) = text.rsplit_once('/')?;
-            (named(name.trim())?, DatumItem::parse(item.trim())?)
+            let Some((name, item)) = text.rsplit_once('/') else { return Ok(None) };
+            let (Some(f), Some(item)) = (named(name.trim())?, DatumItem::parse(item.trim())) else { return Ok(None) };
+            (f, item)
         }
     };
     let path = match path {
@@ -450,12 +471,45 @@ pub(crate) fn datum_param(s: &Session, text: &str, default: DatumItem, path: Opt
         None if s.active_component == f.component => s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(f.component)),
         None => s.doc.first_path(f.component),
     };
-    Some(DatumRef::frame(path, f.id, item))
+    Ok(Some(DatumRef::frame(path, f.id, item)))
 }
 
 /// [`datum_param`] for a coordinate system only: origin datums keep their own resolution order.
-fn frame_datum_param(s: &Session, text: &str, default: DatumItem) -> Option<DatumRef> {
-    datum_param(s, text, default, None).filter(|d| matches!(d.source, solidcraft_doc::construct::DatumSource::Frame(_)))
+pub(crate) fn frame_datum_param(s: &Session, text: &str, default: DatumItem, cmd: &str) -> Result<Option<DatumRef>> {
+    Ok(datum_param(s, text, default, None, cmd)?.filter(|d| matches!(d.source, solidcraft_doc::construct::DatumSource::Frame(_))))
+}
+
+/// The axis a name or key gives as a datum: a coordinate system's (`CS1` is its Z, `CS1/X`), or a
+/// placement's origin axis (`o:2/origin/X`).
+pub(crate) fn axis_datum(s: &Session, text: &str, cmd: &str) -> Result<Option<DatumRef>> {
+    let datum = frame_datum_param(s, text, DatumItem::Z, cmd)?.or_else(|| crate::origins::datum(text));
+    Ok(datum.filter(|d| is_axis(d.item)))
+}
+
+/// Gives a coordinate system the axes it takes from its component (none given) as directions, so
+/// that it can go to a component turned another way and stay as it is: `x` is its X axis now.
+pub(in crate::cmd) fn explicit_frame(kind: &mut FeatureKind, x_axis: Option<Vec3>) {
+    if let FeatureKind::CoordinateSystem { z, z_dir, x, x_dir, x_flip, .. } = kind {
+        if z.is_none() && z_dir.is_none() {
+            *z_dir = Some(solidcraft_doc::Dir(Vec3::Z));
+        }
+        if x.is_none() && x_dir.is_none() {
+            // The axis as it is before it is turned over.
+            let axis = x_axis.map_or(Vec3::X, |x| if *x_flip { x * -1.0 } else { x });
+            *x_dir = Some(solidcraft_doc::Dir(axis));
+        }
+    }
+}
+
+/// The X axis of coordinate system `feature` as it is evaluated now, in its component's frame.
+pub(in crate::cmd) fn frame_x_axis(s: &Session, feature: u64) -> Option<Vec3> {
+    let m = s.model.state().frame_of(feature)?;
+    Some(Vec3::new(m[0][0], m[0][1], m[0][2]))
+}
+
+/// Whether `v` is a point or direction given by its numbers, `[x, y, z]` or `{x, y, z}`.
+fn is_typed_point(v: &Value) -> bool {
+    v.is_array() || ["x", "y", "z"].iter().all(|k| v.get(k).is_some())
 }
 
 /// A coordinate system's direction from a call: three numbers are a typed direction, anything
@@ -463,7 +517,7 @@ fn frame_datum_param(s: &Session, text: &str, default: DatumItem) -> Option<Datu
 fn frame_direction(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(Option<GeoRef>, Option<solidcraft_doc::Dir>)> {
     match p.get(key) {
         None | Some(Value::Null) => Ok((None, None)),
-        Some(v @ Value::Array(_)) => {
+        Some(v) if is_typed_point(v) => {
             let d = vec3(v).ok_or_else(|| bad(cmd, format!("`{key}` must be [x, y, z] (finite numbers) or a reference: {REF}")))?;
             if solidcraft_kernel::affine::directed_unit(d.into()).is_none() {
                 return Err(bad(cmd, format!("`{key}` must not be zero")));
@@ -500,7 +554,7 @@ fn coordinate_system(s: &mut Session, p: &Value) -> Result<Value> {
     let origin = match p.get("origin") {
         None | Some(Value::Null) => return Err(bad(cmd, format!("`origin` is required: [x, y, z], \"center\", \"bottom\" or {REF}"))),
         Some(Value::String(k)) if k == "center" || k == "bottom" => GeoRef::Point { p: bounds_point(s, k, cmd)? },
-        Some(v @ Value::Array(_)) => GeoRef::Point {
+        Some(v) if is_typed_point(v) => GeoRef::Point {
             p: vec3(v).ok_or_else(|| bad(cmd, "`origin` must be [x, y, z] (finite numbers), \"center\", \"bottom\" or a reference"))?,
         },
         Some(v) => geo(s, Some(v), cmd, "origin")?,

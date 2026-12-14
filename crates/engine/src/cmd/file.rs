@@ -4871,7 +4871,7 @@ fn export_to(
     bodies: &[String],
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
-    frame: Option<solidcraft_doc::Mat>,
+    frame: Option<ExportFrame>,
     hierarchy: bool,
 ) -> Result<Value> {
     export_to_stamped(s, cmd, path, format, bodies, parts, quality, frame, hierarchy, false)
@@ -4900,7 +4900,7 @@ fn export_to_stamped(
     bodies: &[String],
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
-    frame: Option<solidcraft_doc::Mat>,
+    frame: Option<ExportFrame>,
     hierarchy: bool,
     stamp: bool,
 ) -> Result<Value> {
@@ -4936,8 +4936,8 @@ fn export_to_stamped(
         let bytes;
         (bytes, warnings) = match frame {
             None => solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?,
-            Some(m) => {
-                let (doc, st) = assembly_in_frame(s, &m)?;
+            Some(frame) => {
+                let (doc, st) = assembly_in_frame(s, &frame.saved)?;
                 solidcraft_io::step_assembly(&doc, &st, &name)?
             }
         };
@@ -5057,26 +5057,37 @@ fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
     warnings.iter().filter_map(|w| w.split_once(": skipped: ").map(|(b, _)| b.to_string())).collect()
 }
 
+/// The world as an export's coordinate system sees it. A component moved and not captured stands
+/// in two places: a flat file holds the bodies where they are shown, and a STEP assembly where the
+/// design has them, so each takes the frame from the same placements as its bodies.
+#[derive(Clone, Copy)]
+struct ExportFrame {
+    shown: solidcraft_doc::Mat,
+    saved: solidcraft_doc::Mat,
+}
+
 /// The coordinate system an export is written in (`frame`, #14644), as the matrix that takes
 /// the world into it: a coordinate system by name or datum key, where the active placement (else
 /// its component's first) shows it. `None` without `frame`: the world.
-fn export_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::Mat>> {
+fn export_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<ExportFrame>> {
     let Some(v) = p.get("frame").filter(|v| !v.is_null()) else { return Ok(None) };
     let name = v.as_str().ok_or_else(|| bad(cmd, "`frame` must be a coordinate system's name"))?;
-    let datum = super::construct::datum_param(s, name, solidcraft_doc::construct::DatumItem::O, None)
+    let datum = super::construct::datum_param(s, name, solidcraft_doc::construct::DatumItem::O, None, cmd)?
         .filter(|d| d.item == solidcraft_doc::construct::DatumItem::O);
     let Some(solidcraft_doc::construct::DatumRef { path, source: solidcraft_doc::construct::DatumSource::Frame(id), .. }) = datum else {
         return Err(bad(cmd, format!("no coordinate system `{name}`")));
     };
     let local = s.model.state().frame_of(id).ok_or_else(|| bad(cmd, format!("`{name}` has not been evaluated (it may have failed)")))?;
-    let placement = if path.is_empty() { solidcraft_doc::IDENTITY } else { s.doc.placement_frame(&path).map_err(|e| bad(cmd, e.to_string()))? };
-    let world = solidcraft_doc::mat_mul(&placement, &local);
-    solidcraft_doc::mat_inverse(&world).map(Some).ok_or_else(|| bad(cmd, format!("`{name}` is singular")))
+    let seen_in = |doc: &solidcraft_doc::Document| -> Result<solidcraft_doc::Mat> {
+        let placement = if path.is_empty() { solidcraft_doc::IDENTITY } else { doc.placement_frame(&path).map_err(|e| bad(cmd, e.to_string()))? };
+        solidcraft_doc::mat_inverse(&solidcraft_doc::mat_mul(&placement, &local)).ok_or_else(|| bad(cmd, format!("`{name}` is singular")))
+    };
+    Ok(Some(ExportFrame { shown: seen_in(&s.placed_document())?, saved: seen_in(&s.doc)? }))
 }
 
 /// The bodies as `frame` sees them: each moved by it (the world as it is without one).
-fn in_frame(mut st: solidcraft_doc::ModelState, frame: Option<solidcraft_doc::Mat>) -> Result<solidcraft_doc::ModelState> {
-    if let Some(m) = frame {
+fn in_frame(mut st: solidcraft_doc::ModelState, frame: Option<ExportFrame>) -> Result<solidcraft_doc::ModelState> {
+    if let Some(ExportFrame { shown: m, .. }) = frame {
         for b in &mut st.bodies {
             b.body = solidcraft_kernel::transform_matrix(&b.body, m)?;
         }
@@ -5739,7 +5750,7 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// The OBJ export: the mesh file and the material library beside it, with the colours of the
 /// bodies. Every path is checked before anything is written; the library goes first and the
 /// mesh file last, so a mesh file never names a library that is not there.
-fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, frame: Option<solidcraft_doc::Mat>) -> Result<Value> {
+fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, frame: Option<ExportFrame>) -> Result<Value> {
     // Only an `.obj` extension is replaced: the `.2` of `rev 1.2` is part of the name.
     let mesh = std::path::Path::new(path);
     let mtl_path = if mesh.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {

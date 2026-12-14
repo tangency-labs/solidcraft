@@ -76,6 +76,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
                     explicit_planes(plane)
                 }
+                kind @ FeatureKind::CoordinateSystem { .. } => {
+                    crate::cmd::construct::explicit_frame(kind, crate::cmd::construct::frame_x_axis(s, old.id))
+                }
                 _ => {}
             }
             f.kind.transform_geometry(&delta);

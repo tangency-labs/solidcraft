@@ -1074,12 +1074,13 @@ fn frame_datum(
     name: &str,
     default: solidcraft_doc::construct::DatumItem,
     occurrence: u64,
-) -> Option<solidcraft_doc::construct::DatumRef> {
+    cmd: &str,
+) -> Result<Option<solidcraft_doc::construct::DatumRef>> {
     if solidcraft_doc::construct::DatumRef::parse_key(name.trim()).is_some() {
-        return None;
+        return Ok(None);
     }
     let path = if occurrence == 0 { Vec::new() } else { occurrence_path(s, occurrence) };
-    super::construct::datum_param(s, name, default, Some(path))
+    super::construct::datum_param(s, name, default, Some(path), cmd)
 }
 
 /// The side's own origin plane: the root keeps `PlaneRef::Origin` ("XY" of the design, as
@@ -1120,7 +1121,7 @@ fn construct_named<'a>(
 fn plane_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
     let trimmed = name.trim();
     // A coordinate system's plane (`CS1` is its XY), seen through the side's placement.
-    if let Some(datum) = frame_datum(s, trimmed, solidcraft_doc::construct::DatumItem::XY, occurrence) {
+    if let Some(datum) = frame_datum(s, trimmed, solidcraft_doc::construct::DatumItem::XY, occurrence, cmd)? {
         return match super::construct::is_plane(datum.item) {
             true => Ok(solidcraft_doc::PlaneRef::Datum { datum }),
             false => Err(bad(cmd, format!("`{trimmed}` is not a plane"))),
@@ -1148,7 +1149,7 @@ fn plane_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<sol
 fn axis_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<solidcraft_doc::joints::AxisRef> {
     let trimmed = name.trim();
     // A coordinate system's axis (`CS1` is its Z), seen through the side's placement.
-    if let Some(datum) = frame_datum(s, trimmed, solidcraft_doc::construct::DatumItem::Z, occurrence) {
+    if let Some(datum) = frame_datum(s, trimmed, solidcraft_doc::construct::DatumItem::Z, occurrence, cmd)? {
         return match super::construct::is_axis(datum.item) {
             true => Ok(solidcraft_doc::joints::AxisRef::datum(datum)),
             false => Err(bad(cmd, format!("`{trimmed}` is not an axis"))),
@@ -1201,11 +1202,14 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
     // A coordinate system (#14644): its whole frame, as its XY plane with that plane's X; one of
     // its planes or axes by `CS1/XZ`, `CS1/Z`. The side sits on its component's first placement
     // unless one is given.
-    let cs = s.doc.find_feature(name_trim.rsplit_once('/').map_or(name_trim, |(n, _)| n.trim()));
-    if let Some(f) = cs.filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CoordinateSystem { .. })) {
-        let occ = occurrence.unwrap_or_else(|| if f.component == 0 { 0 } else { s.doc.occurrence_of(f.component).map_or(0, |o| o.id) });
-        let datum = frame_datum(s, name_trim, solidcraft_doc::construct::DatumItem::XY, occ)
-            .ok_or_else(|| bad(cmd, format!("no coordinate system item `{name_trim}`")))?;
+    let xy = solidcraft_doc::construct::DatumItem::XY;
+    let named = match (occurrence, solidcraft_doc::construct::DatumRef::parse_key(name_trim)) {
+        // A key is the caller's, with the placement it names.
+        (_, Some(_)) => None,
+        (Some(occ), None) => frame_datum(s, name_trim, xy, occ, cmd)?.map(|datum| (occ, datum)),
+        (None, None) => super::construct::frame_datum_param(s, name_trim, xy, cmd)?.map(|datum| (datum.path.last().copied().unwrap_or(0), datum)),
+    };
+    if let Some((occ, datum)) = named {
         let snap = if super::construct::is_axis(datum.item) {
             Snap::Axis { axis: Box::new(solidcraft_doc::joints::AxisRef::datum(datum)), pick: None, x: None }
         } else if super::construct::is_plane(datum.item) {
@@ -1945,6 +1949,24 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     settle(s, JointOrigin::new(occurrence, snap), v, cmd)
 }
 
+/// Whether a side given no pick and no `x` is on a coordinate system seen through the side's own
+/// placement.
+fn follows_its_frame(s: &Session, o: &JointOrigin) -> bool {
+    let datum = match &o.snap {
+        Snap::Plane { plane, pick: None, x: None } => match plane.as_ref() {
+            solidcraft_doc::PlaneRef::Datum { datum } => datum,
+            _ => return false,
+        },
+        Snap::Axis { axis, pick: None, x: None } => match axis.as_ref() {
+            solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Datum { datum }) => datum,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let own = if o.occurrence == 0 { Vec::new() } else { occurrence_path(s, o.occurrence) };
+    matches!(datum.source, solidcraft_doc::construct::DatumSource::Frame(_)) && datum.path == own
+}
+
 /// A new joint origin checked: `end?` (a circle's end, by the name of the face across its rim
 /// there) set, and the end it takes named so it keeps it; refused when it doesn't resolve.
 fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<JointOrigin> {
@@ -1964,6 +1986,12 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
     }
     let m = joints::resolve_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
     joints::pin_end(&s.doc, &st, component, &mut o.snap);
+    // A side on a coordinate system of its own placement (#14644) is that frame, however it is
+    // edited: it keeps no turn or place of its own. Its datum is fixed in the side's own frame, so
+    // reading it again at a solve moves nothing.
+    if follows_its_frame(s, &o) {
+        return Ok(o);
+    }
     // A face or circle given no `x` keeps the x it has now, so its frame doesn't turn as the face
     // tilts.
     o.snap = o.snap.with_frame_x(Vec3::new(m[0][0], m[0][1], m[0][2]));
