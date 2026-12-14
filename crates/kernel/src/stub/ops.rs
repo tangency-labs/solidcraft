@@ -1824,12 +1824,37 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
     refused("boundary surface")
 }
 
-/// Body `b`'s ends that run on into another piece of one edge: none known, in the stub build.
-///
-/// Unanswered in the stub build ([`super::unanswered`]).
-#[must_use]
-pub fn running_on(_b: &Body) -> solidcraft_kernel_api::op_values::RunningOn {
-    unanswered("running_on", solidcraft_kernel_api::op_values::RunningOn::default())
+/// Per record edge, which of its ends run on into another piece of one edge, as the solidcore
+/// build's `RunningOn`: none known, in the stub build, which reads no geometry. It is never
+/// complete, so a caller keeps none of it and asks again.
+#[derive(Clone, Debug, Default)]
+pub struct RunningOn;
+
+impl RunningOn {
+    /// Body `b`'s: none known. Unanswered in the stub build ([`super::unanswered`]).
+    #[must_use]
+    pub fn of(_b: &Body) -> Self {
+        unanswered("RunningOn::of", RunningOn)
+    }
+
+    /// The pieces of the one edge `edge` is part of: `edge` alone, as no piece is known to run
+    /// on into another.
+    #[must_use]
+    pub fn whole_edge(&self, edge: usize) -> Vec<usize> {
+        vec![edge]
+    }
+
+    /// Whether every item it was worked out from was read: never, in the stub build.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        false
+    }
+
+    /// Does edge `edge` run on into another piece at end `end`? No, in the stub build.
+    #[must_use]
+    pub fn at(&self, _edge: usize, _end: usize) -> bool {
+        false
+    }
 }
 
 /// `body` repaired as `opts` asks, with what was done.
