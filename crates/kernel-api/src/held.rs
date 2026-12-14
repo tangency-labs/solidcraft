@@ -166,6 +166,20 @@ pub struct RunOnColumn {
     pub margin: f64,
 }
 
+/// Where a ray first meets a held body ([`HeldBody::fire_rays`]), in the kernel's ids
+/// ([`HeldTopology`]): the face (where the ray passes through an edge or a vertex, the one of its
+/// faces that turns most toward the ray), the edge or the vertex it passes through, the point on
+/// the ray, the face's outward unit normal there and the distance along the ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldRayPick {
+    pub face: u64,
+    pub edge: Option<u64>,
+    pub vertex: Option<u64>,
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub depth: f64,
+}
+
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
@@ -479,6 +493,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where each of `rays` (`(origin, unit direction)`, finite) first meets the body in front of
+    /// its origin, on the exact faces, edges and vertices at the body's tolerance, in order: each
+    /// ray's own answer (`Ok(None)`: it meets nothing) or error. What picking a face by a ray asks
+    /// when the edge or vertex passed through and the outward normal matter. `None`: the router
+    /// fires them at the record's.
+    fn fire_rays(&self, _rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<HeldRayPick>, BackendError>>> {
+        None
+    }
+
     /// Where `point` is: in the material, outside it, or on a face within the body's
     /// tolerance, the face named as [`HeldBody::ray`] names it. `None`: the router asks the
     /// record.
@@ -491,6 +514,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
     /// asks the record.
     fn point_class(&self, _point: [f64; 3]) -> Option<Result<crate::body_values::PointClass, BackendError>> {
+        None
+    }
+
+    /// [`HeldBody::point_class`] of each of `points` (two or more), in order, in one call, so the
+    /// kernel can make what it searches the body with once for all of them. The first point it
+    /// cannot classify fails them all. `None`: the router asks the record.
+    fn point_classes(&self, _points: &[[f64; 3]]) -> Option<Result<Vec<crate::body_values::PointClass>, BackendError>> {
         None
     }
 
@@ -517,6 +547,32 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The unit normal of face `face` (its [`HeldTopology`] id) at `point`, a point of that face,
+    /// pointing out of the material (for a face of a sheet, to the side its surface faces), on the
+    /// exact face; `Ok(None)` for a point off the face. `Err(Invalid)` where the face has no normal
+    /// there (a pole, an apex) or no side that faces out. What a hole's direction from the face it
+    /// starts on asks. `None`: the router reads the record's.
+    fn face_normal_at(&self, _face: u64, _point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Which sides of the plane through `point` with normal `normal` immediately enter the
+    /// body's material, decided on the exact faces. What a hole or a spot face asks of the
+    /// bodies its start touches. `None`: the router reads the record's.
+    fn material_sides_at(&self, _point: [f64; 3], _normal: [f64; 3]) -> Option<Result<crate::body_values::MaterialSides, BackendError>> {
+        None
+    }
+
+    /// The body cut into parts, one per group of `groups`: each group lists lumps by position
+    /// among the material regions of [`HeldBody::topology`] (the regions past the infinite one
+    /// that are not voids, in its order, which is the canonical order's), and its part is those
+    /// lumps with the voids inside them. Each part is held by this kernel, with its history over
+    /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
+    /// every position is a lump before it asks. `None`: the router cuts the record.
+    fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
@@ -532,6 +588,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
     /// reads the record's.
     fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// The points of face `face`'s surface (its id in [`HeldBody::topology`]) nearest each of
+    /// `points`, in order: on the surface as it runs over the face's parameter box, not held to
+    /// the face's trims, each searched from the middle of that box; `None` for a point the kernel
+    /// finds no nearest for. What checking a reopened face against its saved shape at points
+    /// spread over it asks. `None`: the router reads the record's.
+    fn face_surface_points(&self, _face: u64, _points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
         None
     }
 
@@ -931,6 +996,24 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The band of the planar face of `body` at `at` that runs `width` wide along the face's outer
+    /// loop (`outside`) or its inner loop raised by `height` along the face's outward normal (a
+    /// plastic part's lip): the band's walls continue the walls below, the rest of the face stays.
+    /// Held by this kernel, with its history over `[body]`, and checked as solidcore's band is (a
+    /// band that is not a valid solid is refused). An error, refusals included, is logged and the
+    /// band is built from solidcore's form of the body, which refuses in its own words; so does
+    /// `None`.
+    fn raise_band(
+        &self,
+        _body: &dyn HeldBody,
+        _at: crate::Vec3,
+        _width: f64,
+        _height: f64,
+        _outside: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A surface body of the open or closed `chains` on `plane` extruded from `start` to `end`
     /// along its normal, held by this kernel, with its history over no operands. `None`: the
     /// router runs solidcore's.
@@ -1164,6 +1247,26 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `region` on `plane` swept along `path`, a path through 3D sketch curves (each spline
+    /// exactly, each polyline as its lines), as `options` say, held by this kernel, with its
+    /// history over no operands. `None`: the router runs solidcore's.
+    fn sweep_points(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _path: &crate::PointPath,
+        _options: &crate::SweepOptions,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Whether the material of `parts`, bodies this kernel holds placed in one frame, is its own
+    /// mirror image in the plane through `origin` square to `normal`, decided on their faces and
+    /// edges ([`crate::Modelling::mirror_symmetric`]). `None`: the router asks solidcore.
+    fn mirror_symmetric(&self, _parts: &[&dyn HeldBody], _origin: crate::Vec3, _normal: crate::Vec3) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// A loft through closed planar `sections` with holes (each a region on its plane), held by
     /// this kernel, with its history over no operands. `None`: the router runs solidcore's.
     fn loft_regions(&self, _sections: &[(crate::Plane, crate::Region2)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -1390,6 +1493,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _tool: &HeldSplitTool<'_>,
         _keep: crate::TrimKeep<'_>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
+    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
+    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
+    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
+    /// router runs solidcore's.
+    fn mutual_trim(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
         None
     }
 

@@ -63,10 +63,12 @@ pub mod fit;
 pub mod foot_blend;
 pub mod forms;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
 pub mod hlr;
 pub mod import;
+pub mod import_records;
 pub mod kernel_case;
 pub mod lines;
 pub mod look;
@@ -110,13 +112,14 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, RunOnColumn,
-    StoredBody, Validity,
+    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw,
+    RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
-    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,
-    LeftOut, StepImport, StepMetadata, StepNode,
+    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
+    ImportedBody, IssueKind, LeftOut, StepImport, StepMetadata, StepNode,
 };
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};

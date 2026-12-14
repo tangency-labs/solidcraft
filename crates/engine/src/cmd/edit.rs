@@ -13,13 +13,13 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
-    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
-    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
-    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
-    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
+    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
+    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
+    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
+    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
+    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
+    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -252,7 +252,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
-        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values), \
+        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
+         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
@@ -731,7 +733,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // A folder goes with its features and nested folders, its features in timeline order.
     let (folders, contents) = group_tree(&s.doc, &groups);
     let joints = group_joint_ids(&s.doc, &groups);
-    if let Some(why) = joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint)) {
+    if let Some(why) =
+        joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint, super::component_link::LinkedJointAsk::Delete))
+    {
         return Err(bad(cmd, why));
     }
     ids.extend(s.doc.features.iter().filter(|f| contents.contains(&f.id)).map(|f| f.id));
@@ -1901,7 +1905,14 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
+    let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
+        // The names the feature follows its picks by leave the definition for `pick_names`, as
+        // serialised: what the design file stores and the exported script writes. An empty list
+        // is not serialised, so it gives no key.
+        pick_names.edge_names = o.remove("edge_names");
+        pick_names.edge_refs = o.remove("edge_refs");
+        pick_names.face_names = o.remove("face_names");
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
@@ -1910,7 +1921,12 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
+        // The design file leaves out `tangent_chain` at its default; the read gives it always.
+        if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
+            o.insert("tangent_chain".into(), json!(*tangent_chain));
+        }
     }
+    let has_pick_names = pick_names.edge_names.is_some() || pick_names.edge_refs.is_some() || pick_names.face_names.is_some();
     let inputs: Vec<FeatureInput> = f
         .kind
         .inputs()
@@ -1934,6 +1950,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
         error: r.and_then(|r| r.error.clone()),
@@ -3105,17 +3122,17 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if body.body.is_mesh() {
         return Err(bad(CMD, format!("`{name}` is a mesh body: parallel edges are found on solid bodies")));
     }
-    let rec = body.body.record();
-    if rec.edges.len() > 100_000 {
+    let edges = body.body.edge_count();
+    if edges > 100_000 {
         return Err(bad(CMD, "the body has more than 100,000 edges"));
     }
-    if index >= rec.edges.len() {
+    if index >= edges {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
-    let line = crate::kernel::edge_line(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let items: Vec<Sel> = (0..rec.edges.len())
+    let line = body.body.edge_line(index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
+    let items: Vec<Sel> = (0..edges)
         .filter_map(|i| {
-            let edge = crate::kernel::edge_line(rec, i)?;
+            let edge = body.body.edge_line(i)?;
             crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
                 body: name.clone(),
                 index: i,

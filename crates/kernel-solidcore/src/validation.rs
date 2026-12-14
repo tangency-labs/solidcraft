@@ -43,17 +43,8 @@ pub(crate) struct Scope {
     diverged: AtomicBool,
 }
 
-/// What work under a recording [`Validation::Off`] left ([`validating_recorded`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Recorded {
-    /// A step left its check to the end of the feature: under [`Validation::EachFeature`] the
-    /// bodies the feature keeps are checked ([`check_kept`]).
-    pub deferred: bool,
-    /// The work is not what [`Validation::EachFeature`] would have done: a step skipped a check
-    /// it makes at once under the other modes ([`skipped`]), or the caller said so
-    /// ([`not_recordable`]). Its bodies are not [`Validation::EachFeature`]'s, checked or not.
-    pub diverged: bool,
-}
+/// What work under a recording [`Validation::Off`] left: the interface's.
+pub use solidcraft_kernel_api::validation::Recorded;
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Scope>>> = const { RefCell::new(None) };
