@@ -126,8 +126,9 @@ still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
-whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
+on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
+sketched on one body's face still goes through every body it meets. A profile on no body, and
 the other features, leave it empty. Until you pick or remove a body there, the box follows your
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
@@ -285,9 +286,13 @@ Pick a target away from the axis so its angular position is defined.
 **To Object** also takes an origin or construction plane, or a construction point. The revolve
 follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
 Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and
-`to: {construct_point: "P1"}`. The plane must hold the axis: the revolve stops at the first
+`to: {construct_point: "P1"}`. A plane that holds the axis stops the revolve at the first
 half of the plane it meets, turning its own way; the half that holds the profile does not stop
-it. A plane that does not hold the axis gives no end, so it is refused.
+it. A plane that does not hold the axis, or a planar face of a body (`to: {face: [x, y, z]}`),
+ends the solid in that plane instead: each point of the profile turns until it meets the
+plane, so the end face lies on it. A plane the profile can't reach, one that crosses the
+starting profile, or one too close to it to build the thin solid between is refused and the
+message says which.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a
@@ -432,16 +437,25 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
-the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with an exact quintic section. The tangent plane and curvature match each side
-face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
-must meet one planar face; perpendicular and sloped planar ends are supported. Curved
-edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
-an error, not a G1 fallback.
-**Equivalent Radius** sets the same contact setback as a circular fillet (for a right angle,
-setback equals the entered value); it is not a constant curvature radius. Reduce/Taper to Fit
-are unavailable for this type.
+**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
+**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
+the tangent plane and the curvature of each face along the join. Where the round meets
+a plane, its curvature goes to zero.
+
+You can use **Curvature (G2)** on straight edges and on curved edges. For example,
+round the edge between two spline faces of a loft, or the closed rim of an extruded
+periodic spline. A closed rim has no end faces. To check the joins, run
+`inspect.continuity` on the body and look for the two seams along the fillet.
+
+**Equivalent Radius** sets the same contact setback as a circular fillet. Where two
+planes meet at a right angle, the setback equals the entered value. On a curved
+face, the setback can differ even at a right angle. Curvature varies across the round.
+Reduce and Taper to Fit are unavailable for this type.
+
+On a straight edge between planes, the G2 section has the same area as the circular
+section. With perpendicular ends, both rounds therefore remove the same volume at a
+convex edge or add the same volume at a concave edge. With sloped ends the volumes
+can differ.
 
 Scripts and MCP use the same command, for example on a 20 mm box:
 ```json
@@ -481,6 +495,26 @@ and 0.5 places the plane halfway along its length. The plane is perpendicular to
 local segment. Preview does not change the design; OK creates one editable timeline feature.
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
+
+## Splitting a body with a surface
+
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
+shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
+that all of it cuts.
+
+1. Start **Split Body**.
+2. For **Body to split**, pick the body you want to cut.
+3. For **Splitting tool**, click a face of the surface body.
+4. A **Cut with** choice appears. Pick **Whole surface body**.
+5. Press OK.
+
+The surface cuts as it is, without being extended, so it must reach all the way through the body.
+To cut with several surface bodies at once, add the rest under **Other surface bodies**; each of
+them must cut something.
+
+The other two choices under **Cut with** are **Face, extended** (the default: the one face you
+clicked, carried on past its edges) and **Picked faces** (that face and any you add under
+**Other tool faces**, as they are).
 
 ## Plane at an angle
 

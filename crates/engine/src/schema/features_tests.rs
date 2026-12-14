@@ -68,6 +68,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "component_name",
             "convention",
+            "corner",
             "curves",
             "direction",
             "distance",
@@ -287,6 +288,7 @@ fn schemas_and_the_key_check_agree() {
             "knots",
             "mid",
             "name",
+            "overflow",
             "participants",
             "radii",
             "radius",
@@ -334,6 +336,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "clearance",
             "cone_tip",
             "continuous_flanks",
             "designation",
@@ -356,6 +359,7 @@ fn combine_schema_and_the_key_check_agree() {
             "starts",
             "steep_flank",
             "tip",
+            "to_bottom",
             "up_to",
         ],
     );
@@ -532,6 +536,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "extent": "full", "length": 5})),
         ("solid.thread", json!({"face": [3, 0, 5], "from": "top"})),
         ("solid.thread", json!({"face": [3, 0, 5], "continuous_flanks": 1})),
+        ("solid.thread", json!({"face": [3, 0, 5], "to_bottom": 1})),
     ]);
 }
 
@@ -1087,6 +1092,7 @@ fn feature_result_serializes_like_the_old_reply() {
             component: None,
             notice: None,
             note: None,
+            picks: vec![],
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1199,12 +1205,13 @@ fn chamfer_check_takes_what_the_schema_allows() {
 
 /// #12884: Chamfer replies with `FeatureResult`, with the keys it gave before, in each of its
 /// forms: one distance, two, a distance and an angle, flipped, an edge by index, and every
-/// optional key `null`. In Warn, without warnings, so its contract takes each call.
+/// optional key `null`. In Warn, without warnings, so its contract takes each call. Since #31962
+/// the reply also has `picks`, the edge each pick took.
 #[test]
 fn chamfer_replies_with_feature_result() {
     let schema = output_schema_for::<FeatureResult>();
     let schema = schema.as_value();
-    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms"]);
+    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms", "picks"]);
     // A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it, whose top edges `boss` are.
     let run = |p: Value| {
         let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
@@ -1520,6 +1527,46 @@ fn revolve_to_a_plane_or_a_construction_point_passes_the_strict_check() {
     }
 }
 
+/// The target `timeline.inspect` shows as `to_ref` (a reference as saved, `{type: plane, plane:
+/// {type: construction | face, ...}}`) is a `to` the input schema describes and the strict
+/// check takes: sent again it builds the same solid, and an edit that keeps it, or keeps the
+/// point `to` beside it, passes the strict check and leaves the solid as it was.
+#[test]
+fn revolve_to_the_saved_plane_inspect_shows_passes_the_strict_check() {
+    let schema = input_schema_for::<super::RevolveParams>();
+    let schema = schema.as_value();
+    let volume = |s: &mut Session, name: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_or_else(|e| panic!("{e}"));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    };
+    // z = 1, a plane away from the axis; the Block's z = 0 face, a plane through it.
+    for (to, kind) in [(json!({"plane": "Stop"}), "construction"), (json!({"face": [22, 2, 0]}), "face")] {
+        let mut s = revolve_rig(ParamCheck::Strict);
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 1, "name": "Stop"})).unwrap_or_else(|e| panic!("{e}"));
+        let first = json!({"sketch": "Profile", "axis": "y", "to": to, "body_name": "A"});
+        let id = s.execute("solid.revolve", &first).unwrap_or_else(|e| panic!("{first}: {e}"))["feature"].clone();
+        let want = volume(&mut s, "A");
+        assert!(want > 0.0, "{kind}: {want}");
+        let definition = s.execute("timeline.inspect", &json!({"feature": id})).unwrap_or_else(|e| panic!("{e}"))["definition"].clone();
+        let shown = definition["to_ref"].clone();
+        assert_eq!((&shown["type"], &shown["plane"]["type"]), (&json!("plane"), &json!(kind)), "{shown}");
+        let again = json!({"sketch": "Profile", "axis": "y", "to": shown, "body_name": "B"});
+        assert!(conforms(schema, schema, &again), "{kind}: {again}");
+        let r = s.execute("solid.revolve", &again).unwrap_or_else(|e| panic!("{again}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{kind}: {r}");
+        let got = volume(&mut s, "B");
+        assert!((got - want).abs() < want * 1e-9, "{kind}: replayed {got}, first {want}");
+        for kept in [shown.clone(), definition["to"].clone()] {
+            let params = json!({"sketch": "Profile", "axis": "y", "to": kept, "body_name": "A"});
+            assert!(conforms(schema, schema, &params), "{kind}: {params}");
+            s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.revolve", "params": params}))
+                .unwrap_or_else(|e| panic!("{kind}: redefine keeping {kept}: {e}"));
+            let got = volume(&mut s, "A");
+            assert!((got - want).abs() < want * 1e-9, "{kind}: redefined {got}, first {want}");
+        }
+    }
+}
+
 /// A box named `Post` away from the Z axis, and a component `Part` to place more of.
 fn ring_rig(level: ParamCheck) -> Session {
     let mut s = Session::default();
@@ -1746,6 +1793,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "skip",
             "skip_members",
             "spacing",
+            "spacing_measured",
             "start",
             "start_fraction",
         ],
@@ -2238,6 +2286,7 @@ fn thread_replies_match_its_output_schema() {
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}, {"body": "B", "point": [23, 0, 5]}], "designation": "M6"}),
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}], "single_face_selection": true, "designation": "M6x0.75"}),
         json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "tip": "start", "chamfer_angle": "30 deg", "chamfer_depth": 0.5, "ease_out": "standard", "from": [3, 0, 10]}),
+        json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "to_bottom": false, "from": [3, 0, 10]}),
         json!({"face": [3, 0, 5], "designation": "M6", "up_to": {"origin": [0, 0, 6], "normal": [0, 0, 1]}, "from": [3, 0, 0]}),
         json!({"face": [3, 0, 5], "designation": "M6", "extent": "up_to", "up_to": [3, 0, 7], "from": [3, 0, 0]}),
     ];
@@ -2264,6 +2313,28 @@ fn thread_replies_match_its_output_schema() {
     let mut s = shafts();
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("solid.thread", &json!({"face": [3, 0, 5], "desigation": "M6"})).is_err());
+}
+
+/// `solid.extrude`'s `corner`, how a taper closes a sharp corner of the profile, runs under the
+/// strict check without warnings, and the input schema takes each rule.
+#[test]
+fn extrude_taper_corner_passes_the_strict_check() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for corner in ["preserve_curvature", "tangent", "round"] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        for (id, p) in [
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let p = json!({"sketch": "Base", "distance": 10, "taper": "5 deg", "corner": corner});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.extrude", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
 }
 
 /// `solid.extrude` with the second side To a plane, a plane's name or a construction point

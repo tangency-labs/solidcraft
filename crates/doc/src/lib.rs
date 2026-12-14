@@ -23,6 +23,8 @@ pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
 pub use clipboard::clone_expression;
+pub use clipboard::plane_expressions;
+pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
 pub mod component_color;
@@ -43,6 +45,7 @@ pub mod drawing_view;
 mod driven_own;
 pub mod end_cap;
 pub mod end_plate;
+pub mod end_plate_mating;
 mod envelope;
 mod eval;
 pub mod expr;
@@ -52,6 +55,8 @@ mod feature_refs;
 mod flush_join;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
+pub use face_anchor::feature_face_anchor_bodies;
+pub use face_anchor::feature_face_anchor_targets;
 pub mod format;
 mod format_offsets;
 pub mod forms;
@@ -174,6 +179,8 @@ pub use sheet_surface_cuts::Recess;
 pub use sheet_surface_features::OUTSIDE_BEND_OPEN;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+pub use surface_sheets::SurfaceSheets;
+mod surface_sheets;
 mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
@@ -219,6 +226,7 @@ pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
 pub use assembly::OccurrenceBatch;
 pub use assembly::SharedMat;
+pub use assembly::WorldNameIndex;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
@@ -263,9 +271,13 @@ pub use eval::RevolveExtent;
 pub use eval::SavedModel;
 pub use eval::SketchCopy;
 pub use eval::SolvedSketch;
+pub use eval::THREAD_CLEARANCE_COSMETIC;
+pub use eval::THREAD_CLEARANCE_NEGATIVE;
+pub use eval::THREAD_CLEARANCE_TAPER;
 pub use eval::THREAD_OFFSET_NEGATIVE;
 pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
@@ -340,11 +352,13 @@ pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
+pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
 pub use names::FeatureName;
@@ -489,6 +503,12 @@ const LOST_SEVERAL_END: &str = "; delete each projection or project it again";
 /// The projections a lost-projections message lists by name; the rest are counted.
 const LOST_LISTED: usize = 3;
 
+/// The text holds a lost-projections message ([`DocError::LostProjections`]) wherever it sits in
+/// it: a feature's error in a reply, a list of the features that fail.
+pub fn mentions_lost_projection(text: &str) -> bool {
+    text.contains(LOST_ONE) || text.contains(LOST_SEVERAL_END)
+}
+
 /// What a sketch whose projections are lost says ([`DocError::LostProjections`]).
 fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
     let feature = if feature.is_empty() { "this sketch" } else { feature };
@@ -548,6 +568,8 @@ pub enum ProfileFallbackKind {
     SidedCut,
     /// A sided pick whose closest loop by shared curves is taken.
     SidedShared,
+    /// A loop none of whose curves is drawn any more was left out.
+    Gone,
 }
 
 /// A profile fallback note read back from a feature's warning text, with the untouched text
@@ -684,6 +706,7 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
     const MORE: &str = " any more (";
     const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
     const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const GONE: &str = "each of those curves deleted or made construction); leaving it out of the feature";
     const SHARED: &str = "); using the profile that shares ";
     const CUT: &str = " is cut by another curve now; using the ";
     const MARKER: &str = "no profile of ";
@@ -726,6 +749,22 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
             continue;
         }
         let tail = &text[at + MORE.len()..];
+        // Read first: the other tails are searched for, so they could reach into a later note.
+        if let Some(after) = tail.strip_prefix(GONE) {
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::Gone,
+                before: &text[..start],
+                after,
+                sketch,
+                curves,
+                changes: "",
+                gone: "",
+                sides: "",
+                count: 0,
+                shared: 0,
+                total: 0,
+            });
+        }
         let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
             && !gone.contains(SHARED)
             && !gone.contains(MARKER)
@@ -784,6 +823,8 @@ mod feature_walk_tests;
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
+#[cfg(test)]
+mod param_lookup_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
 #[cfg(test)]

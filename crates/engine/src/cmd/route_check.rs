@@ -47,7 +47,10 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
      (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
-     or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
+     or 100) → anchors, samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
+     bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
+     rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
+     length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
      length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
      samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
@@ -158,6 +161,14 @@ struct Clearance {
     sets: Vec<TriangleSet>,
     verts: usize,
     deadline: Option<web_time::Instant>,
+}
+
+/// A wall the cable leans on, anchored to a part: the plane or the rounded surface, in the
+/// part's own frame, the centreline's own clearance already counted (a plane offset by the
+/// cable's radius, a cylinder's radius grown by it).
+enum WallAnchor {
+    Plane { path: Vec<u64>, point: Vec3, normal: Vec3 },
+    Cylinder { path: Vec<u64>, origin: Vec3, axis: Vec3, radius: f64 },
 }
 
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
@@ -283,17 +294,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             });
             let (path, local) = super::traced_point(s, &call, cmd)?;
             let Some(normal) = given.normal else {
-                return Err(bad(cmd, "a `wall` needs its plane's `normal`"));
+                return Err(bad(cmd, "a `wall` needs its `normal`"));
             };
             let normal = Vec3::new(normal[0], normal[1], normal[2]);
             let unit = solidcraft_feature_route::shape::unit_direction(normal)
                 .ok_or_else(|| bad(cmd, "a `wall`'s `normal` must be [x, y, z] of some length"))?;
             let od = explicit_od.or(saved.and_then(|route| route.od));
             let Some(od) = radius(od, cmd, "`od`")? else {
-                return Err(bad(
-                    cmd,
-                    "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius above the plane",
-                ));
+                return Err(bad(cmd, "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius off it"));
             };
             // The normal is read where the point is, as the anchors' directions are: into the
             // part's own frame, out again at each pose.
@@ -301,12 +309,21 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             placed.clear_pending_moves();
             let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, &path, cmd)?)
                 .ok_or_else(|| bad(cmd, "the wall's occurrence placement is not invertible"))?;
-            let local_normal = super::routes::turned(&inverse, unit);
-            // The wall's plane is where the cable's surface rests: the centreline's solve is
-            // held a radius above it — the offset in the part's own frame, along the normal
-            // there, not the world's: a part turned carries its wall with it.
-            let local = local + local_normal * (od / 2.0);
-            Some((path, local, local_normal))
+            let local_unit = super::routes::turned(&inverse, unit);
+            match given.radius {
+                // A plane: the surface the cable rests on, the centreline's solve held a
+                // radius above it — the offset in the part's own frame, along the normal
+                // there, not the world's: a part turned carries its wall with it.
+                None => Some(WallAnchor::Plane { path, point: local + local_unit * (od / 2.0), normal: local_unit }),
+                // A rounded wall: the cylinder's radius grown by the cable's own, the surface
+                // the cable rests on.
+                Some(round) => {
+                    if !round.is_finite() || !(0.0..=1e6).contains(&round) {
+                        return Err(bad(cmd, "a rounded `wall`'s `radius` must be a mm above 0"));
+                    }
+                    Some(WallAnchor::Cylinder { path, origin: local, axis: local_unit, radius: round + od / 2.0 })
+                }
+            }
         }
         None => None,
     };
@@ -413,11 +430,21 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
             None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
         };
-        if let Some((path, local, local_normal)) = &wall_anchor {
-            let m = super::path_world(&t, path, cmd)?;
-            let point = solidcraft_doc::apply_point(&m, *local);
-            let normal = super::routes::turned(&m, *local_normal);
-            wall_poses.push(Some(Wall { point, normal }));
+        match &wall_anchor {
+            Some(WallAnchor::Plane { path, point, normal }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                wall_poses.push(Some(Wall::Plane { point: solidcraft_doc::apply_point(&m, *point), normal: super::routes::turned(&m, *normal) }));
+            }
+            Some(WallAnchor::Cylinder { path, origin, axis, radius }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                let axis = super::routes::turned(&m, *axis);
+                wall_poses.push(Some(Wall::Cylinder {
+                    origin: solidcraft_doc::apply_point(&m, *origin),
+                    axis: solidcraft_feature_route::shape::unit_direction(axis).unwrap_or(Vec3::new(0.0, 0.0, 1.0)),
+                    radius: *radius,
+                }));
+            }
+            None => {}
         }
         if let Some(clearance) = &clearance
             && clearance_stop.is_none()
@@ -501,6 +528,27 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => (None, None),
     };
+    let rounded_samples =
+        (!corners.is_empty()).then(|| rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))).transpose()?;
+    // The cable along the path the route lays at each pose: the solved shape with lengths, the
+    // rounded centreline with `round` corners, or else the polyline, which is then the path.
+    let routed_mm: Vec<Option<f64>> = match (solved_at.as_deref(), rounded_samples.as_deref()) {
+        (Some(solved), _) => solved
+            .iter()
+            .map(|pose| match pose {
+                PoseSolved::Leaned { shape, .. } => Some(shape.length_mm()),
+                PoseSolved::Failed(_) | PoseSolved::Refused(_) => None,
+            })
+            .collect(),
+        (None, Some(samples)) => samples
+            .iter()
+            .map(|sample| match sample.outcome {
+                RoundedOutcome::Fits(length_mm) => Some(length_mm),
+                _ => None,
+            })
+            .collect(),
+        (None, None) => measured.lengths_mm.iter().copied().map(Some).collect(),
+    };
     let solved_interference = match (&solved_targets, solved_at.as_deref()) {
         (Some((targets, od, deadline)), Some(solved)) => {
             Some(solved_interference(solved, targets, &solved_frames, &solved_requested, &solved_reached, *od, *deadline, cmd)?)
@@ -514,6 +562,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             anchors: count,
             samples: sampled.len(),
             lengths_mm: measured.lengths_mm,
+            routed_mm,
             length: RouteLength { min_mm: measured.min_mm, max_mm: measured.max_mm, swing_mm: measured.swing_mm },
             worst: RoutePose { sample: measured.longest_sample, length_mm: measured.max_mm },
             shortest: RoutePose { sample: measured.shortest_sample, length_mm: measured.min_mm },
@@ -523,12 +572,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
-            rounded: (!corners.is_empty())
-                .then(|| {
-                    let samples = rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-                    rounded_reply(samples, &corners)
-                })
-                .transpose()?,
+            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners)).transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
@@ -616,7 +660,10 @@ fn shapes(
                 samples.push(RouteShapeSample::Solved { sample, tightest_mm: bend.map(|b| b.radius_mm) });
                 if let Some(wall_samples) = &mut wall_samples {
                     wall_samples.push(match touch {
-                        Some(touch) => RouteWallSample::Contact { sample, at: world(touch.at) },
+                        Some(touch) => {
+                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
+                            RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
+                        }
                         None => RouteWallSample::Free { sample },
                     });
                 }

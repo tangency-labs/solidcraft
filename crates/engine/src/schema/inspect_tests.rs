@@ -832,7 +832,10 @@ fn doc_info_answers_for_the_open_designs_file() {
     matches::<DocInfoResult>("doc.info", &untitled, false);
     matches::<DocInfoResult>("doc.info", &run(&mut s, "doc.info", json!({"pth": "a.sc"})), true);
     let id = s.document_id.clone();
-    assert_eq!(untitled, json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id}));
+    assert_eq!(
+        untitled,
+        json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id, "version": env!("CARGO_PKG_VERSION")})
+    );
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], true);
     let dir = std::env::temp_dir().join(format!("solidcraft-doc-info-{}", std::process::id()));
@@ -1205,6 +1208,7 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's tolerance defines `on`; a face's trim excludes its hole, and an edge's
 /// two normals can be requested by selecting either adjacent face.
 #[test]
@@ -1234,6 +1238,7 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
 }
 
+#[cfg(feature = "solidcore")]
 /// A hollow rectangular tube (60x25x238 mm, 2.5 mm walls) with a batch containing points
 /// squarely on outer/inner planar faces, edges, vertices and within the `(tol, 2*tol)`
 /// B-rep classification band must classify every point cleanly when `face` is omitted,

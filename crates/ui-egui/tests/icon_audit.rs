@@ -512,8 +512,14 @@ fn main_design_part() -> BTreeMap<String, bool> {
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
+    // Drag is in the catalogue, not on the default bar: its menu opens while the catalogue shows.
+    h.frames(3);
+    click(&mut h, "nav:slot:drag_scope");
+    h.frames(3);
+    collect(&mut h, "navigation drag scopes", &mut requested);
+    click(&mut h, "nav:slot:drag_scope");
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
     h.frames(3);
@@ -852,6 +858,8 @@ fn geometry_design(requested: &mut BTreeMap<String, bool>) -> Harness {
     geometry.app.run("sketch.line", json!({"points":[[20,0],[30,0]]})).unwrap();
     geometry.app.run("sketch.finish", json!({})).unwrap();
     geometry.app.run("surface.extrude", json!({"sketch":"Wall profile","curves":["l1"],"distance":10,"body_name":"Audit surface"})).unwrap();
+    // A law extension's History row has a drawing of its own (#22415).
+    geometry.app.run("surface.extend", json!({"body":"Audit surface","edges":[[25,0,10]],"distance":5,"mode":"law","angle":"30 deg"})).unwrap();
     let mesh = geometry.dir.join("audit.obj");
     std::fs::write(&mesh, "o Audit mesh\nv 40 0 0\nv 50 0 0\nv 40 10 0\nv 40 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
     geometry.app.run("file.insert_mesh", json!({"path":mesh})).unwrap();

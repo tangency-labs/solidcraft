@@ -402,6 +402,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     let before: Vec<(u64, String)> = s.model.results.iter().filter_map(|r| r.error.clone().map(|e| (r.id, e))).collect();
+    // What the configurations say of the old teeth goes to the new ones.
+    let held = s.doc.hold_feature_configuration(&ids);
+    let old_kinds = super::parts::feature_kinds(s, &ids);
+    let drawn = super::parts::outlines(s, &ids);
     for id in ids.iter().rev() {
         // A sketch goes with its extrude, so one already gone is no failure; any other is.
         if s.doc.feature(*id).is_none() {
@@ -415,6 +419,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let active = s.active_component;
     s.execute("component.activate", &json!({"component": comp}))?;
     build(s, &g, &ext, cmd)?;
+    let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
+    let new_kinds = super::parts::feature_kinds(s, &made);
+    s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
+    // Joints on the old faces follow to the new ones, except across turning the gear inside out.
+    if was.internal == g.internal {
+        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+    }
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();

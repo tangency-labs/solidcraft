@@ -9,17 +9,78 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The backup of a file written with `backup: true`.
+/// The longest name a file system takes: 255 bytes, on Windows 255 UTF-16 units.
+const NAME_LIMIT: usize = 255;
+
+/// How much of [`NAME_LIMIT`] `name` takes.
+fn name_len(name: &std::ffi::OsStr) -> usize {
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStrExt::encode_wide(name).count();
+    #[cfg(not(windows))]
+    name.as_encoded_bytes().len()
+}
+
+/// What [`short_name`] adds to the start of a name: `~` and eight hex digits.
+const HASH_BYTES: usize = 9;
+
+/// The start of `name`, at most `bytes` bytes of it cut between characters, and a hash of the
+/// whole name, so that two long names with the same start stay apart. The hash is FNV-1a, which
+/// gives the same name in every build.
+pub(crate) fn short_name(name: &str, bytes: usize) -> String {
+    let mut cut = name.len().min(bytes);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{}~{hash:08x}", name.get(..cut).unwrap_or_default())
+}
+
+/// Whether the name of the file at `path` is longer than a file system takes.
+pub fn name_too_long(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name_len(name) > NAME_LIMIT)
+}
+
+/// `<prefix><name><suffix>` beside `path`, with the name cut ([`short_name`]) where the whole of
+/// it would be longer than a file system takes.
+pub fn name_beside(path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let around = prefix.len() + suffix.len();
+    let mut full = std::ffi::OsString::from(prefix);
+    if name_len(name) + around > NAME_LIMIT {
+        full.push(short_name(&name.to_string_lossy(), NAME_LIMIT.saturating_sub(around + HASH_BYTES)));
+    } else {
+        full.push(name);
+    }
+    full.push(suffix);
+    path.with_file_name(full)
+}
+
+/// The backup of a file written with `backup: true`: `<file>.bak`, with the file's name cut
+/// short where that would be too long a name.
 pub fn backup_path(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name_len(name) + ".bak".len() > NAME_LIMIT) {
+        return name_beside(path, "", ".bak");
+    }
     let mut s = path.as_os_str().to_owned();
     s.push(".bak");
     PathBuf::from(s)
 }
 
+/// Most bytes of a file's name that its temporary files repeat: with the dot, the tag, the process
+/// id, the time and `.tmp` around them, a temporary name stays under the 255 bytes a file system
+/// allows, however long the file's own name is.
+const TEMP_STEM_BYTES: usize = 200;
+
+/// What `name`'s temporary files repeat of it: the whole of a short name, else its start and a
+/// hash of the whole ([`short_name`]).
+fn temp_stem(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= TEMP_STEM_BYTES { name.into() } else { short_name(name, TEMP_STEM_BYTES).into() }
+}
+
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
+    path.with_file_name(format!(".{}.{tag}.{}.{nanos}.tmp", temp_stem(&name), std::process::id()))
 }
 
 /// Bytes written between checks for Cancel and reports of how far the write is.
@@ -44,7 +105,6 @@ pub(crate) fn cancelled() -> bool {
 /// written (on Unix it is created no more open than they are), so a private design is never
 /// readable by others part way through a save; failing to set them fails the write.
 fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permissions>) -> std::io::Result<fs::File> {
-    let watch = solidcraft_kernel::watch::current();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -70,7 +130,7 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
         });
         #[cfg(not(unix))]
         let kept = Ok(());
-        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref())).and_then(|_| flush(&f)).map(|()| f)
+        kept.and_then(|_| write_chunks(&mut f, bytes, report, Destination::NewFile)).and_then(|_| flush(&f)).map(|()| f)
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
@@ -78,17 +138,22 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
     written
 }
 
-/// Write `bytes` to `f` a [`CHUNK`] at a time, stopping when `watch` is cancelled and, with
-/// `report`, telling it how far the write is.
-fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, watch: Option<&dyn solidcraft_kernel::watch::Watch>) -> std::io::Result<()> {
+enum Destination {
+    NewFile,
+    InPlace,
+}
+
+/// Both destinations report progress. Only a new file can be discarded on Cancel.
+fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, destination: Destination) -> std::io::Result<()> {
+    let watch = solidcraft_kernel::watch::current();
     let mut done = 0usize;
     bytes.chunks(CHUNK).try_for_each(|chunk| {
-        if watch.is_some_and(|w| w.cancelled()) {
+        if matches!(destination, Destination::NewFile) && watch.as_ref().is_some_and(|w| w.cancelled()) {
             return Err(cancelled_error());
         }
         f.write_all(chunk)?;
         done = done.saturating_add(chunk.len());
-        if report && let Some(w) = watch {
+        if report && let Some(w) = &watch {
             w.progress("writing", done, bytes.len());
         }
         Ok(())
@@ -395,9 +460,12 @@ fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
-    let watch = solidcraft_kernel::watch::current();
+    // Opening the portal file truncates it. This is the last safe point to cancel.
+    if cancelled() {
+        return Err(cancelled_error());
+    }
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-    write_chunks(&mut f, bytes, report, watch.as_deref())?;
+    write_chunks(&mut f, bytes, report, Destination::InPlace)?;
     f.set_len(bytes.len() as u64)?;
     flush(&f)?;
     Ok(f)
@@ -753,7 +821,15 @@ fn copy_permissions(path: &Path, permissions: &fs::Permissions) -> std::io::Resu
 /// and what it points to is never touched. Anything there that isn't a regular file is refused. For
 /// the app's own small files beside a design, which never live anywhere else.
 pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_no_follow_if(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic_no_follow`] that asks `still` once the new content is written and flushed beside
+/// `path`, just before it takes the name: an error from `still` leaves `path` as it is. For a
+/// change that must find the file as it was read, checked as late as the write allows.
+pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     if cfg!(target_arch = "wasm32") {
+        still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
     let there = fs::symlink_metadata(path).ok();
@@ -766,9 +842,11 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    #[cfg(test)]
+    meanwhile::write(path);
     // A rename replaces the name itself, so a link put there since the check above goes, and the
     // file it pointed to stays as it was.
-    if let Err(e) = replace_synced(&tmp, path) {
+    if let Err(e) = still().and_then(|()| replace_synced(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -810,6 +888,57 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         sync_dir(path);
     }
     result
+}
+
+/// Move the file at `from` to the name `to`, never replacing anything there: a second name for the
+/// file (a hard link, which fails if `to` is taken, as [`link_backup`] makes one), then `from` goes.
+/// Not tempfile's rename: on Windows it resets the file's attributes first, and marks it temporary
+/// when refused. A stop between the two steps leaves both names, never neither. A drive without
+/// links (`refused_by_the_drive`) gets a copy published with [`create_atomic`]. Either way `from`
+/// goes only while it still holds what `to` holds: a file another program put at `from` meanwhile
+/// stays, with both names kept, and the move is refused. If `from` can't go, `to` goes again and
+/// the move is refused.
+pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        // The browser's store is one map on one thread: the check, read, write and remove can't interleave.
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        if crate::vfs::exists(&to) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        }
+        let bytes = crate::vfs::read(&from, usize::MAX)?;
+        crate::vfs::write(&to, &bytes)?;
+        return crate::vfs::remove(&from);
+    }
+    // Windows keeps a read-only file where it is (its other name would be read-only too): refused before any step.
+    if cfg!(windows) && fs::metadata(from).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: the file is read-only", from.display())));
+    }
+    match hard_link(from, to) {
+        Err(e) if refused_by_the_drive(&e) => create_atomic(to, &fs::read(from)?)?,
+        linked => linked?,
+    }
+    #[cfg(test)]
+    meanwhile::write(from);
+    if fs::read(from)? != fs::read(to)? {
+        return Err(std::io::Error::other("the file changed while it was moved; both copies were kept"));
+    }
+    // Windows refuses the removal while another program holds the file, as it refuses a save's rename.
+    if let Err(e) = rename_with_retry(|| fs::remove_file(from), cfg!(windows), std::thread::sleep) {
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    sync_dir(to);
+    sync_dir(from);
+    Ok(())
+}
+
+/// [`fs::hard_link`]; tests can make the drive refuse links, as a FAT drive does.
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(from, to)
 }
 
 /// Whether `error` says the drive lacks the step itself (the no-replace rename, or the hard link
@@ -878,14 +1007,41 @@ pub fn stale_temps(path: &Path) -> Vec<PathBuf> {
 fn temps_beside(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let prefix = format!(".{name}.");
+    // A long name's temporary files from before they were cut repeat the whole of it.
+    let prefixes = [format!(".{}.", temp_stem(&name)), format!(".{name}.")];
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp")))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .is_some_and(|n| prefixes.iter().any(|prefix| n.starts_with(prefix)) && n.ends_with(".tmp"))
+        })
         .collect()
+}
+
+/// Tests: another program's write to a file, just before a write's last step takes or frees the
+/// name (the rename over it, or a move's removal of the old name).
+#[cfg(test)]
+pub(crate) mod meanwhile {
+    use std::path::Path;
+
+    thread_local! {
+        static WRITER: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The next last step on this thread runs `writer` on its file first, once.
+    pub(crate) fn before_the_last_step(writer: fn(&Path)) {
+        WRITER.with(|w| w.set(Some(writer)));
+    }
+
+    pub(super) fn write(path: &Path) {
+        if let Some(writer) = WRITER.with(std::cell::Cell::take) {
+            writer(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1288,6 +1444,71 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// A move never replaces what has the new name, and a refused one leaves the file where it was,
+    /// whether the drive takes links or the file is copied (as on a FAT drive).
+    #[test]
+    fn a_move_never_replaces_the_destination_and_a_refused_one_keeps_the_file() {
+        for refused in [false, true] {
+            LINKS_REFUSED.with(|l| l.set(refused));
+            let d = dir(if refused { "move-copied" } else { "move" });
+            let (from, taken, free) = (d.join("Steel.json"), d.join("bin.json"), d.join("bin (2).json"));
+            fs::write(&from, b"steel").unwrap();
+            fs::write(&taken, b"in the bin").unwrap();
+            assert_eq!(move_no_replace(&from, &taken).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!((fs::read(&from).unwrap(), fs::read(&taken).unwrap()), (b"steel".to_vec(), b"in the bin".to_vec()));
+            move_no_replace(&from, &free).unwrap();
+            assert!(!from.exists());
+            assert_eq!(fs::read(&free).unwrap(), b"steel");
+            assert!(stale_temps(&free).is_empty());
+            LINKS_REFUSED.with(|l| l.set(false));
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// A file another program puts at the old name while the move runs (after the second name is
+    /// made) stays: the move is refused and both files are kept, whether the drive takes links or
+    /// the file is copied.
+    #[test]
+    fn a_move_never_removes_a_file_put_at_the_old_name_meanwhile() {
+        fn theirs(path: &Path) {
+            let tmp = path.with_extension("theirs");
+            fs::write(&tmp, b"their change").unwrap();
+            fs::rename(&tmp, path).unwrap();
+        }
+        for refused in [false, true] {
+            LINKS_REFUSED.with(|l| l.set(refused));
+            let d = dir(if refused { "move-meanwhile-copied" } else { "move-meanwhile" });
+            let (from, to) = (d.join("Steel.json"), d.join("bin.json"));
+            fs::write(&from, b"steel").unwrap();
+            meanwhile::before_the_last_step(theirs);
+            let err = move_no_replace(&from, &to).unwrap_err();
+            assert!(err.to_string().contains("changed while it was moved"), "{err}");
+            assert_eq!((fs::read(&from).unwrap(), fs::read(&to).unwrap()), (b"their change".to_vec(), b"steel".to_vec()));
+            LINKS_REFUSED.with(|l| l.set(false));
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// Windows keeps a read-only file where it is: the move is refused at once, with nothing left at the new name.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_not_moved_on_windows() {
+        let d = dir("move-read-only");
+        let (from, to) = (d.join("Steel.json"), d.join("bin.json"));
+        fs::write(&from, b"steel").unwrap();
+        let mut read_only = fs::metadata(&from).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&from, read_only.clone()).unwrap();
+        let started = std::time::Instant::now();
+        let err = move_no_replace(&from, &to).unwrap_err();
+        assert!(err.to_string().contains("read-only") && started.elapsed() < std::time::Duration::from_secs(1), "{err}");
+        assert!(from.exists() && !to.exists());
+        #[allow(clippy::permissions_set_readonly_false)]
+        read_only.set_readonly(false);
+        fs::set_permissions(&from, read_only).unwrap();
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// Two creators at once publish one whole file, the other told it exists, whether the drive
     /// takes a no-replace rename or the file is written in place.
     #[test]
@@ -1595,6 +1816,48 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A file name the file system allows (up to 255 bytes) saves and saves again, with its
+    /// backup: the temporary files and, past 251 bytes, the backup repeat only the start of the
+    /// name, so their names stay within the 255 bytes too, and a leftover one is still found.
+    #[test]
+    fn a_file_with_a_very_long_name_saves_again_and_again() {
+        let d = dir("long-name");
+        for stem in ["o".repeat(202), "a".repeat(240), "b".repeat(246), "c".repeat(249), "d".repeat(252), "é".repeat(126)] {
+            let p = d.join(format!("{stem}.sc"));
+            let len = p.file_name().map_or(0, |n| n.len());
+            write_atomic(&p, b"one", true).unwrap_or_else(|e| panic!("first save of a {len}-byte name: {e}"));
+            write_atomic(&p, b"two", true).unwrap_or_else(|e| panic!("second save of a {len}-byte name: {e}"));
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
+            assert!(stale_temps(&p).is_empty());
+            // A temporary file a crashed save left is found by the same stem.
+            let left = temp_beside(&p, "new");
+            fs::write(&left, b"half").unwrap();
+            assert_eq!(stale_temps(&p), std::slice::from_ref(&left));
+            fs::remove_file(left).unwrap();
+            // As is one from a save made before the name was cut, where its name fitted.
+            if len <= 230 {
+                let old = d.join(format!(".{stem}.sc.new.1.2.tmp"));
+                fs::write(&old, b"half").unwrap();
+                assert_eq!(stale_temps(&p), std::slice::from_ref(&old));
+                fs::remove_file(old).unwrap();
+            }
+        }
+        // Two names that differ only past the cut keep their own backups and temporary files.
+        let [p, q] = ["x", "y"].map(|end| d.join(format!("{}{end}.sc", "e".repeat(251))));
+        for (path, first) in [(&p, b"p1"), (&q, b"q1")] {
+            write_atomic(path, first, true).unwrap();
+            write_atomic(path, b"next", true).unwrap();
+        }
+        assert_eq!((fs::read(backup_path(&p)).unwrap(), fs::read(backup_path(&q)).unwrap()), (b"p1".to_vec(), b"q1".to_vec()));
+        let left = temp_beside(&p, "new");
+        fs::write(&left, b"half").unwrap();
+        assert!(stale_temps(&q).is_empty());
+        // A name that fits keeps the backup name it always had.
+        assert_eq!(backup_path(&d.join("plate.sc")), d.join("plate.sc.bak"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// A save stopped after any step leaves the old file whole (or the new one).
     #[test]
     fn a_save_stopped_part_way_keeps_the_old_file() {
@@ -1898,6 +2161,41 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancelling_before_a_portal_write_keeps_the_previous_file() {
+        let directory = fresh_dir("portal-cancel-before");
+        let path = directory.join("plate.step");
+        fs::write(&path, b"previous export").unwrap();
+        let watch = watched(1);
+        watch.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch, || write_atomic(&path, b"replacement", false));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"previous export");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancelling_after_the_first_portal_chunk_finishes_the_replacement() {
+        let directory = fresh_dir("portal-cancel-during");
+        let path = directory.join("plate.step");
+        fs::write(&path, b"previous export").unwrap();
+        let bytes = vec![7u8; CHUNK + 1];
+        let watch = watched(CHUNK);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch.clone(), || write_atomic(&path, &bytes, false));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        result.unwrap();
+        assert_eq!(watch.reported.lock().unwrap().first(), Some(&("writing", CHUNK, bytes.len())));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(directory).unwrap();
     }
 

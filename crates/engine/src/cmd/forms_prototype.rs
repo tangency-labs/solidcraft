@@ -1128,7 +1128,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(_)) => {
             let reference = super::features::mirror_plane(s, p, CMD)?;
-            let (values, _) = s.doc.param_values();
+            let values = s.doc.evaluation_values();
             let picked = args.plane.as_ref().is_some_and(|plane| plane.0.get("face").is_some());
             let component = plane_component(s, &reference, picked);
             let frame = super::features::shown_frame(s, component);
@@ -2178,7 +2178,7 @@ mod tests {
                         let names = crate::doc::naming::face_names(body);
                         let index = names.iter().position(|name| name.starts_with(&format!("F{id}:")))?;
                         let at = crate::doc::naming::face_spot(body, index)?.point;
-                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()) })
+                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()), body: None })
                     })
                     .unwrap()
             };
@@ -2481,11 +2481,7 @@ mod tests {
             let support = state.body("Support").unwrap();
             let face = crate::kernel::face_geometry(&support.body, top).unwrap();
             let span = crate::kernel::face_parameter_span(&support.body, top).unwrap();
-            let eval = |u: f64, v: f64| {
-                solidcraft_geom::tess::from_kernel(
-                    face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0,
-                )
-            };
+            let eval = |u: f64, v: f64| face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0;
             // Native planar derivatives establish the expected physical frame
             // independently of Profile's finite-difference grid_frame helper.
             let native_u = (eval(1.0, 0.0) - eval(0.0, 0.0)).normalized().unwrap() * if reverse_u { -1.0 } else { 1.0 };
@@ -2593,9 +2589,8 @@ mod tests {
         for j in 0..=2 {
             for i in 0..=3 {
                 let uv = [1.0 - j as f64 / 2.0, i as f64 / 3.0];
-                let expected = solidcraft_geom::tess::from_kernel(
-                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0,
-                );
+                let expected =
+                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0;
                 assert!(profile.rest[j * 4 + i].dist(expected) < 1e-9);
             }
         }
@@ -2785,7 +2780,8 @@ mod tests {
         let finish = session.execute("form.prototype.commit", &json!({"operation":"cut","targets":["Stock"],"tolerance":0.05})).unwrap();
         let id = finish["feature"].as_u64().unwrap();
         let result = session.model.result(id).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result.warning);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some("the cut removes all of `Stock`"));
         assert!(result.state.bodies.is_empty());
         session.execute("edit.undo", &json!({})).unwrap();
         assert!(session.model.state().body("Stock").is_some());
@@ -4978,6 +4974,7 @@ mod tests {
         assert_eq!(restored.forms_prototype.as_ref().unwrap().definition(), replacement);
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_hierarchical_crease_preserves_the_exact_ridge_in_cad_and_undo() {
         use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
@@ -5867,6 +5864,7 @@ mod tests {
         sides.iter().find(|leaf| leaf.id == 1).unwrap().sides[1][0].edge
     }
 
+    #[cfg(feature = "solidcore")]
     fn curved_aligned_loop_match_fixture(order: usize) -> (Session, [usize; 2]) {
         use solidcraft_geom::bspline::NurbsSurface;
         let mut s = Session::default();
@@ -5932,6 +5930,7 @@ mod tests {
         view
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn hierarchical_loop_aligned_quarter_sculpted_cornered_support_preserves_actual_old_cad_seams() {
         for order in [1, 2] {

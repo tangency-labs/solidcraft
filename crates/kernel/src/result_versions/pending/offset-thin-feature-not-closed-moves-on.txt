@@ -1,1 +1,0 @@
-offset: a closed shell no longer stops at a thin feature that does not come off as a closed solid; the search goes on to the next candidate, so a thin post beside a pad stays solid (#29709)
