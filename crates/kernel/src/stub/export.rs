@@ -18,14 +18,6 @@ fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
-/// `bodies` as STEP text, written by `system`.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn step_export(_bodies: &[&Body], _system: &str) -> Result<String> {
-    refused("STEP export")
-}
-
 /// Bodies as STEP text.
 ///
 /// # Errors
@@ -77,6 +69,14 @@ pub fn iges_to_step_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std
 /// Always, in the stub build.
 pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
     refused("like features")
+}
+
+/// STEP text for the given bodies as one part, written as `system`.
+///
+/// # Errors
+/// Always, in the stub build: it writes no STEP.
+pub fn step_export(bodies: &[&Body], system: &str) -> Result<String> {
+    refused("STEP export")
 }
 
 /// A STEP export of `bodies` whose faces carry their ids, written as `system`.

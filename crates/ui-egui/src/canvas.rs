@@ -988,6 +988,16 @@ fn sketch_move_len(app: &SolveApp, text: &str) -> f64 {
     crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// Whether `handle` can translate along triad `axis` (0 = X, 1 = Y, 2 = Z).
+pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bool {
+    match handle {
+        crate::gizmo::Handle::Axis(a) => a == axis,
+        crate::gizmo::Handle::Plane(normal) => normal != axis,
+        crate::gizmo::Handle::Ball => true,
+        crate::gizmo::Handle::Ring(_) => false,
+    }
+}
+
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
 fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
     crate::dialogs_move::show_handle_value(d, g.handle);
@@ -996,15 +1006,35 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         let len = |v: &String| sketch_move_len(app, v);
         let deg = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0).to_degrees();
         d.extra.insert("drag0".into(), serde_json::json!([len(x), len(y), len(z), deg]));
+        d.extra.insert("drag0_fields".into(), serde_json::json!([x, y, z]));
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            format_len(&app.session.doc, mm)
+        } else {
+            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height()), app.preferences.length_decimals)
+        }
+    };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
     match g.change {
         crate::gizmo::Change::Translate(v) => {
-            *x = format_len(&app.session.doc, v0[0] + v.dot(t.frame[0]));
-            *y = format_len(&app.session.doc, v0[1] + v.dot(t.frame[1]));
+            let apply_axis = |i: usize, slot: &mut String, delta: f64| {
+                if !handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            };
+            apply_axis(0, x, v.dot(t.frame[0]));
+            apply_axis(1, y, v.dot(t.frame[1]));
             if *three_d {
-                *z = format_len(&app.session.doc, v0[2] + v.dot(t.frame[2]));
+                apply_axis(2, z, v.dot(t.frame[2]));
             }
         }
         crate::gizmo::Change::Rotate { angle: a, .. } => {
@@ -1013,7 +1043,9 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         }
     }
     if g.done {
-        d.extra.remove("drag0");
+        for key in ["drag0", "drag0_fields"] {
+            d.extra.remove(key);
+        }
     }
 }
 
@@ -1046,6 +1078,22 @@ pub(crate) fn along(proj: &Proj, pos: Pos2, base: Vec3, dir: Vec3) -> Option<f64
 /// Snapped drag write: Length decimals, but enough places for `step` (#9035).
 pub(crate) fn format_len_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
     crate::length_input::model_drag(doc, v, step, decimals)
+}
+
+/// [`format_len_drag`] with redundant trailing decimal zeros dropped ("20 mm" instead of
+/// "20.00 mm", while rounding fractional values like "-192.76 mm" to `Length decimals`), matching
+/// Move triad distance fields (#32468).
+pub(crate) fn format_len_triad_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
+    let formatted = format_len_drag(doc, v, step, decimals);
+    let Some((number, unit)) = formatted.split_once(' ') else {
+        return formatted;
+    };
+    if !number.contains('.') {
+        return formatted;
+    }
+    let trimmed = number.trim_end_matches('0').trim_end_matches('.');
+    let clean = if trimmed == "-0" || trimmed.is_empty() { "0" } else { trimmed };
+    format!("{clean} {unit}")
 }
 
 pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> String {

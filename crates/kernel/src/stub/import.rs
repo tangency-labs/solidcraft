@@ -316,6 +316,21 @@ pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) 
     super::unanswered("iges_native_system_bytes", String::new())
 }
 
+/// The program that wrote an IGES file (`text`), as [`iges_native_system_bytes`] reads it.
+pub fn iges_native_system(text: &str) -> String {
+    super::unanswered("iges_native_system", String::new())
+}
+
+/// Let go of every recent STEP import: the stub keeps none.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {}
+
+/// Run `f` as if the machine could spare `bytes` for a STEP import: the stub reads no STEP, so
+/// `f` runs as it is.
+pub fn step_with_memory_to_spare<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// The largest STEP text a read takes: the stub reads none, so there is no parser to tell.
 pub fn set_step_max_bytes(bytes: usize) {}
 
