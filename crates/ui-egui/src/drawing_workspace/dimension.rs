@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{drawing::dimension::RoundFace, ids},
+    drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_theme::Tokens;
@@ -422,15 +423,25 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         && let [only] = d.picks.as_slice()
         && clicks.offers_overall(
             d.offers_overall(),
-            || matches!(pick(app, sheet, point, band, true), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
+            || matches!(pick(app, sheet, point, band), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
         )
     {
         app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
     }
-    if clicked {
+    // A click that finds no line because the view it is for is still being drawn is meant for that
+    // view: the first pick's, or the view of the edge picked, where it places nothing. Over another
+    // view it places the dimension, as anywhere else.
+    let waiting = clicked
+        && drawing_scene::view_waiting_at(&mut app.session, sheet, point, band)
+            .ok()
+            .flatten()
+            .is_some_and(|view| draft.as_ref().is_none_or(|draft| draft.view == view));
+    if waiting {
+        app.set_status(tr!("ui.drawing_tool_view_waiting"), false);
+    } else if clicked {
         let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
         let hit = if more {
-            match pick(app, sheet, point, band, true) {
+            match pick(app, sheet, point, band) {
                 Ok(hit) => hit,
                 Err(error) => {
                     app.set_status(error, true);
@@ -526,6 +537,12 @@ mod tests {
     use solidcraft_engine::drawing_dimension_paper::Turn;
 
     use super::*;
+
+    /// Draws the views of `sheet`, as the page does before a click can take a line of one.
+    fn draw(app: &mut SolveApp, sheet: u64) {
+        solidcraft_engine::drawing_scene::extract(&mut app.session, sheet).unwrap();
+        while solidcraft_engine::drawing_scene::step(&mut app.session) {}
+    }
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
@@ -762,10 +779,11 @@ mod tests {
         // End-to-end: picking the drawn boss rim and plate bottom directly on the sheet via HLR
         // classifies the rim as straight and places the 18 mm height dimension.
         let sheet = app.session.doc.drawings[0].sheets[0].id;
+        draw(&mut app, sheet);
         // View centre at (200, 150) at 1:1 maps the part's box centre (40, 9) to (200, 150):
         // plate bottom z=0 is at y = 141, boss top z=18 is at y = 159.
-        let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0, true).unwrap().expect("boss top rim hit on sheet");
-        let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0, true).unwrap().expect("plate bottom hit on sheet");
+        let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0).unwrap().expect("boss top rim hit on sheet");
+        let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0).unwrap().expect("plate bottom hit on sheet");
         assert!(matches!(picked_rim.shape, Shape::Straight(_)), "edge-on rim draws straight: {:?}", picked_rim.shape);
         let kind = kind_for(&app, &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
@@ -791,6 +809,7 @@ mod tests {
         let view = s.execute("drawing.view.base", &at).unwrap()["view"].clone();
         let mut app = SolveApp::new(s, crate::Services::default());
         let sheet = app.session.doc.drawings[0].sheets[0].id;
+        draw(&mut app, sheet);
 
         let (bottom, top, left, slant) = ((35.0, 0.0), (35.0, 40.0), (0.0, 20.0), (72.0, 33.0));
         let (low_hole, high_hole) = ((17.0, 10.0), (47.0, 30.0));
@@ -816,6 +835,7 @@ mod tests {
         ];
         for turn in [0.0, 30.0, 90.0, 180.0, 270.0] {
             app.session.execute("drawing.view.edit", &json!({"view": view, "set": {"rotation": turn}})).unwrap();
+            draw(&mut app, sheet);
             for (over, overall, pointer, direction, want) in cases {
                 // Where the view draws the part's point (x, z) of its front face on the sheet.
                 let d = &app.session.doc.drawings[0];
@@ -826,7 +846,7 @@ mod tests {
                 let what = format!("turned {turn}: {over:?}, the pointer at {pointer:?}");
                 let picks: Vec<Picked> = over
                     .iter()
-                    .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
+                    .map(|p| pick(&mut app, sheet, paper(*p), 1.0).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
                     .collect();
                 let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, preview: None };
                 draft.set_overall(overall);
@@ -857,10 +877,11 @@ mod tests {
             .clone();
         let mut app = SolveApp::new(s, crate::Services::default());
         let sheet = app.session.doc.drawings[0].sheets[0].id;
+        draw(&mut app, sheet);
         // At 1:1 the part's box (x 0..80, z 0..22) is centred on (200, 150): the plate's ends are at
         // x = 160 and 240, its 8 mm thickness from y = 139 to 147, the boss's left side at x = 188.
         let mut picked = |at: Vec2| {
-            let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+            let (picked_view, picked) = pick(&mut app, sheet, at, 1.0).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
             assert!(picked.is_outline(), "an outline at {at:?}: {picked:?}");
             with_outline(&app, picked_view, picked)
         };
@@ -898,10 +919,11 @@ mod tests {
             .clone();
         let mut app = SolveApp::new(s, crate::Services::default());
         let sheet = app.session.doc.drawings[0].sheets[0].id;
+        draw(&mut app, sheet);
         // As in `outlines_of_rounded_corners_are_dimensioned_between`: the plate's left end at
         // x = 160 from y = 139 to 147, the boss's left side at x = 188 from y = 147 to 161.
         let mut picked = |at: Vec2| {
-            let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+            let (picked_view, picked) = pick(&mut app, sheet, at, 1.0).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
             with_outline(&app, picked_view, picked)
         };
         let (corner, boss) = (picked(Vec2::new(160.0, 143.0)), picked(Vec2::new(188.0, 155.0)));
@@ -934,8 +956,10 @@ mod tests {
             .clone();
         let mut app = SolveApp::new(s, crate::Services::default());
         let sheet = app.session.doc.drawings[0].sheets[0].id;
+        draw(&mut app, sheet);
         for turn in [30.0_f64, 90.0, 180.0, 270.0] {
             app.session.execute("drawing.view.edit", &json!({"view": view, "set": {"rotation": turn}})).unwrap();
+            draw(&mut app, sheet);
             // Where the turned view draws the part's point (x, z) on the sheet.
             let d = &app.session.doc.drawings[0];
             let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
@@ -943,7 +967,7 @@ mod tests {
             let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
             let mut picked = |x: f64, z: f64| {
                 let at = frame.to_paper(Vec3::new(x, 25.0, z));
-                let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("{turn}: nothing at {at:?}"));
+                let (picked_view, picked) = pick(&mut app, sheet, at, 1.0).unwrap().unwrap_or_else(|| panic!("{turn}: nothing at {at:?}"));
                 with_outline(&app, picked_view, picked)
             };
             let (left, right, boss) = (picked(0.0, 4.0), picked(80.0, 4.0), picked(28.0, 16.0));

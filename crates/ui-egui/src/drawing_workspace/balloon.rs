@@ -78,12 +78,16 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 place(app, ready, point);
                 None
             }
-            None => match edge_pick::pick(app, sheet, point, band, true) {
+            None => match edge_pick::pick(app, sheet, point, band) {
                 // A balloon numbers a part placed as a component (the engine's rule, `check_balloon`):
                 // an edge of the design's own body is refused here, in plain words, not after the
                 // second click in the engine's.
                 Ok(Some((_, edge))) if !edge.is_outline() && edge.path.is_empty() => {
                     app.set_status(tr!("ui.drawing_balloon_tool.not_component").to_owned(), true);
+                    None
+                }
+                Ok(None) => {
+                    edge_pick::say_if_waiting(app, sheet, point, band);
                     None
                 }
                 Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),

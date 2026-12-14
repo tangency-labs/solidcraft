@@ -194,12 +194,11 @@ impl Picked {
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-/// A click (`draw`) draws the sheet's views out of date first, so it picks what the model is now;
-/// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
-/// thread.
-pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+/// A click and a hover both read the sheet as it shows, so neither draws a view on the window's
+/// thread: a view out of date has no lines until it is drawn beside the window ([`say_if_waiting`]).
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
+    let hit = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())?;
+    let Some(hit) = hit else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
@@ -218,6 +217,14 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
             ends: None,
         },
     )))
+}
+
+/// Says on the status line that the view under `point` is still being drawn, when it is: after a
+/// click there that picked nothing.
+pub(super) fn say_if_waiting(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) {
+    if matches!(drawing_scene::view_waiting_at(&mut app.session, sheet, point, band), Ok(Some(_))) {
+        app.set_status(tr!("ui.drawing_tool_view_waiting"), false);
+    }
 }
 
 /// `picked` with its outline read: for an outline, the surface its face lies on ([`Picked::round`])
@@ -263,7 +270,7 @@ pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2,
         .filter(|h| {
             h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit

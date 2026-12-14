@@ -592,8 +592,8 @@ pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Res
 }
 
 /// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
-/// the provider has drawn it beside the window. For a pick that follows the pointer, which must
-/// not draw a view on the window's thread each time the pointer moves.
+/// the provider has drawn it beside the window ([`view_waiting_at`]). For a pick in the window, at a
+/// click or under the pointer, which must not draw a view on the window's thread.
 pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
     line_in(s, sheet, point_mm, band_mm, false)
 }
@@ -610,9 +610,9 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    // Following the pointer, a view out of date has no lines until it is drawn beside the window.
-    // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
-    // picked are those the view shows, of the model as it was.
+    // Drawing nothing, a view out of date has no lines until it is drawn beside the window. A
+    // drawing held until it is updated draws nothing meanwhile: there the lines picked are those the
+    // view shows, of the model as it was.
     let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
@@ -636,6 +636,17 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+}
+
+/// The view under `point_mm` on sheet `sheet` whose lines [`line_shown_at`] leaves out because it
+/// is still to be drawn: what it shows there, if anything, is out of date. None on a drawing held
+/// until it is updated, whose views are picked as they show.
+pub fn view_waiting_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<u64>> {
+    let d = s.drawing(CMD)?.clone();
+    let answer = extract(s, sheet)?;
+    let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
+    let under = hit(&views, point_mm, band_mm).map(|h| h.object);
+    Ok(under.filter(|view| !held(s, &d) && answer.stale.contains(view)))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -665,20 +676,20 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
 /// view's, for a dimension laid out alone to keep off ([`neighbours`]). Not drawn here: drawing every
 /// view of a sheet for one dimension costs as much as the sheet. None when the page hasn't drawn it; the
 /// sheet lays the dimension out again among the boxes it draws. On a preview's copy ([`preview_cache`]),
-/// which the sheet doesn't lay out again, the box the page drew if it would draw it so now, else the view
-/// drawn now: as the sheet will draw it.
+/// the box the page drew if it would draw it so now, none for a view it has never drawn (a preview
+/// follows the pointer on the window's thread), else the view drawn now: as the sheet will draw it.
 fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
     if cache.drawing == Some(d.id) {
         return cache.views.get(&id).and_then(|entry| entry.drawn.boundary);
     }
     let (_, boxes) = cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id)?;
-    boxes.get(&id).copied().or_else(|| drawn_now(s, d, id).and_then(|(boundary, _)| boundary))
+    boxes.get(&id).copied().unwrap_or_else(|| drawn_now(s, d, id).and_then(|(boundary, _)| boundary))
 }
 
 /// The cache for a preview's copy of `s` ([`Session::scratch_for_preview`]): the boxes of the open
 /// drawing's views as its page last drew them, from its cache whether active or parked, those it would
-/// draw so now. What [`last_box`] reads there.
+/// draw so now, and no box for those it has never drawn. What [`last_box`] reads there.
 pub(crate) fn preview_cache(s: &Session) -> Cache {
     let Some(open) = s.open_drawing else { return Cache::default() };
     let all = &s.drawing_scenes;
@@ -693,7 +704,9 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
                 let view = DrawnView::of(s, d, view);
                 !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
             };
-            source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
+            let kept = source.views.iter().filter(|(id, entry)| current(**id, entry));
+            let never = d.views.iter().filter(|view| !source.views.contains_key(&view.id));
+            kept.filter_map(|(id, entry)| Some((*id, Some(entry.drawn.boundary?)))).chain(never.map(|view| (view.id, None))).collect()
         }
         _ => BTreeMap::new(),
     };
@@ -3566,7 +3579,7 @@ pub struct Cache {
     requested: Option<u64>,
     /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
     /// ([`preview_cache`]), which keeps no views of its own: what [`last_box`] reads there.
-    boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
+    boxes: Option<(u64, BTreeMap<u64, Option<Aabb2>>)>,
     /// The bodies pictures are drawn from, for the last world state and design they were read for.
     bodies: Option<Bodies>,
     /// The picture being drawn.
