@@ -382,17 +382,36 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no face there"))?;
+        let item = format!("face@{},{},{}", at.x, at.y, at.z);
+        // A B-rep face's from its exact surface (#32050); a mesh body has only its mesh. A pick
+        // reaches as far as the mesh's did: 1 mm, or the body's pick tolerance where larger.
+        if let Some((body, f)) = face_within(s, &world, *at, PICK_REACH).filter(|(b, _)| !b.body.is_mesh()) {
+            items.push((item, exact_or_mesh(crate::kernel::face_min_radius(&body.body, f), || mesh_face_radius(&body.mesh(), f))));
+            continue;
+        }
+        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
+        items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body, each body's faces in one pass over its mesh.
+        // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
+        // in one pass over its mesh.
         for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
-            let m = b.mesh();
-            let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
-                items.push((format!("{}:face{f}", b.name), found));
+            if b.body.is_mesh() {
+                let m = b.mesh();
+                let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
+                for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                    items.push((format!("{}:face{f}", b.name), found));
+                }
+            } else {
+                // A face the exact reading refuses keeps its mesh reading, so one face never ends
+                // the listing; the mesh is read only for such a face, once per body.
+                let mut mesh = None;
+                for f in 0..b.body.record().faces.len().min(100_000) {
+                    let found =
+                        exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
+                    items.push((format!("{}:face{f}", b.name), found));
+                }
             }
         }
     }
@@ -401,17 +420,37 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), param_warnings: Vec::new() })
 }
 
+/// How far from a face a pick of it may be at least (mm), as far as the mesh pick reached.
+const PICK_REACH: f64 = 1.0;
+
+/// A face's exact smallest radius found, or its mesh reading where the exact reading is refused
+/// (a surface the kernel cannot read, trims it cannot rebuild): one face never fails the reply.
+fn exact_or_mesh<E>(exact: std::result::Result<Option<(f64, Vec3)>, E>, mesh: impl FnOnce() -> Option<(f64, Vec3)>) -> Option<(f64, Vec3)> {
+    exact.unwrap_or_else(|_| mesh())
+}
+
+/// Face `face`'s smallest radius on the mesh `m` (a face index past `u32` has none).
+fn mesh_face_radius(m: &solidcraft_geom::Mesh, face: usize) -> Option<(f64, Vec3)> {
+    let f = u32::try_from(face).ok()?;
+    face_min_radius(m, f, 1).into_iter().next().flatten()
+}
+
 /// Isocurves each way when the call does not say (`count`), and most faces one call may pick.
 const DEFAULT_ISO_COUNT: usize = 8;
 
 /// The visible model body whose face is nearest `at` (within its pick tolerance), and that face.
 fn iso_face_at<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
+    face_within(s, st, at, 0.0)
+}
+
+/// [`iso_face_at`] with the reach at least `floor` (mm) on any body, however small.
+fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, floor: f64) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
     st.bodies
         .iter()
         .filter(|b| s.body_visible(&b.name))
         .filter_map(|b| {
             let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
-            (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b, f))
+            (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, b, f)| (b, f))

@@ -5162,3 +5162,156 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
         }
     }
 }
+
+/// #31048: the calls of the issue reach ops with the kernel's refusal still on them, so each is
+/// refused by name and not as a bare status.
+#[test]
+fn a_capped_turn_about_an_axis_square_to_its_profile_is_refused_by_name() {
+    rig_fixes();
+    let disc = vec![circle(
+        [5.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        1.0,
+    )];
+    for angle in [FRAC_PI_2, TAU] {
+        let e = revolve(&disc, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap_err();
+        assert_eq!(e, Error::AxisNormalToProfile, "angle {angle}");
+    }
+}
+
+#[test]
+fn a_loft_from_a_holed_section_to_a_plain_one_is_refused_by_name() {
+    rig_fixes();
+    let mut holed = square(-5.0, -5.0, 10.0, 0.0);
+    holed.push(circle([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 2.0));
+    let e = loft(&[holed, square(-5.0, -5.0, 10.0, 10.0)], 1, true).unwrap_err();
+    assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
+}
+
+/// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole
+/// (`0.0001..0.0005` mm in radius) far from the origin (`(50_000, 50_000, 0)` and
+/// `(100_000, -200_000, 50_000)`) must build one valid solid (`CheckLevel::All`) matching
+/// the exact Pappus volume, without `status 1005` or `SmTrimmingTools::Test #3 Loop Orientation`.
+#[test]
+fn issue_31749_revolve_tiny_hole_far_from_origin() {
+    use solidcore_ops::session;
+
+    struct Placement<'a> {
+        label: &'a str,
+        origin: [f64; 3],
+        x_dir: [f64; 3],
+        y_dir: [f64; 3],
+        axis_dir: [f64; 3],
+        radii: &'a [f64],
+    }
+
+    let origin0 = [0.0, 0.0, 0.0];
+    let mid = [50_000.0, 50_000.0, 0.0];
+    let far = [100_000.0, -200_000.0, 50_000.0];
+
+    let placements = [
+        Placement {
+            label: "origin-z",
+            origin: origin0,
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 0.0, -1.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            radii: &[0.0002],
+        },
+        Placement {
+            label: "50k-z",
+            origin: mid,
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 0.0, -1.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            radii: &[0.00015, 0.0002, 0.0003, 0.0005, 0.001],
+        },
+        Placement {
+            label: "far-z",
+            origin: far,
+            x_dir: [1.0, 0.0, 0.0],
+            y_dir: [0.0, 0.0, -1.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            radii: &[0.00015, 0.0002, 0.0003, 0.0005, 0.001],
+        },
+        Placement {
+            label: "far-x",
+            origin: far,
+            x_dir: [0.0, 1.0, 0.0],
+            y_dir: [1.0, 0.0, 0.0],
+            axis_dir: [1.0, 0.0, 0.0],
+            radii: &[0.0001, 0.0002, 0.0003],
+        },
+    ];
+
+    let lift = |o: [f64; 3], x: [f64; 3], y: [f64; 3], u: f64, v: f64| -> [f64; 3] {
+        [
+            o[0] + u * x[0] + v * y[0],
+            o[1] + u * x[1] + v * y[1],
+            o[2] + u * x[2] + v * y[2],
+        ]
+    };
+
+    let profiles: &[(&str, &[[f64; 2]], f64, f64)] = &[
+        (
+            "triangle",
+            &[[0.0, 0.0], [15.0, 0.0], [0.0, -20.0]],
+            150.0,
+            5.0,
+        ),
+        (
+            "rectangle",
+            &[[0.0, 0.0], [15.0, 0.0], [15.0, -20.0], [0.0, -20.0]],
+            300.0,
+            7.5,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let fix_sets: [(&str, Vec<&str>); 2] = [
+        ("solidcraft", solidcraft_fixes::solidcraft_fix_names()),
+        ("all_on", solidcore::kernel::UpstreamFixes::NAMES.to_vec()),
+    ];
+    for (fix_label, fixes) in &fix_sets {
+        session::set_thread_fixes(fixes.iter().copied()).unwrap();
+        for &(pname, pts2, area, centroid) in profiles {
+            for p in &placements {
+                for &r in p.radii {
+                    let pts3: Vec<[f64; 3]> = pts2
+                        .iter()
+                        .map(|&[u, v]| lift(p.origin, p.x_dir, p.y_dir, u + r, v))
+                        .collect();
+                    let profile = polygon(&pts3);
+                    let want_vol = TAU * (r + centroid) * area;
+                    let tag = format!("fixes={fix_label} {pname} {} r={r}", p.label);
+                    match revolve(&profile, p.origin, p.axis_dir, TAU, true) {
+                        Ok(body) => {
+                            let chk = body.check(CheckLevel::All).unwrap();
+                            if !chk.is_valid() {
+                                failures.push(format!("{tag}: invalid:\n{}", chk.text));
+                                continue;
+                            }
+                            let solids = body.solid_count().unwrap();
+                            if solids != 1 {
+                                failures.push(format!("{tag}: solids={solids}, want 1"));
+                                continue;
+                            }
+                            let vol = body.volume(1e-7).unwrap();
+                            if !vol.is_finite() || (vol - want_vol).abs() > 1e-9 * want_vol {
+                                failures.push(format!("{tag}: vol={vol:.9}, want={want_vol:.9}"));
+                            }
+                        }
+                        Err(e) => failures.push(format!("{tag}: err={e:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#31749 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

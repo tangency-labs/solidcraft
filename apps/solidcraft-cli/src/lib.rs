@@ -862,7 +862,8 @@ fn read_session(
     s.param_check = check;
     s.set_validation(validation);
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        print_file_warnings(path, &opened);
         return Ok(s);
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
@@ -1568,14 +1569,19 @@ fn validation_flag(cmd: &str, args: &[String]) -> Result<solidcraft_engine::kern
 /// Refuses an option `cmd` doesn't take, and one missing its value: a typo, or another
 /// command's option, would otherwise be ignored without a word. `positionals` says whether the
 /// command takes a word of its own (a file, a seed): `fuzz` takes none, and would start a run.
+/// A valued option given twice is refused too, unless [`may_repeat`]: only the first is read.
 fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], positionals: bool) -> Result<(), String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if valued.contains(&a.as_str()) {
             match args.get(i + 1) {
-                Some(v) if !v.starts_with("--") => i += 2,
+                Some(v) if !v.starts_with("--") => {}
                 _ => return Err(format!("{cmd}: {a} needs a value")),
             }
+            if !may_repeat(cmd, a) && args.iter().take(i).any(|earlier| earlier == a) {
+                return Err(format!("{cmd}: {a} may be given only once"));
+            }
+            i += 2;
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
@@ -1585,6 +1591,13 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         }
     }
     Ok(())
+}
+
+/// Whether every value of `option` counts, or `cmd` checks a second one itself, in its own words.
+fn may_repeat(cmd: &str, option: &str) -> bool {
+    matches!(option, "--param" | "--body" | "--tool" | "--suppress" | "--allow-path" | "--params-file")
+        || (cmd, option) == ("commands", "--id")
+        || (cmd == "run" && matches!(option, "--out" | "--quality" | "--chord"))
 }
 
 /// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
@@ -1991,12 +2004,6 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         &["--no-grid", "--no-axes", "--transparent"],
         true,
     )?;
-    // A snapshot writes one picture. Only --body, --tool and --param take several values.
-    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality", "--labels"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
-        }
-    }
     let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
@@ -2123,11 +2130,6 @@ fn ico(images: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, String> {
 /// Parse `exec [--in FILE] [--save FILE] <command> [json-params]` (flags may appear before or after the command).
 fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str, Option<&str>), String> {
     known_args("exec", args, &["--in", "--save"], &[], true)?;
-    for option in ["--in", "--save"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("exec: {option} may be given only once"));
-        }
-    }
     let mut input = None;
     let mut save = None;
     let mut positionals = Vec::new();
