@@ -265,18 +265,22 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
             return Ok(None);
         }
         let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?;
+        // The largest principal curvature at (u, v), as a magnitude, and the point there, from the
+        // first and second derivatives only: the higher partials cost more and are not read.
+        let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
+            let (at, su, sv) = surface.derivs(u, v)?;
+            let (suu, suv, svv) = surface.second(u, v)?;
+            let mut d = solidcore_ops::eval_surface::Partials::default();
+            (d[0][0], d[1][0], d[0][1], d[2][0], d[1][1], d[0][2]) = (at, su, sv, suu, suv, svv);
+            let [k1, k2] = principal_curvatures(&d)?;
+            let k = k1.abs().max(k2.abs());
+            (k.is_finite() && at.is_finite()).then_some((k, at))
+        };
         let trims = crate::iso::FaceTrims::new(body, face)?;
         let [[u0, u1], [v0, v1]] = trims.extent();
         if !(u1 > u0 && v1 > v0 && (u1 - u0).is_finite() && (v1 - v0).is_finite()) {
             return Ok(None);
         }
-        // The largest principal curvature at (u, v), as a magnitude, and the point there.
-        let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
-            let d = surface.partials(u, v)?;
-            let [k1, k2] = principal_curvatures(&d)?;
-            let k = k1.abs().max(k2.abs());
-            (k.is_finite() && d[0][0].is_finite()).then_some((k, d[0][0]))
-        };
         let (du, dv) = ((u1 - u0) / RADIUS_GRID as f64, (v1 - v0) / RADIUS_GRID as f64);
         let mut best: Option<(f64, [f64; 2], Vec3)> = None;
         let keep = |k: f64, uv: [f64; 2], at: Vec3, best: &mut Option<(f64, [f64; 2], Vec3)>| {
@@ -309,11 +313,11 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
             let mut moved = false;
             for [mu, mv] in [[su, 0.0], [-su, 0.0], [0.0, sv], [0.0, -sv]] {
                 let q = [uv[0] + mu, uv[1] + mv];
-                if !trims.contains(q, [0.0, 0.0]) {
-                    continue;
-                }
+                // Inside the face is asked only of a sharper point: the trims cost more than a
+                // curvature.
                 if let Some((c, p)) = sharpness(q[0], q[1])
                     && c > k
+                    && trims.contains(q, [0.0, 0.0])
                 {
                     (k, uv, at) = (c, q, p);
                     moved = true;
