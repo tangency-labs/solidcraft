@@ -29,6 +29,8 @@ storage. This page explains how to add a new kind of source.
        `hub:<project id>:<key>`, never in the preferences.
    - `available()`: whether this build can use the source. For example, the folder source is
      `false` in the browser build.
+   - `offered()` (default `true`): whether the settings window's Source list offers it for a new
+     project. The Workshop says `false`: it is added by opening a model from a Workshop link.
    - `default_name(settings)`: the name a new project takes from its settings.
    - `create(settings, context)`: checks the settings and returns the `Arc<dyn Source>`. It must
      not read the disk or the network. Read errors belong in `scan`.
