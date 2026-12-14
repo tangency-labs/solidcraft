@@ -2860,7 +2860,7 @@ pub fn run() -> eframe::Result {
             look: false,
         };
         craft_dock::eframe_guest::run(
-            "SolidCraft",
+            &craft_dock::AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION")),
             Vec::new(),
             guest,
             Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)),
