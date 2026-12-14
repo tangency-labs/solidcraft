@@ -193,6 +193,13 @@
     if (d.links) rec.sketch.links = d.links;
     // Anything else the sketch record keeps (`offsets`, ...) goes through as written.
     for (const k of Object.keys(d)) if (!SKETCH_KEYS.includes(k)) rec.sketch[k] = d[k];
+    // An offset's distance written as "=expr" is evaluated now; the offset constraint keeps driving it.
+    for (const o of rec.sketch.offsets ?? []) {
+      if (typeof o.distance === "string" && o.distance.startsWith("=")) {
+        const ev = g.expr.evaluate({ expression: o.distance.slice(1), unit: "mm" });
+        o.distance = typeof ev === "number" ? ev : ev?.value;
+      }
+    }
     if (d.ids?.plane) rec.param_names = d.ids.plane;
     feature(rec, params.length ? params : undefined);
     return name;
@@ -338,14 +345,29 @@
     if (lines.length) parts.push(`lines: [${lines.join(", ")}]`);
     if (cons.length) parts.push(`constraints: [\n    ${cons.join(",\n    ")},\n  ]`);
     if (sk.links) parts.push(`links: ${lit(sk.links)}`);
-    for (const k of Object.keys(sk)) if (!["points", "curves", "constraints", "counters", "links"].includes(k)) parts.push(`${k}: ${lit(sk[k])}`);
+    const driven: string[] = [];
+    for (const k of Object.keys(sk)) {
+      if (["points", "curves", "constraints", "counters", "links"].includes(k)) continue;
+      if (k === "offsets" && Array.isArray(sk.offsets)) {
+        // The offset's distance as the expression that drives it, not its last value.
+        const offs = sk.offsets.map((o: any) => {
+          const kd = sk.constraints.find((c: any) => c.type === "offset_distance" && o.outputs?.includes(c.output) && c.param && exprOf[c.param] != null);
+          for (const out of o.outputs ?? []) { const c = sk.curves.find((x: any) => x.id === out); if (c) driven.push(pid(c.a)); }
+          return kd ? `{ ${Object.keys(o).map((key) => `${key}: ${key === "distance" ? lit("=" + exprOf[kd.param]) : lit(o[key])}`).join(", ")} }` : lit(o);
+        });
+        parts.push(`offsets: [${offs.join(", ")}]`);
+        continue;
+      }
+      parts.push(`${k}: ${lit(sk[k])}`);
+    }
+    const note = driven.length ? `  // ${[...new Set(driven)].join(", ")}: placed by the offset (shown at their last solve)\n` : "";
     // The model parameters' own names, so a replay names them as the design did.
     const dims = sk.constraints.filter((k: any) => k.param).map((k: any) => k.param);
     const ids: string[] = [];
     if (dims.length) ids.push(`dims: ${lit(dims)}`);
     if (f.param_names?.length) ids.push(`plane: ${lit(f.param_names)}`);
     if (ids.length) parts.push(`ids: { ${ids.join(", ")} }`);
-    return `sketch(${lit(f.name)}, ${plane}, {\n  ${parts.join(",\n  ")},\n});`;
+    return `sketch(${lit(f.name)}, ${plane}, {\n${note}  ${parts.join(",\n  ")},\n});`;
   }
 
   function extrudeCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
@@ -390,8 +412,10 @@
   }
 
   function filletCode(f: any, val: (e: any) => string): string | null {
-    if (!only(f, [...COMMON, "edge_names", "edge_refs", "edges", "overflow", "radius", "turn"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
-    return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)} });`;
+    if (!only(f, [...COMMON, "body", "edge_names", "edge_refs", "edges", "overflow", "radius", "turn"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
+    const b = f.body ? `, body: ${lit(f.body)}` : "";
+    const by = f.edge_names?.length ? ` // picks as first made; the fillet follows ${f.edge_names.length} edges by name` : "";
+    return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)}${b} });${by}`;
   }
 
   function raw(f: any): string {

@@ -214,7 +214,20 @@ expression), `output`, `commands` (edits that ran), `reads`. Any error rolls the
 script's line, column and source line, the failing command and its message; so does a script that leaves a feature failing that did not fail before (`failing`), unless `allow_failing: true`. No files, network, clock or Math.random. \
 Example: const span = param(\"span\", 100); const plate = box(\"Plate\", {length: span, width: 60, height: 8}); \
 const h = plate.face(\"+z\").inset(10).corners().drillThrough({diameter: 6}); check(h.count() === 4 && h.allThrough(), \"4 through\"); \
-h.centers(). `model_as_code` reads a design back in these verbs.";
+h.centers(). `model_as_code` reads a design back in these verbs. \
+Common commands (JSON numbers are mm; any length may be an expression over parameters, \"width/2 - inset\"): \
+`sketch.create({plane: \"XY\"|\"XZ\"|\"YZ\"|{face: [x,y,z]}, offset?, name?})` ... `sketch.finish({})`; \
+`sketch.draw.dimensioned({command: \"sketch.rectangle.center\", params: {center: [0,0], corner: [x,y]}, dimensions: {width: \"w\", height: \"d\"}})` \
+(a rectangle whose sides follow w and d); `sketch.circle.center({center, radius})`; `sketch.line({points: [[x,y], [x,y]]})`; \
+`sketch.point({point: [x,y]})` -> {created: {points: [id]}}; `sketch.dimension({entities: [\"origin\", id], type?: \"horizontal\"|\"vertical\", value})`; \
+`sketch.offset({curves: [ids], distance, side: [x,y]})`; `solid.extrude({distance, sketch?, operation?: \"join\"|\"cut\", \
+profiles?: [{point: [x,y]}] (pick the region; a ring needs a point inside it), body_name?, name})`; \
+`solid.hole({sketch, points?, diameter | clearance: \"M6\", head?: \"ISO 4762\", type?: \"counterbore\", depth? (default through all), name})`; \
+`solid.mirror({features: [names], plane: \"YZ\"})`; `solid.fillet({edges: [[x,y,z] on each edge], radius, body?})`; \
+`solid.chamfer({edges, distance})`; `solid.shell({faces, thickness})`; `parameters.change({name, expression})`; \
+`timeline.edit({feature, set: {field: value}})`. Reads: `inspect.measure({})` -> {bodies: [{name, volume_mm3, closed, bbox}], total}; \
+`inspect.holes({})` -> {holes: [{center, diameter, through, counterbore, source_feature}]}; `model.faces({body})`; \
+`document.inspect({timeline: \"summary\"})`. Anything else: `find_commands {query}` or `skill_reference`.";
 
 pub(crate) const MODEL_AS_CODE_DESCRIPTION: &str = "The current design's timeline as compact TypeScript in run_script's verbs \
 (parameters, named features, references), usually far smaller than inspect_design or timeline.export_script. Feeding it to \
