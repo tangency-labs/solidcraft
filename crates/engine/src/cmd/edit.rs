@@ -3530,7 +3530,8 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     if broken.is_empty() && !ahead.is_empty() && !allow {
         return Err(bad(cmd, ahead_refusal(&format!("moving {name} to position {to}"), &ahead)));
     }
-    let broken = with_ahead(broken, &ahead);
+    // A move the build check refuses keeps its message: the features now ahead of what they use
+    // are added only to what a move made with `allow_errors` reports.
     if !broken.is_empty() && !allow {
         // The moved feature itself failing: say why, and only when it moved earlier suggest that
         // it now comes before something it uses, such as an extrude ahead of its sketch (#12140).
@@ -3546,6 +3547,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         let list: Vec<String> = broken.iter().map(|(n, e)| format!("{n} ({e})")).collect();
         return Err(bad(cmd, format!("moving {name} there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     let marker = next.marker;
     place_marker(s, &mut next, &[id], active, cmd)?;
     // Never report a move that didn't happen (#12140): the reply gives where the feature is now.
@@ -3688,11 +3690,12 @@ fn reorder_features(
     if broken.is_empty() && !ahead.is_empty() && !allow_errors {
         return Err(bad(cmd, ahead_refusal("moving the selected features there", &ahead)));
     }
-    let broken = with_ahead(broken, &ahead);
+    // A move the build check refuses keeps its message; `allow_errors` reports both kinds.
     if !broken.is_empty() && !allow_errors {
         let list: Vec<String> = broken.iter().map(|(name, error)| format!("{name} ({error})")).collect();
         return Err(bad(cmd, format!("moving the selected features there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     Ok((next, ordered, broken, Some(after)))
 }
 

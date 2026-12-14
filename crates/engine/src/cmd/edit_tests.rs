@@ -2607,6 +2607,46 @@ fn reorder_refuses_to_put_a_copy_ahead_of_the_feature_it_copies() {
     assert!((volume(&s) - built).abs() < 0.05, "{}", volume(&s));
 }
 
+/// #9622: a move the build check already refuses keeps its message, word for word, when it also
+/// puts a feature ahead of one it uses. Peg (a new body) moved to the end breaks Clip, which moves
+/// the body Peg, and puts Pat, its pattern, ahead of it. The refusal names Clip only, as before the
+/// check; with `allow_errors` the reply lists both.
+#[test]
+fn reorder_refused_by_the_build_check_keeps_its_message_when_it_also_puts_a_copy_ahead() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Box"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 5, "base": [-10, 0, 10], "operation": "new_body", "body_name": "Peg", "name": "Peg"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Peg"], "translate": [0, 0, 20], "name": "Clip"}));
+    let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let before = (s.doc.to_json(), s.undo.len());
+    let moves =
+        [("timeline.reorder", json!({"feature": "Peg", "position": 3})), ("timeline.reorder_many", json!({"features": ["Peg"], "position": 4}))];
+    let refusals: Vec<String> = moves.iter().map(|(cmd, params)| s.execute(cmd, params).unwrap_err().to_string()).collect();
+    assert_eq!(
+        refusals,
+        [
+            "invalid parameters for `timeline.reorder`: moving Peg there breaks Clip (unknown body `Peg`)",
+            "invalid parameters for `timeline.reorder_many`: moving the selected features there breaks Clip (unknown body `Peg`)",
+        ]
+    );
+    assert_eq!((s.doc.to_json(), s.undo.len()), before, "a refused move changes nothing");
+    for (cmd, params) in moves {
+        let mut anyway = params.clone();
+        anyway["allow_errors"] = json!(true);
+        let moved = run(&mut s, cmd, anyway);
+        assert_eq!(names(&s), ["Box", "Pat", "Clip", "Peg"], "{cmd}");
+        let broken: Vec<&str> = moved["broken"].as_array().unwrap().iter().filter_map(|b| b["feature"].as_str()).collect();
+        assert_eq!(broken, ["Clip", "Pat"], "{cmd}: {moved}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names(&s), ["Box", "Peg", "Pat", "Clip"], "{cmd}");
+    }
+}
+
 /// #9622, on purpose: a construction a Move carries (`carry`) or leaves behind (`leave`) is one of
 /// that Move's inputs. Moved after the Move, it was built after it, so the Move no longer carried it
 /// (the pole stayed at x = 0 instead of following the plate to x = 10) and nothing said so. Such a
