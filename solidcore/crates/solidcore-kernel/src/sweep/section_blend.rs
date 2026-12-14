@@ -16,7 +16,6 @@
 //! | [`section_frames`], [`FrameOptions`] | (none; SolidCraft's `section_frames`, `bridge::frames`) |
 //! | [`section_frames_outward`] | (none; the frames leaving each edge outward, for a blend between edges) |
 //! | [`point_frames`]   | (none; SolidCraft's `chain_frames`, a section with no face behind it) |
-//! | [`section_positions`] | (none; a section held by position alone, at the chain's stations) |
 //! | [`open_section_turns`] | (none; SolidCraft's `open_sections`, the turn of each open section) |
 //!
 //! **The surface.** The sections run along u, each sampled at the same stations along v. Section
@@ -988,46 +987,6 @@ pub fn point_frames(points: &[Point3], leave: Vec3, stations: usize) -> Result<V
     Ok(out)
 }
 
-const OP_POSITIONS: &str = "sweep::section_blend::section_positions";
-
-/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
-/// the chain `chain` of `b` at the stations [`section_frames`] puts on it (the same walk, the
-/// same arc lengths), one frame at each, leaving along `leave` made a unit vector, with no bend.
-/// No face is read, so `leave` may lie in none.
-///
-/// # Errors
-/// `InvalidInput` for a station count outside [`MIN_STATIONS`] ..= [`MAX_STATIONS`], a `leave`
-/// that is not finite or has no length, or a chain that is empty or does not join; those of the
-/// chain's lengths and evaluations.
-pub fn section_positions(
-    k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
-    chain: &[crate::topology::EdgeId],
-    leave: Vec3,
-    stations: usize,
-) -> Result<Vec<SectionFrame>> {
-    let invalid = |reason| SolidError::invalid_input(OP_POSITIONS, reason);
-    if !(MIN_STATIONS..=MAX_STATIONS).contains(&stations) {
-        return Err(invalid("a section's frames take 2 to 257 stations"));
-    }
-    if !finite(leave) {
-        return Err(invalid("a leave direction that is not finite"));
-    }
-    let leave = leave
-        .unitize()
-        .map_err(|_| invalid("a leave direction of no length"))?;
-    Ok(walk_chain(k, b, chain)?
-        .stations(k, stations)?
-        .into_iter()
-        .map(|s| SectionFrame {
-            p: s.p,
-            leave,
-            bend: Vec3::ZERO,
-            bend_change: Vec3::ZERO,
-        })
-        .collect())
-}
-
 const OP_TURNS: &str = "sweep::section_blend::open_section_turns";
 
 /// Which open cross-sections of a blend to turn round, given each one's first and last point in
@@ -1104,8 +1063,9 @@ struct Run {
     backwards: bool,
 }
 
-/// An edge chain walked for its frames ([`walk_chain`]).
-struct Walk {
+/// An edge chain walked for its frames: what [`walk_chain`] returns, and what
+/// [`Walk::station_points`] reads.
+pub struct Walk {
     runs: Vec<Run>,
     /// The faces bounding every edge of the chain.
     faces: Vec<crate::topology::FaceId>,
@@ -1121,7 +1081,7 @@ struct Walk {
 /// # Errors
 /// `InvalidInput` for a chain that is empty or does not join end to start, or an edge without
 /// a curve; those of the topology and the evaluation.
-fn walk_chain(
+pub fn walk_chain(
     k: &crate::kernel::Kernel,
     b: &crate::topology::Brep,
     chain: &[crate::topology::EdgeId],
@@ -1284,6 +1244,19 @@ impl Walk {
             });
         }
         Ok(out)
+    }
+
+    /// The points of `count` stations at even arc length along the chain, its ends included:
+    /// the stations [`section_frames`] reads its frames at.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a count outside [`MIN_STATIONS`] ..= [`MAX_STATIONS`]; those of the
+    /// lengths and evaluations.
+    pub fn station_points(&self, k: &crate::kernel::Kernel, count: usize) -> Result<Vec<Point3>> {
+        if !(MIN_STATIONS..=MAX_STATIONS).contains(&count) {
+            return Err(frames_invalid("a section's frames take 2 to 257 stations"));
+        }
+        Ok(self.stations(k, count)?.into_iter().map(|s| s.p).collect())
     }
 }
 
