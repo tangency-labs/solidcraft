@@ -2677,6 +2677,14 @@ impl SolveApp {
                         self.set_status(status, false);
                     }
                 }
+                // A flat export says what it left out: the file is written, so nothing else would (#32451).
+                "sketch.export_dxf" | "sketch.export_svg" => {
+                    if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_status(language.diagnostic(w).to_string(), false);
+                    }
+                }
                 // A linked design that couldn't be read keeps its bodies without history: say which and why.
                 "component.break_link" => {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {

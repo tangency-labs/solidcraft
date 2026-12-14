@@ -2916,8 +2916,6 @@ EOF
         s
     }
 
-    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
-    /// pattern's exact path), and they read back as those curves.
     /// A flat export cannot hold 3D curves: one with nothing else says so rather than writing
     /// an empty drawing or claiming the sketch has no curves, and one with flat curves too
     /// writes them and warns of what it left out.
@@ -2957,6 +2955,8 @@ EOF
         assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
     }
 
+    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
+    /// pattern's exact path), and they read back as those curves.
     #[test]
     fn export_dxf_curves_exact_writes_spline_and_ellipse() {
         let mut s = dxf_curves_sketch();
