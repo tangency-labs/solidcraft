@@ -1,3 +1,27 @@
+#[cfg(target_os = "android")]
+#[test]
+fn android_preview_refuses_plugin_commands_before_reading_or_writing_files() {
+    use serde_json::json;
+    assert!(!std::hint::black_box(super::available()));
+    assert!(!std::hint::black_box(super::install::NETWORK_INSTALLS));
+    let mut session = crate::Session::default();
+    let before = session.doc.to_json();
+    let history = (session.undo.len(), session.redo.len());
+    for (command, args) in [
+        ("plugin.install", json!({"path":"/unavailable/package.zip"})),
+        ("plugin.install", json!({"url":"https://github.com/example/example","dry_run":true})),
+        ("plugin.inspect", json!({"path":"/unavailable/plugin"})),
+        ("plugin.run", json!({"path":"/unavailable/plugin","approval":"previously-approved","entry":"make"})),
+    ] {
+        let error = session.execute(command, &args).unwrap_err().to_string();
+        assert!(error.contains("disabled in this Android preview"), "{command}: {error}");
+    }
+    assert_eq!(session.execute("plugin.list", &json!({})).unwrap()["plugins"], json!([]));
+    assert!(session.plugin_state.plugins_dir().is_none());
+    assert_eq!(session.doc.to_json(), before);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+}
+
 /// Sessions made in the engine's own tests start with the time-limit clock stopped, so how busy the machine is
 /// cannot change a result; the tests of the time limit itself set it running. Cargo builds one feature set per build: building a test target beside an app (`--all-targets`
 /// with ui-egui) compiles the `test-support` hooks into the app too. So only test code may stop a

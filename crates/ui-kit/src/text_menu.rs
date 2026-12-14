@@ -212,7 +212,7 @@ fn clipboard_text() -> Option<String> {
     {
         TEST_CLIPBOARD.with(|c| c.borrow().clone())
     }
-    #[cfg(all(not(test), not(target_arch = "wasm32"), not(target_os = "ios")))]
+    #[cfg(all(not(test), not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
     {
         arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
     }
@@ -220,7 +220,7 @@ fn clipboard_text() -> Option<String> {
     {
         solidcraft_window_gpu::ios_clipboard_text().filter(|t| !t.is_empty())
     }
-    #[cfg(all(not(test), target_arch = "wasm32"))]
+    #[cfg(all(not(test), any(target_arch = "wasm32", target_os = "android")))]
     {
         None
     }
@@ -346,7 +346,7 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
 /// Keep the software keyboard active and scroll a focused editable field back into view
 /// when a docked mobile keyboard shrinks `content_rect` and temporarily clips it.
 pub(crate) fn keep_clipped_mobile_ime(ui: &Ui, response: &Response, mutable: bool, secret: bool) {
-    keep_clipped_mobile_ime_when(ui, response, mutable, secret, cfg!(target_os = "ios"));
+    keep_clipped_mobile_ime_when(ui, response, mutable, secret, cfg!(any(target_os = "ios", target_os = "android")));
 }
 
 fn keep_clipped_mobile_ime_when(ui: &Ui, response: &Response, mutable: bool, secret: bool, enabled: bool) {

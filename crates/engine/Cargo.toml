@@ -180,14 +180,14 @@ craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
 
-[target.'cfg(all(any(unix, windows), not(target_os = "ios")))'.dependencies]
+[target.'cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))'.dependencies]
 # Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the
 # Windows build use the HKCU proxy settings without changing the environment-first behaviour.
-# Desktop downloads are not available on iOS; do not link their TLS implementation.
+# Desktop downloads are not available in mobile hosts; do not link their TLS implementation.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The symbol-index helper uses desktop dyld APIs unavailable in libc on iOS.
-# iOS uses std::backtrace for ordinary unstripped development binaries.
+# Mobile hosts use std::backtrace for ordinary unstripped development binaries.
 backtrace = "0.3"
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as

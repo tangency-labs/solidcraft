@@ -198,6 +198,32 @@ pub enum PencilEvent {
     },
 }
 
+/// A native stylus sample with its source retained, separate from finger contacts.
+/// Android supplies these for stylus and eraser tools, including Samsung S Pen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenEvent {
+    /// Device that produced the sample.
+    pub device_id: DeviceId,
+    /// Contact identity, shared by samples from the same device and pointer.
+    pub id: u64,
+    /// Contact or hover lifecycle, interpreted together with `hovering`.
+    pub phase: TouchPhase,
+    /// True for hover, which never implies a tip press.
+    pub hovering: bool,
+    /// The OS explicitly identified the eraser end of the stylus.
+    pub eraser: bool,
+    /// Position relative to the window in physical pixels.
+    pub position: PhysicalPosition<f64>,
+    /// Normalized pressure as reported by the OS; absent for hover.
+    pub pressure: Option<f64>,
+    /// Angle above the screen plane in radians, when reported.
+    pub altitude_angle: Option<f64>,
+    /// Angle from +x towards +y around the screen normal, in radians.
+    pub azimuth_angle: Option<f64>,
+    /// Pointer button bits: 1 tip, 2 primary barrel, 4 secondary barrel, 32 eraser.
+    pub buttons: u16,
+}
+
 /// Describes an event from a [`Window`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowEvent {
@@ -382,6 +408,9 @@ pub enum WindowEvent {
     /// Apple Pencil hover, double-tap or squeeze, delivered only on supported iPad hardware.
     /// Unlike `DoubleTapGesture`, this is an interaction with the Pencil, not the screen.
     Pencil(PencilEvent),
+
+    /// A native pen or eraser contact or hover sample, retaining tool identity.
+    Pen(PenEvent),
 
     /// Two-finger rotation gesture.
     ///
