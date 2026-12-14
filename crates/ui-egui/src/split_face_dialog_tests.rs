@@ -505,13 +505,18 @@ fn a_plane_clicked_again_stays_the_tool() {
     let (yz, xy) = (Sel::Plane { name: "YZ".into(), feature: None }, Sel::Plane { name: "XY".into(), feature: None });
     let mut d = split_dialog(&h, ON_SHEET, Vec::new(), None);
     assert_eq!(d.inputs.len(), 3);
-    d.active = 1;
     let s = &h.app.session;
+    // Each click is in the Splitting tool field: a plane picked moves the dialog on to the next
+    // input, as it did before 3D curves.
+    d.active = 1;
     d.pick(s, yz.clone());
+    d.active = 1;
     d.pick(s, yz.clone());
     assert_eq!(d.inputs[1].items, vec![yz.clone()], "a second click keeps the plane");
+    d.active = 1;
     d.pick(s, xy.clone());
     assert_eq!(d.inputs[1].items, vec![xy], "another plane replaces it");
+    d.active = 1;
     d.pick(s, wire(sketch, w1));
     d.pick(s, wire(sketch, w2));
     crate::dialogs_surface::tidy_split_tool(&mut d.inputs[1].items);

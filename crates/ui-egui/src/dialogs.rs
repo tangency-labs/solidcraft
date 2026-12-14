@@ -1986,6 +1986,13 @@ impl Dialog {
         {
             input.multi = true;
         }
+        // Split Face's tool takes the 3D curves selected, all of them (#22414).
+        if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && crate::dialogs_surface::split_tool_takes_several(s, &preselection)
+            && let Some(input) = d.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            input.multi = true;
+        }
         crate::pattern_components::start_with_components(&mut d, s, &preselection);
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
@@ -3329,13 +3336,20 @@ impl Dialog {
                 }
             }
         }
-        // Split Face's tool: a plane, a face or a planar sketch's curve replaces the picks as a
-        // one-pick input does (clicking it again keeps it); 3D curves add up.
+        // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
+        // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
+        // and the input takes several picks while they are its picks.
         if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
             && self.active == crate::dialogs_surface::SPLIT_TOOL
-            && crate::dialogs_surface::split_tool_pick_is_whole(s, &picked)
         {
-            inp.items = picked.into_iter().take(1).collect();
+            if crate::dialogs_surface::split_tool_pick_is_whole(s, &picked) {
+                inp.items = picked.into_iter().take(1).collect();
+            } else {
+                inp.multi = true;
+                inp.toggle(picked);
+                crate::dialogs_surface::tidy_split_tool(&mut inp.items);
+            }
+            inp.multi = crate::dialogs_surface::split_tool_takes_several(s, &inp.items);
         } else {
             inp.toggle(picked);
         }

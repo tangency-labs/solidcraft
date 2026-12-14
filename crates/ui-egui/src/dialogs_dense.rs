@@ -900,6 +900,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         enter |= crate::boundary_curves::input_rows(app, d, host);
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         // The faces and the splitting tool, the tool's curves one card each, then the direction.
+        crate::dialogs_surface::sync_split_tool(&app.session, &mut d.inputs);
         picks_range(host, d, &app.session, 0..crate::dialogs_surface::SPLIT_TOOL + 1, PickLayout::Group);
         crate::dialogs_surface::split_curve_cards(app, d, host);
         let n = d.inputs.len();

@@ -567,9 +567,10 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
-            // curves, each one picked (#22414). Several picks are 3D curves of one sketch: a
-            // plane or face picked replaces the others ([`tidy_split_tool`]).
-            SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, true).tip("ui.split_face_tool_tip"),
+            // curves, each one picked (#22414). One pick, as before 3D curves: a plane, a face or
+            // a planar sketch's curve shows by name and moves on to the next input. Only while
+            // its picks are 3D curves of one sketch does it take several ([`sync_split_tool`]).
+            SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false).tip("ui.split_face_tool_tip"),
             // The direction the sketch's curves are swept along (optional).
             SelInput::new("Direction", AXES | EDGES, false).tip("ui.split_face_direction_tip"),
         ],
@@ -917,6 +918,22 @@ pub(crate) fn split_tool_pick_is_whole(s: &solidcraft_engine::Session, picked: &
     })
 }
 
+/// Whether Split Face's tool picks are 3D curves, so the tool takes several picks (one card each).
+/// A plane, a face or a planar sketch's curve is one pick, as the input took it before 3D curves
+/// (#22414): it shows by name and moves on to the next input.
+pub(crate) fn split_tool_takes_several(s: &solidcraft_engine::Session, picks: &[Sel]) -> bool {
+    !picks.is_empty() && !split_tool_pick_is_whole(s, picks)
+}
+
+/// Split Face's tool after its picks change: what one split can take ([`tidy_split_tool`]), and
+/// several picks only while those are 3D curves ([`split_tool_takes_several`]).
+pub(crate) fn sync_split_tool(s: &solidcraft_engine::Session, inputs: &mut [SelInput]) {
+    if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
+        tidy_split_tool(&mut tool.items);
+        tool.multi = split_tool_takes_several(s, &tool.items);
+    }
+}
+
 /// The tool picks Split Face shows as one card each: every curve picked, unless the tool is one
 /// plane, face or curve of a planar sketch (one reference, which its pick field shows alone). A
 /// curve the edited split names but its sketch no longer holds gets a card too, so it can be
@@ -1001,6 +1018,7 @@ pub(crate) fn split_curve_cards(app: &SolveApp, d: &mut crate::dialogs::Dialog, 
         && at < tool.items.len()
     {
         tool.items.remove(at);
+        tool.multi = split_tool_takes_several(s, &tool.items);
         host.request_repaint();
     }
 }
@@ -2329,6 +2347,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         for (inp, items) in ins.iter_mut().zip(fill) {
             inp.items = items;
         }
+    }
+    if matches!(k, Surf::SplitFace { .. }) {
+        // A plane, face or planar sketch tool reopens as the one pick it was; 3D curves as several.
+        sync_split_tool(s, &mut ins);
     }
     Some((Kind::Surface(k), ins, kept))
 }
