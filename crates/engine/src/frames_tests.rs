@@ -3017,3 +3017,13 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
     let v = body_volume(&s, "Block");
     assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }
+
+#[test]
+fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
+    use crate::frames::{BODY_NAME_KEYS, K, table};
+    for spec in crate::cmd::command_specs() {
+        for (key, kind) in table(spec.id) {
+            assert!(!matches!(kind, K::Body) || BODY_NAME_KEYS.contains(key), "{}: `{key}` names bodies", spec.id);
+        }
+    }
+}

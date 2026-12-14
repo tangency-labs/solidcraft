@@ -3717,41 +3717,32 @@ impl Session {
     /// script that names it as it wrote it keeps working, and the features it adds store the name
     /// that builds. A body whose name really has spaces (a 0.62 design's) is found as given.
     /// Returns whether anything changed.
-    fn trim_body_names(&self, params: &mut Value) -> bool {
+    fn trim_body_names(&self, id: &str, params: &mut Value) -> bool {
         match params {
-            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_body_names(v) | changed),
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_body_names(id, v) | changed),
             Value::Object(map) => {
                 // A selection (`{"type": "body", "name": ..}`) names its body with `name`.
                 let selected = map.get("type").and_then(Value::as_str) == Some("body");
                 map.iter_mut().fold(false, |changed, (key, v)| {
-                    let names_bodies = matches!(
-                        key.as_str(),
-                        "body"
-                            | "bodies"
-                            | "target"
-                            | "targets"
-                            | "target_bodies"
-                            | "tool"
-                            | "tools"
-                            | "tool_bodies"
-                            | "path_body"
-                            | "face_body"
-                            | "keep_body"
-                    ) || (selected && key == "name");
-                    let trimmed = match v {
-                        Value::String(name) if names_bodies => self.trim_body_name(name),
-                        Value::Array(names) if names_bodies => names.iter_mut().fold(false, |changed, v| {
-                            (match v {
-                                Value::String(name) => self.trim_body_name(name),
-                                other => self.trim_body_names(other),
-                            }) | changed
-                        }),
-                        other => self.trim_body_names(other),
-                    };
+                    let names_bodies = frames::BODY_NAME_KEYS.contains(&key.as_str())
+                        || (selected && key == "name")
+                        || (id == "inspect.compare" && matches!(key.as_str(), "a" | "b"))
+                        || (id == "inspect.clearance" && key == "pairs");
+                    let trimmed = if names_bodies { self.trim_named(id, v) } else { self.trim_body_names(id, v) };
                     trimmed | changed
                 })
             }
             _ => false,
+        }
+    }
+
+    /// The value of a key that names bodies: a name, or a list of names, of `[a, b]` pairs or of
+    /// `{body, near}` plates.
+    fn trim_named(&self, id: &str, value: &mut Value) -> bool {
+        match value {
+            Value::String(name) => self.trim_body_name(name),
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_named(id, v) | changed),
+            other => self.trim_body_names(id, other),
         }
     }
 
@@ -5533,7 +5524,7 @@ impl Session {
         }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
         let mut trimmed = params.clone();
-        let params = if self.trim_body_names(&mut trimmed) { &trimmed } else { params };
+        let params = if self.trim_body_names(spec.id, &mut trimmed) { &trimmed } else { params };
         spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.

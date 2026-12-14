@@ -1091,6 +1091,16 @@ fn a_script_that_names_a_body_with_the_spaces_it_made_it_with_still_builds() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let e = s.execute("solid.move", &json!({"bodies": [" Gone "], "translate": [0, 1, 0]})).unwrap_err().to_string();
     assert!(e.contains(" Gone "), "a name no body has is quoted as given: {e}");
+
+    // `participants`, the plate lists and clearance pairs name bodies too.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 3, "body_name": " Base "}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 3, "height": 20, "operation": "new", "body_name": " Wall "}));
+    run(&mut s, "solid.move", json!({"bodies": [" Wall "], "translate": [5, 20, 3]}));
+    run(&mut s, "inspect.clearance", json!({"pairs": [[" Base ", " Wall "]]}));
+    run(&mut s, "solid.tab_slot", json!({"tab_plates": [" Wall "], "slot_plates": [{"body": " Base "}]}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 3], "diameter": 2, "participants": [" Base "]}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
 /// #26155: a 0.001 mm projected emboss or deboss on a planar face is shallower than geometric face
