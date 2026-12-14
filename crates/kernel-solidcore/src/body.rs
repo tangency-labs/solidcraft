@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{Contact, EdgeCurveKind, EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
+use crate::{Contact, EdgeCurveKind, EdgeLines, EdgeOnFace, KernelError, OpenStretch, Result, SeamExtreme, SeamExtremes, SideEdges, guard};
 
 /// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
 /// are none (solidcore-ops' own).
@@ -309,10 +309,10 @@ pub struct Body {
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
-    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
-    /// far a hit may stand off the exact box. Worked out on first use and shared by clones
-    /// because they share the record.
-    pub(crate) ray_tolerance: std::sync::Arc<std::sync::OnceLock<f64>>,
+    /// What a ray's culling reads besides the exact box ([`RayKept`]): worked out on first use
+    /// and shared by clones because they share the record. One field, so the body does not
+    /// grow (it is held by value in large enums).
+    pub(crate) ray_kept: std::sync::Arc<RayKept>,
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
@@ -363,6 +363,17 @@ pub struct Body {
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
 pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
+
+/// What a body's ray culling keeps beside its exact box, each worked out on first use.
+#[derive(Debug, Default)]
+pub(crate) struct RayKept {
+    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
+    /// far a hit may stand off the body's box.
+    tolerance: std::sync::OnceLock<f64>,
+    /// The box rays are culled and ordered by while the exact box is not measured
+    /// ([`Body::ray_box`]); kept only once worked out, so a failure (a cancellation) is tried again.
+    bounds: std::sync::OnceLock<Aabb3>,
+}
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
@@ -957,31 +968,6 @@ pub struct Refusal {
     pub internal: bool,
 }
 
-/// The largest normal angle and curvature jump along one seam ([`Body::seam_extremes`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SeamExtreme {
-    /// The edge, by its index in the record.
-    pub edge: usize,
-    /// G1: the largest angle between the two faces' outward normals, degrees.
-    pub normal_angle_deg: f64,
-    /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
-    pub curvature_jump_per_mm: f64,
-    /// Whether every station is within the angle and curvature tolerances. The gap is not
-    /// judged: a fit sewn within its own tolerance may leave one past Inspect Continuity's.
-    pub smooth_at_stations: bool,
-    /// Whether the kernel proves the normals part by more than the angle tolerance somewhere.
-    pub kink_proved: bool,
-}
-
-/// Every seam between two faces of a body, each with its extremes ([`Body::seam_extremes`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeamExtremes {
-    /// The seams measured, in record order.
-    pub seams: Vec<SeamExtreme>,
-    /// Seams between two faces of which no station measured, in record indices.
-    pub unmeasured: Vec<usize>,
-}
-
 /// One seam's extremes from solidcore's report, judged at `tolerances` as solidcore judges the
 /// stations (each largest value at most its tolerance), for the angle and the curvature only;
 /// `None` when no station measured them.
@@ -1139,7 +1125,7 @@ impl Body {
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
@@ -1528,6 +1514,14 @@ impl Body {
                 Ok(None)
             }
         }
+    }
+
+    /// Edge `edge` (canonical index) as a datum ([`solidcraft_kernel_api::EdgeDatum`]), as the
+    /// kernel holding the body reads it ([`solidcraft_kernel_api::HeldBody::edge_datum`]).
+    /// `None` when no other kernel holds it or its kernel gives no answer (an error or a panic is
+    /// logged), or past the body's edges: the record answers then.
+    pub fn held_edge_datum(&self, edge: usize) -> Option<solidcraft_kernel_api::EdgeDatum> {
+        self.held_item_answer("edge datum", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_datum(id)).ok().flatten()
     }
 
     /// The curve edge `edge` (canonical index) runs on, over the edge ([`EdgeCurve`]); `None`
@@ -2146,7 +2140,7 @@ impl Body {
 
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
     /// oriented face's `forward`, the side the record walks it by).
-    pub(crate) fn face_forward(&self, index: usize) -> bool {
+    pub fn face_forward(&self, index: usize) -> bool {
         self.record
             .shells
             .iter()
@@ -2444,18 +2438,27 @@ impl Body {
     /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
     /// not converted now.
     pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        self.ops_body_unkept_read().ok().flatten()
+    }
+
+    /// [`Body::ops_body_unkept`], telling a body that has no form (a mesh, or one whose
+    /// conversion is refused for good: `Ok(None)`, the same answer every time) from a conversion
+    /// that failed now (`Err`), which a caller that keeps what it reads must not keep.
+    pub(crate) fn ops_body_unkept_read(&self) -> std::result::Result<Option<OpsForm>, ()> {
         if let Some(own) = self.own() {
-            return own.ops_body_unkept();
+            return own.ops_body_unkept_read();
         }
         if self.is_mesh() || self.ops.refusal().is_some() {
-            return None;
+            return Ok(None);
         }
         if let Some(form) = self.ops.get() {
-            return Some(form);
+            return Ok(Some(form));
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
+            .map(|form| Some(std::sync::Arc::new(form)))
+            .map_err(|e| log::debug!("no form for this look: {e}"))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -2528,9 +2531,9 @@ impl Body {
             // Each edge on the exact curve its kernel gives ([`Body::edge_exact`]).
             let edges = self.topology().edge_count();
             let line = |i: usize| edge_points(&edge_of_exact(self.edge_exact(i)?), chord).ok().map(|pts| (i, pts));
-            return EdgeLines((0..edges).filter_map(line).collect());
+            return EdgeLines::new((0..edges).filter_map(line).collect());
         }
-        EdgeLines(self.record.edges.iter().enumerate().filter_map(|(i, e)| edge_points(e, chord).ok().map(|pts| (i, pts))).collect())
+        EdgeLines::new(self.record.edges.iter().enumerate().filter_map(|(i, e)| edge_points(e, chord).ok().map(|pts| (i, pts))).collect())
     }
 
     /// The face of `self` nearest `p` and its exact distance, or `None` for a mesh body or empty body.
@@ -2580,6 +2583,32 @@ impl Body {
         let (ops, order) = &*form;
         let boxes = ops.face_boxes(order).ok()?;
         Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
+    }
+
+    /// For each face, in face order, whether its box ([`Body::face_boxes`]) lies within `tol`
+    /// plus the body's largest vertex or edge band of `p`. [`Body::point_lies_on_face`] also
+    /// takes a surface foot within a vertex's or an edge's band (the larger of `tol`, the
+    /// body's tolerance and that vertex's or edge's own) as on the face, and such a foot may lie
+    /// outside the face's box by that band (#31281 review): a face whose box is further than
+    /// `tol` plus the largest band cannot hold `p`, so only the others are kept. `None` for a
+    /// mesh body, or one the kernel can't take or box.
+    #[must_use]
+    pub fn faces_near(&self, p: Vec3, tol: f64) -> Option<Vec<bool>> {
+        let r = &*self.record;
+        let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(r.tolerance.max(tol), f64::max);
+        let reach = tol + band;
+        Some(self.face_boxes()?.iter().map(|b| b.distance_to(p) <= reach).collect())
+    }
+
+    /// Whether blends made in one call on `before`, giving this body, kept to their copies
+    /// (#6478): every group of faces they added or changed lies near the picks of exactly one
+    /// copy (`copies`, each copy's pick points on the edges it blends), judged from both bodies'
+    /// face boxes within the larger tolerance ([`cad_geom::blend_groups::blends_kept_apart`]).
+    /// `false` when either body gives no face boxes (a mesh, or one the kernel can't box).
+    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>]) -> bool {
+        let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
+        let tol = self.tolerance().max(before.tolerance());
+        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -3071,7 +3100,7 @@ impl Body {
             volume: self.volume.clone(),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -3120,7 +3149,7 @@ impl Body {
             mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -5202,12 +5231,54 @@ impl Body {
         Ok(points.into_iter().map(Vec3::from).collect())
     }
 
-    /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
-    /// (with a conservative tolerance margin, from the largest of the record's tolerance and its
-    /// edges', [`Body::ray_tolerance`]). Returns `true` when exact bounds are unavailable or empty
-    /// so callers using this for culling never skip a body prematurely.
+    /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
+    /// loose one is already kept, so a pick needs no warm-up for this body.
+    pub(crate) fn has_ray_box(&self) -> bool {
+        self.has_cached_bounds() || self.ray_kept.bounds.get().is_some()
+    }
+
+    /// A box every point of the body lies in, for culling and ordering rays
+    /// ([`Body::ray_meets_exact_bounds`], [`Body::ray_bounds_entry`]): the exact box
+    /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's ray box
+    /// (`solidcore_ops::Body::ray_bounds`: its vertices' and its edges' and faces' own boxes,
+    /// each grown by its tolerance, and the surface box of each face linear in one direction,
+    /// which the vertices and edges alone do not hold where it bulges between interior knots;
+    /// no extremum solved), worked out once and kept with the body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
+    /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
+    /// screw), all of it on the first pick. A body with no kernel form of its own takes the
+    /// exact box as before, and so do a body another kernel holds (its kernel gives the box
+    /// without an export, which would fail for good where the kernel cannot export) and a rigidly
+    /// placed copy (its template's box is measured once for every copy, where a loose box would
+    /// make each copy's own record). A loose box that fails (a cancellation) is not kept: the
+    /// next ray tries again, and this one gets `None`, which culls nothing. `None` when no box is
+    /// available.
+    pub(crate) fn ray_box(&self) -> Option<Aabb3> {
+        if let Some(bb) = self.cached_bounds() {
+            return Some(bb);
+        }
+        if self.is_mesh() || self.has_cached_bounds() || self.held_body().is_some() || self.record.lazy().is_some() {
+            return self.exact_bounds().ok();
+        }
+        if let Some(bb) = self.ray_kept.bounds.get() {
+            return Some(*bb);
+        }
+        match self.ops_body() {
+            Some(form) => {
+                let (lo, hi) = form.0.ray_bounds().ok()?;
+                let bb = Aabb3 { min: v3(lo), max: v3(hi) };
+                Some(*self.ray_kept.bounds.get_or_init(|| bb))
+            }
+            None => self.exact_bounds().ok(),
+        }
+    }
+
+    /// Whether the forward ray from `origin` along `dir` meets this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one), with a conservative tolerance margin,
+    /// from the largest of the record's tolerance and its edges' ([`Body::ray_tolerance`]).
+    /// Returns `true` when no box is available or it is empty, so callers using this for culling
+    /// never skip a body prematurely.
     pub fn ray_meets_exact_bounds(&self, origin: Vec3, dir: Vec3) -> bool {
-        let Ok(bb) = self.exact_bounds() else { return true };
+        let Some(bb) = self.ray_box() else { return true };
         if bb.is_empty() {
             return true;
         }
@@ -5225,7 +5296,7 @@ impl Body {
     /// exact box, as [`Body::fire_ray`] accepts a hit that far off a face. Worked out once and kept
     /// with the body.
     pub fn ray_tolerance(&self) -> f64 {
-        *self.ray_tolerance.get_or_init(|| {
+        *self.ray_kept.tolerance.get_or_init(|| {
             if self.held_body().is_some() {
                 // The tolerances its kernel gives ([`Body::edge_tolerance`], [`Body::tolerance`]).
                 let edges = self.topology().edge_count();
@@ -5388,15 +5459,15 @@ impl Body {
         )
     }
 
-    /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
-    /// ([`Body::exact_bounds`], measured once and kept with the body), grown by the margin
+    /// Where the forward ray from `origin` along `dir` enters this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one, kept with the body), grown by the margin
     /// [`Body::ray_meets_exact_bounds`] grows it by (from [`Body::ray_tolerance`]): the distance along the ray, 0 when it starts
     /// inside, `None` exactly where [`Body::ray_meets_exact_bounds`] is `false`. No hit of the
     /// ray on the body ([`Body::fire_ray`]) is nearer, so a caller fires at bodies nearest entry
-    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when the exact
-    /// bounds are unavailable or empty, so such a caller never skips a body it should fire at.
+    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when no box is
+    /// available or it is empty, so such a caller never skips a body it should fire at.
     pub fn ray_bounds_entry(&self, origin: Vec3, dir: Vec3) -> Option<f64> {
-        let Ok(bb) = self.exact_bounds() else { return Some(0.0) };
+        let Some(bb) = self.ray_box() else { return Some(0.0) };
         if bb.is_empty() {
             return Some(0.0);
         }
@@ -5577,10 +5648,25 @@ impl Body {
 
     /// How the body's lumps meet (positions as in [`Body::lumps`]): each pair that shares a face,
     /// an edge or a vertex, with the most it shares, read from the record. Pairs not listed are
-    /// apart. Empty for a mesh body or a body in one piece.
+    /// apart. Empty for a mesh body or a body in one piece (told by its topology, no record
+    /// read). A body another kernel holds asks its kernel first
+    /// ([`solidcraft_kernel_api::HeldBody::region_contacts`]): an answer naming a pair that is
+    /// not two lumps, lower first, is logged and the record answers, as when the kernel gives
+    /// none; its refusal or panic is returned.
     pub fn region_contacts(&self) -> Result<Vec<brep::part::RegionContact>> {
         if self.is_mesh() {
             return Ok(Vec::new());
+        }
+        let lumps = self.material_region_count();
+        if lumps < 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(held) = self.held_body() {
+            match crate::guard("region contacts", || held.region_contacts().transpose().map_err(KernelError::from))? {
+                Some(given) if given.iter().all(|c| c.regions[0] < c.regions[1] && c.regions[1] < lumps) => return Ok(given),
+                Some(_) => log::warn!("the body {} holds names a pair of lumps it does not have; its record answers", held.backend()),
+                None => {}
+            }
         }
         // Cutting a body into its lumps is solidcore's operation, on its own form of the body.
         self.kernel_record().region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
@@ -5877,25 +5963,6 @@ fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
         return chord;
     }
     chord.min((b.diagonal() * 1e-3).max(1e-9))
-}
-
-/// A body's edges as polylines ([`Body::edge_lines`]), by record edge index.
-#[derive(Clone, Debug, Default)]
-pub struct EdgeLines(Vec<(usize, Vec<Vec3>)>);
-
-impl EdgeLines {
-    /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
-    /// `p` is not a finite point.
-    pub fn nearest(&self, p: Vec3) -> Option<usize> {
-        if !p.is_finite() {
-            return None;
-        }
-        self.0
-            .iter()
-            .map(|(i, pts)| (pts.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), *i))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, i)| i)
-    }
 }
 
 /// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
