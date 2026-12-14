@@ -30,7 +30,7 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
     // Its box is the square round its circle, which holds its number: what a centre style that
-    // breaks at balloons keeps its centre lines out of.
+    // breaks at text keeps its centre lines out of.
     let mut layout = Layout { text_boxes: vec![text_box(centre, Vec2::X, Vec2::new(radius, radius))], ..Layout::default() };
     if let Some(tip) = tip {
         match leader(tip, centre, radius, line_mm) {

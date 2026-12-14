@@ -113,7 +113,7 @@ use solidcraft_render::{FaceAppearance, ProductScene, VisualStyle};
 use solidcraft_sketch::PaperFonts;
 use solidcraft_viewport::surface::OpaqueSurface;
 
-use crate::drawing_dimension_paper::ViewShape;
+use crate::drawing_dimension_paper::{ViewShape, text_box};
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
@@ -1339,7 +1339,7 @@ fn built_sheet(
             mark.group = Some(moved(group, *centre));
         }
     }
-    assembly.add_note_obstacles(s, drawing, &texts);
+    assembly.add_text_obstacles(s, drawing, &texts, &labels);
     assembly.add_centre_annotations(marks);
     assembly.add_labels(&labels);
     // Tables paint in their own band, under the sheet's own notes, so a note placed on one stays readable.
@@ -2710,7 +2710,10 @@ struct SheetText {
     group: Group,
     fonts: Vec<Font>,
     why: Option<String>,
-    /// Its text's boxes on the sheet ([`crate::drawing_dimension_paper::Layout::text_boxes`]).
+    /// The view a placed symbol's text is drawn from, its group and boxes centred on it; none for
+    /// what is drawn from the sheet's corner.
+    view: Option<u64>,
+    /// Its text's boxes, as its group is placed ([`crate::drawing_dimension_paper::Layout::text_boxes`]).
     boxes: Vec<[Vec2; 4]>,
 }
 
@@ -2784,15 +2787,17 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     let line_mm = sheet_note_line_mm(d, at);
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let mut pending = false;
-    let mut set = |object: u64, paper: crate::drawing_dimension_paper::OnPaper| {
+    let mut set = |object: u64, view: Option<u64>, paper: crate::drawing_dimension_paper::OnPaper| {
         pending |= paper.pending;
-        SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why, boxes: paper.layout.text_boxes }
+        SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why, view, boxes: paper.layout.text_boxes }
     };
     let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
         let state = s.model.state();
         let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
-        texts.extend(on.iter().zip(read).map(|(note, text)| set(note.id, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, &fonts))));
+        texts.extend(
+            on.iter().zip(read).map(|(note, text)| set(note.id, None, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, &fonts))),
+        );
     }
     // Each placement's texts read the sheet's fields as a note's do and its prompts from its own answers.
     for mark in &lettered {
@@ -2801,11 +2806,11 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
             let values = solidcraft_doc::drawing::fields::Values { answers: Some(&mark.placed.answers), ..*values };
             mark.symbol.texts().map(|content| values.text(content)).collect::<Vec<String>>()
         });
-        texts.push(set(mark.placed.id, symbol::text_group(&mark.placed, &mark.symbol, &read, &fonts)));
+        texts.push(set(mark.placed.id, mark.placed.anchor.view(), symbol::text_group(&mark.placed, &mark.symbol, &read, &fonts)));
     }
     for tag in tags {
         let shows = crate::drawing_revision_paper::shows(&d.revisions, tag);
-        texts.push(set(tag.id, crate::drawing_revision_paper::tag_group(tag, &shows, line_mm, &fonts)));
+        texts.push(set(tag.id, None, crate::drawing_revision_paper::tag_group(tag, &shows, line_mm, &fonts)));
     }
     (texts, pending)
 }
@@ -3002,6 +3007,28 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
     })
 }
 
+/// Where the middle of `label` sits on the sheet, for its view centred at `centre` with `boundary`
+/// round it and `beside` drawn for it (both centred on the view) ([`label_place`]).
+fn label_centre(label: &SetLabel, centre: Vec2, boundary: Option<Aabb2>, beside: &[Aabb2]) -> Vec2 {
+    centre + label_place(label.offset, label.half, boundary, beside)
+}
+
+/// Whether an annotation of `kind` carries text that breaks a centre mark or line crossing it when
+/// the drawing's centre style breaks at text ([`CentreStyle::break_at_text`]): the one list. A
+/// dimension's text breaks them whatever the style; a table is a box of cells, not text on a line.
+fn carries_text(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::Note
+            | ObjectKind::Balloon
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature
+            | ObjectKind::ViewLabel
+            | ObjectKind::PlacedSymbol
+            | ObjectKind::RevisionTag
+    )
+}
+
 /// The box round view `id`'s label on its sheet, for the view `placed` on it, as the sheet places
 /// it ([`Assembly::add_labels`]): none when it draws no label, or while its text waits for a font to
 /// fall back to (the window's fonts, which never wait). A label placed by its view keeps clear of the
@@ -3026,7 +3053,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
         _ => Vec::new(),
     };
     let boundary = Aabb2 { min: placed.boundary.min - centre, max: placed.boundary.max - centre };
-    let at = centre + label_place(label.offset, label.half, Some(boundary), &beside);
+    let at = label_centre(&label, centre, Some(boundary), &beside);
     Some(group_bounds(&moved(&label.group, at), &label.fonts))
 }
 
@@ -3151,8 +3178,8 @@ impl Assembly {
                             for &annotation in &one.layout.measures {
                                 self.gap_spares.entry(annotation).or_default().push(own.clone());
                             }
-                        } else if self.centre_style.break_at_notes {
-                            // A note's text and a balloon's circle, when the style breaks at them too.
+                        } else if self.centre_style.break_at_text && carries_text(one.kind) {
+                            // A note's text and a balloon's circle, when the style breaks at all text.
                             self.gap_obstacles.boxes.extend(text);
                         }
                         self.objects.extend(SheetObject::on_paper(one.dimension, one.kind, bounds_mm, None).map(banded(DrawnFor::View)));
@@ -3206,16 +3233,36 @@ impl Assembly {
         }
     }
 
-    /// With the drawing's centre style breaking at notes, the boxes of the sheet's own notes in `texts`
-    /// and of the GD&T frames and datum features of the views placed join what breaks a centre
-    /// annotation. A view's notes and balloons joined with [`Assembly::add_dimensions`].
-    fn add_note_obstacles(&mut self, s: &Session, drawing: &Drawing, texts: &[SheetText]) {
-        if !self.centre_style.break_at_notes {
+    /// With the drawing's centre style breaking at text, the boxes of the rest of what carries text
+    /// ([`carries_text`]) join what breaks a centre annotation: the GD&T frames and datum features of
+    /// the views placed, the sheet's `texts` (its own notes, its revision tags and the placed symbols'
+    /// text), and the views' `labels` where [`Assembly::add_labels`] will put them. A view's notes and
+    /// balloons joined with [`Assembly::add_dimensions`].
+    fn add_text_obstacles(&mut self, s: &Session, drawing: &Drawing, texts: &[SheetText], labels: &[SetLabel]) {
+        if !self.centre_style.break_at_text {
             return;
         }
-        let notes = texts.iter().filter(|text| text.group.kind == ObjectKind::Note);
-        self.gap_obstacles.boxes.extend(notes.flat_map(|note| note.boxes.iter().copied()));
-        self.gap_obstacles.boxes.extend(gdt::text_boxes(s, drawing, &self.placed));
+        let mut found = gdt::text_boxes(s, drawing, &self.placed);
+        for text in texts {
+            // A text drawn from a view that isn't placed isn't drawn.
+            let Some(origin) = self.origin(text.view) else { continue };
+            found.extend(text.boxes.iter().map(|corners| (text.group.kind, corners.map(|p| p + origin))));
+        }
+        for (state, (centre, boundary)) in self.states.iter().zip(&self.around) {
+            let Some(label) = labels.iter().find(|label| label.view == state.view && !label.group.items.is_empty()) else { continue };
+            let beside = self.beside.get(&state.view).map_or(&[][..], Vec::as_slice);
+            found.push((ObjectKind::ViewLabel, text_box(label_centre(label, *centre, *boundary, beside), Vec2::X, label.half)));
+        }
+        self.gap_obstacles.boxes.extend(found.into_iter().filter(|(kind, _)| carries_text(*kind)).map(|(_, corners)| corners));
+    }
+
+    /// Where what is drawn from view `view` starts on the sheet: its centre, or the sheet's corner for
+    /// none; none while the view isn't placed.
+    fn origin(&self, view: Option<u64>) -> Option<Vec2> {
+        match view {
+            None => Some(Vec2::ZERO),
+            Some(view) => self.placed.get(&view).map(|(_, centre)| *centre),
+        }
     }
 
     /// Add the sheet's centre annotations after the dimensions have supplied their obstacles.
@@ -3294,7 +3341,7 @@ impl Assembly {
         if label.group.items.is_empty() {
             return LabelState { drawn: false, why: label.why.clone() };
         }
-        let at = centre + label_place(label.offset, label.half, boundary, beside);
+        let at = label_centre(label, centre, boundary, beside);
         match self.add(&label.group, &label.fonts, at, DrawnFor::View) {
             Ok(bounds_mm) => {
                 self.objects.extend(SheetObject::on_paper(label.view, ObjectKind::ViewLabel, bounds_mm, None).map(banded(DrawnFor::View)));
@@ -3456,15 +3503,9 @@ impl Assembly {
         for mark in symbols {
             let (object, view) = (mark.placed.id, mark.placed.anchor.view());
             let failure = |reason: String| AnnotationFailure { object, view: view.unwrap_or_default(), kind: ObjectKind::PlacedSymbol, reason };
-            let origin = match view {
-                None => Vec2::ZERO,
-                Some(view) => match self.placed.get(&view) {
-                    Some((_, centre)) => *centre,
-                    None => {
-                        self.annotation_failures.push(failure(NOT_DRAWN.into()));
-                        continue;
-                    }
-                },
+            let Some(origin) = self.origin(view) else {
+                self.annotation_failures.push(failure(NOT_DRAWN.into()));
+                continue;
             };
             let group = match symbol::paper_group(&mark.placed, &mark.symbol, mark.line_group, origin) {
                 Ok(group) => group,
@@ -4891,7 +4932,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let datum_lines = dimension_lines(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states, &datum_lines);
-                assembly.add_note_obstacles(s, &d, &notes);
+                assembly.add_text_obstacles(s, &d, &notes, &labels);
                 assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {

@@ -148,10 +148,10 @@ pub struct StyleParams {
     #[serde(default)]
     #[schemars(schema_with = "breaks_schema")]
     pub breaks: Option<CentreBreaks>,
-    /// Whether a note's text, a balloon and a GD&T frame or datum box break a centre mark or line
-    /// too, as a dimension's text does.
+    /// Whether every other annotation that carries text breaks a centre mark or line too, as a
+    /// dimension's text does: notes, balloons, GD&T, view labels, symbols' text and revision tags.
     #[serde(default)]
-    pub break_at_notes: Option<bool>,
+    pub break_at_text: Option<bool>,
     /// The text a new pitch circle dimension starts with, `{value}` standing for its measured
     /// diameter or radius; `null` for the default, `{value} PCD`. Placed dimensions keep their own.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -166,7 +166,7 @@ fn breaks_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StyleResult {
     /// The style the drawing's centre marks and lines are drawn in now, each length in millimetres,
-    /// `breaks` and `break_at_notes`, and `pitch_text`, the text a new pitch circle dimension starts
+    /// `breaks` and `break_at_text`, and `pitch_text`, the text a new pitch circle dimension starts
     /// with.
     pub style: Value,
     /// Whether the drawing keeps a style of its own; false: the default, saved as nothing.

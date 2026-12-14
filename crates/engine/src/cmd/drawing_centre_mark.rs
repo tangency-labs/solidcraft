@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("mark: id → removed mark. One undo step."),
     CommandSpec::new(STYLE, "Set Center Mark Style", crate::checked!("drawing.center_style.set", style))
         .icon("edit").in_drawing().doc_only().contract(&STYLE_CONTRACT).output(output_schema_for::<StyleResult>)
-        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap; break_mm?: the break each side of a dimension's line or text that a centre mark or line crosses. Each 0 to 5000 mm; one left out keeps its value. breaks?: text_and_lines (the default) or text, where a centre mark or line runs on through a dimension's lines; break_at_notes?: true to break them at notes' text, balloons and GD&T frames and datum boxes too (default false). pitch_text?: the text a new pitch circle dimension starts with, {value} being its number (null: the default, {value} PCD); placed ones keep their own → {style: {extension_mm, gap_mm, mark_mm, break_mm, breaks, break_at_notes, pitch_text}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths, breaks, break_at_notes and pitch_text]}. A manual mark or line keeps its own overshoot. With nothing given it changes nothing and answers the style. One undo step if changed."),
+        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap; break_mm?: the break each side of a dimension's line or text that a centre mark or line crosses. Each 0 to 5000 mm; one left out keeps its value. breaks?: text_and_lines (the default) or text, where a centre mark or line runs on through a dimension's lines; break_at_text?: true to break them at every other annotation that carries text too: notes, balloons, GD&T frames and datum boxes, view labels, placed symbols' text and revision tags, not tables (default false). pitch_text?: the text a new pitch circle dimension starts with, {value} being its number (null: the default, {value} PCD); placed ones keep their own → {style: {extension_mm, gap_mm, mark_mm, break_mm, breaks, break_at_text, pitch_text}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths, breaks, break_at_text and pitch_text]}. A manual mark or line keeps its own overshoot. With nothing given it changes nothing and answers the style. One undo step if changed."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -189,7 +189,7 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
         mark_mm: request.mark_mm.unwrap_or(before.mark_mm),
         break_mm: request.break_mm.unwrap_or(before.break_mm),
         breaks: request.breaks.unwrap_or(before.breaks),
-        break_at_notes: request.break_at_notes.unwrap_or(before.break_at_notes),
+        break_at_text: request.break_at_text.unwrap_or(before.break_at_text),
     };
     let text_before = record.pitch_text().to_owned();
     let text_after = match &request.pitch_text {
@@ -208,7 +208,7 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
         ("break_mm", before.break_mm, after.break_mm),
     ];
     let mut changed: Vec<String> = lengths.into_iter().filter(|(_, was, now)| was != now).map(|(name, ..)| name.to_owned()).collect();
-    let choices = [("breaks", before.breaks != after.breaks), ("break_at_notes", before.break_at_notes != after.break_at_notes)];
+    let choices = [("breaks", before.breaks != after.breaks), ("break_at_text", before.break_at_text != after.break_at_text)];
     changed.extend(choices.into_iter().filter(|(_, differs)| *differs).map(|(name, _)| name.to_owned()));
     if text_before != text_after {
         changed.push("pitch_text".into());
@@ -219,7 +219,7 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
     let mut style = serde_json::to_value(after).map_err(EngineError::from)?;
     if let Value::Object(fields) = &mut style {
         fields.insert("breaks".into(), serde_json::to_value(after.breaks).map_err(EngineError::from)?);
-        fields.insert("break_at_notes".into(), Value::Bool(after.break_at_notes));
+        fields.insert("break_at_text".into(), Value::Bool(after.break_at_text));
         fields.insert("pitch_text".into(), Value::String(text_after));
     }
     serde_json::to_value(StyleResult { style, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)

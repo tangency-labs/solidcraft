@@ -544,29 +544,29 @@ fn the_centre_style_break_defaults_to_today_and_round_trips() {
 
 /// The centre style's breaks (#32487): by default a centre mark or line breaks at a dimension's
 /// lines and text and at nothing else, as every drawing did. A style that sets neither choice saves
-/// neither, and one saved without them reads as the default. Text only, and breaks at notes,
-/// balloons and GD&T boxes too, save as `breaks` and `break_at_notes` and read back; either alone
+/// neither, and one saved without them reads as the default. Text only, and breaks at every other
+/// annotation that carries text too, save as `breaks` and `break_at_text` and read back; either alone
 /// is a style of its own. A choice the style doesn't have is refused.
 #[test]
 fn centre_breaks_save_only_when_set() {
     use serde_json::{Value, json};
 
     let (mut d, _) = marked();
-    assert_eq!((CentreStyle::DEFAULT.breaks, CentreStyle::DEFAULT.break_at_notes), (CentreBreaks::TextAndLines, false), "today's breaks");
+    assert_eq!((CentreStyle::DEFAULT.breaks, CentreStyle::DEFAULT.break_at_text), (CentreBreaks::TextAndLines, false), "today's breaks");
     d.set_centre_style(CentreStyle { break_mm: 3.0, ..CentreStyle::DEFAULT });
     let lengths: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
     let saved = &lengths["centre_style"];
-    assert!(saved.get("breaks").is_none() && saved.get("break_at_notes").is_none(), "{saved}");
+    assert!(saved.get("breaks").is_none() && saved.get("break_at_text").is_none(), "{saved}");
     assert_eq!(Drawing::from_value(lengths.clone()).unwrap().centre_style(), CentreStyle { break_mm: 3.0, ..CentreStyle::DEFAULT });
 
-    let asked = CentreStyle { breaks: CentreBreaks::Text, break_at_notes: true, ..CentreStyle::DEFAULT };
+    let asked = CentreStyle { breaks: CentreBreaks::Text, break_at_text: true, ..CentreStyle::DEFAULT };
     d.set_centre_style(asked);
     let text = d.to_json().unwrap();
     assert_eq!(Drawing::from_json(&text).unwrap().centre_style(), asked);
     let mut file: Value = serde_json::from_str(&text).unwrap();
     let saved = &file["centre_style"];
-    assert_eq!((saved["breaks"].clone(), saved["break_at_notes"].clone()), (json!("text"), json!(true)), "{saved}");
-    d.set_centre_style(CentreStyle { break_at_notes: true, ..CentreStyle::DEFAULT });
+    assert_eq!((saved["breaks"].clone(), saved["break_at_text"].clone()), (json!("text"), json!(true)), "{saved}");
+    d.set_centre_style(CentreStyle { break_at_text: true, ..CentreStyle::DEFAULT });
     assert!(d.centre_style.is_some(), "a choice alone is a style of its own");
 
     file["centre_style"]["breaks"] = json!("lines");
