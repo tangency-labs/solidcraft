@@ -369,11 +369,22 @@ mod tests {
     /// A kernel (no solidcore form behind it) that reads its edges as datums as solidcore does:
     /// only "not straight" and "not a circle" say what an edge is not; any other refusal is an
     /// error, so the record answers. It refuses edge `refuses` outright, as a kernel's refusal of
-    /// another kind (an edge with no length, say) reaches the router.
+    /// another kind (an edge with no length, say) reaches the router. Its ids are its own, not
+    /// the record's indices ([`id`]): an id it does not have is refused too.
     #[derive(Debug)]
     struct Edges {
         record: Brep,
         refuses: usize,
+    }
+
+    /// The `Edges` kernel's id of the record's face, edge or vertex `index`.
+    fn id(index: usize) -> u64 {
+        1000 + 7 * index as u64
+    }
+
+    /// The record's index of the `Edges` kernel's id `id`, if it is one.
+    fn index(id: u64) -> Option<usize> {
+        id.checked_sub(1000).filter(|d| d % 7 == 0).and_then(|d| usize::try_from(d / 7).ok())
     }
 
     impl HeldBody for Edges {
@@ -387,10 +398,38 @@ mod tests {
             self
         }
         fn topology(&self) -> Option<std::result::Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-            Some(Ok(solidcraft_kernel_api::topology::of_record(&self.record)))
+            use solidcraft_kernel_api::{HeldLoop, HeldShell};
+            let mut t = solidcraft_kernel_api::topology::of_record(&self.record);
+            let to = |i: &mut u64| *i = usize::try_from(*i).map_or(u64::MAX, id);
+            for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+                match shell {
+                    HeldShell::Faces { faces, wires } => {
+                        faces.iter_mut().for_each(|(f, _)| to(f));
+                        wires.iter_mut().for_each(to);
+                    }
+                    HeldShell::Wire { edges } => edges.iter_mut().for_each(to),
+                    HeldShell::Vertex { vertex } => to(vertex),
+                }
+            }
+            for f in &mut t.faces {
+                to(&mut f.id);
+                for l in &mut f.loops {
+                    match l {
+                        HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| to(e)),
+                        HeldLoop::Vertex(v) => to(v),
+                    }
+                }
+            }
+            for e in &mut t.edges {
+                to(&mut e.id);
+                e.vertices.iter_mut().for_each(to);
+            }
+            Some(Ok(t))
         }
         fn edge_datum(&self, edge: u64) -> Option<std::result::Result<EdgeDatum, BackendError>> {
-            let e = usize::try_from(edge).ok()?;
+            let Some(e) = index(edge) else {
+                return Some(Err(BackendError::Invalid(format!("no edge {edge}"))));
+            };
             if e == self.refuses {
                 return Some(Err(BackendError::Invalid(DatumRefused::Refused(DatumRefusal::NoDirection).to_string())));
             }
