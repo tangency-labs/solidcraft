@@ -37,10 +37,13 @@ struct Shared {
 }
 
 /// A screen not drawn for this long is paused.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 const HIDDEN_MS: u64 = 300;
 /// The most input a paused screen keeps for its next tick.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 const MAX_QUEUED_INPUT: usize = 512;
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 enum Msg {
     Input(Input),
     Pause(bool),
@@ -250,7 +253,7 @@ fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn start(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -312,14 +315,14 @@ fn start(
     Ok(())
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn start(_: &mut SolveApp, _: &egui::Context, _: &crate::plugins::Plugin, _: &ScreenSpec, _: Option<std::path::PathBuf>) -> Result<(), String> {
     Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]))
 }
 
 /// The worker: start the plugin, then tick it at `rate` while it is shown and not paused. Time it
 /// spends paused or hidden doesn't count. It ends when the window drops its [`Run`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_worker(
     package: solidcraft_engine::plugin::Package,
     file: Option<std::path::PathBuf>,

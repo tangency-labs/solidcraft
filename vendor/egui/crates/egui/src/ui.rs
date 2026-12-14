@@ -1114,6 +1114,21 @@ impl Ui {
             false,
             Default::default(),
         );
+        // SolidCraft: absolute-positioned controls need not allocate layout space, so min_rect can
+        // be empty even when this Ui contains accessible buttons. UIKit needs nonempty
+        // ancestor frames to hit them. Use the Ui's available area (which also expands
+        // with laid-out content), clipped to its visible viewport rather than scroll content.
+        let accessibility_rect = self.max_rect().intersect(self.clip_rect());
+        if accessibility_rect.is_finite() && accessibility_rect.is_positive() {
+            self.ctx().accesskit_node_builder(self.unique_id, |node| {
+                node.set_bounds(accesskit::Rect {
+                    x0: accessibility_rect.min.x.into(),
+                    y0: accessibility_rect.min.y.into(),
+                    x1: accessibility_rect.max.x.into(),
+                    y1: accessibility_rect.max.y.into(),
+                });
+            });
+        }
         if self.should_close() {
             response.set_close();
         }

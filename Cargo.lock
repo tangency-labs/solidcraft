@@ -40,8 +40,6 @@ dependencies = [
 [[package]]
 name = "accesskit_ios"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5280724673bbfa8b30a838c013500b719392989be3b97c5a9964062c252c232"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -1443,6 +1441,7 @@ dependencies = [
  "cap-std",
  "craft-plugin",
  "log",
+ "nix 0.31.3",
  "serde_json",
  "wasmtime",
  "wat",
@@ -2193,6 +2192,7 @@ dependencies = [
  "block2 0.6.2",
  "bytemuck",
  "egui",
+ "image",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -9313,6 +9313,7 @@ dependencies = [
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "objc2-ui-kit 0.2.2",
+ "objc2-uniform-type-identifiers",
  "orbclient",
  "percent-encoding",
  "pin-project",

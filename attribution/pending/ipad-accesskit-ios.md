@@ -1,0 +1,3 @@
+| File | Author | Source | Licence |
+|---|---|---|---|
+| `vendor/accesskit-ios/` | AccessKit contributors; Flutter and Chromium authors for derived portions | [AccessKit iOS adapter 0.2.2](https://github.com/AccessKit/accesskit/tree/f3026222559c7f5f46d8f25cb7404de68eb149f0/adapters/ios), with UIKit container ancestry and public hit-testing corrections and native regression tests; [referenced BSD text](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium) copied unchanged from that commit | MIT OR Apache-2.0; BSD-3-Clause for derived portions; all three licence texts included |
