@@ -2877,6 +2877,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_surface_fillet_to_a_solid_face_picked_beside_an_edge_rounds_onto_that_face() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 1, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [100, 10]], "ids": ["w"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["w"], "distance": 11, "body_name": "Wall"}));
+        let fillet = json!({"a": {"body": "Wall", "point": [50, 10, 8]}, "b": {"body": "Plate", "point": [50, 1, 1]}, "radius": 2});
+        run(&mut s, "surface.fillet", fillet);
+        // The wall above the round, 100 x 8, and a quarter cylinder of radius 2 along it.
+        let want = 800.0 + std::f64::consts::PI * 100.0;
+        assert!((area(&s, "Wall") - want).abs() < 1e-6, "{}", area(&s, "Wall"));
+        let b = s.model.state().body("Wall").unwrap().body.outline_bounds();
+        assert!((b.min.z - 1.0).abs() < 1e-6 && (b.min.y - 8.0).abs() < 1e-6, "on the plate's top: {b:?}");
+    }
+
     /// `unstitch-face-near-edge-0.64.0.sc`: the plate above unstitched at (50, 1, 1) by SolidCraft
     /// 0.64.0, which took the 100 mm² front wall. It opens showing what it saved; the rebuild
     /// beside the window takes the top the point lies on, says so, and Undo shows it.
