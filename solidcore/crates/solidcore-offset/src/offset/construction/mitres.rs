@@ -40,7 +40,7 @@ use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::error::offset::OffsetFailure;
-use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR};
+use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT};
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -1347,6 +1347,55 @@ pub fn build_raw_offset_surface(
     let mut final_edges: BTreeMap<MitreEdgeId, MitreEdge> = BTreeMap::new();
     for ee in extra_edges {
         final_edges.insert(ee.id, ee);
+    }
+
+    // Detect exact point collapse (e.g. a cube shelled at its exact half-width where all
+    // open edges shrink to a single center vertex) before trimming individual curves.
+    if !shared_edges.is_empty() && step_walls.is_empty() && final_edges.is_empty() {
+        let mut all_zero_span = true;
+        for se in &shared_edges {
+            k.check_cancelled(OP)?;
+            if se.v_start_key == se.v_end_key {
+                all_zero_span = false;
+                break;
+            }
+            let Some(vs_id) = resolve_pair_vertex(se.v_start_key, se.sheet_a, se.sheet_b) else {
+                all_zero_span = false;
+                break;
+            };
+            let Some(ve_id) = resolve_pair_vertex(se.v_end_key, se.sheet_a, se.sheet_b) else {
+                all_zero_span = false;
+                break;
+            };
+            let Some(vs_pt) = out_vertices.get(vs_id.0).map(|v| v.point) else {
+                all_zero_span = false;
+                break;
+            };
+            let Some(ve_pt) = out_vertices.get(ve_id.0).map(|v| v.point) else {
+                all_zero_span = false;
+                break;
+            };
+            if vs_pt.distance(ve_pt) > tol.max(se.edge_tol) {
+                all_zero_span = false;
+                break;
+            }
+        }
+        if all_zero_span {
+            let distance = match spec {
+                OffsetSpec::Shell { thickness, .. } => *thickness,
+                OffsetSpec::SolidOffset { distance } => *distance,
+                OffsetSpec::Thicken { d1, d2 } => (*d2 - *d1).abs(),
+                OffsetSpec::PerFace { displacements } => displacements
+                    .values()
+                    .copied()
+                    .fold(0.0_f64, |acc, d| acc.max(d.abs())),
+            };
+            return Err(
+                Failure::new(OP, OffsetFailure::ShellLeavesNoCavity { distance })
+                    .with_status(SM_ERR_INVALID_INPUT)
+                    .into_error(),
+            );
+        }
     }
 
     for se in &shared_edges {

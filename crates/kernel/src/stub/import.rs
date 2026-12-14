@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportIssue};
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue};
 use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
 use crate::{Body, KernelError, Result, StepImport};
@@ -175,6 +175,12 @@ impl ImportChecks {
             None => Some(Arc::default()),
             Some(run) => Some(Self::wait_on(run).issues),
         }
+    }
+
+    /// [`Self::wait`] for a caller that may stop waiting: the stub's checks never run on
+    /// past the import, so this is always [`ImportCheckWait::Finished`].
+    pub fn wait_until(&self, _stop: impl FnMut() -> bool) -> ImportCheckWait {
+        ImportCheckWait::Finished(self.wait().unwrap_or_default())
     }
 
     fn wait_on(run: &Run) -> Ended {

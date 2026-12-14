@@ -4848,6 +4848,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
     }
+    // Every file saved while double Esc finished a sketch by default carries it on, chosen or
+    // not; it reads as the new default, off, once. Turned back on from then on, it stays.
+    if !p.escape_twice_migrated {
+        p.escape_twice_finishes_sketch = false;
+        p.escape_twice_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5045,6 +5051,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -12174,6 +12181,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A card Windows reports twice (once more for a virtual monitor's driver) is one choice: the
+    /// card is saved by its name. The list shows it once, and the next card below it (#32060).
+    #[test]
+    fn graphics_card_picker_lists_a_card_reported_twice_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        // The second report of the card is told apart only by its description: the name decides.
+        let card = ("Discrete card".to_string(), "Discrete card (DiscreteGpu, Dx12)".to_string());
+        let again = ("Discrete card".to_string(), "Discrete card (VirtualGpu, Dx12)".to_string());
+        let software = ("Basic Render Driver".to_string(), "Basic Render Driver (Cpu, Dx12)".to_string());
+        h.app.services.graphics_adapters = vec![card, again, software];
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:0").is_some(), "the card is listed");
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:2").is_none(), "the card is listed once");
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:1"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Basic Render Driver", "the second entry is the next card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:0"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Discrete card");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A card has another name under each graphics API (OpenGL adds `/PCIe/SSE2`): one chosen
     /// under OpenGL is still the chosen card under Direct3D 12, without the "unavailable" or
     /// "not used" notice. A card that is really gone still reads Automatic, with the notice.
@@ -12216,6 +12249,46 @@ mod tests {
         let texts = painted_texts(&mut h);
         assert!(texts.iter().any(|t| t == "Automatic"), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("The saved graphics card is unavailable")), "{texts:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card chosen in Preferences applies at the next start: until then the window still runs
+    /// on the card it started with, and the page does not say the choice "was not used" (it was
+    /// not tried yet). A card saved at start that the window did not get still says so (#8341),
+    /// and so does choosing that card again. A host that does not say which card the window
+    /// started with keeps the old comparison with the saved choice.
+    #[test]
+    fn graphics_card_chosen_since_start_is_not_called_unused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-since-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · Microsoft Basic Render Driver".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let unused = |h: &mut crate::scenario::Harness| painted_texts(h).iter().any(|t| t.contains("was not used"));
+
+        // Started on WARP as chosen, then the RTX chosen: it applies at the next start.
+        h.app.services.graphics_adapter_at_start = Some("Microsoft Basic Render Driver".into());
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080".into();
+        assert!(!unused(&mut h), "a card chosen since start is not called unused");
+        // Started on Automatic, then the RTX chosen: the same.
+        h.app.services.graphics_adapter_at_start = Some(String::new());
+        assert!(!unused(&mut h));
+
+        // The RTX was saved at start, yet the window runs on WARP: not used (#8341), also when
+        // chosen again under another API's name.
+        h.app.services.graphics_adapter_at_start = Some("NVIDIA GeForce RTX 3080".into());
+        assert!(unused(&mut h), "the card saved at start was not used");
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        assert!(unused(&mut h));
+        // A host that does not say: the saved choice is compared, as before.
+        h.app.services.graphics_adapter_at_start = None;
+        assert!(unused(&mut h));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15325,6 +15398,26 @@ mod tests {
             lenient(&json!({"navigator_texture": "themed", "navigator_texture_migrated": true, "msaa": "lots"})).navigator_texture,
             NavigatorTexture::Themed
         );
+    }
+
+    #[test]
+    fn double_esc_finishing_a_sketch_is_off_once_for_older_preferences() {
+        assert!(!Prefs::default().escape_twice_finishes_sketch);
+        assert!(!lenient(&json!({})).escape_twice_finishes_sketch);
+        // Saved while it was on by default: every such file says `true`, chosen or not, so it
+        // reads as off once, on the strict read and on the one that drops a value it doesn't understand.
+        assert!(!lenient(&json!({"escape_twice_finishes_sketch": true})).escape_twice_finishes_sketch);
+        assert!(!lenient(&json!({"escape_twice_finishes_sketch": true, "msaa": "lots"})).escape_twice_finishes_sketch);
+        let read = lenient(&json!({"escape_twice_finishes_sketch": true}));
+        assert!(read.escape_twice_migrated, "the migration is recorded");
+        // Runs once: turned back on since, it stays on across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"escape_twice_finishes_sketch": true})).unwrap();
+        assert!(app.preferences.escape_twice_finishes_sketch);
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(restored.preferences.escape_twice_finishes_sketch, "on, chosen after the migration, stays on");
+        assert!(lenient(&json!({"escape_twice_finishes_sketch": true, "escape_twice_migrated": true, "msaa": "lots"})).escape_twice_finishes_sketch);
     }
 
     #[test]
