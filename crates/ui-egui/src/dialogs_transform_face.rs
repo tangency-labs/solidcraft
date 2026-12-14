@@ -210,12 +210,17 @@ impl DragStart {
                     } else if crate::tool_modifiers::manipulator_free() {
                         *field = crate::length_input::model(&app.session.doc, value);
                     } else {
-                        *field = crate::canvas::format_len_drag(
+                        let candidate = crate::canvas::format_len_triad_drag(
                             &app.session.doc,
                             value,
                             crate::canvas::snap_step(app.cam.half_height()),
                             app.preferences.length_decimals,
                         );
+                        *field = if app.session.doc.eval(&candidate, ValueKind::Length).ok().is_some_and(valid_length) {
+                            candidate
+                        } else {
+                            crate::length_input::model(&app.session.doc, value)
+                        };
                     }
                 }
             }

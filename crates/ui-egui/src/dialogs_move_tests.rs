@@ -330,10 +330,8 @@ fn the_box_shows_the_dragged_axis() {
     let mut d = move_dialog(FREE);
     let g = |handle, change| crate::gizmo::Drag { handle, change, started: true, done: true };
     drag(&app, &mut d, g(crate::gizmo::Handle::Axis(1), Change::Translate(Vec3::new(0.0, 5.0, 0.0))));
-    let step = crate::canvas::snap_step(app.cam.half_height());
-    let expected_y = crate::canvas::format_len_drag(&app.session.doc, 5.0, step, app.preferences.length_decimals);
     let (label, kind, value) = d.primary().unwrap();
-    assert_eq!((label, kind, value.as_str()), ("Y", ValueKind::Length, expected_y.as_str()));
+    assert_eq!((label, kind, value.as_str()), ("Y", ValueKind::Length, "5 mm"));
     *value = "7 mm".into();
     let Kind::Move { x, y, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str()), ("0 mm", "7 mm"), "typing edits Y");
@@ -4228,6 +4226,18 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     drag(&app, &mut d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
     let Kind::Move { x, y, z, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("-192.76 mm", "-192.41 mm", "-98.66 mm"));
+
+    // Whole-number snapped drags omit redundant trailing zeros ("20 mm", not "20.00 mm").
+    let mut whole = move_dialog(FREE);
+    let axis_x = crate::gizmo::Drag {
+        handle: crate::gizmo::Handle::Axis(0),
+        change: Change::Translate(Vec3::new(20.0, 0.0, 0.0)),
+        started: true,
+        done: true,
+    };
+    drag(&app, &mut whole, axis_x);
+    let Kind::Move { x, y, z, .. } = &whole.kind else { panic!("not a move") };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("20 mm", "0 mm", "0 mm"));
 
     // Respects a coarser Length decimals setting too when the zoom snap step allows it.
     app.preferences.length_decimals = 1;

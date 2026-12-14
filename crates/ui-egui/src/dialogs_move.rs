@@ -1756,24 +1756,32 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         if crate::tool_modifiers::manipulator_free() {
             crate::length_input::model(&app.session.doc, mm)
         } else {
-            crate::canvas::format_len_drag(&app.session.doc, mm, crate::canvas::snap_step(app.cam.half_height()), app.preferences.length_decimals)
+            crate::canvas::format_len_triad_drag(
+                &app.session.doc,
+                mm,
+                crate::canvas::snap_step(app.cam.half_height()),
+                app.preferences.length_decimals,
+            )
         }
     };
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
             let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
-            if let Some(idx) = j.free_translate[0] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[0] + proj(j.frame[0]));
-                *x = fmt_drag(d_val);
-            }
-            if let Some(idx) = j.free_translate[1] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[1] + proj(j.frame[1]));
-                *y = fmt_drag(d_val);
-            }
-            if let Some(idx) = j.free_translate[2] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[2] + proj(j.frame[2]));
-                *z = fmt_drag(d_val);
+            for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
+                let Some(idx) = free else { continue };
+                let delta = proj(j.frame[i]);
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                    continue;
+                }
+                let requested = v0[i] + delta;
+                let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
+                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
@@ -1788,7 +1796,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
         (Change::Translate(t), _) => {
             for (i, (slot, delta)) in [x, y, z].into_iter().zip([t.x, t.y, t.z]).enumerate() {
-                if delta == 0.0 {
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
                     if let Some(orig) = f0.as_ref().map(|f| &f[i])
                         && slot != orig
                     {
