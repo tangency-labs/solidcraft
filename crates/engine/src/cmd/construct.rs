@@ -308,7 +308,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
     let v = v.ok_or_else(|| bad(cmd, format!("`{what}` is required: {REF}")))?;
     let mut g = match geo_form(v) {
         Ok(GeoForm::Saved(g)) => g,
-        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None },
+        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
         Ok(GeoForm::Vertex(at)) => GeoRef::Vertex { at, edges: None },
         Ok(GeoForm::Sketch { sketch, part }) => {
@@ -365,7 +365,24 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Err(GeoFormError::Saved(e)) => return Err(bad(cmd, format!("`{what}`: {e}"))),
         Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
     };
-    g.name_picks(st);
+    // A face picked on a body is named on that body: the cut faces of a split body share a
+    // name, and the body says which half was picked (#31340).
+    g.name_picks_on(st, v.get("body").and_then(Value::as_str));
+    // Given no body, a face both halves of a split hold at the point is not guessed (#31340):
+    // an offset or a midplane goes the way the half's face points. A tangent plane is the one
+    // plane both halves' faces lie on, whichever is picked (#31138).
+    if cmd != "construct.plane.tangent"
+        && let [_, _, ..] = g.face_bodies(st).as_slice()
+    {
+        return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
+    }
+    // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
+    if cmd.starts_with("construct.")
+        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g
+        && let Some(m) = crate::frames::pending_pick_frame(s, *at)
+    {
+        *at = solidcraft_doc::apply_point(&m, *at);
+    }
     Ok(g)
 }
 
@@ -633,7 +650,11 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
     let face = pick_ref(s, p.get("face"), cmd, "face")?;
     let at = match (opt_vec3(cmd, p, "at")?, &face) {
-        (Some(a), _) => a,
+        // Where it touches is read where the face is, as the face pick is (`geo_in`).
+        (Some(a), _) => match p.get("face").map(geo_form) {
+            Some(Ok(GeoForm::Face(picked))) => crate::frames::pending_pick_frame(s, picked).map_or(a, |m| solidcraft_doc::apply_point(&m, a)),
+            _ => a,
+        },
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),
     };

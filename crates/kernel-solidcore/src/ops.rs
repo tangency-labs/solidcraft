@@ -68,9 +68,17 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
 }
 
 /// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
@@ -192,6 +200,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -243,7 +257,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
 }
 
@@ -525,7 +539,18 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     {
         return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
     }
+    // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
+    // kernel, when it gives the result, so no record of it is made.
+    let held = if body.own().is_none()
+        && let Some(h) = body.held_body()
+        && let Some(made) = h.transformed(m)
+    {
+        Some(crate::adopt::made_of(made.map_err(KernelError::from)?, &[body])?)
+    } else {
+        None
+    };
     let exact = match Rigid::of_matrix(&m) {
+        _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
         Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
         None => crate::placement::mapped(body.kernel_record(), &m),
@@ -542,8 +567,9 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             // the paint stays as it was). A mirror image of planes and splines is the record
             // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
             // any face made again (which took minutes for a sheet of a few thousand faces).
-            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
-                Some(part) => {
+            let placed = match held.map_or_else(|| crate::placement::reflected(body.kernel_record(), &m).map(Err), |h| Some(Ok(h))) {
+                Some(Ok(held)) => held,
+                Some(Err(part)) => {
                     let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
                     Body::from_record(part.brep)?.with_history(history, &[body])?
                 }
@@ -636,6 +662,17 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
 /// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
 /// start cap on the positive side and its end cap on the negative side.
 pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space`], the body's intersection with the box made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
@@ -650,7 +687,7 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
         kept.operands = 2;
         return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
-    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    Ok((intersect(body, &tool)?, tool))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -674,6 +711,17 @@ pub fn intersect_prism(
 /// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
 /// boolean. Also the region cut with (`None` when no plane cut).
 pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    behind_planes_with(body, planes, |body, region| boolean(body, region, BoolOp::Intersect))
+}
+
+/// [`behind_planes`], the body's intersection with the region made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it). The region's boxes are
+/// solidcore's, intersected with each other by solidcore.
+pub fn behind_planes_with(
+    body: &Body,
+    planes: &[solidcore_record::Plane],
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Option<Body>)> {
     let _span = solidcraft_profile::span("kernel", "behind_planes");
     let mut region: Option<Body> = None;
     for plane in planes {
@@ -690,7 +738,7 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
     }
     let Some(region) = region else { return Ok((Some(body.clone()), None)) };
     let region = region.with_face_sources(None);
-    Ok((boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+    Ok((intersect(body, &region)?, Some(region)))
 }
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
@@ -713,7 +761,13 @@ fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bo
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
-    body.require_brep("split")?;
+    // A body another kernel holds is checked without making its record: only its box is read
+    // here (its kernel's), and the boolean that cuts it asks for what else it needs.
+    if body.held_body().is_some() {
+        body.require_brep_query("split")?;
+    } else {
+        body.require_brep("split")?;
+    }
     let bb = body.exact_bounds()?;
     let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
     let c = plane.to_local(bb.center());
