@@ -1787,7 +1787,7 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
-            let (vals, _) = s.doc.param_values();
+            let vals = s.doc.evaluation_values();
             let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
             resolved.y.z > 1e-9
         }
@@ -1820,7 +1820,7 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     }
     solidcraft_doc::capture_sketch_plane_placement(&s.design_document(), &mut plane, s.active_component, &s.active_component_frame())?;
     // Validate the plane resolves.
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     let name = str_(p, "name");
     let mut kind = FeatureKind::Sketch { plane, sketch: Sketch::new() };
@@ -6652,6 +6652,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "break the offset association before deleting only part of its curved boundary"));
             }
         }
+        // An offset follows its source curves: deleting one releases the offset, and its curves
+        // stay as ordinary geometry, as when one of its own curves is deleted.
+        let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
+        sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
             let report = solve_current(sk, doc)?;
             if !report.keeps_orientation() {
