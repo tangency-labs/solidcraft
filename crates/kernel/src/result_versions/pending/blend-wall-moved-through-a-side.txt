@@ -1,0 +1,1 @@
+blend: a fillet whose run-out moves a face through the local operation gets the walls cut through to another face and the loop crossings polished onto the edge curves, as offset-wall-moved-through-a-side (#32075)

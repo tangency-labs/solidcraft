@@ -527,7 +527,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
             let FeatureKind::Import { step, records, .. } = &doc.features[idx].kind else { continue };
             let (key, payload) = match records {
                 Some(r) => {
-                    let (hash, len) = r.digest().map_or((0, 0), |d| (d.hash, d.bytes));
+                    let (hash, len) = solidcraft_doc::kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
                     ((1u8, hash, len), RealignPayload::Records(r.clone()))
                 }
                 None => {

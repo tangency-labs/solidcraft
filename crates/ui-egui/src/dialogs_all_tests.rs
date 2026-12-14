@@ -305,6 +305,48 @@ fn point_at_edge_and_plane_accepts_preselected_axes() {
     }
 }
 
+/// The origin picked in Axis Through Two Points is the origin (#31991). It went as a vertex at
+/// (0, 0, 0), which reads as the nearest body corner: on a 60 mm cube centred on the origin, one
+/// of its eight corners, so an axis to the corner (-30, 30, 30) was refused ("the two points
+/// coincide") or ran from another corner.
+#[test]
+fn axis_through_two_points_takes_the_picked_origin_as_the_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 60, "center": [0, 0, 0]})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    let corner = Vec3::new(-30.0, 30.0, 30.0);
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    assert_eq!(construct_ref(&h.app, &origin).unwrap(), json!({"type": "origin"}));
+    // A snap woken at the origin keeps its own reference, which follows what it was woken on:
+    // the middle of a sketch line from (-10, 0) to (10, 0) on XY is the line's middle, not the
+    // origin. The origin is only the pick that nothing was woken at.
+    {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let line = Sel::ExternalSketchCurve { sketch, id: "l".into() };
+        h.app.viewport.snapped = vec![(line, SnapPoint { at: Vec3::ZERO, kind: SnapKind::Middle, body: String::new() })];
+        let woken = construct_ref(&h.app, &origin).unwrap();
+        assert_eq!(woken["type"], "snap", "{woken}");
+        assert_eq!(woken["kind"], "middle", "{woken}");
+        assert_eq!(woken["of"], json!({"type": "sketch_curve", "sketch": sketch, "curve": "l"}), "{woken}");
+        h.app.viewport.snapped.clear();
+    }
+    h.app.session.selection = vec![origin, Sel::Vertex { body, point: corner }];
+    let d = Dialog::for_command(&h.app, "construct.axis.two_points").unwrap();
+    for (command, mut params) in apply_commands(&h.app, &d).unwrap() {
+        params["name"] = json!("Diagonal");
+        h.app.run(&command, params).unwrap();
+    }
+    let (_, _, at, dir) = solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.1 == "Diagonal").expect("Diagonal");
+    // Through the origin and the corner: the corner lies on the line, and so does the origin.
+    for p in [Vec3::ZERO, corner] {
+        let off = (p - at) - dir * (p - at).dot(dir);
+        assert!(off.len() < 1e-9, "{p:?} is {} mm off the axis ({at:?}, {dir:?})", off.len());
+    }
+}
+
 #[test]
 fn point_at_edge_and_plane_picks_a_construction_axis() {
     for browser in [true, false] {
@@ -723,6 +765,9 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             } else {
                 vec![profiles[0].clone()]
             }
+        } else if command == "solid.split_body" && index == 1 {
+            // Its tool takes a surface body too; a plane stands for every tool here.
+            vec![Sel::Plane { name: "XZ".into(), feature: None }]
         } else if input.accept & BODIES != 0 {
             if matches!(command, "joint.as_built" | "joint.rigid_group") {
                 vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }]
@@ -5176,7 +5221,7 @@ fn dialog_sketch_selection_labels_translate_and_keep_identifiers() {
         (Sel::Profile { sketch, index: 1 }, "Panel · profile 2", "Panel · Profil 2"),
         (Sel::SketchMidpoint { id: "l7".into() }, "Midpoint · l7", "Mittelpunkt · l7"),
         (Sel::ExternalSketchCurve { sketch, id: "l7".into() }, "Panel · curve l7", "Panel · Kurve l7"),
-        (Sel::SketchConstraint { id: "k3".into() }, "Constraint k3", "Bedingung k3"),
+        (Sel::SketchConstraint { id: "k3".into() }, "Constraint k3", "Abhängigkeit k3"),
     ] {
         for (language, expected) in [("en", english), ("de", german)] {
             let _language = solidcraft_ui_text::scope(language);
@@ -6190,4 +6235,36 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     let c = apply_commands(&app, &d).unwrap();
     crate::test_support::run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+#[test]
+fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":10,"body_name":"Cylinder"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":30})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.loft").unwrap();
+    let origin = Hit::SketchPoint { sketch, id: "origin".into(), at: cad_values::Vec2::ZERO };
+    assert!(d.candidate(&h.app.session, &origin).is_none());
+    let world = h.app.session.world_state().unwrap();
+    let face = world.body("Cylinder").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.999)).unwrap();
+    let point = Vec3::new(0.0, 0.0, 10.0);
+    let face_hit = Hit::Face { body: "Cylinder".into(), index: face.index, point };
+    // The invisible origin is hit first; the face behind it must win the same
+    // candidate search used by the viewport.
+    let picked = [origin, face_hit].iter().find_map(|hit| d.candidate(&h.app.session, hit)).unwrap();
+    assert_eq!(picked, Sel::Face { body: "Cylinder".into(), index: face.index, point });
+    d.pick(&h.app.session, picked);
+    d.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["sections"], json!([{"face":[0.0,0.0,10.0],"body":"Cylinder"},{"sketch":sketch,"profiles":[0]}]));
+    // Visible explicit points remain candidates, even at the hidden origin's position.
+    let explicit = Hit::SketchPoint { sketch, id: "p1".into(), at: cad_values::Vec2::ZERO };
+    assert_eq!(d.candidate(&h.app.session, &explicit), Some(Sel::SketchPoint { id: format!("{sketch}:p1") }));
+    // A deliberately selected point still serialises as an apex.
+    let mut apex = Dialog::for_command(&h.app, "solid.loft").unwrap();
+    apex.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:origin") });
+    apex.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
+    assert_eq!(apply_commands(&h.app, &apex).unwrap()[0].1["sections"][0], json!({"sketch":sketch,"point":"origin"}));
 }
