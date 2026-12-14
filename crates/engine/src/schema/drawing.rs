@@ -74,6 +74,52 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub source: Option<String>,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// Open one of the design's drawings.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DrawingOpenParams {
+    /// Its id (`drawing.list`), or a name only one drawing has.
+    pub drawing: String,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// How creating or opening a drawing replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawingReplyKind {
+    /// The whole drawing inspection.
+    #[default]
+    Full,
+    /// The drawing and sheet identities, with view counts.
+    Short,
+}
+
+/// A short reply when a drawing is created or opened (`reply: short`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingShortReply {
+    /// The drawing's id, as `drawing.list` gives it.
+    pub id: String,
+    pub name: String,
+    /// The sheets, in their saved order.
+    pub sheets: Vec<DrawingSheetShortReply>,
+}
+
+/// One sheet in a drawing's short reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingSheetShortReply {
+    pub id: String,
+    pub name: String,
+    /// The number of views on this sheet.
+    pub views: usize,
 }
 
 /// Change the open drawing's own settings: one undo step.
@@ -81,8 +127,7 @@ pub struct DrawingCreateParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingSetParams {
-    /// A built-in id, copied now, or a complete profile record. Saved independently per drawing;
-    /// it does not select formatting defaults in this persistence-only stage. Null is refused.
+    /// A built-in id or complete profile record, copied into this drawing to format its dimensions.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
@@ -149,7 +194,6 @@ impl<'de> Deserialize<'de> for ProfileParam {
         } else {
             DraftingProfile::from_record(value).map_err(D::Error::custom)?
         };
-        profile.validate().map_err(D::Error::custom)?;
         Ok(ProfileParam(profile))
     }
 }
@@ -177,13 +221,13 @@ impl JsonSchema for ProfileParam {
         "type":"object","additionalProperties":false,
         "required":["id","version","name","edition","number","length_decimals","angle_decimals","tolerance_decimals","repeat"],
         "properties":{
-            "id":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},"version":{"type":"integer","minimum":1},
+            "id":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},"version":{"type":"integer","minimum":1,"maximum":u32::MAX},
             "name":{"type":"string","minLength":1,"maxLength":128},"edition":{"type":"string","maxLength":128},
             "number":{"type":"object","additionalProperties":false,"properties":{
                 "marker":{"enum":["point","comma"]},"groups":{"type":"boolean"},"leading_zero":{"type":"boolean"},
                 "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
             "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
-            "repeat":{"enum":["times","x"]},"general_tolerance":general
+            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"}
         }}]})
     }
 }

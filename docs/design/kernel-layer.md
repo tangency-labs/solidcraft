@@ -419,6 +419,14 @@ Each conversion is counted per call site, so the rig shows what each stage still
   and the router's `Body` handle only. They never name solidcore, its crates or its types.
 - **A kernel is a build feature of the composition root.** solidcore is the default kernel and the
   one we ship. A build without it still compiles, with a stub kernel in its place (below).
+- **A kernel whose adapter lives outside this tree registers from its own binary.** The adapter
+  crate builds against `kernel-api` alone, as `crates/kernel-probe` does. Its binary calls
+  `solidcraft_cli::register_kernel` and then `solidcraft_cli::run` (or `solidcraft::run` for the
+  desktop app, which re-exports the hook as `solidcraft::register_kernel`). The kernel then joins the
+  composition root's list (`compiled_kernels`), and `SOLIDCRAFT_KERNEL`, `--kernel` and
+  `--kernel-route` choose it by name. Nothing in this tree calls the hook, so the builds we ship
+  are unchanged. A kernel registered after the router starts is refused by name, and so is one
+  under a name the router handles itself or a name already taken.
 
 ### Save files stay kernel-neutral
 
@@ -511,9 +519,12 @@ What moves, one landable pull request each, with no path change for any caller:
    booleans, sweep, loft, blends, offsets, queries, tessellation, mass).
 4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
    `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
-   exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
-   structural validation, the native body file and the STEP model and parser. A schema change is
-   still made in the solidcore tree, and still updates every adapter (as above).
+   exchange format"), so its types move too. Structural validation moves with the schema: it is
+   the types' own methods (`Brep::validate`, the history's composition, a part's renumbering),
+   checks with no maths, and a type's methods live in its crate (amendment, 2026-12-13).
+   solidcore-record keeps what is solidcore's about it: the native body file and the STEP model
+   and parser, and it re-exports the schema under its own paths, so no caller changes. A schema
+   change is still made in the solidcore tree, and still updates every adapter (as above).
 5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
    geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
    kernel-api may depend on no `solidcore*` crate.

@@ -6,10 +6,10 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn profile_settings_accept_ids_or_complete_validated_copies() {
-    let profile = serde_json::to_value(solidcraft_doc::drafting_profile::DraftingProfile::default()).unwrap();
+    let profile = solidcraft_doc::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    assert_eq!(profile["trailing_zeros_outside_mm"], true);
     let union = input_schema_for::<ProfileParam>();
-    // The local helper does not evaluate oneOf: check the disjoint string/object branches
-    // directly, and keep actual record validation covered by Deserialize below.
     let branches = union.as_value()["oneOf"].as_array().unwrap();
     assert_eq!(branches.len(), 2);
     assert_eq!(branches[1]["properties"]["general_tolerance"]["oneOf"][0]["const"], "none");
@@ -33,6 +33,7 @@ fn schemas_and_the_key_check_agree() {
         "name",
         "omit_first_sheet_title_block",
         "projection",
+        "reply",
         "source",
         "standard_views",
         "tangent_edges",
@@ -41,6 +42,7 @@ fn schemas_and_the_key_check_agree() {
         "units",
     ];
     assert_keys(input_schema_for::<DrawingCreateParams>(), &create);
+    assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply"]);
     let set = [
         "font",
         "fraction_denominator",
@@ -61,6 +63,18 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TemplateListParams>(), &[]);
     assert_keys(input_schema_for::<TemplateApplyParams>(), &["dry_run", "template"]);
     assert_keys(input_schema_for::<TemplateSaveParams>(), &["path"]);
+}
+
+#[test]
+fn drawing_short_reply_matches_its_schema_with_strict_parameters() {
+    let (mut s, _) = drawing_session(ParamCheck::Strict);
+    let schema = output_schema_for::<DrawingShortReply>();
+    let made = s.execute("drawing.create", &json!({"name": "Short", "reply": "short"})).unwrap();
+    assert!(conforms(schema.as_value(), schema.as_value(), &made), "{made}");
+    s.execute("drawing.close", &json!({})).unwrap();
+    let opened = s.execute("drawing.open", &json!({"drawing": made["id"], "reply": "short"})).unwrap();
+    assert_eq!(opened, made);
+    assert!(conforms(schema.as_value(), schema.as_value(), &opened), "{opened}");
 }
 
 /// A template saved as a file, then applied from it, matches the output schemas with no warnings

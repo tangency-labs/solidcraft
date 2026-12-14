@@ -1552,6 +1552,12 @@ fn start(app: &mut SolveApp) {
     if insert {
         scratch.selection = app.session.selection.clone();
     }
+    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // requests answer with every feature checked (`control::agent_background_checks`); the
+    // window's own insert shows at the speed of the read.
+    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
+        scratch.set_answers_import_checks(true);
+    }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
     if update || matches!(request.kind, Kind::Export { .. }) {
@@ -2632,6 +2638,22 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
+/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
+/// the design opened behind the one shown, and the turn goes on with it there.
+const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
+     keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
+     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
+
+/// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
+/// goes on with behind the shown one. A reply that is not an object is left as it is.
+fn mark_opened_behind(result: &mut Value) {
+    if let Some(reply) = result.as_object_mut() {
+        reply.insert("background".into(), Value::Bool(true));
+        reply.insert("note".into(), Value::String(OPENED_IN_BACKGROUND.into()));
+    }
+}
+
 /// A design opened while the person is busy goes in a new tab behind the one shown.
 fn behind(app: &mut SolveApp, mut running: Running) {
     if running.cancelled() {
@@ -2654,6 +2676,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
         && !app.edit_in_place.pending_matches(&request.path)
         && request.chat_turn.is_some();
     let opened_turn = request.chat_turn.clone();
+    let mut result = made.result;
     match opened {
         Ok(()) => {
             crate::operations::ended(app, &key, Outcome::Done);
@@ -2667,6 +2690,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 && let Some(tab_id) = crate::documents::tab_for_uid(app, uid)
             {
                 crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+                // Not shown: the reply says so, so the next refused command is no surprise.
+                mark_opened_behind(&mut result);
             }
             // A recovered design takes its entry with it into the background tab: saved there
             // first, so the old entry can go without the design being lost to a crash.
@@ -2675,8 +2700,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
-            app.say_link_open_warning(&made.result);
-            request.answer(Ok(made.result));
+            app.say_link_open_warning(&result);
+            request.answer(Ok(result));
         }
         Err(e) => {
             crate::operations::ended(app, &key, Outcome::Failed(e.clone()));
@@ -3396,6 +3421,7 @@ mod tests {
             },
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
         let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
@@ -4060,6 +4086,48 @@ M30
         read_only.options.insert("read_only".into(), json!(true));
         assert!(crate::open_elsewhere::check_open(&mut app, read_only).is_some(), "a read-only open does not ask");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Measure the lock pass of a frame in which designs open (the same writes as the refresh
+    /// every minute): how long the window thread spends in it, and how many lock files are already
+    /// there when it returns. Every lock is then checked to be this app's, and closing removes them
+    /// all. `cargo test -p solidcraft-ui-egui --lib -- file_load::tests::locks_tick_bench --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn locks_tick_bench() {
+        use solidcraft_engine::io::design_lock;
+        const DESIGNS: usize = 16;
+        const ROUNDS: usize = 5;
+        let ctx = egui::Context::default();
+        let (mut tick_ns, mut at_return, mut settled) = (0u128, 0usize, 0usize);
+        for round in 0..ROUNDS {
+            let dir = std::env::temp_dir().join(format!("solidcraft-locks-bench-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files: Vec<_> = (0..DESIGNS).map(|i| dir.join(format!("design-{i}.sc"))).collect();
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            crate::open_elsewhere::start(&mut app);
+            app.session.path = Some(files[0].to_string_lossy().into_owned());
+            for file in &files[1..] {
+                let mut session = Session::default();
+                session.path = Some(file.to_string_lossy().into_owned());
+                crate::documents::open_tab_behind(&mut app, session).unwrap();
+            }
+            let start = std::time::Instant::now();
+            crate::open_elsewhere::tick(&mut app, &ctx);
+            tick_ns += start.elapsed().as_nanos();
+            at_return += files.iter().filter(|f| design_lock::read(f).is_some()).count();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while files.iter().any(|f| design_lock::read(f).is_none()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            settled += files.iter().filter(|f| design_lock::read(f).is_some_and(|l| l.is_mine())).count();
+            crate::open_elsewhere::close(&mut app);
+            assert!(files.iter().all(|f| !design_lock::lock_path(f).exists()), "closing removes every lock");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(settled, DESIGNS * ROUNDS, "every open design gets this app's lock");
+        println!("LOCKS_TICK designs={DESIGNS} rounds={ROUNDS} settled={settled} written_at_return={at_return} tick_us={}", tick_ns / 1000);
     }
 
     #[test]
@@ -4856,6 +4924,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
         assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
@@ -4874,6 +4943,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         assert!(saved_picture(preview).is_none());
     }

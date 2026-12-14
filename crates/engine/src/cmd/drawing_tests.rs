@@ -21,7 +21,6 @@ fn a_drawing_profile_is_set_and_inspected_as_an_independent_copy() {
     let mut s = design();
     let first = run(&mut s, "drawing.create", json!({"name":"First"}));
     let first_id = first["id"].clone();
-    let legacy_text = tolerances(&first);
     run(&mut s, "drawing.close", json!({}));
     let second = run(&mut s, "drawing.create", json!({"name":"Second"}));
     let second_id = second["id"].clone();
@@ -45,7 +44,6 @@ fn a_drawing_profile_is_set_and_inspected_as_an_independent_copy() {
     let own_reply = run(&mut s, "drawing.set", json!({"profile":own}));
     assert_eq!(own_reply["profile"], own);
     assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":1}));
-    assert_eq!(tolerances(&own_reply), legacy_text, "this stage does not wire visible defaults");
     run(&mut s, "drawing.open", json!({"drawing":second_id}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["profile"], second["profile"]);
     assert_eq!(s.evaluations, evaluations);
@@ -109,7 +107,8 @@ fn an_unread_future_profile_is_reported_and_cannot_be_replaced() {
     let mut value: Value = serde_json::from_str(&open_one(&s).to_json().unwrap()).unwrap();
     let family = &solidcraft_doc::format::DRAWING;
     value["format"] = json!(family.format_string(family.current() + 1));
-    value["profile"]["future_count_position"] = json!("after");
+    value["drafting_profile"] = run(&mut s, "drawing.inspect", json!({}))["profile"].clone();
+    value["drafting_profile"]["future_count_position"] = json!("after");
     let future = solidcraft_doc::drawing::Drawing::from_json(&value.to_string()).unwrap();
     s.doc_mut().put_drawing(Arc::new(future));
     let read = run(&mut s, "drawing.inspect", json!({}));
@@ -129,7 +128,7 @@ fn an_unread_future_profile_is_reported_and_cannot_be_replaced() {
     assert_eq!(reopened["profile"], Value::Null);
     assert_eq!(reopened["name"], "An unrelated edit");
     let saved: Value = serde_json::from_str(&open_one(&opened).to_json().unwrap()).unwrap();
-    assert_eq!(saved["profile"], value["profile"]);
+    assert_eq!(saved["drafting_profile"], value["drafting_profile"]);
 }
 
 /// A design with a box.
@@ -137,6 +136,63 @@ fn design() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     s
+}
+
+#[test]
+fn drawing_short_reply_counts_views_on_each_sheet() {
+    let mut s = design();
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate drawing", "standard_views": true, "reply": "short"}));
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    let first = inspected["sheets"][0]["id"].clone();
+    assert_eq!(made, json!({"id": inspected["id"], "name": "Plate drawing", "sheets": [{"id": first, "name": "Sheet 1", "views": 4}]}));
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let empty = run(&mut s, "drawing.sheet.add", json!({"name": "Empty"}))["sheet"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let opened = run(&mut s, "drawing.open", json!({"drawing": made["id"], "reply": "short"}));
+    assert_eq!(
+        opened,
+        json!({"id": made["id"], "name": "Plate drawing", "sheets": [
+            {"id": first, "name": "Sheet 1", "views": 4},
+            {"id": other, "name": "Other", "views": 1},
+            {"id": empty, "name": "Empty", "views": 0}
+        ]})
+    );
+}
+
+#[test]
+fn drawing_short_reply_keeps_full_replies_by_default() {
+    let mut s = design();
+    for params in [json!({}), json!({"reply": "full"})] {
+        let made = run(&mut s, "drawing.create", params);
+        assert_eq!(made, run(&mut s, "drawing.inspect", json!({})));
+        assert!(made["sheets"][0]["title_block_cells"].as_array().is_some_and(|cells| !cells.is_empty()));
+        for reply in [None, Some("full")] {
+            run(&mut s, "drawing.close", json!({}));
+            let mut params = json!({"drawing": made["id"]});
+            if let Some(reply) = reply {
+                params["reply"] = json!(reply);
+            }
+            assert_eq!(run(&mut s, "drawing.open", params), made);
+        }
+    }
+}
+
+#[test]
+fn drawing_short_reply_refuses_invalid_options_before_changes() {
+    let mut s = design();
+    let first = run(&mut s, "drawing.create", json!({"name": "First", "reply": "short"}));
+    run(&mut s, "drawing.create", json!({"name": "Second", "reply": "short"}));
+    let (before, open, undo) = (s.doc.clone(), s.open_drawing, s.undo.len());
+    for reply in [json!("brief"), json!(null), json!(true), json!(1), json!([]), json!({})] {
+        for (command, params) in [("drawing.create", json!({"reply": reply})), ("drawing.open", json!({"drawing": first["id"], "reply": reply}))] {
+            let error = refused(&mut s, command, params);
+            assert!(error.contains("reply"), "{error}");
+            assert!(Arc::ptr_eq(&s.doc, &before));
+            assert_eq!(s.open_drawing, open);
+            assert_eq!(s.undo.len(), undo);
+        }
+    }
 }
 
 /// A through-hole gives the front view one automatic centre mark beside the manual centre line.
@@ -1507,6 +1563,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
@@ -1650,6 +1707,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     for _ in 1..MAX_VIEW_DEPTH {
         let id = d.allocate_id(&mut source).unwrap();
@@ -1666,6 +1724,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         made.push(id);
     }
@@ -1688,6 +1747,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     let more: Vec<Arc<View>> = (d.views.len()..MAX_VIEWS).map(|_| Arc::new(base(d.allocate_id(&mut source).unwrap()))).collect();
     let mut many = d.clone();
@@ -2284,6 +2344,32 @@ fn deleting_drawing_objects_finishes_sheet_mode_but_erasing_sketch_geometry_pres
     assert_eq!((event.sketch, event.view), (entry.sketch, Some(2)));
     assert!(s.active_sheet_sketch.is_none());
     assert!(s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).is_none());
+}
+
+/// #31717 on a sheet: a box round the first two of three joined lines of a sheet sketch takes
+/// them and all their ends. Delete takes the two lines and their own ends; the third line and the
+/// end it shares stay, as in a model sketch.
+#[test]
+fn a_box_round_two_of_three_joined_sheet_sketch_lines_deletes_only_those_two() {
+    let (mut s, _) = hosted_sheet_editor(true);
+    let entry = s.active_sheet_sketch.clone().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[20,0],[30,10]]}));
+    let sketch = |s: &Session| s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).unwrap().sketch.clone();
+    let k = sketch(&s);
+    assert_eq!(k.curves.len(), 3, "three joined lines");
+    let ends: Vec<Vec<String>> = k.curves.iter().map(|c| c.kind.point_ids().iter().map(|&q| k.points[q].id.clone()).collect()).collect();
+    let lines: Vec<String> = k.curves.iter().map(|c| c.id.clone()).collect();
+    let shared = ends[1].iter().find(|q| ends[2].contains(q)).cloned().unwrap();
+    let mut items: Vec<Value> = lines[..2].iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    let mut points: Vec<String> = ends[0].iter().chain(&ends[1]).cloned().collect();
+    points.sort();
+    points.dedup();
+    items.extend(points.iter().map(|id| json!({"type": "sketch_point", "id": id})));
+    run(&mut s, "selection.delete", json!({ "items": items }));
+    let k = sketch(&s);
+    assert_eq!(k.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[2].clone()], "only the third line stays");
+    assert!(k.point_index(&shared).is_some(), "the end it shares stays with it");
+    assert!(points.iter().filter(|q| **q != shared).all(|q| k.point_index(q).is_none()), "the two lines' own ends go");
 }
 
 /// A 40 by 20 paper-mm rectangle with an optional 10 by 10 hole.

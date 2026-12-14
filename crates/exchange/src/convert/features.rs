@@ -97,7 +97,9 @@ fn curves(segs: &[Seg2]) -> Vec<SketchCurve> {
 }
 
 fn sketch(ss: &SolvedSketch, sel: &solidcraft_doc::ProfileSel) -> Sketch {
-    let indices = solidcraft_doc::profile_selection_indices(ss, sel).unwrap_or_else(|_| (0..ss.profiles.len()).collect());
+    // A saved feature's pick, read as its rebuild reads it.
+    let indices =
+        solidcraft_doc::profile_selection_indices_lenient(ss, sel).map_or_else(|_| (0..ss.profiles.len()).collect(), |(indices, _)| indices);
     let profiles = indices
         .into_iter()
         .filter_map(|i| {
@@ -234,7 +236,10 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                 },
                 DocKind::Mirror { plane, bodies: copied, .. } => FeatureKind::Mirror {
                     bodies: names(&plain(copied)),
-                    transform: doc.resolve_plane_in(&vals, plane, 0, 0, Some(state)).ok().and_then(|p| mirror(p.origin, p.normal())),
+                    transform: doc
+                        .resolve_plane_in(&doc.evaluation_values(), plane, 0, 0, Some(state))
+                        .ok()
+                        .and_then(|p| mirror(p.origin, p.normal())),
                 },
                 _ => FeatureKind::Other,
             };
