@@ -4837,9 +4837,13 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
-    // Every saved file carries the old default limit; it reads as no limit.
-    if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
-        p.agent_chat_turn_limit = 0;
+    // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
+    // limit, once. 24 chosen from then on (what "Limited" starts at) stays.
+    if !p.agent_chat_turn_limit_migrated {
+        if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
+            p.agent_chat_turn_limit = 0;
+        }
+        p.agent_chat_turn_limit_migrated = true;
     }
     // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
     // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
@@ -5040,9 +5044,40 @@ fn pop_out_window_defaults<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// The entries of a saved list or table that still read, each tried on its own, so one from a newer
+/// release (an agent kind, a theme base) doesn't empty the others. `None` when the setting is no list
+/// or table (`default` tells which it is), or `saved` is the other shape.
+fn entries_that_read(key: &str, saved: &serde_json::Value, default: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    const MAX_ENTRIES: usize = 10_000;
+    let reads = |one: Value| {
+        let read = serde_json::from_value::<Prefs>(Value::Object([(key.to_owned(), one)].into_iter().collect()));
+        if let Err(error) = &read {
+            log::warn!("preferences: an entry of `{key}` can't be read ({error}); leaving it out");
+        }
+        read.is_ok()
+    };
+    match (default?, saved) {
+        (Value::Array(_), Value::Array(list)) => {
+            Some(Value::Array(list.iter().take(MAX_ENTRIES).filter(|entry| reads(Value::Array(vec![(*entry).clone()]))).cloned().collect()))
+        }
+        // A table is empty by default; a group of named settings (the navigation bar) is not.
+        (Value::Object(empty), Value::Object(table)) if empty.is_empty() => Some(Value::Object(
+            table
+                .iter()
+                .take(MAX_ENTRIES)
+                .filter(|(name, entry)| reads(Value::Object([((*name).clone(), (*entry).clone())].into_iter().collect())))
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
 /// Saved preferences, keeping every one that still reads. A value this version doesn't
 /// understand (a setting a newer or older release saved differently, a hand edit) falls back to
-/// its default on its own instead of discarding all of them.
+/// its default on its own instead of discarding all of them; a list or table keeps the entries
+/// that read.
 pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let Ok(p) = serde_json::from_value::<Prefs>(saved.clone()) {
         return limit_toolbar_tabs(limit_disabled_plugins(migrate(p)));
@@ -5050,6 +5085,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
+        o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
@@ -5059,6 +5095,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
             }
             let old = o.insert(k.clone(), v.clone());
             if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_err() {
+                if let Some(kept) = entries_that_read(k, v, old.as_ref()) {
+                    o.insert(k.clone(), kept);
+                    if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_ok() {
+                        continue;
+                    }
+                }
                 log::warn!("preferences: `{k}` is not understood by this version; using its default");
                 if let Some(old) = old {
                     o.insert(k.clone(), old);
@@ -6223,6 +6265,25 @@ mod tests {
         let limited = super::lenient(&json!({"navigation_bar":{"slots":ids}}));
         assert_eq!(limited.navigation_bar.slots.len(), crate::navigation_bar::MAX_SLOTS);
         assert_eq!(limited.navigation_bar.slots.last().map(String::as_str), Some("future_14"));
+    }
+
+    #[test]
+    fn one_saved_list_entry_this_version_cannot_read_keeps_the_others() {
+        use serde_json::json;
+        let agent = |id: &str, kind: &str| json!({"id": id, "name": id, "kind": kind});
+        let theme = |id: &str, base: &str| json!({"id": id, "name": id, "base": base, "colors": {}});
+        let read = super::lenient(&json!({
+            "agents": [agent("first", "api"), agent("newer", "a_later_kind"), agent("last", "acp")],
+            "custom_themes": [theme("mine", "dark"), theme("newer", "a_later_base"), 7],
+            "network_hosts": ["files.example", 7],
+            "agent_always_allow": {"first": ["x"], "newer": 7},
+        }));
+        assert_eq!(read.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(read.custom_themes.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(read.network_hosts, ["files.example"]);
+        assert_eq!(read.agent_always_allow.keys().collect::<Vec<_>>(), ["first"]);
+        // A list that is no list at all still reads as the default.
+        assert!(super::lenient(&json!({"agents": {"first": agent("first", "api")}})).agents.is_empty());
     }
 
     #[test]
@@ -15425,6 +15486,14 @@ mod tests {
         assert_eq!(Prefs::default().agent_chat_turn_limit, 0);
         assert_eq!(migrate(lenient(&json!({"agent_chat_turn_limit": 24}))).agent_chat_turn_limit, 0, "the old default reads as no limit");
         assert_eq!(lenient(&json!({"agent_chat_turn_limit": 10})).agent_chat_turn_limit, 10);
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "msaa": "lots"})).agent_chat_turn_limit, 0);
+        // 24 is what "Limited" starts at: chosen now, it is still there after a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"agent_chat_turn_limit": crate::agent_chat::gate::SEEDED_TURN_LIMIT})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.agent_chat_turn_limit, 24, "a chosen limit stays on");
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "agent_chat_turn_limit_migrated": true, "msaa": "lots"})).agent_chat_turn_limit, 24);
     }
 
     #[test]

@@ -634,6 +634,21 @@ crosses the meeting inside the other wall, the cut in that wall runs to a vertex
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
 line) keep the one vertex: their offsets meet in one point.
 
+**A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
+the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
+but the two walls do not meet in a curve from one crossing of the top to the other: they meet
+along two lines that run from the top's crossings down to the bottom's. The walk along the
+meeting (`cut_passing_walls`) then leaves both walls at a crossing of the other face, and the
+meeting from the top's second crossing leaves them at that face's other crossing. Each wall is cut
+along both lines and its part between them beyond the other wall goes, as for a lens; the lens on
+the other face, whose crossings are the two far ends, finds its walls cut already and is only
+rebuilt, whichever of the two faces is resolved first.
+A rim that only just breaks through crosses the side's edge at a small angle (3.6° for a rim 0.01
+past the side), where the crossing found in UV space within the UV tolerance lies up to 1.5e-5
+along the edge from the meeting's end. In a local operation each crossing of two loops is
+therefore polished to the two edge curves' intersection near it, so that the walk starts within
+the body's tolerance.
+
 **A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
 drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
 cylinder inside its 8.8 from the axis there), leaning out it passes outside it; the vertex where
