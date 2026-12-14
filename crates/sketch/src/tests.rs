@@ -5712,16 +5712,23 @@ fn suppression_fixtures() -> Vec<(&'static str, Sketch)> {
     out
 }
 
-/// What a solve of a sketch says, for comparing two solves: everything but the work it took.
-fn outcome(sk: &Sketch, r: &SolveReport) -> (SolveStatus, usize, Vec<String>, Vec<String>, Vec<bool>, Vec<bool>, Vec<Vec2>) {
+/// What a solve of a sketch says, for comparing two solves: everything but the work it took. The
+/// geometry is the points and the radii, as a circle's radius moves no point.
+#[allow(clippy::type_complexity)]
+fn outcome(
+    sk: &Sketch,
+    r: &SolveReport,
+) -> (SolveStatus, usize, Vec<String>, Vec<String>, Vec<String>, Vec<bool>, Vec<bool>, Vec<Vec2>, Vec<Option<f64>>) {
     (
         r.status,
         r.dof,
         r.failing.clone(),
         r.redundant.clone(),
+        r.folded.clone(),
         r.point_determined.clone(),
         r.curve_determined.clone(),
         sk.points.iter().map(|p| p.pos).collect(),
+        (0..sk.curves.len()).map(|c| sk.radius(c)).collect(),
     )
 }
 
@@ -5739,6 +5746,32 @@ fn assert_suppressed_equals_deleted(what: &str, sk: &Sketch, index: usize) {
     let original: Vec<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(kept, original, "{what}: the solve changed the constraint list");
     assert!(suppressed.constraints[index].suppressed, "{what}: {id} lost its flag");
+}
+
+/// Suppressed constraints go back after a solve each after the nearest earlier constraint still
+/// there: in place when the solve kept every constraint, after a removed one's predecessor, at the
+/// front with none before, and ahead of a constraint the solve added.
+#[test]
+fn suppressed_constraints_go_back_in_their_places() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
+    sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    let one = |id: &str| crate::Constraint { id: id.into(), ..sk.constraints[0].clone() };
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f"].map(String::from).to_vec();
+    let aside = || [(1, "b"), (3, "d"), (5, "f")].map(|(i, id)| (i, one(id))).to_vec();
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["a", "c", "e"], &["a", "b", "c", "d", "e", "f"]),
+        (&["a", "e"], &["a", "b", "d", "e", "f"]),
+        (&["c", "e"], &["b", "c", "d", "e", "f"]),
+        (&["a", "c", "x", "e"], &["a", "b", "c", "d", "x", "e", "f"]),
+        (&["e", "c", "a"], &["e", "f", "c", "d", "a", "b"]),
+    ];
+    for (kept, want) in cases {
+        let mut got = sk.clone();
+        got.constraints = kept.iter().map(|id| one(id)).collect();
+        crate::solver::restore_aside(&mut got, &ids, aside());
+        assert_eq!(got.constraints.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), want, "kept {kept:?}");
+    }
 }
 
 #[test]

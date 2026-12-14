@@ -3633,12 +3633,49 @@ fn solve_from(
         }
     }
     let report = solve_driving(sk, hold, reference, analysis, kept_values.as_deref(), budget);
-    for (i, c) in aside {
-        // After the nearest earlier constraint that is still there (at the front when none is).
-        let at = ids[..i].iter().rev().find_map(|id| sk.constraints.iter().position(|k| k.id == *id)).map_or(0, |p| p + 1);
-        sk.constraints.insert(at.min(sk.constraints.len()), c);
-    }
+    restore_aside(sk, &ids, aside);
     report
+}
+
+/// Puts the constraints [`solve_from`] set aside back into `sk`: each `(i, c)`, `i` its place
+/// among `ids` (the list before the solve), goes right after the nearest earlier constraint that
+/// is still there, at the front when none is. One pass over the list, as a sketch can have many
+/// suppressed constraints and this runs on every solve.
+pub(crate) fn restore_aside(sk: &mut Sketch, ids: &[String], aside: Vec<(usize, crate::Constraint)>) {
+    let kept = std::mem::take(&mut sk.constraints);
+    let place: std::collections::HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let places: Vec<Option<usize>> = kept.iter().map(|k| place.get(k.id.as_str()).copied()).collect();
+    // The kept constraints that were there before, by their places before the solve.
+    let known: Vec<usize> = places.iter().flatten().copied().collect();
+    if !known.windows(2).all(|w| w[0] < w[1]) {
+        // A solve that reordered the kept constraints: the nearest earlier one is a search.
+        let mut out = kept;
+        for (i, c) in aside {
+            let at = ids[..i].iter().rev().find_map(|id| out.iter().position(|k| k.id == *id)).map_or(0, |p| p + 1);
+            out.insert(at.min(out.len()), c);
+        }
+        sk.constraints = out;
+        return;
+    }
+    let mut aside = aside.into_iter().peekable();
+    let mut out = Vec::with_capacity(kept.len() + aside.len());
+    // The set-aside constraints from before `before`, which go where the list now ends.
+    let take_before =
+        |out: &mut Vec<crate::Constraint>, aside: &mut std::iter::Peekable<std::vec::IntoIter<(usize, crate::Constraint)>>, before: usize| {
+            while let Some((_, c)) = aside.next_if(|(i, _)| *i < before) {
+                out.push(c);
+            }
+        };
+    take_before(&mut out, &mut aside, known.first().copied().unwrap_or(usize::MAX));
+    let mut next = known.iter().copied().skip(1);
+    for (k, at) in kept.into_iter().zip(places) {
+        out.push(k);
+        if at.is_some() {
+            take_before(&mut out, &mut aside, next.next().unwrap_or(usize::MAX));
+        }
+    }
+    out.extend(aside.map(|(_, c)| c));
+    sk.constraints = out;
 }
 
 #[cfg(not(test))]
