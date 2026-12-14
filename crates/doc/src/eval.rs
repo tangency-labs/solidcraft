@@ -15856,9 +15856,11 @@ pub fn blend_target(state: &ModelState, body: &Option<crate::BodyName>, edges: &
 }
 
 /// Whether `p` lies in the bounding box a reference recorded (with a little slack): an edge
-/// picked on a body lies in that body's box.
+/// picked on a body lies in that body's box. The slack is the reach a pick is taken from
+/// ([`blend_edge_reach`]): a pick that far off the body, which the command took for an edge,
+/// still trusts that edge's name (#31961).
 fn in_ref_box(r: &EdgeRef, p: Vec3) -> bool {
-    let slack = ((r.max - r.min).len() * 1e-2).max(1e-3);
+    let slack = blend_edge_reach((r.max - r.min).len());
     (r.min.x - slack..=r.max.x + slack).contains(&p.x)
         && (r.min.y - slack..=r.max.y + slack).contains(&p.y)
         && (r.min.z - slack..=r.max.z + slack).contains(&p.z)
