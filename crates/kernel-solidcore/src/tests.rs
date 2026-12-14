@@ -4775,7 +4775,10 @@ fn rays_culled_by_the_loose_box_hit_what_the_exact_box_lets_through() {
         let by_exact = crate::ray_pick::fire_rays_at(&[measured], rays, true);
         assert!(fresh.cached_bounds().is_none(), "{name}: firing left the fresh copy on its loose box");
         assert_eq!(by_loose, by_exact, "{name}: the same hits with the loose box as with the exact one");
-        let hits = by_loose.iter().filter(|h| !h.is_empty()).count();
+        // A failed firing is listed as a hit with its error: equal errors would pass the
+        // comparison above, so every answer must be a real intersection.
+        assert!(by_loose.iter().flatten().all(|h| h.hit.is_ok()), "{name}: every ray answered without an error: {by_loose:?}");
+        let hits = by_loose.iter().filter(|h| h.iter().any(|h| h.hit.is_ok())).count();
         assert!(hits >= 2 && hits < rays.len(), "{name}: some rays hit and some miss ({hits} of {})", rays.len());
     }
     assert!(loose_differs, "at least one loose box is not the exact box, so the loose path is reached");

@@ -11595,6 +11595,9 @@ impl ViewportState {
         // waiting in it.
         self.mesh_lods.retain(&Default::default());
         self.mesh_lods = Default::default();
+        // The edge highlight's lookups hold their meshes (`Arc`), and behind the start page no
+        // new mesh is lit to push them out.
+        EDGE_NORMALS.with(|kept| kept.borrow_mut().clear());
     }
 }
 
