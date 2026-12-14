@@ -59,7 +59,7 @@ impl TextDirection {
 }
 /// The text height `dimension`'s text is set at on paper: its own override when it sets one, else
 /// the drawing's ([`solidcraft_doc::drawing::Dimension::text_height`]).
-pub(crate) fn text_height_mm(drawing: &Drawing, dimension: &Dimension) -> f64 {
+pub fn text_height_mm(drawing: &Drawing, dimension: &Dimension) -> f64 {
     dimension.text_height.unwrap_or(drawing.text_height)
 }
 
@@ -68,7 +68,7 @@ pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Fill
 /// [`ARROW`]'s length from tip to base, in paper millimetres.
 pub(crate) const ARROW_LEN_MM: f64 = SIZES.arrow;
 /// The gap between a text and the line beside it: a dimension's, a note's leader's and a balloon's circle's.
-pub(crate) const GAP_MM: f64 = SIZES.gap;
+pub const GAP_MM: f64 = SIZES.gap;
 /// The height of a dimension's capitals, and a note's unless it sets its own.
 pub(crate) const TEXT_MM: f64 = 3.5;
 /// The room one row of dimensions takes beside what it measures, on paper: its offset, and its text above its line.

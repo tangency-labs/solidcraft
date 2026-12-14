@@ -1255,8 +1255,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 flyout.children = to_sheet_rows(app, *one, copy);
                 v.push(flyout);
             }
-        } else if drawing.dimension(*one).is_some() {
-            v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
+        } else if let Some(dimension) = drawing.dimension(*one) {
+            v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object.clone()));
+            if dimension.kind.takes_text() {
+                v.push(act("ui.drawingEditDimension", tr!(app, "ui.drawing_dimension_window.menu"), "edit").with(object));
+            }
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
         } else if let Some(balloon) = drawing.balloons.by_id(*one) {
