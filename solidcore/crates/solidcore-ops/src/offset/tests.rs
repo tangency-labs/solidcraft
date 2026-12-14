@@ -12840,9 +12840,43 @@ fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
     // The cavity has the rounded rectangle's six sides and two extra front bevels.
     // Its two additional front seams add four vertices and six edges to a rounded prism.
     assert_eq!(b.counts().unwrap(), [24, 59, 38]);
-    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+
+    // At x = 2 the front bevel's inset runs from the inner floor to the first
+    // bevel's inset. Both faces beside that new edge are analytic planes.
+    use solidcore_record::brep::{Curve, Surface};
+    let z = 2.0 + extra / sqrt2;
+    let ends = [
+        [2.0, 2.0 + 2.0 * sqrt2 + extra, 2.0],
+        [2.0, 4.0 + 2.0 * sqrt2 - z, z],
+    ];
+    let new_edge = record
+        .edges
+        .iter()
+        .find(|edge| {
+            let points = edge.vertices.map(|i| record.vertices[i as usize].point);
+            let near =
+                |p: [f64; 3], q: [f64; 3]| p.into_iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-8);
+            (near(points[0], ends[0]) && near(points[1], ends[1]))
+                || (near(points[0], ends[1]) && near(points[1], ends[0]))
+        })
+        .unwrap();
+    assert!(matches!(new_edge.curve, Curve::Line { .. }));
+    let mut supports = [false; 2];
+    for edge_use in &new_edge.uses {
+        let Surface::Plane { u_axis, v_axis, .. } = &record.faces[edge_use.face as usize].surface
+        else {
+            panic!("the new edge is on a non-planar face");
+        };
+        supports[0] |= u_axis[0].abs() < 1e-8 && v_axis[0].abs() < 1e-8;
+        let along_bevel = |axis: &[f64; 3]| (axis[1] + slope * axis[2]).abs() < 1e-8;
+        supports[1] |= along_bevel(u_axis) && along_bevel(v_axis);
+    }
+    assert_eq!(new_edge.uses.len(), 2);
+    assert_eq!(supports, [true; 2]);
 }
 
 /// solidcraft#31609: a wall of half the block's height or width has no hollow, and is still
