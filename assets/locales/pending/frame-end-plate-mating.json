@@ -98,7 +98,7 @@
     "ui.end_plate.make_type_other": "{mark} für diese {n} Enden erstellen…",
     "ui.end_plate.profile_top_mating": "oben, an der Kopfplatte",
     "ui.end_plate.verdict_behind": "Struktur dahinter",
-    "ui.end_plate.verdict_corner_radius": "Eckradius",
+    "ui.end_plate.verdict_corner_radius": "Eckenradius",
     "ui.end_plate.verdict_off": "neben dem Profil",
     "ui.end_plate.verdict_root_radius": "Ausrundung",
     "ui.end_plate.other_faces_in_conflict_one": "1 weitere Anschlussfläche im Konflikt",

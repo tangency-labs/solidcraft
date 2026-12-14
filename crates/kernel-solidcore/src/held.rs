@@ -820,6 +820,50 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", record_reads().sites);
     }
 
+    /// How a held body's lumps meet comes from its kernel (no solidcore form behind it), with no
+    /// record made; a kernel naming a lump the body does not have is not taken, and the record
+    /// answers.
+    #[test]
+    fn a_held_bodys_region_contacts_are_its_kernels_and_a_bad_pair_reads_the_record() {
+        use solidcore_record::brep::part::RegionContact;
+        #[derive(Debug)]
+        struct Lumped {
+            record: Brep,
+            contacts: Vec<RegionContact>,
+        }
+        impl HeldBody for Lumped {
+            fn backend(&self) -> BackendId {
+                BackendId("lumped")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.record.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(&self.record)))
+            }
+            fn region_contacts(&self) -> Option<Result<Vec<RegionContact>, BackendError>> {
+                Some(Ok(self.contacts.clone()))
+            }
+        }
+        // Two cubes touching along an edge: two lumps that meet there.
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(10.0, 10.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let body = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
+        assert_eq!(body.material_region_count(), 2);
+        let want = body.region_contacts().unwrap();
+        assert!(!want.is_empty(), "the cubes meet");
+        let held = Body::held(Arc::new(Lumped { record: body.record().clone(), contacts: want.clone() }));
+        assert_eq!(held.region_contacts().unwrap(), want);
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", record_reads().sites);
+        let past = vec![RegionContact { regions: [0, 2], contact: want[0].contact }];
+        let bad = Body::held(Arc::new(Lumped { record: body.record().clone(), contacts: past }));
+        assert_eq!(bad.region_contacts().unwrap(), want, "a pair past the lumps: the record answers");
+        assert!(bad.held_record_reads().is_some_and(|(made, _)| made));
+    }
+
     /// A held body's kernel that answers a batch of points with one class too few is not
     /// trusted: callers pair classes with points by position, so the record answers instead.
     #[test]
