@@ -3703,6 +3703,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two components whose names differ only in Unicode form (`é` as one character, or as `e`
+    /// with a combining accent) are one file name on macOS: each still gets a part file of its own.
+    #[test]
+    fn split_all_gives_names_of_one_unicode_spelling_their_own_files() {
+        let dir = folder("split-forms");
+        let mut s = Session::default();
+        for (name, x, height) in [("\u{c9}tag\u{e8}re", 0, 10), ("E\u{301}tage\u{300}re", 20, 20)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": height, "corner": [x, 0, 0], "body_name": format!("H{height}")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let out = s.execute("component.split_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        let files: Vec<PathBuf> = out["parts"].as_array().unwrap().iter().map(|p| PathBuf::from(p["path"].as_str().unwrap())).collect();
+        let keys: std::collections::BTreeSet<String> = files.iter().map(|f| solidcraft_io::vfs::name_key(&f.to_string_lossy())).collect();
+        assert_eq!(keys.len(), 2, "{files:?}");
+        // Each part file holds its own component's box.
+        for (file, (body, volume)) in files.iter().zip([("H10", 1_000_000), ("H20", 2_000_000)]) {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": file}));
+            assert_eq!(volumes(&part).get(body), Some(&volume), "{}", file.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Split into Part Files whose second part file can't be written: the design is as it was, and
     /// so is its folder. The first part file written goes too, so trying again is not refused as
     /// "already there". A folder holding the second part file's name makes its write fail.

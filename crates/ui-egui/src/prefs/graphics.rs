@@ -575,6 +575,20 @@ fn graphics_api_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     }
 }
 
+/// The graphics cards the picker offers: each name once, with the first listed adapter's
+/// description (#32060). The card is saved by its name alone and start-up resolves the name to one
+/// adapter (the first with it that can draw to the window), so entries that share a name, such as
+/// a card Windows reports twice (once more for a virtual monitor's driver), are one choice.
+fn graphics_cards(adapters: &[(String, String)]) -> Vec<&(String, String)> {
+    let mut cards: Vec<&(String, String)> = Vec::new();
+    for adapter in adapters {
+        if !cards.iter().any(|(name, _)| *name == adapter.0) {
+            cards.push(adapter);
+        }
+    }
+    cards
+}
+
 /// The listed card (`adapters`: name and label) the saved one names, in start-up's order: the
 /// same name, then the same name in another case, then the same card under another graphics
 /// API's name ([`same_graphics_card`]).
@@ -600,8 +614,8 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                         egui::vec2((t.space_24 * 10.0).min(ui.available_width()), t.control_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            let adapters = &app.services.graphics_adapters;
-                            let selected = saved_graphics_card(adapters, &app.preferences.graphics_adapter);
+                            let adapters: Vec<(String, String)> = graphics_cards(&app.services.graphics_adapters).into_iter().cloned().collect();
+                            let selected = saved_graphics_card(&adapters, &app.preferences.graphics_adapter);
                             let current =
                                 selected.and_then(|i| adapters.get(i)).map_or(tr!(app, "prefs.graphics_card_auto"), |(_, label)| label.as_str());
                             let mut requested = None;
