@@ -4782,4 +4782,172 @@ mod tests {
         assert_eq!(e.operation(), OP);
         assert_eq!(counts(&b), before);
     }
+
+    /// A near-end split inside `BSplineCurve::trim`'s `100 * EFF_ZERO` end-knot snap band
+    /// (e.g. `t = 5e-11` on a degree-1 B-spline with knots `[0, 0, 1e-8, 1, 1]`) must collapse
+    /// to the existing start vertex rather than leaving an untrimmed UV segment, while a split
+    /// above that floor (`t = 5e-9`, 3D distance `0.5 >> tol`) splits both the 3D edge and its
+    /// UV trim curves cleanly at the split point.
+    #[test]
+    fn split_near_end_respects_bspline_trim_snap_floor() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::topology::edgeuse::p1::{self as eu1, UvTrimCurveArg};
+
+        let make_box_with_steep_bottom_edge = |k: &mut Kernel| -> (Brep, EdgeId, VertexId) {
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            b.set_editing_enabled(true);
+            // Find the edge from (0, 0, 0) to (10, 0, 0).
+            let edge_id = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let start_vtx = edge::start_vertex(&b, edge_id).unwrap().unwrap();
+            // Degree-1 B-spline with x = [0, 1, 10] and knots [0, 0, 1e-8, 1, 1].
+            let nl3 = NlCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(10.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+            )
+            .unwrap();
+            let crv3 = Curve::from(BSplineCurve::from_nurb(nl3, 3, false));
+            b.edge_mut(edge_id).unwrap().curve = Some(crv3);
+            b.edge_mut(edge_id).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+            b.vertex_mut(start_vtx).unwrap().tolerance = 1e-5;
+            // Attach matching UV trim curves on all edgeuses so the UV split path executes.
+            let eus = b.edge(edge_id).unwrap().edgeuses.clone();
+            for eu in eus {
+                let Some(f) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                let surf = b.face(f).unwrap().surface.as_ref().unwrap().clone();
+                let dom = crate::topology::face::p2::uv_domain(&b, f).unwrap();
+                let drop = |p: Point3| {
+                    surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                        k,
+                        p,
+                        &dom,
+                        &crate::surface::surface::p5::DropPointOptions::default(),
+                    )
+                    .unwrap()
+                    .result_uv
+                };
+                let uv0 = drop(Point3::new(0.0, 0.0, 0.0));
+                let uv1 = drop(Point3::new(1.0, 0.0, 0.0));
+                let uv2 = drop(Point3::new(10.0, 0.0, 0.0));
+                let nl2 = NlCurve::new(
+                    vec![
+                        CPoint::new(uv0.x, uv0.y, 0.0, 1.0),
+                        CPoint::new(uv1.x, uv1.y, 0.0, 1.0),
+                        CPoint::new(uv2.x, uv2.y, 0.0, 1.0),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+                )
+                .unwrap();
+                let crv2 = Curve::from(BSplineCurve::from_nurb(nl2, 2, false));
+                eu1::set_uv_trim_curve(
+                    &mut b,
+                    eu,
+                    UvTrimCurveArg::New(Box::new(crv2)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            }
+            (b, edge_id, start_vtx)
+        };
+
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+
+        // 1) Split at t = 5e-11 (inside BSplineCurve::trim's 1e-10 end-knot snap floor):
+        // collapses cleanly onto the existing start vertex without producing a half-trimmed edge.
+        let mut k = Kernel::default();
+        let (mut b, edge_id, start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref).unwrap();
+        assert!(!out.split);
+        assert_eq!(out.edges, None);
+        assert_eq!(out.vertex, Some(start_vtx));
+
+        // 2) Split at t = 5e-9 (above 1e-10 floor, below EFF_ZERO_PARAM = 1e-8, 3D dist = 0.5):
+        // splits cleanly and every resulting UV trim curve ends at the split point (0.5, 0, 0).
+        let (mut b, edge_id, _start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-9, &mut env, &curve_ref).unwrap();
+        assert!(out.split, "split at t = 5e-9 should succeed");
+        let split_edges = out
+            .edges
+            .expect("split at t = 5e-9 should return two edges");
+        let split_vtx = out
+            .vertex
+            .expect("split at t = 5e-9 should create a new vertex");
+        let split_pt = b.vertex(split_vtx).unwrap().point;
+        assert!(
+            split_pt.distance(Point3::new(0.5, 0.0, 0.0)) < 1e-9,
+            "{split_pt:?}"
+        );
+        for e in split_edges {
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let Some(f) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                let (Some(uv), _) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    continue;
+                };
+                let surf = b.face(f).unwrap().surface.as_ref().unwrap();
+                let ivl = uv.natural_interval();
+                let lo = uv.evaluate_point(&k, ivl.min()).unwrap();
+                let hi = uv.evaluate_point(&k, ivl.max()).unwrap();
+                let p_lo = surf
+                    .evaluate_point(&k, crate::Point2::new(lo.x, lo.y))
+                    .unwrap();
+                let p_hi = surf
+                    .evaluate_point(&k, crate::Point2::new(hi.x, hi.y))
+                    .unwrap();
+                let touches_split =
+                    p_lo.distance(split_pt) < 1e-6 || p_hi.distance(split_pt) < 1e-6;
+                assert!(
+                    touches_split,
+                    "UV trim curve on {e:?} missed split point {split_pt:?}: ends {p_lo:?}, {p_hi:?}"
+                );
+            }
+        }
+    }
 }
