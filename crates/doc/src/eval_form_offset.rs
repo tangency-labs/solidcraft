@@ -190,7 +190,7 @@ mod tests {
             let (document, mb) = evaluated(cage, Vec::new());
             let (again, _, note) = offset(&document, &mb, &[]);
             assert!(note.contains(AGAIN), "{name}: {note}");
-            assert!(again.body.record() != mb.body.record(), "{name}: fitted again");
+            assert!(again.body.try_record().unwrap() != mb.body.try_record().unwrap(), "{name}: fitted again");
             let (faces, edges) = named_as(&again);
             // Told independently: where it lies. The fits are each within 0.02 of one surface.
             let near = |p: Option<Vec3>, q: &[Vec3]| q.windows(2).any(|s| p.unwrap().dist_to_segment(s[0], s[1]) < 0.1);
@@ -227,7 +227,7 @@ mod tests {
             let (document, mb) = evaluated(form(), vec![moved("700", "25 deg"), moved("-5", "-70 deg")]);
             // As read from a file that kept only the last state: nothing of the Form's own result.
             let mut read = mb.clone();
-            read.body = Body::from_record(mb.body.record().clone()).unwrap();
+            read.body = Body::from_record(mb.body.try_record().unwrap().clone()).unwrap();
             assert!(!read.body.same(&mb.body));
             for mb in [mb, read] {
                 let frame = mb.support_frame();

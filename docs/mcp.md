@@ -324,7 +324,9 @@ file name (alternate data streams), reserved device names with any extension (`N
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
 resolved path is checked again, so a link or junction that leads to a share is refused too. This
 includes a `sketch.text` font given as a file path and the font file a design's text names when
-the design is opened; installed fonts named by family still work.
+the design is opened; installed fonts named by family still work. Font reads, and only those,
+may also use the installed-font folders (the system's, the user's and those in
+`SOLIDCRAFT_FONT_DIRS`) on every system.
 The server spells its own folders (scratch, recovery) with long names, so they work when the
 temporary folder's path has a short name (`…\NAME~1.XYZ\AppData\Local\Temp`, as Windows often
 gives when the user folder's name is long).

@@ -574,6 +574,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.active_sheet_sketch = snap.active_sheet_sketch;
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
+    s.exploded = snap.exploded;
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -662,7 +663,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    s.rebuild_from_nothing();
+    // Kept apart from what was kept before: built from nothing, it takes none of it.
+    let kept = s.model.kept().map(|k| k.rebuilt());
+    s.rebuild_from_nothing(kept);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -2118,6 +2121,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
+        // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
+        super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
@@ -2602,8 +2607,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
-        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
+            seeds.clear();
         }
     }
     if capture_edited {
@@ -4912,6 +4918,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
+    // each old seed whose component stays in the new list.
+    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+        && copied_from.is_empty()
+        && !seeds.is_empty()
+        && trial.doc.is_component_pattern(made)
+    {
+        copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+    }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
     if swapped_revolve_to
@@ -5299,11 +5314,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let original_model = baseline.as_ref().map(|baseline| &baseline.model).unwrap_or(&s.model);
     for feature in &trial.doc.features {
         let auxiliary = added_ids.contains(&feature.id);
-        let protected_transfer = matches!(feature.kind, FeatureKind::BodyTransfer { .. })
-            && original_model.result(feature.id).is_some_and(|result| !result.skipped && result.error.is_none());
-        if (auxiliary || protected_transfer)
-            && let Some(error) = validated.result(feature.id).and_then(|result| result.error.as_ref())
+        let protected_bodies = match &feature.kind {
+            FeatureKind::BodyTransfer { bodies, .. } if original_model.result(feature.id).is_some_and(|r| !r.skipped && r.error.is_none()) => {
+                Some(bodies)
+            }
+            _ => None,
+        };
+        if (auxiliary || protected_bodies.is_some())
+            && let Some(result) = validated.result(feature.id)
+            && let Some(error) = &result.error
         {
+            // A failed transfer leaves the bodies as they were just before it ran.
+            if let Some(body) = protected_bodies.and_then(|bodies| bodies.iter().find(|name| result.state.body(name).is_none())) {
+                let message = solidcraft_ui_text::format_with_shared_english(
+                    "timeline.redefine_missing_transfer_body",
+                    &[("feature", &old.name), ("body", body), ("transfer", &feature.name)],
+                );
+                return Err(bad(cmd, message));
+            }
             return Err(bad(cmd, format!("{}: {error}", feature.name)));
         }
     }
