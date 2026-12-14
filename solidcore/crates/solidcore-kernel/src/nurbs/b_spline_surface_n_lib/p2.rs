@@ -1534,8 +1534,11 @@ impl BSplineSurface {
                 SurfParamType::U,
             )?;
 
-            // no work - snapped trim boundaries are within tolerance of one another
-            if (ur - ul).abs() < tol_min + tol_max {
+            // Reject degenerate U trim intervals using the parameter-equality floor
+            // rather than the wider knot-snapping tolerance, so valid narrow spans at
+            // large parameter values are not refused as collapsed.
+            let min_span = EFF_ZERO * (2.0 + ul.abs() + ur.abs());
+            if !(ur - ul).is_finite() || ur - ul < min_span {
                 // Error here because trim points are too close together
                 return Err(SolidError::invalid_input(
                     OP,
@@ -4248,6 +4251,54 @@ mod tests {
             b.trim_with_domain_with(&mut db, snap).unwrap();
             assert_eq!(da, db, "ul = {ul}");
             assert_eq!(u_knots(&a), u_knots(&b), "ul = {ul}");
+        }
+    }
+
+    #[test]
+    fn issue_32126_trim_with_domain_allows_narrow_span_at_large_parameter() {
+        // Large knot domain matching an extended offset face of a 40000-wide block.
+        let u = [
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+        ];
+        let v = [0.0, 0.0, 25_000.0, 25_000.0];
+
+        // Valid narrow spans (0.02 cavity and 2e-5 cavity) near u = 20000 must succeed
+        // and evaluate identically to the original surface.
+        for width in [0.02, 2.0e-5] {
+            let ul = 20_000.0 - 0.5 * width;
+            let ur = 20_000.0 + 0.5 * width;
+            let orig = net_with_knots(&u, &v);
+            let mut trimmed = orig.clone();
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            trimmed.trim_with_domain(&mut dom).unwrap();
+            let nd = trimmed.natural_uv_domain();
+            assert!((nd.min().x - ul).abs() < 1e-12);
+            assert!((nd.max().x - ur).abs() < 1e-12);
+            let mid = Point2::new(20_000.0, 2_500.0);
+            let p_orig = orig.evaluate_point(mid).unwrap();
+            let p_trim = trimmed.evaluate_point(mid).unwrap();
+            assert!(
+                (p_orig - p_trim).length() < 1e-9,
+                "{p_orig:?} vs {p_trim:?}"
+            );
+        }
+
+        // Degenerate zero-width and sub-roundoff intervals must still be refused.
+        for (ul, ur) in [(20_000.0, 20_000.0), (20_000.0, 20_000.0 + 1.0e-11)] {
+            let mut s = net_with_knots(&u, &v);
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            let err = s.trim_with_domain(&mut dom).unwrap_err();
+            assert!(
+                matches!(err, SolidError::InvalidInput { .. }),
+                "expected InvalidInput for [{ul}, {ur}], got {err:?}"
+            );
         }
     }
 

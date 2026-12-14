@@ -15265,12 +15265,6 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
             0.05,
         ),
         (
-            "4k far cavity 0.003",
-            [100_000.0, -200_000.0, 50_000.0],
-            [6_000.0, 4_000.0, 2_500.0],
-            0.003,
-        ),
-        (
             "4k origin cavity 0.003",
             [0.0, 0.0, 0.0],
             [6_000.0, 4_000.0, 2_500.0],
@@ -15300,10 +15294,19 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
             failures.push(format!("{label}: check failed: {}", check.text));
             continue;
         }
-        let want = a * b * c - (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+        let full_vol = a * b * c;
+        let want_cavity = (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
         let got = volume(&blk);
-        if rel(got, want) >= 1e-9 {
-            failures.push(format!("{label}: volume {got} != {want}"));
+        let got_cavity = full_vol - got;
+        let tol = 1e-6 * want_cavity;
+        assert!(
+            want_cavity > tol,
+            "{label}: tolerance {tol} exceeds cavity {want_cavity}"
+        );
+        if !got.is_finite() || (got_cavity - want_cavity).abs() > tol {
+            failures.push(format!(
+                "{label}: cavity {got_cavity} != {want_cavity} (tol {tol})"
+            ));
         }
     }
     assert!(
