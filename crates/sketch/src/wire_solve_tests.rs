@@ -1364,6 +1364,18 @@ fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
     );
 }
 
+/// #31004: a 2D point named like `<wire>@<n>` stays that point as a constraint operand.
+#[test]
+fn a_2d_point_with_an_at_in_its_id_is_not_read_as_a_wire_point() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let id = format!("{l}@1");
+    sk.add_point(cad_values::Vec2::new(3.0, 4.0), Some(&id)).unwrap();
+    assert_eq!(sk.point_operand(&id), Some(WirePoint { wire: id.clone(), index: 0 }));
+    // Without such a point, the `@` form still names the wire's point.
+    assert_eq!(sk.point_operand(&format!("{l}@0")), Some(WirePoint { wire: l.clone(), index: 0 }));
+}
+
 #[test]
 fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
     let mut sk = Sketch::new();
@@ -1495,4 +1507,23 @@ fn an_impossible_moved_fillet_fails_and_reports_only_real_constraint_ids() {
     assert!(!rep.failing.is_empty(), "failing list must not be empty");
     let known: std::collections::HashSet<&str> = sk.wire_constraints.iter().map(|c| c.id.as_str()).collect();
     assert!(rep.failing.iter().all(|id| !id.is_empty() && known.contains(id.as_str())), "unexpected ids: {:?}", rep.failing);
+}
+
+#[test]
+fn operand_classification_for_2d_curves_works_without_resolved_frame() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    let l2 = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(5.0, 5.0), 4.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+    let a2 = sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(0.0, 4.0), [None, None, None], None).unwrap();
+    let a2 = sk.curves[a2].id.clone();
+    assert!(sk.frame.0.is_none());
+    assert!(sk.is_line_operand(&l2));
+    assert!(!sk.is_line_operand(&c2));
+    assert!(!sk.is_line_operand(&a2));
+    assert!(sk.is_curve_operand(&l2));
+    assert!(sk.is_curve_operand(&c2));
+    assert!(sk.is_curve_operand(&a2));
 }

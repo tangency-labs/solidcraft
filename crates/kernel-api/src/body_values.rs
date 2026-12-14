@@ -3,7 +3,8 @@
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
 //! ([`MaterialSides`]), and a face or edge as the application sees it ([`FaceInfo`], [`EdgeInfo`]),
-//! and what kind of curve an edge runs on ([`EdgeCurveKind`]).
+//! and what kind of curve an edge runs on ([`EdgeCurveKind`]), and an edge that runs along one
+//! straight line ([`EdgeLine`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
@@ -154,6 +155,18 @@ impl EdgeCurveKind {
             k => k,
         }
     }
+}
+
+/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
+/// line's unit direction in the edge's way from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLine {
+    /// The edge's start.
+    pub start: Vec3,
+    /// The edge's end.
+    pub end: Vec3,
+    /// The unit direction of the line it runs along.
+    pub direction: Vec3,
 }
 
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
