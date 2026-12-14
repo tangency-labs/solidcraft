@@ -1465,13 +1465,12 @@ mod tests {
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets`. The seam (y = 0) runs across both
     /// of A's faces, so it is two edges, rounded each with its own face of the one quarter
     /// cylinder (radius 2, 20 long), A's own edge between its patches not rounded: the same 320 +
-    /// 20 pi as one face of A gives, in one shell of at most five faces (A's two, B's, a round
-    /// or bevel on each of A's; the kernel may join flush faces on one surface into one). The
-    /// chamfer's bevel is 2 sqrt 2 wide.
+    /// 20 pi as one face of A gives, in one shell. The chamfer's bevel is 2 sqrt 2 wide.
     #[test]
     fn surface_fillet_rounds_across_a_sheet_of_two_coplanar_faces() {
-        for (command, size, blend) in
-            [("surface.fillet", "radius", std::f64::consts::FRAC_PI_2 * 2.0 * 20.0), ("surface.chamfer", "distance", 2.0 * 2f64.sqrt() * 20.0)]
+        // Flush faces on one surface are joined into one: 3 faces with the fillet, 4 with the chamfer.
+        for (command, size, blend, faces) in
+            [("surface.fillet", "radius", std::f64::consts::FRAC_PI_2 * 2.0 * 20.0, 3), ("surface.chamfer", "distance", 2.0 * 2f64.sqrt() * 20.0, 4)]
         {
             let mut s = Session::default();
             sheet(&mut s, "XY", "A", [-10.0, -10.0], [0.0, 10.0]);
@@ -1484,7 +1483,7 @@ mod tests {
             let st = s.world_state().unwrap();
             let a = &st.body("A").unwrap().body;
             assert!(st.body("B").is_none(), "{command}");
-            assert!(a.is_surface() && (3..=5).contains(&a.face_count()) && a.shell_count() == 1, "{command}: {} faces", a.face_count());
+            assert!(a.is_surface() && a.face_count() == faces && a.shell_count() == 1, "{command}: {} faces", a.face_count());
             let want = 320.0 + blend;
             assert!((area(&s, "A") - want).abs() < 1e-3 * want, "{command}: {} vs {want}", area(&s, "A"));
         }
