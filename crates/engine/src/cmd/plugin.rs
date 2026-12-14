@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.edit", "Edit Plugin Operation", checked!("plugin.edit", edit)).icon("edit").noundo().read_only().doc_only()
         .contract(&TypedContract::<EditParams>::new()).output(output_schema_for::<RunResult>)
         .params("plugin, entry, params: open the normal form through ui.start; scripts and MCP receive interactive_required; call the entry with params instead"),
-    CommandSpec::new("plugin.approve_program", "Approve Plugin Program", checked!("plugin.approve_program", approve_program)).noundo().doc_only()
+    CommandSpec::new("plugin.approve_program", "Approve Plugin Program", checked!("plugin.approve_program", approve_program)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<crate::schema::plugin::ApproveProgramParams>::new())
         .output(output_schema_for::<crate::schema::plugin::ApproveProgramResult>)
         .params("path, approval: installed package and exact approved package hash; program: explicit name and resolved absolute path consent; rechecks the program identity and version"),
