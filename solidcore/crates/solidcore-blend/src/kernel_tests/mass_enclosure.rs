@@ -214,6 +214,93 @@ fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() 
     );
 }
 
+/// #13644's "Done when": a G² round's enclosure holds the volume its definition bounds. `wr698`'s
+/// pipe root rounded r 2 with a section of contact order 2 and thumbweight 0.5 (a Gⁿ round of
+/// one radius between NURBS faces, its section the rational form over the feet's jets) is
+/// built twice; in the second the round's net has its middle control point moved `MOVE` along
+/// z, far past the net's certified bound but inside the face, so its trims, its edges and its
+/// definition stay as they were. Both bodies bound the same volume, so their enclosures,
+/// asked `WIDTH` wide, meet. Each body is then enclosed again with the round replaced by its
+/// net, a plain B-spline face: those two are apart by the volume the moved net sweeps, more
+/// than either enclosure by the definition is wide, so their meeting is not their width. On
+/// its definition the round's rails lie within its net's bound of its neighbours' edges, a
+/// gap the boundary strips keep (the issue's strip term), so an enclosure may stop at that
+/// floor before `WIDTH`.
+#[test]
+fn a_g2_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() {
+    use crate::math::Vec3;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::{Surface, SurfaceKind};
+    use crate::topology::face;
+    const MOVE: f64 = 0.5;
+    const WIDTH: f64 = 5e-4;
+    let build = || super::blend_fillet_section_definition_box::wr698_rounded_with(2, 0.5);
+    let round = |b: &Brep| {
+        b.faces()
+            .ids()
+            .find(|&f| {
+                face::p2::surface(b, f).unwrap().is_some_and(|s| {
+                    matches!(s.kind(), SurfaceKind::ProceduralBlend(d)
+                        if d.order() == 2 && d.law().is_none())
+                })
+            })
+            .expect("the round, a G² section of one radius")
+    };
+    // the body enclosed as it is, then with its round replaced by the round's net
+    let enclose = |k: &Kernel, b: &mut Brep| {
+        let by_definition = enclose_volume(k, b, WIDTH).unwrap();
+        let f = round(b);
+        let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+        let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
+            panic!("the round is not a procedural blend");
+        };
+        let net = d.net().copy();
+        *surface = Surface::from(net);
+        (by_definition, enclose_volume(k, b, WIDTH).unwrap())
+    };
+    let (k0, mut built) = build();
+    let (as_built, net_built) = enclose(&k0, &mut built);
+    let (k1, mut moved) = build();
+    let f = round(&moved);
+    let surface = moved.face_mut(f).unwrap().surface.as_mut().unwrap();
+    let SurfaceKind::ProceduralBlend(d) = surface.kind_mut() else {
+        panic!("the round is not a procedural blend");
+    };
+    let net = d.net_mut();
+    let (i, j) = (
+        net.number_control_points(SurfParamType::U) / 2,
+        net.number_control_points(SurfParamType::V) / 2,
+    );
+    let (p, w) = net
+        .control_point(ControlPointForm::EuclideanRational, i, j)
+        .unwrap();
+    net.set_control_point(
+        ControlPointForm::EuclideanRational,
+        i,
+        j,
+        p + Vec3::new(0.0, 0.0, MOVE),
+        w,
+    )
+    .unwrap();
+    let (after, net_after) = enclose(&k1, &mut moved);
+    let ends = [EnclosureStop::Reached, EnclosureStop::Floor];
+    for e in [&as_built, &after] {
+        assert!(ends.contains(&e.stop), "{e:?}");
+        assert_eq!(e.counts.on_net, 0, "{e:?}");
+    }
+    let gap = (net_after.lo - net_built.hi).max(net_built.lo - net_after.hi);
+    assert!(
+        as_built.hi - as_built.lo < gap && after.hi - after.lo < gap,
+        "the nets {net_built:?} and {net_after:?} apart by less than the enclosures' widths: \
+         {as_built:?} and {after:?}"
+    );
+    assert!(
+        as_built.lo <= after.hi && after.lo <= as_built.hi,
+        "the same definitions, enclosures apart: {as_built:?} and {after:?}"
+    );
+}
+
 /// #31253's review: a round whose definition is not enclosed at a trim's end is read on its
 /// net for the whole enclosure, as main reads every face, and counted; the body is not
 /// refused. `wr698`'s pipe root rounded r 2 is read with every point's box on the round
