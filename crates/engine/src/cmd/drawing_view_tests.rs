@@ -6020,6 +6020,24 @@ fn a_default_section_view_moves_on_past_a_view_on_its_place() {
     assert_clear_and_on_the_sheet(&mut s, section, "moved on up");
 }
 
+/// A section view with no place given keeps clear of its own cutting line too (#13046), as it keeps
+/// clear of its parent. A half line across the block's front view at y 10 to x 50, then up to y 70,
+/// its arrows right (down): on the front's paper (1:2, [185, 143.5]-[235, 153.5]) its last part runs
+/// up to y 178.5, 25 mm past the view. In third angle the section sits above, so 20 mm past the view
+/// ([`a_default_section_view_moves_on_past_a_view_on_its_place`]'s 173.5) would put the line 5 mm
+/// into it; it sits 20 mm past the line's end instead, still lined up with the front view.
+#[test]
+fn a_default_section_view_keeps_clear_of_its_cutting_line() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let line = json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, 70.0]], "arrows": "right"});
+    let (made, section) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line}));
+    let (lo, hi) = (point(&made["boundary_mm"]["min"]), point(&made["boundary_mm"]["max"]));
+    assert!((lo.x - 185.0).abs() < EPS && (hi.x - 235.0).abs() < EPS, "lined up with the front view: {made}");
+    assert!((lo.y - 198.5).abs() < EPS && (hi.y - lo.y - 25.0).abs() < EPS, "20 mm past the line's end at 178.5: {made}");
+    assert_clear_and_on_the_sheet(&mut s, section, "past its cutting line");
+}
+
 fn view_boundary_in_scene(s: &Session, id: u64) -> Aabb2 {
     let drawing = s.drawing("test").unwrap();
     let scene = crate::drawing_scene::build(s, drawing, saved(s, id).sheet).unwrap();

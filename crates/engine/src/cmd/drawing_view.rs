@@ -2603,12 +2603,18 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
 
 /// Where section view `id`, staged on its parent's centre in `staged`, goes with no place given: on
 /// `side` of its parent as [`place_beside`] puts it, adjusted by [`default_view_shift`] along the
-/// projectors square to the cut.
-fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide) -> Result<Vec2> {
+/// projectors square to the cut. Its cutting line, `line` on the parent's plane, counts as the
+/// parent's paper: a line drawn past the parent towards the section (a half line's last part, an
+/// offset line's steps) is kept clear of as the parent is.
+fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide, line: &[Vec2]) -> Result<Vec2> {
     let mut sessions = ViewSessions::new(s);
-    let theirs = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?.boundary;
+    let parent_on = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?;
     let ours = crate::drawing_view::on_sheet_from(&mut sessions, staged, id, SECTION)?.boundary;
     let parent_centre = staged.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+    let resolved = staged.resolve_view(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+    let map = crate::drawing_view::view_frame(&resolved, &parent_on.extents.model, parent_centre, SECTION)?.paper_map();
+    let mut theirs = parent_on.boundary;
+    line.iter().for_each(|point| theirs.add(map.apply(*point)));
     let default = beside_centre(Beside::Side(side), theirs, ours, parent_centre);
     let (others, room) = others_on_sheet(&mut sessions, staged, id, SECTION)?;
     let staged_centre = staged.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
@@ -2860,6 +2866,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let line = line.line().map_err(|e| bad(SECTION, e))?;
     let side = line.side(record.projection);
+    let points = line.points().to_vec();
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(SECTION, e.to_string()))?;
     let parent_centre = record.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
     // A place lined up with the parent is passed on, for the drawing's own rule to refuse.
@@ -2889,7 +2896,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         // Staged on its parent's centre to measure it, then moved along the free axis of the side a
         // projected view looking its way takes, as `projected` places one, unless another view is
         // there or it leaves the sheet.
-        let centre = section_beside(s, &staged, parent, id, side)?;
+        let centre = section_beside(s, &staged, parent, id, side, &points)?;
         view.place = ViewPlace::At([centre.x, centre.y]);
     }
     s.edit_drawing(SECTION, |d| {

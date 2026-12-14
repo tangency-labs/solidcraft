@@ -168,6 +168,13 @@ impl CuttingLine {
         self.arrows
     }
 
+    /// Whether the line's last end carries an arrow and the section's letter, as its first end always
+    /// does: an end does where its segment crosses the arrows' way. A half line's last segment turns
+    /// square away from the arrows, so it runs along their way and carries neither.
+    pub fn last_end_arrowed(&self) -> bool {
+        self.kind != SectionKind::Half
+    }
+
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
     pub fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {
