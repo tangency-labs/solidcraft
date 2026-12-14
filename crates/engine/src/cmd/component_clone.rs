@@ -1630,6 +1630,9 @@ fn build_to(
     };
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    if !origin.other_design {
+        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {

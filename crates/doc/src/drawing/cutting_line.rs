@@ -100,6 +100,12 @@ fn sin_cos(a: Vec2, b: Vec2) -> (f64, f64) {
 
 impl SectionKind {
     pub const ALL: [SectionKind; 4] = [SectionKind::Full, SectionKind::Half, SectionKind::Offset, SectionKind::Aligned];
+
+    /// Whether a line of this kind cuts by the region it keeps ([`CuttingLine::kept`]) rather than by
+    /// one plane: a half line's turn and an offset line's steps are part of its cut.
+    pub fn cuts_by_region(self) -> bool {
+        matches!(self, SectionKind::Half | SectionKind::Offset)
+    }
 }
 
 impl ArrowSide {
@@ -160,6 +166,13 @@ impl CuttingLine {
 
     pub fn arrows(&self) -> ArrowSide {
         self.arrows
+    }
+
+    /// Whether the line's last end carries an arrow and the section's letter, as its first end always
+    /// does: an end does where its segment crosses the arrows' way. A half line's last segment turns
+    /// square away from the arrows, so it runs along their way and carries neither.
+    pub fn last_end_arrowed(&self) -> bool {
+        self.kind != SectionKind::Half
     }
 
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
