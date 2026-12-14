@@ -647,7 +647,7 @@ fn face_regularity(
 /// planar face shares an edge with each and has its interior strictly between their planes:
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
 /// a recess and a cut below it has no such cap, and its shell builds). The
-/// cavity is [`crate::offset::wall_room::shell_wall_room`]'s certified witness. Each test
+/// cavity is [`crate::offset::wall_room::shell_wall_room_of_proved`]'s certified witness. Each test
 /// is a witness: a pair or a cavity none shows leaves the inset to the offset.
 ///
 /// This finds every such pair and the cavity before any offset face is built;
@@ -664,7 +664,7 @@ fn meeting_planar_insets(
     operation: &'static str,
 ) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
-    use crate::offset::wall_room::{shell_wall_room, WallRoom};
+    use crate::offset::wall_room::{shell_wall_room_of_proved, WallRoom};
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
         pairs: Vec::new(),
@@ -715,7 +715,7 @@ fn meeting_planar_insets(
         return Ok(none);
     }
     let cavity = matches!(
-        shell_wall_room(kernel, original, open, wall)?,
+        shell_wall_room_of_proved(kernel, original, open, wall)?,
         WallRoom::Room { .. }
     );
     Ok(MeetingInsets { pairs, cavity })
@@ -6036,6 +6036,24 @@ mod tests {
             trims(&part) == settled_trims,
             "the check changed an edge use's UV trim curve"
         );
+    }
+
+    #[test]
+    fn meeting_walls_find_the_thin_cavity_beside_them() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // The pad's two side insets meet. The block keeps a cavity 0.00002 thick.
+        let height = 2.00002;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, height).unwrap();
+        let pad = create_box(&mut k, Point3::new(20.0, 9.0, 0.0), 2.0, 2.0, height).unwrap();
+        let mut body = boolean_union(&mut k, block, pad).unwrap();
+        settle_planar_trims(&mut k, &mut body, OP_EXTENDED).unwrap();
+        let meeting = meeting_planar_insets(&mut k, &mut body, &[], 1.0, OP_EXTENDED).unwrap();
+        assert_eq!(meeting.pairs.len(), 1);
+        assert!(meeting.cavity);
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its
