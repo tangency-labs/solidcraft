@@ -342,3 +342,58 @@ fn smlib_copy_measure() {
         digest.finish()
     );
 }
+
+/// What `body`'s kept SMLib form exports to, read on a copy so the export leaves the form as it
+/// was.
+fn kept_export(body: &Body) -> String {
+    let (kept, order) = super::smlib_operand_ordered(body).unwrap();
+    let copy = kept.try_clone().unwrap();
+    let (record, exported) = copy.to_native_ordered().map_err(|e| e.to_string()).unwrap();
+    format!("{} {order:?} {exported:?}", serde_json::to_string(&record).unwrap())
+}
+
+/// A blend whose result SMLib's check refuses checks its input to name it on a copy of the body's
+/// kept form, which it tagged and which every later operation shares: the copy is made after the
+/// result is imported for its check, and the kept form stays as it was.
+#[test]
+fn a_blend_whose_result_check_refuses_leaves_the_kept_form_as_it_was() {
+    use solidcraft_smlib::trace::{Event, Run};
+    let mut record = box_solid(v(0., 0., 0.), v(10., 10., 10.)).unwrap().record().clone();
+    // a corner moved off its three edges: SMLib's check refuses the body and what is made from it
+    record.vertices[0].point[2] += 0.5;
+    let bad = Body::from_record(record).unwrap();
+    let kept = bad.smlib().unwrap();
+    let before = kept_export(&bad);
+    let edge = [v(10., 5., 10.)];
+    let trace = Run::new();
+    let (round, _) = trace.within(|| crate::validation::validating(crate::Validation::EachStep, || crate::fillet(&bad, &edge, 1.0)));
+    let e = round.unwrap_err().to_string();
+    assert!(e.contains("SMLib's check refuses the result (the input already fails it)"), "{e}");
+    let events = trace.take();
+    // the kept form, as the blend tagged it
+    let tagged: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "tagged", inputs, .. } => Some(inputs.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!tagged.is_empty(), "nothing tagged");
+    let first_tag = events.iter().position(|e| matches!(e, Event::Call { op: "tagged", .. })).unwrap();
+    // the result imported for its check, after the tag
+    let result_import = events
+        .iter()
+        .enumerate()
+        .skip(first_tag)
+        .find(|(_, e)| matches!(e, Event::Import { id, .. } if !tagged.contains(id)))
+        .map(|(i, _)| i)
+        .expect("the result was not imported for its check");
+    let input_copied = events
+        .iter()
+        .skip(result_import)
+        .any(|e| matches!(e, Event::Call { op: "copy", inputs, .. } if !inputs.is_empty() && inputs.iter().all(|i| tagged.contains(i))));
+    assert!(input_copied, "the input was checked on the body's kept form, not on a copy of it");
+    assert!(std::sync::Arc::ptr_eq(&kept, &bad.smlib().unwrap()), "the body keeps another SMLib form");
+    assert!(kept_export(&bad) == before, "the refused fillet changed the body's kept SMLib form");
+}
