@@ -425,7 +425,7 @@ fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &s
     let layout = &paper.layout;
     let reply = NoteLayoutResult {
         leaders: layout.lines.iter().map(|(_, line)| line.iter().map(at).collect()).collect(),
-        arrows: layout.arrows.iter().map(|(tip, dir)| ArrowResult { tip: at(tip), points: [dir.x, dir.y] }).collect(),
+        arrows: layout.arrows.iter().map(|(tip, dir)| ArrowResult { tip: at(tip), points: [dir.x, dir.y], end: None }).collect(),
         text_box: layout.text_boxes.first().map(|corners| corners.each_ref().map(at)),
     };
     (Some(reply), paper.why)

@@ -2143,7 +2143,7 @@ fn draw_dimensions<'a>(
                     rotation,
                     breaks.as_ref(),
                     lines,
-                    d.dimension_terminator(record),
+                    d.dimension_ends(record),
                     text_direction,
                     &lettering,
                     shape(record.view),

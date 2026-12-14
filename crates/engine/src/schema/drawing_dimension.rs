@@ -18,6 +18,7 @@ use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
 use super::drawing_view::{EndStyleParam, ViewIdParam};
+use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
 
 /// The most edges a corner given by its edges may list before it is refused unread.
@@ -568,10 +569,15 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
-    /// How its dimension lines end, over its sheet's: by default as its sheet's do.
+    /// How its dimension lines end at the first thing it measures from, over its sheet's: by default
+    /// as its sheet's do. A diameter's first end is the rim nearest its text.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EndStyleParam")]
-    pub terminator: Option<EndStyleParam>,
+    pub first_end: Option<EndStyleParam>,
+    /// How its dimension lines end at the other end, over its sheet's. A radius has none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: Option<EndStyleParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
@@ -644,9 +650,13 @@ pub struct DimensionSet {
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
-    /// How its dimension lines end, or `null` to end them as its sheet's do.
+    /// How its dimension lines end at the first thing it measures from, or `null` to end them there
+    /// as its sheet's do.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    pub terminator: Option<Option<EndStyleParam>>,
+    pub first_end: Option<Option<EndStyleParam>>,
+    /// How its dimension lines end at the other end, or `null` to end them there as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub second_end: Option<Option<EndStyleParam>>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
@@ -740,6 +750,10 @@ pub struct ArrowResult {
     pub tip: [f64; 2],
     /// The unit direction it points in.
     pub points: [f64; 2],
+    /// The end of its dimension line it is at, whose style is the dimension's `first_end` or
+    /// `second_end`; none for a note's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<LineEnd>,
 }
 
 /// Where a dimension's parts sit on its view's sheet, in paper millimetres from the sheet's lower-left
@@ -765,9 +779,13 @@ pub struct DimensionResult {
     pub view: String,
     /// The record, as the drawing saves it.
     pub record: Value,
-    /// How its dimension lines end: its own end style, else its sheet's.
+    /// How its dimension lines end at the first thing it measures from: its own end style there,
+    /// else its sheet's.
     #[schemars(with = "EndStyleParam")]
-    pub terminator: EndStyle,
+    pub first_end: EndStyle,
+    /// How its dimension lines end at the other end: its own end style there, else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: EndStyle,
     /// `ok`, `overridden`, `ambiguous`, `suppressed`, `failed`, `lost` or `unmeasurable`.
     pub status: String,
     /// Why it failed, is lost or is unmeasurable.

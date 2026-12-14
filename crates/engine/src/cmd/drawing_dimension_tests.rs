@@ -187,7 +187,8 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
-        terminator: None,
+        first_end: None,
+        second_end: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
@@ -490,29 +491,55 @@ fn an_edit_names_what_it_changed_and_the_same_again_changes_nothing() {
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80.0");
 }
 
-/// A dimension ends its lines as its sheet does until it is given a style of its own; `null` hands
-/// it back to the sheet's, and an unknown name is refused.
+/// Each end of a dimension ends as its sheet's lines do until it is given a style of its own. An edit
+/// changes only the end it names, `null` hands that end back to the sheet's, and an unknown name is
+/// refused.
 #[test]
-fn a_dimension_ends_its_lines_as_its_sheet_does_or_as_it_is_told() {
+fn each_end_of_a_dimension_ends_as_its_sheet_does_or_as_it_is_told() {
     let (mut s, view) = front_view();
+    let ends = |r: &Value| [r["first_end"].as_str().unwrap().to_owned(), r["second_end"].as_str().unwrap().to_owned()];
     let plain = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
-    assert_eq!(plain["terminator"], "filled_arrow", "{plain}");
-    assert!(plain["record"].get("terminator").is_none(), "not saved until chosen: {plain}");
-    let dotted = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}, "terminator": "dot"}));
-    assert_eq!((dotted["terminator"].as_str(), dotted["record"]["terminator"].as_str()), (Some("dot"), Some("dot")), "{dotted}");
+    assert_eq!(ends(&plain), ["filled_arrow", "filled_arrow"], "{plain}");
+    assert!(plain["record"].get("first_end").is_none() && plain["record"].get("second_end").is_none(), "not saved until chosen: {plain}");
+    let dotted = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}, "first_end": "dot"}));
+    assert_eq!(ends(&dotted), ["dot", "filled_arrow"], "{dotted}");
+    assert_eq!(dotted["record"]["first_end"], "dot");
+    assert!(dotted["record"].get("second_end").is_none(), "{dotted}");
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": "oblique"}));
     let (plain_id, dotted_id) = (plain["dimension"].clone(), dotted["dimension"].clone());
-    assert_eq!(run(&mut s, INSPECT, json!({"dimension": plain_id}))["terminator"], "oblique", "the sheet's");
-    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dotted_id}))["terminator"], "dot", "its own");
+    let mut inspected = |s: &mut Session, id: &Value| ends(&run(s, INSPECT, json!({"dimension": id})));
+    assert_eq!(inspected(&mut s, &plain_id), ["oblique", "oblique"], "the sheet's");
+    assert_eq!(inspected(&mut s, &dotted_id), ["dot", "oblique"], "its own first end, the sheet's second");
     let steps = s.undo.len();
-    assert_eq!(edit(&mut s, &plain_id, json!({"terminator": "none"}))["changed"], json!(["terminator"]));
-    assert_eq!(edit(&mut s, &plain_id, json!({"terminator": "none"}))["changed"], json!([]));
+    assert_eq!(edit(&mut s, &dotted_id, json!({"second_end": "none"}))["changed"], json!(["second_end"]));
+    assert_eq!(edit(&mut s, &dotted_id, json!({"second_end": "none"}))["changed"], json!([]));
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
-    assert_eq!(edit(&mut s, &dotted_id, json!({"terminator": null}))["changed"], json!(["terminator"]));
-    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dotted_id}))["terminator"], "oblique", "back to the sheet's");
-    let p = json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}, "terminator": "arrow"});
-    let why = refused(&mut s, p);
-    assert!(why.contains("`terminator`") || why.contains("must be one of"), "{why}");
+    assert_eq!(inspected(&mut s, &dotted_id), ["dot", "none"], "the end left out stays");
+    assert_eq!(edit(&mut s, &dotted_id, json!({"first_end": null}))["changed"], json!(["first_end"]));
+    assert_eq!(inspected(&mut s, &dotted_id), ["oblique", "none"], "back to the sheet's, alone");
+    for key in ["first_end", "second_end"] {
+        let mut p = json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}});
+        p[key] = json!("arrow");
+        let why = refused(&mut s, p);
+        assert!(why.contains(key) || why.contains("must be one of"), "{why}");
+    }
+}
+
+/// The reply says which end each arrow is at, by the points as they were given: swapping them swaps
+/// the ends and leaves the arrows where they were.
+#[test]
+fn a_dimensions_first_end_is_at_the_point_given_first() {
+    let (mut s, view) = front_view();
+    let mut first_tip = |a: [i32; 3], b: [i32; 3]| {
+        let r = add(&mut s, view, json!({"linear": {"a": a, "b": b, "direction": "horizontal"}}));
+        let arrows = r["layout"]["arrows"].as_array().unwrap_or_else(|| panic!("{r}")).clone();
+        assert_eq!(arrows.len(), 2, "{r}");
+        let at = |end: &str| arrows.iter().find(|one| one["end"] == end).unwrap_or_else(|| panic!("{r}"))["tip_mm"][0].as_f64().unwrap();
+        (at("first"), at("second"))
+    };
+    let (first, second) = first_tip([0, 0, 0], [80, 0, 0]);
+    assert!(first < second, "{first} {second}");
+    assert_eq!(first_tip([80, 0, 0], [0, 0, 0]), (second, first));
 }
 
 /// A radial dimension on a hole through the box is a diameter by default (its rim is two halves,
@@ -5958,7 +5985,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
             0.0,
             None,
             LineGroup::DEFAULT,
-            EndStyle::default(),
+            [EndStyle::default(); 2],
             TextDirection::Aligned,
             &fonts,
             ViewShape::default(),

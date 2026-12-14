@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("key, or keys: [keys] → metadata, removed: [keys that were there]"),
 ];
 
-/// A sheet's or a dimension's `terminator` as given, refused as `cmd` in the words every end style is.
+/// A sheet's `terminator` as given, refused as `cmd` in the words every end style is.
 pub(super) fn end_style(cmd: &str, v: &Value) -> Result<EndStyle> {
     serde_json::from_value::<EndStyleParam>(v.clone()).map(|style| style.0).map_err(|e| bad(cmd, format!("`terminator` {e}")))
 }

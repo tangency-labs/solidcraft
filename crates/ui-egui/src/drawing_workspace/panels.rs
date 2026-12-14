@@ -665,8 +665,9 @@ pub(super) struct DimensionEdit {
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
     text: String,
-    /// 0 for its sheet's, else one past its place in `EndStyle::ALL`.
-    ends: usize,
+    /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
+    /// `EndStyle::ALL`.
+    ends: [usize; 2],
 }
 
 /// What a list calls each way dimension lines and leaders can end, in the order of `EndStyle::ALL`.
@@ -687,6 +688,16 @@ fn end_style_labels() -> [&'static str; 7] {
 /// A dimension's own end style as the editor's list counts it: 0 for its sheet's.
 fn ends_choice(style: Option<EndStyle>) -> usize {
     style.and_then(|style| EndStyle::ALL.iter().position(|each| *each == style)).map_or(0, |at| at + 1)
+}
+
+/// How many ends of its own a dimension's lines have: a radius ends only at its arc, and an ordinate
+/// set's leaders end in nothing.
+fn ends_shown(kind: &DimensionKind) -> usize {
+    match kind {
+        DimensionKind::Ordinate { .. } => 0,
+        DimensionKind::Radial { diameter: false, .. } => 1,
+        _ => 2,
+    }
 }
 
 /// A dimension's reading choice, where it has one: its linear and length dimensions only along
@@ -722,9 +733,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             _ => 0,
         };
         let text = item.override_text.clone().unwrap_or_default();
-        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends_choice(item.terminator)))
+        let ends = [item.first_end, item.second_end].map(ends_choice);
+        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends, ends_shown(&item.kind)))
     });
-    let Some((kind, offset, decimals, reading, text, ends)) = placed else {
+    let Some((kind, offset, decimals, reading, text, ends, ends_shown)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -756,8 +768,14 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
         let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
         ends_labels.extend(end_style_labels());
-        edit.ends = edit.ends.min(ends_labels.len() - 1);
-        ui_kit::choice_row(ui, tr!("ui.drawing_panel.line_ends"), "drawing:dimension:ends", &mut edit.ends, &ends_labels);
+        let rows = [
+            (tr!("ui.drawing_panel.first_end"), "drawing:dimension:first_end"),
+            (tr!("ui.drawing_panel.second_end"), "drawing:dimension:second_end"),
+        ];
+        for ((label, id), picked) in rows.into_iter().zip(&mut edit.ends).take(ends_shown) {
+            *picked = (*picked).min(ends_labels.len() - 1);
+            ui_kit::choice_row(ui, label, id, picked, &ends_labels);
+        }
         let valid = offset_mm(&edit.offset).is_some();
         ui.separator();
         ui.horizontal(|ui| {
@@ -787,9 +805,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     if typed != text {
         set.insert("override_text".into(), if typed.is_empty() { Value::Null } else { json!(typed) });
     }
-    if edit.ends != ends {
-        let style = edit.ends.checked_sub(1).and_then(|at| EndStyle::ALL.get(at));
-        set.insert("terminator".into(), style.map_or(Value::Null, |style| json!(style.name())));
+    for ((key, picked), now) in ["first_end", "second_end"].into_iter().zip(edit.ends).zip(ends) {
+        if picked != now {
+            let style = picked.checked_sub(1).and_then(|at| EndStyle::ALL.get(at));
+            set.insert(key.into(), style.map_or(Value::Null, |style| json!(style.name())));
+        }
     }
     if (!apply && !ok) || set.is_empty() {
         app.drawing_workspace.dimension_edit = Some(edit);

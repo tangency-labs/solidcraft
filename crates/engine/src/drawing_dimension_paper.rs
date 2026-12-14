@@ -137,7 +137,31 @@ struct Piece {
     /// Optional projected segments for linear extension lines to start from (nearest point on the
     /// segment + gap) instead of the measured points.
     reach: [Option<(Vec2, Vec2)>; 2],
+    /// Whether the layout gives the arrow at its second end first: a line runs right or up whichever
+    /// of its points comes first, and an angle's arc anticlockwise whichever of its lines does.
+    swapped: bool,
     text: Text,
+}
+
+/// Which end of a dimension line an arrow is at, by what the dimension measures and not by where it
+/// is drawn: the first is at the first thing it names (a baseline set's origin, the link's earlier
+/// point in a chain), and on a radius or a diameter at the rim nearest its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnd {
+    First,
+    Second,
+}
+
+impl LineEnd {
+    /// This end's of `styles`, the first end's and the second's.
+    fn of(self, styles: [EndStyle; 2]) -> EndStyle {
+        let [first, second] = styles;
+        match self {
+            LineEnd::First => first,
+            LineEnd::Second => second,
+        }
+    }
 }
 
 /// A text set once and measured, upright from the sheet's origin, for a layout to place
@@ -210,6 +234,8 @@ pub struct Layout {
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
+    /// The end each of a dimension's `arrows` is at, in their order. Empty for a note's.
+    pub arrow_ends: Vec<LineEnd>,
     /// Each set text's box: its lines' height and measured width, as the arrows fit by, its corners
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
@@ -261,9 +287,12 @@ impl Drawn {
         self.pending |= text.pending;
     }
 
-    /// `arrows`, each its tip and the unit direction it points in.
-    fn arrows(&mut self, arrows: Vec<(Vec2, Vec2)>) {
+    /// `arrows`, each its tip and the unit direction it points in, the first at the dimension line's
+    /// first end unless they are `swapped` ([`Piece::swapped`]).
+    fn arrows(&mut self, arrows: Vec<(Vec2, Vec2)>, swapped: bool) {
         let turn = self.turn;
+        let ends = if swapped { [LineEnd::Second, LineEnd::First] } else { [LineEnd::First, LineEnd::Second] };
+        self.laid.arrow_ends.extend(arrows.iter().zip(ends).map(|(_, end)| end));
         self.arrows.extend(arrows.into_iter().map(|(tip, dir)| (turn.on(tip), turn.on(dir))));
     }
 }
@@ -283,7 +312,7 @@ pub struct OnPaper {
 
 /// `dimension`, read as `resolved`, on the view through `frame` (centred on the view, drawn turned by
 /// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group` ending
-/// in `end` and its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
+/// in `ends` (its first end's style and its second's, [`LineEnd`]) and its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
 /// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
 /// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
 /// An ordinate set keeps clear of what the view draws, `shape`.
@@ -294,7 +323,7 @@ pub fn paper_group(
     rotation: f64,
     breaks: Option<&BreakMap>,
     group: LineGroup,
-    end: EndStyle,
+    ends: [EndStyle; 2],
     text_direction: TextDirection,
     lettering: &PaperFonts,
     shape: ViewShape<'_>,
@@ -316,20 +345,20 @@ pub fn paper_group(
     } else {
         for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
+            let swapped = piece.swapped;
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
             }
-            drawn.arrows(layout.arrows);
+            drawn.arrows(layout.arrows, swapped);
         }
     }
     let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
     laid.arrows.clone_from(&arrows);
-    let end = terminator(end, line_mm);
     let mut marks = Vec::new();
-    for (tip, dir) in &arrows {
-        let (mark, stop) = end.place(*tip, *tip - *dir, line_mm).ok()?;
+    for ((tip, dir), end) in arrows.iter().zip(&laid.arrow_ends) {
+        let (mark, stop) = terminator(end.of(ends), line_mm).place(*tip, *tip - *dir, line_mm).ok()?;
         let back = tip.dist(stop);
         lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
         marks.extend(mark);
@@ -731,7 +760,7 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
         (_, at) => at,
     };
     let reach = piece.reach.map(|seg| seg.map(|(a, b)| (turn.on(a), turn.on(b))));
-    Piece { frame, at, reach, text: piece.text }
+    Piece { frame, at, reach, ..piece }
 }
 
 /// A view's turn on paper about its centre, as its picture is turned
@@ -791,13 +820,14 @@ impl Turn {
 /// in the middle when it fits there, or else beyond an arrow ([`DimText::Across`]).
 fn linear(a: Vec2, b: Vec2, coords: LineCoords, across: f64, place: &TextPlace, text: Text) -> Piece {
     let at = at_of(place).map_or(DimText::Across(across), |at| DimText::At(Vec2::new(coords.along(at - (a + b) * 0.5), across)));
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], text }
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
 }
 
 /// A line from `a` to `b` along `coords`, `across` from their middle, with its text in the middle
 /// whether it fits there or not: a set's member, whose texts beside each other need a rule of their own.
 fn centred(a: Vec2, b: Vec2, coords: LineCoords, across: f64, text: Text) -> Piece {
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at: DimText::At(Vec2::new(0.0, across)), reach: [None, None], text }
+    let at = DimText::At(Vec2::new(0.0, across));
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
 }
 
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
@@ -1076,7 +1106,7 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], text })
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,
@@ -1099,6 +1129,7 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         frame: DimFrame::Radial { center: centre, radius, diameter, arc: turned },
         at: DimText::At(towards * (radius + offset).max(0.0)),
         reach: [None, None],
+        swapped: false,
         text,
     })
 }

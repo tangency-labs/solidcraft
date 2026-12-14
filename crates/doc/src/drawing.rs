@@ -900,9 +900,11 @@ impl Drawing {
         self.sheets.iter().find(|one| Some(one.id) == sheet).and_then(|one| one.terminator).unwrap_or_default()
     }
 
-    /// How `dimension`'s lines end: its own end style, else its view's ([`Drawing::view_terminator`]).
-    pub fn dimension_terminator(&self, dimension: &Dimension) -> EndStyle {
-        dimension.terminator.unwrap_or_else(|| self.view_terminator(dimension.view))
+    /// How `dimension`'s lines end at its first end and at its second: each its own end style, else
+    /// its view's ([`Drawing::view_terminator`]).
+    pub fn dimension_ends(&self, dimension: &Dimension) -> [EndStyle; 2] {
+        let sheets = self.view_terminator(dimension.view);
+        [dimension.first_end, dimension.second_end].map(|own| own.unwrap_or(sheets))
     }
 
     /// Whether `id` names an object a sheet shows.

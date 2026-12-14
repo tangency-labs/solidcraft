@@ -120,7 +120,8 @@ pub(crate) fn plate() -> Drawing {
             from_model: None,
             text_height: None,
             length_format: None,
-            terminator: None,
+            first_end: None,
+            second_end: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
