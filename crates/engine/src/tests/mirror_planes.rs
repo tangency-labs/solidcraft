@@ -284,3 +284,30 @@ fn a_patterns_markers_after_a_move_are_where_the_copies_are() {
     // the markers are the copies'; the source hole has none
     assert_eq!(xs, vec![0.0]);
 }
+
+/// #32379 review: renaming the moved body keeps its Move's record on it. The plate is moved by
+/// -50 and renamed before the hole is mirrored over YZ: the copy is at x = +30. Before, the record
+/// still named the old body, so the Move was not found and the copy landed at x = -20.
+#[test]
+fn a_feature_mirrored_after_a_move_and_a_rename_is_mirrored_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "body.rename", json!({"body": "Body1", "name": "Lid"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
+
+/// #32379 review: a Move that lists the body twice moves it twice, and its copies follow both.
+/// Listed twice with -25, the plate moves by -50 (hole at x = -30) and the mirrored copy is at
+/// x = +30. Before, the copy was carried once, by -25, and landed at x = +5.
+#[test]
+fn a_feature_mirrored_after_a_move_that_lists_the_body_twice_follows_both_motions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1", "Body1"], "translate": [-25, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}

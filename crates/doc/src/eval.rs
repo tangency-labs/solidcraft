@@ -6891,6 +6891,11 @@ impl Feature {
                 let mut read = Reads::default();
                 for id in features {
                     let src = source_feature(doc, *id).ok()?;
+                    // A copy a Move carries (#32379) is placed by that Move's motion, which these
+                    // reads do not hold: such a pattern is built in full.
+                    if moves_since(doc, st, src, self.component, doc.feature_index(self.id)).is_some() {
+                        return None;
+                    }
                     match &src.kind {
                         k if numeric_tool(k) && hole_references(src).is_empty() && by_name(src) => {
                             let (op, targets, scope) = copy_targets(st, self, src);
@@ -7929,7 +7934,9 @@ fn copy_frames_digest(doc: &Document, f: &Feature, features: &[FeatureId], st: &
         FeatureKind::Pattern { pattern, .. } => Some(pattern),
         _ => None,
     };
-    let Ok(plan) = own_copies(doc, &vals, st, f).and_then(|mats| copy_plan(doc, &vals, st, own, features, &mats, pattern, false, None)) else {
+    let Ok(plan) =
+        own_copies(doc, &vals, st, f).and_then(|mats| copy_plan(doc, &vals, st, own, features, &mats, pattern, false, None, doc.feature_index(f.id)))
+    else {
         reads.all = true;
         return true;
     };
@@ -12265,6 +12272,10 @@ impl Model {
                     }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
+                    }
+                    // A Move's record names the bodies it moved (#32379).
+                    for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
+                        *b = new.to_string();
                     }
                     // The names the design must not use again travel with the state (#4957).
                     st.reserved_body_names = doc.reserved_body_names.clone();
@@ -23974,7 +23985,7 @@ pub fn pattern_marker_info(
         }
         return Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members });
     }
-    for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(100_000))? {
+    for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(100_000), None)? {
         if copies.is_empty() {
             continue;
         }
@@ -26132,7 +26143,9 @@ impl PatternScope {
 type FeatureCopies<'a> = (&'a Feature, Vec<PatternPlacement>, usize);
 
 /// The sources a pattern or mirror in component `own` copies, each with its copies' transforms
-/// in `own`'s frame and its first instance.
+/// in `own`'s frame and its first instance. `copier`: the pattern's or mirror's timeline index,
+/// which ends the stretch whose Moves and body transfers its sources' copies follow (#32379);
+/// `None` for one not in the timeline, such as a preview.
 #[allow(clippy::too_many_arguments)]
 fn copy_plan<'a>(
     doc: &'a Document,
@@ -26144,6 +26157,7 @@ fn copy_plan<'a>(
     pattern: Option<&PatternKind>,
     include_skipped: bool,
     max_choices: Option<usize>,
+    copier: Option<usize>,
 ) -> Result<Vec<FeatureCopies<'a>>> {
     #[allow(clippy::too_many_arguments)]
     fn walk<'a>(
@@ -26184,7 +26198,7 @@ fn copy_plan<'a>(
             let src = source_feature(doc, *id)?;
             // The Moves made on its bodies after `src` and before the pattern or mirror that
             // copies it (`within`): a copy is first carried the way they carried `src`'s result.
-            let carried = moves_since(doc, st, src, within);
+            let carried = moves_since(doc, st, src, own, within);
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
@@ -26255,7 +26269,7 @@ fn copy_plan<'a>(
     let mut out = Vec::new();
     let slots = pattern_slots(vals, mats, pattern, FeatureId::DANGLING, include_skipped)?;
     let mut remaining = max_choices;
-    walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining, None)?;
+    walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining, copier)?;
     Ok(out)
 }
 
@@ -26293,7 +26307,7 @@ fn copy_instances(
     features: &[FeatureId],
     mats: &[Mat],
 ) -> Result<Vec<Mat>> {
-    let plan = copy_plan(doc, vals, st, f.component, features, mats, None, true, None)?;
+    let plan = copy_plan(doc, vals, st, f.component, features, mats, None, true, None, doc.feature_index(f.id))?;
     let len = plan.iter().flat_map(|(_, copies, _)| copies.iter().map(|p| p.instance)).max().unwrap_or(0).max(mats.len());
     let mut all = vec![crate::IDENTITY; len];
     for (slot, m) in all.iter_mut().zip(mats) {
@@ -27402,7 +27416,7 @@ fn replay(
     warning: &mut Option<String>,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
-    let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None)?;
+    let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None, doc.feature_index(f.id))?;
     replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
 }
 
@@ -27417,8 +27431,9 @@ fn replay(
 /// body transfer lies between (it carries a hole's copies itself,
 /// [`crate::body_transfer::carried_between`]), and for a source that copies the bodies as they
 /// are now (a moved copy, a frame member, a body Pattern or Mirror), which no Move needs to
-/// carry again.
-fn moves_since(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> Option<Mat> {
+/// carry again. The motion is given in `own`'s frame, where the copies are placed; `None` where
+/// the bodies are kept in different frames.
+fn moves_since(doc: &Document, st: &ModelState, src: &Feature, own: u64, within: Option<usize>) -> Option<Mat> {
     if st.moved.is_empty()
         || matches!(&src.kind, FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. })
         || matches!(&src.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty())
@@ -27443,18 +27458,31 @@ fn moves_since(doc: &Document, st: &ModelState, src: &Feature, within: Option<us
     } else {
         scope.iter().map(String::as_str).collect()
     };
+    // A Move's motion is the one it gave its bodies' own geometry, in the frame they are kept in;
+    // the copies are placed in `own`'s, so the motion is taken into that frame, and only where
+    // every body shares one frame.
+    let frame_of = |n: &str| st.bodies.iter().find(|b| b.name == n).map(|b| body_in(doc, own, b));
+    let frame = frame_of(names.first().copied()?)?;
+    if names.iter().any(|n| frame_of(n) != Some(frame)) {
+        return None;
+    }
     let mut motion: Option<Mat> = None;
     for (_, r) in moves {
-        let hit = names.iter().filter(|n| r.bodies.iter().any(|b| b == *n)).count();
-        if hit == 0 {
-            continue;
-        }
-        if hit != names.len() {
+        // A Move that lists a body k times moves it k times.
+        let times: Vec<usize> = names.iter().map(|n| r.bodies.iter().filter(|b| b.as_str() == *n).count()).collect();
+        let k = times.first().copied().unwrap_or(0);
+        if times.iter().any(|t| *t != k) {
             return None;
         }
-        motion = Some(motion.map_or(r.motion, |m| crate::mat_mul(&r.motion, &m)));
+        for _ in 0..k {
+            motion = Some(motion.map_or(r.motion, |m| crate::mat_mul(&r.motion, &m)));
+        }
     }
-    motion
+    let motion = motion?;
+    match frame {
+        None => Some(motion),
+        Some(at) => moved_in(&motion, &crate::mat_inverse(&at)?).ok(),
+    }
 }
 
 /// A body's outer copy offset and, for new-body sources, its reserved number within that copy.
@@ -32442,7 +32470,7 @@ fn eval_feature_kind(
                     let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
                     // Track the outer copy that produced each body. Keep the flattened
                     // placement index for persistent face names inside nested patterns.
-                    let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None)?;
+                    let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None, doc.feature_index(f.id))?;
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();

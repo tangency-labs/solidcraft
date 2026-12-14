@@ -172,7 +172,7 @@ pub fn pattern_member_catalogue(
         if slots.len().checked_mul(features.len()).is_none_or(|count| count > MAX_CHOICES) {
             return Err(DocError::Invalid("too many selectable pattern members (at most 100000)".into()));
         }
-        for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(MAX_CHOICES))? {
+        for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(MAX_CHOICES), None)? {
             if copies.is_empty() {
                 continue;
             }

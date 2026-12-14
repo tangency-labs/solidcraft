@@ -1039,6 +1039,9 @@ impl Model {
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
+            if has_in_place_move(doc) {
+                records["move_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1478,7 +1481,7 @@ impl SavedModel {
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none: their patterns left no body out.
-                // Older saved models have none: their Moves rebuild (`chain_fingerprint`).
+                // Older saved models have none: they are not adopted (`move_records`), so they rebuild.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
@@ -1871,6 +1874,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("move_records") {
+            records["move_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1966,6 +1972,11 @@ impl Model {
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: tapped thread records need reevaluation"));
+        }
+        // A model saved without the Moves' records (#32379), by an older build or another one,
+        // has nothing to place later copies of earlier features by: it is evaluated again.
+        if has_in_place_move(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: Move records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2581,6 +2592,11 @@ fn cache_adopted_result(
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
     key.reached
+}
+
+/// Whether `doc` has a Move that moves bodies in place, which records what it moved (#32379).
+fn has_in_place_move(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Move { copy: false, .. }))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.
