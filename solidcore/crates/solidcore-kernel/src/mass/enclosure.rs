@@ -38,7 +38,7 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of one radius between NURBS faces, its section the ball's circle or a G^n
+//! except a round of constant radius between NURBS faces, its section the ball's circle or a G^n
 //! section of a fixed thumbweight ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
@@ -3510,7 +3510,7 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of one radius between NURBS faces, [`section_enclosable`], whose
+    /// encloses (a round of constant radius between NURBS faces, [`section_enclosable`], whose
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
     defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,

@@ -168,7 +168,9 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
 
 /// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
 /// ball's circle ([`definition_enclosable`]) or a G^n section (order 2 to
-/// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of one radius between two NURBS faces.
+/// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
+/// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
+/// coefficients are finite (a thumbweight far enough below 0 overflows them).
 /// A G^n section's rows are then one rational form in t ([`gn_form`]) over the feet's jets,
 /// `S = sum_ik c_ik(s) G_ik(t) / W(t)`, which `EvaluateDefinition` makes and the
 /// enclosure takes as it is. The equal area thumbweight, resolved at every station
@@ -187,12 +189,19 @@ pub fn section_enclosable(surface: &Surface) -> bool {
     if !(2..=GN_MAX_ORDER).contains(&order) || !fixed || d.law().is_some() {
         return false;
     }
-    (0..2).all(|i| {
-        d.support(i).is_some_and(|sup| {
-            sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
-                && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
+    let form = gn_form(order, w);
+    let finite = form
+        .w
+        .iter()
+        .chain(form.g.iter().flatten().flatten())
+        .all(|x| x.is_finite());
+    finite
+        && (0..2).all(|i| {
+            d.support(i).is_some_and(|sup| {
+                sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
+                    && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
+            })
         })
-    })
 }
 
 /// `sm_GnDefFaceOf`: the face `surface`, a blend by its definition, for the certificate.
@@ -224,7 +233,7 @@ pub fn gn_section_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefF
         SurfaceKind::ProceduralBlend(d) if section_enclosable(surface) => def_face(k, d),
         _ => Err(SolidError::invalid_input(
             OP,
-            "a blend by its definition whose section is not enclosed (the ball's circle or a G^n section of a fixed thumbweight, of one radius between NURBS faces, is)",
+            "a blend by its definition whose section is not enclosed (the ball's circle of one radius or a G^n section of a fixed thumbweight and constant offsets, between NURBS faces, is)",
         )),
     }
 }
