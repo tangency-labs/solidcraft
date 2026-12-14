@@ -347,7 +347,7 @@ pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Re
 /// surviving bodies after a join. Align ordinals alone never identify which aligned body was picked.
 pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     locate_edge(b, name, near).or_else(|miss| {
-        recover_numbered_projected_edge(b, name, near, false)
+        recover_numbered_projected_edge(b, name, near)
             .or_else(|| recover_blend_numbered_edge(b, name, near))
             .or_else(|| recover_old_copied_blend_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
@@ -672,24 +672,52 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
 /// Resolve a construction reference that uses the supporting circle or line, not its extent.
 /// A former half-rim may become a full circle; this must never be used by blends or paths.
 pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
-    locate_edge(b, name, near).or_else(|miss| recover_numbered_projected_edge(b, name, near, true).ok_or(miss))
+    let hit = locate_edge(b, name, near).or_else(|miss| {
+        let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
+        if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
+            return Err(miss);
+        }
+        let mut hit = locate_edge(b, &whole.join("|"), near)?;
+        if !hit.verified {
+            return Err(miss);
+        }
+        let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).map_err(|e| e.to_string())?.ok_or_else(|| miss.clone())?;
+        if !distance.is_finite() || distance > pick_reach(b) {
+            return Err(miss);
+        }
+        hit.point = near;
+        hit.on_point = true;
+        Ok(hit)
+    })?;
+    // A whole periodic side names its seam. At the rim junction the circular boundary
+    // supplies the construction support; retain its identity rather than repicking a point.
+    let topology = b.body.topology();
+    if let Some([a, c]) = topology.edge_face_pair(hit.edge)
+        && a == c
+    {
+        let mut rims = (0..topology.edge_count()).filter(|&edge| {
+            topology.edge_face_pair(edge).is_some_and(|pair| pair.contains(&a) && pair[0] != pair[1])
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b))
+        });
+        if let Some(edge) = rims.next()
+            && rims.next().is_none()
+        {
+            return Ok(EdgeHit { edge, point: near, verified: hit.verified, on_point: true });
+        }
+    }
+    Ok(hit)
 }
 
-fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3, exact_pick: bool) -> Option<EdgeHit> {
+fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
     let whole = numbered_edge_whole_faces(name)?;
-    let mut hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified)?;
-    if exact_pick {
-        // Construction references verify the saved pick on the B-rep, not its display polyline.
-        let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten()?;
-        if distance > pick_reach(b) || !distance.is_finite() {
-            return None;
-        }
-        hit.point = near;
-        hit.on_point = true;
-    } else if !hit.on_point {
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
+    // A circular boundary's former piece may have covered only half its circumference.
+    // A pick on today's whole circle cannot certify the saved extent.
+    if solidcraft_kernel::edge_circle(&b.body, hit.edge).is_some() {
         return None;
     }
     // Each face it separates is whole: no other piece of it is left to be the one picked. The

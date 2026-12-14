@@ -517,14 +517,11 @@ pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&st
 /// edge picked with a name is the edge the name finds, or the reference fails, asking for it to
 /// be picked again.
 fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec<Vec3>)> {
-    let mut at = at;
     if let Some(n) = name {
-        // Bodies one feature made share edge names (a frame's members): the named edge nearest the pick.
-        let pick = at;
-        at = bodies(st)
-            .filter_map(|b| crate::naming::find_edge(b, n, pick).ok())
-            .min_by(|p, q| p.dist(pick).total_cmp(&q.dist(pick)))
-            .ok_or_else(|| DocError::reselect(n.as_str()))?;
+        let (body, hit) = named_edge(st, at, n).ok_or_else(|| DocError::reselect(n))?;
+        let tol = (body.body.size() * 1e-3).max(1e-3);
+        let points = body.body.edge_polylines(tol)?.get(hit.edge).cloned().ok_or_else(|| DocError::reselect(n))?;
+        return Ok((body, hit.edge, points));
     }
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {
@@ -2171,6 +2168,11 @@ impl GeoRef {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
                     if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
                         *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
+                        if let Some(saved) = name.as_deref()
+                            && let Ok(hit) = crate::name_lookup::locate_supporting_edge(b, saved, *at)
+                        {
+                            *name = crate::naming::edge_names(b).get(hit.edge).cloned();
+                        }
                         break;
                     }
                 }
