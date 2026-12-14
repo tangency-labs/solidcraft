@@ -1066,11 +1066,12 @@ fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
     let at_copy = d
         .dimensions
         .iter()
-        .find(|x| x.view == copy_view && matches!(&x.kind, DimensionKind::CentreAngle { b: AngleLine::Radius { .. }, .. }))
+        .find(|x| x.view == copy_view && matches!(&x.kind, DimensionKind::CentreAngle { b: AngleLine::Radius { .. }, other_side: false, .. }))
         .unwrap();
     let DimensionKind::CentreAngle { a: AngleLine::Radius { circle: on, .. }, .. } = &at_copy.kind else { panic!("an angle at the centre") };
     assert_eq!(*on, copied_circle, "on the circle's copy");
-    assert!((value(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(at_copy.id)}))) - 120.0).abs() < 1e-6);
+    let read = run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(at_copy.id)}));
+    assert!((value(&read) - 120.0).abs() < 1e-6, "the copy reads from one hole to the next: {read}");
 }
 const DIMENSION_REPAIR: &str = "drawing.dimension.repair";
 
