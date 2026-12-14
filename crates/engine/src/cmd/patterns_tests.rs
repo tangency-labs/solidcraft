@@ -10771,3 +10771,63 @@ fn sixteen_external_grip_flutes_complete_with_the_expected_volume() {
     assert_eq!(state.bodies.len(), 1);
     assert_eq!(state.bodies[0].name, "LID");
 }
+
+/// `block_with_split_sides` with, in place of the Delete Face, an Offset Face of the +X side's
+/// upper piece 1 mm out (`OffsetFace1`): 16200 mm^3.
+fn block_with_split_sides_raised() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    let sides = json!([[20, 0, 5], [-20, 0, 5], [0, 20, 5], [0, -20, 5]]);
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"body": "Block", "faces": sides, "plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "name": "SplitSides"}),
+    );
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[20, 0, 7.5]], "distance": 1, "name": "OffsetFace1"}));
+    s
+}
+
+/// An Offset Face's copies on one body each move their own piece of a split face: a circular
+/// pattern about Z of the Offset Face of the +X side's upper piece, 2, 3 or 4 copies 90 degrees
+/// apart, moves the upper piece of each side it reaches 1 mm out (200 mm^3 each, and 5 mm^3 where
+/// two moved pieces meet at a corner). Before, every copy after the second moved the whole side:
+/// 3 copies gave 16810 mm^3, not 16610, and 4 gave 17225, not 16820.
+#[test]
+fn copies_of_an_offset_face_on_one_body_keep_the_pieces_of_split_faces_apart() {
+    for (count, want) in [(2, 16405.0), (3, 16610.0), (4, 16820.0)] {
+        let mut s = block_with_split_sides_raised();
+        let params = json!({"features": ["OffsetFace1"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": count, "angle": 90 * (count - 1)});
+        let r = run(&mut s, "solid.pattern.circular", params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{count}: {r}");
+        let check = |s: &Session, when: &str| {
+            let (v, closed) = closed_body(s, "Block");
+            assert!(closed && rel(v, want) < 1e-9, "{count} {when}: {v} vs {want} (closed: {closed})");
+        };
+        check(&s, "made");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(closed_body(&s, "Block").0, 16200.0) < 1e-9, "{count}: undone");
+        run(&mut s, "edit.redo", json!({}));
+        check(&s, "redone");
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+    }
+}
+
+/// `offset-face-copies-split-sides-0.61.0.sc` was saved by SolidCraft 0.61.0 from
+/// [`block_with_split_sides_raised`] and a circular pattern of 4 copies of `OffsetFace1`
+/// (`Ring`), when the later copies moved whole sides (17225 mm^3). Opened now, the
+/// rebuild beside the window says the block came out differently, keeps it as it was saved, and
+/// Undo shows it rebuilt: 16820 mm^3.
+#[test]
+fn offset_face_copies_on_split_sides_saved_by_0_61_0_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-copies-split-sides-0.61.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, _) = closed_body(&opened, "Block");
+    assert!(rel(saved, 17225.0) < 1e-9, "shown as 0.61.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("16820.000 mm³ rebuilt"), "{said}");
+    assert!(rel(closed_body(&opened, "Block").0, 17225.0) < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, closed) = closed_body(&opened, "Block");
+    assert!(closed && rel(rebuilt, 16820.0) < 1e-9, "{rebuilt}");
+}
