@@ -5335,6 +5335,99 @@ fn a_lit_highlight_is_stroked_again_for_a_zoom_another_selection_or_another_colo
     let colours = painted_colours(&blue);
     assert!(!colours.is_empty() && colours.iter().all(|c| *c == Color32::BLUE), "all in the new accent: {colours:?}");
 }
+
+/// `count` filled rings 20 mm apart, objects 1 to `count`, for the tests of the highlights kept
+/// before: each highlight holds object 1's fill mesh, whose address tells a kept ink from one
+/// stroked again.
+fn filled_rings(count: u64) -> Marks {
+    let groups = (1..=count)
+        .map(|object| {
+            let x = (object - 1) as f64 * 20.0;
+            let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 15.0, 0.0), Vec2::new(x + 15.0, 10.0), Vec2::new(x, 10.0)]);
+            let items = vec![
+                Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+                Item::Fill { region: Region2 { outer: ring, holes: vec![] } },
+            ];
+            Group { object, kind: ObjectKind::Note, items }
+        })
+        .collect();
+    let scene = Scene { size_mm: Vec2::new(200.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
+    let marks = Marks::of(&scene, 9, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// During a drag the pointer crossing another object lights it beside the selection, and leaving
+/// it lights the selection alone again (#30733). The highlights lit before are kept, so crossing
+/// back shows the kept ink and strokes nothing. A zoom lets them all go: their lines are another
+/// size.
+#[test]
+fn a_highlight_lit_again_after_a_hover_is_the_one_kept_before() {
+    let marks = filled_rings(2);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |at: &OnScreen, objects: &[u64]| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), at, visible, 1.0, &pictures, &[], objects, Color32::RED)).shapes
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    lit(&at, &[1]);
+    let selection = kept_lit(&marks);
+    assert!(!selection.is_empty());
+    lit(&at, &[1, 2]);
+    let hovered = kept_lit(&marks);
+    assert!(!hovered.is_empty() && !shares(&hovered, &selection), "a hover strokes the two together");
+    let back = lit(&at, &[1]);
+    assert!(same_meshes(&kept_lit(&marks), &selection), "back to the selection alone: the ink kept before, not stroked again");
+    assert!(same_meshes(&painted_meshes(&back), &selection), "and painted from it");
+    lit(&at, &[2, 1]);
+    assert!(same_meshes(&kept_lit(&marks), &hovered), "and the hover again, in any order");
+    // Panned: still the kept inks, moved.
+    let panned = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    lit(&panned, &[1]);
+    assert!(same_meshes(&kept_lit(&marks), &selection), "a pan keeps them");
+    // Zoomed in: stroked again, and nothing of the old zoom is held.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    lit(&zoomed, &[1]);
+    let at_zoom = kept_lit(&marks);
+    assert!(!at_zoom.is_empty() && !shares(&at_zoom, &selection) && !shares(&at_zoom, &hovered), "a zoom strokes it again");
+    assert!(marks.lit_before.lock().unwrap().is_empty(), "and lets the old zoom's highlights go");
+    lit(&at, &[1, 2]);
+    assert!(!shares(&kept_lit(&marks), &hovered), "back at the first zoom, the hover is stroked again");
+}
+
+/// At most [`LIT_INKS`] highlights are kept, the one shown and the ones before it, and the one
+/// shown longest ago goes first (#30733).
+#[test]
+fn the_highlights_kept_before_are_bounded_and_the_oldest_goes_first() {
+    let marks = filled_rings(6);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |objects: &[u64]| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), &at, visible, 1.0, &pictures, &[], objects, Color32::RED));
+        kept_lit(&marks)
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    // The selection, then the pointer over four other objects in turn.
+    let sets: [&[u64]; 5] = [&[1], &[1, 2], &[1, 3], &[1, 4], &[1, 5]];
+    let inks: Vec<_> = sets.into_iter().map(&lit).collect();
+    assert!(inks.iter().all(|ink| !ink.is_empty()));
+    assert_eq!(marks.lit_before.lock().unwrap().len(), LIT_INKS - 1, "the one shown and {} before it", LIT_INKS - 1);
+    // [1, 2], [1, 3] and [1, 4] are kept; [1] was shown longest ago and went.
+    assert!(same_meshes(&lit(&[1, 3]), &inks[2]), "a kept one is shown again");
+    assert!(same_meshes(&lit(&[1, 5]), &inks[4]), "and the one shown before it");
+    let selection = lit(&[1]);
+    assert!(!shares(&selection, &inks[0]), "the oldest was let go: stroked again");
+    assert_eq!(marks.lit_before.lock().unwrap().len(), LIT_INKS - 1, "still bounded");
+    // Showing [1, 3] and [1, 5] again left [1, 2] the oldest, so lighting [1] let it go; [1, 4] stays.
+    assert!(same_meshes(&lit(&[1, 4]), &inks[3]), "[1, 4] is still kept");
+    assert!(!shares(&lit(&[1, 2]), &inks[1]), "[1, 2] went");
+}
 /// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
 /// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
 /// half off the canvas isn't sent every frame.

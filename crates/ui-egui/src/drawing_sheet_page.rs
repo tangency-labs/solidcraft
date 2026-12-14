@@ -1330,7 +1330,18 @@ pub(crate) struct Marks {
     /// ([`Marks::paint_lit`]): stroked once for the objects lit, then shown again each frame, so a
     /// selected table isn't stroked again every frame of a drag (#30733).
     lit: std::sync::Mutex<Option<KeptInk>>,
+    /// The highlights shown before [`Marks::lit`]'s, oldest first, at most [`LIT_INKS`] with it,
+    /// all at its zoom, colours and pixels a point: a hover crossing an object during a drag and
+    /// back shows the selection's kept ink again instead of stroking it again (#30733).
+    lit_before: std::sync::Mutex<Vec<KeptInk>>,
 }
+
+/// The most highlights kept, the one shown included. While something is selected the lit objects
+/// are the selection, or the selection and the one object under the pointer. So the selection
+/// alone and the last three objects the pointer crossed stay kept: a drag over a table, its
+/// neighbour and back crosses two or three. Each one copies the selection's shapes, so the memory
+/// grows with every one kept; four bounds it at four highlights' worth.
+const LIT_INKS: usize = 4;
 
 /// What kept marks were made for: which marks (every one, or the groups of some objects and
 /// labels, as [`Only`] picks them), at what scale, in which colours, at how many pixels a point,
@@ -1344,6 +1355,43 @@ struct InkKey {
     ppp: u32,
     options: egui::epaint::TessellationOptions,
     tessellated: bool,
+}
+
+impl InkKey {
+    /// The key of the marks `only` picks, painted by `painter` at `at`'s scale in `colours`, kept
+    /// as `kept_as` says.
+    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, kept_as: KeptAs) -> Self {
+        InkKey {
+            only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
+            scale: at.scale.to_bits(),
+            colours,
+            ppp: ppp.to_bits(),
+            options: painter.ctx().tessellation_options(|options| *options),
+            tessellated: kept_as != KeptAs::Shapes,
+        }
+    }
+
+    /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
+    /// is named, so a new one has to be placed here or in [`InkKey::only`].
+    fn looks_like(&self, other: &InkKey) -> bool {
+        let InkKey { only: _, scale, colours, ppp, options, tessellated } = self;
+        (*scale, *colours, *ppp, *options, *tessellated) == (other.scale, other.colours, other.ppp, other.options, other.tessellated)
+    }
+}
+
+/// Puts the ink kept for `key` into `current`, when it is `current` or among `before`, or else
+/// leaves `current` empty to be made. A `current` for other marks goes to the end of `before`.
+/// Inks of another size or colour go: a zoom seldom comes back to the same scale exactly. Then
+/// the oldest go until `before` holds [`LIT_INKS`] - 1.
+fn reuse_kept(current: &mut Option<KeptInk>, before: &mut Vec<KeptInk>, key: &InkKey) {
+    if current.as_ref().is_some_and(|ink| ink.key == *key) {
+        return;
+    }
+    before.retain(|ink| ink.key.looks_like(key));
+    before.extend(current.take().filter(|ink| ink.key.looks_like(key)));
+    *current = before.iter().position(|ink| ink.key == *key).map(|i| before.remove(i));
+    let over = before.len().saturating_sub(LIT_INKS - 1);
+    before.drain(..over);
 }
 
 /// How [`Marks::paint_kept`] keeps and paints its runs.
@@ -1503,6 +1551,7 @@ impl Marks {
             ink: Default::default(),
             dragged: Default::default(),
             lit: Default::default(),
+            lit_before: Default::default(),
         };
         let mut tol = tolerance;
         for _ in 0..8 {
@@ -1568,15 +1617,8 @@ impl Marks {
         skip_callouts: bool,
         kept_as: KeptAs,
     ) {
-        let options = painter.ctx().tessellation_options(|options| *options);
-        let key = InkKey {
-            only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
-            scale: at.scale.to_bits(),
-            colours,
-            ppp: ppp.to_bits(),
-            options,
-            tessellated: kept_as != KeptAs::Shapes,
-        };
+        let key = InkKey::new(painter, at, colours, ppp, only, kept_as);
+        let options = key.options;
         if kept.as_ref().is_none_or(|ink| ink.key != key) {
             *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
         }
@@ -1785,6 +1827,10 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), false);
             return;
         };
+        // A hover that came and went shows the highlight kept before it again.
+        if let Ok(mut before) = self.lit_before.lock() {
+            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), KeptAs::Shapes));
+        }
         self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
