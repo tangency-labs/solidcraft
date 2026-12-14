@@ -54,13 +54,19 @@ pub fn moved_corner(
     match (carrier(prev, prev_moved, d)?, carrier(next, next_moved, d)?) {
         (Carrier::Circle(c, r), Carrier::Line(p, t))
         | (Carrier::Line(p, t), Carrier::Circle(c, r)) => {
-            // p + s t on the circle: s^2 + 2 b s + (|w|^2 - r^2) = 0, t a unit vector
+            // In the circle's own frame: `h` runs from the centre square to the line (t a unit
+            // vector), and the crossings lie `sqrt(r^2 - |h|^2)` either side of its foot. Not
+            // `b^2 - (|w|^2 - r^2)`, which loses the crossing to cancellation when the line's
+            // point `p` lies far from a small circle.
             let w = p - c;
-            let b = w.dot(t);
-            let disc = b * b - (w.dot(w) - r * r);
-            (disc >= 0.0).then(|| {
-                let root = disc.sqrt();
-                nearest(p + t * (-b - root), p + t * (-b + root))
+            let h = w - t * w.dot(t);
+            let foot = c + h;
+            let disc = r * r - h.dot(h);
+            // a line touching the circle may land a few ulps outside it
+            let slack = 8.0 * f64::EPSILON * r * r;
+            (disc >= -slack).then(|| {
+                let root = if disc > 0.0 { disc.sqrt() } else { 0.0 };
+                nearest(foot - t * root, foot + t * root)
             })
         }
         (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
@@ -148,6 +154,44 @@ mod tests {
             (at.x - 99f64.sqrt()).abs() < 1e-12 && (at.y - 1.0).abs() < 1e-12,
             "{at:?}"
         );
+        // a line from far away to a small circle (the review of #32789): from (-100000, 0) to
+        // (0.001, 0), moved 0.0001 to its right (y = -0.0001), meets the circle of radius 0.0011
+        // at x = sqrt(0.0011^2 - 0.0001^2); the old `b^2 - (|w|^2 - r^2)` gave 0.00138
+        let small = Seg2::Arc {
+            center: o,
+            radius: 0.0011,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        let far = Seg2::Line {
+            a: Vec2::new(-100_000.0, 0.0),
+            b: Vec2::new(0.001, 0.0),
+        };
+        let at = moved_corner(
+            &far,
+            None,
+            &small,
+            Some(&small),
+            Vec2::new(0.001, 0.0),
+            0.0001,
+        )
+        .unwrap();
+        let x = (0.0011f64 * 0.0011 - 0.0001 * 0.0001).sqrt();
+        assert!(
+            (at.x - x).abs() < 1e-12 && (at.y + 0.0001).abs() < 1e-15,
+            "{at:?}, expected ({x}, -0.0001)"
+        );
+        // a line touching the circle (y = -0.0011) still meets it, at its foot
+        let at = moved_corner(
+            &far,
+            None,
+            &small,
+            Some(&small),
+            Vec2::new(0.001, 0.0),
+            0.0011,
+        )
+        .unwrap();
+        assert!(at.x.abs() < 1e-9 && (at.y + 0.0011).abs() < 1e-15, "{at:?}");
         // circles of radius 5 about (0, 0) and (6, 0) cross at x = 3, y = ±4: the one nearest (3, 5)
         let c1 = Seg2::Arc {
             center: Vec2::new(6.0, 0.0),
