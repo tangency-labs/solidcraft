@@ -82,8 +82,34 @@ pub fn paint_in(
     family: &FontFamily,
     painter: &Painter,
 ) -> Rect {
+    let Some(shapes) = placed(drawing, map, pixels_per_mm, ink, opacity, family, painter) else { return Rect::NOTHING };
+    let bounds = bounds(&shapes);
+    painter.extend(shapes);
+    bounds
+}
+
+/// A glow under [`paint_in`]'s ink (a selected 3D symbol, W17): the drawing's lines `wider` screen
+/// points wider in `ink`, its lettering left out.
+pub fn paint_glow(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, wider: f32, family: &FontFamily, painter: &Painter) {
+    let Some(mut shapes) = placed(drawing, map, pixels_per_mm, ink, 1.0, family, painter) else { return };
+    shapes.retain_mut(|shape| match shape {
+        Shape::LineSegment { stroke, .. } => {
+            stroke.width += wider;
+            true
+        }
+        Shape::Path(path) => {
+            path.stroke.width += wider;
+            true
+        }
+        _ => false,
+    });
+    painter.extend(shapes);
+}
+
+/// The drawing's shapes placed on the screen; None where a place or a scale is not finite.
+fn placed(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, opacity: f32, family: &FontFamily, painter: &Painter) -> Option<Vec<Shape>> {
     if !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 || !opacity.is_finite() {
-        return Rect::NOTHING;
+        return None;
     }
     let mut shapes = shapes(painter, drawing, ink.gamma_multiply(opacity.clamp(0.0, 1.0)), family);
     let place = |point: Pos2| map([f64::from(point.x), -f64::from(point.y)]);
@@ -92,7 +118,7 @@ pub fn paint_in(
             Shape::LineSegment { points, stroke } => {
                 *points = points.map(place);
                 if points.iter().any(|point| !point.is_finite()) {
-                    return Rect::NOTHING;
+                    return None;
                 }
                 stroke.width *= pixels_per_mm;
             }
@@ -100,7 +126,7 @@ pub fn paint_in(
                 for point in &mut path.points {
                     *point = place(*point);
                     if !point.is_finite() {
-                        return Rect::NOTHING;
+                        return None;
                     }
                 }
                 path.stroke.width *= pixels_per_mm;
@@ -112,7 +138,7 @@ pub fn paint_in(
                 let at = place(local);
                 let direction = place(local + egui::vec2(1.0, 0.0)) - at;
                 if !at.is_finite() || !direction.is_finite() {
-                    return Rect::NOTHING;
+                    return None;
                 }
                 let angle = direction.angle();
                 text.transform(egui::emath::TSTransform::from_scaling(pixels_per_mm));
@@ -122,12 +148,10 @@ pub fn paint_in(
             _ => {}
         }
     }
-    let bounds = bounds(&shapes);
     if shapes.iter().any(|shape| !shape.visual_bounding_rect().is_finite()) {
-        return Rect::NOTHING;
+        return None;
     }
-    painter.extend(shapes);
-    bounds
+    Some(shapes)
 }
 
 fn points(path: &[Seg2]) -> Vec<egui::Pos2> {

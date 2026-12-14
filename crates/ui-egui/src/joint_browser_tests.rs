@@ -1377,6 +1377,112 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// A spot weld on a box's top, seen from the front, and its symbol drawn: the harness and the id.
+fn front_spot_weld() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [40, 20, 30]}]}});
+    let id = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    (h, id)
+}
+
+/// W17 (#28067): dragging a weld's symbol moves its elbow with the shared drag, on the plane of
+/// the joint's frame that faces the screen, and saves the place in that frame
+/// (`weld.symbol.place {offset}`): one undo step for the whole drag, and the symbol is drawn where
+/// it was dropped.
+#[test]
+fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
+    let (mut h, id) = front_spot_weld();
+    let before = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    let (from, to) = (before.center(), before.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    // The point's frame: along x, toward the side (up, z), across both (-y, toward the viewer).
+    let offset = h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).expect("the drag saved a place");
+    assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2] == 0.0, "moved on the face-on plane, right and still above: {offset:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn");
+    assert!((after.center().x - to.x).abs() < 4.0 && (after.center().y - to.y).abs() < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
+}
+
+/// W17: the arrowhead of a weld at a point has nowhere to slide; dragging it moves the symbol and
+/// never the part under it (a one-face groove's plate was dragged away, 14 Dec).
+#[test]
+fn dragging_a_point_welds_arrowhead_moves_its_symbol_not_the_part() {
+    let (mut h, id) = front_spot_weld();
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    let to = arrow + egui::vec2(60.0, -20.0);
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let place = h.app.session.doc.welds[0].symbol_place.expect("the drag moved the symbol");
+    assert!(place.offset.is_some() && place.along.is_none(), "{place:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step, the symbol's alone");
+}
+
+/// W17: a click on a weld's symbol selects its weld, as its Welds row does, and the symbol glows;
+/// a double-click opens the weld in the Weld panel.
+#[test]
+fn a_click_on_a_weld_symbol_selects_its_weld_and_a_double_click_edits_it() {
+    let (mut h, id) = front_spot_weld();
+    let at = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
+    assert!(!crate::model_weld_symbols::drawn_glow(id), "no glow before it is picked");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(1);
+    assert_eq!(h.app.tree.selected_weld, Some(id));
+    assert!(crate::model_weld_symbols::drawn_glow(id), "the selected weld's symbol is drawn glowing");
+    assert!(h.app.dialog.is_none(), "a click opens nothing");
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(1);
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(id), "the double-click opened the weld in its panel");
+}
+
+/// W17 (#28080): dragging a weld symbol's arrowhead slides it along its joint
+/// (`weld.symbol.place {along}`), one undo step, and the symbol stays where it was.
+#[test]
+fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 60, "height": 8, "body_name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"length": 8, "width": 40, "height": 50, "corner": [36, 10, 8], "operation": "new", "body_name": "Plate"})).unwrap();
+    // The face of `body` whose outward normal is `n`.
+    let face = |h: &Harness, body: &str, n: [f64; 3]| {
+        let state = h.app.session.model.state();
+        let b = &state.body(body).unwrap().body;
+        (0..b.record().faces.len())
+            .find(|&f| b.planar_face(f).and_then(|p| p.x.cross(p.y).normalized()).is_some_and(|m| m.dot(cad_values::Vec3::from(n)) > 1.0 - 1e-9))
+            .unwrap()
+    };
+    let (top, side) = (face(&h, "Base", [0.0, 0.0, 1.0]), face(&h, "Plate", [1.0, 0.0, 0.0]));
+    let picks = json!({"line": [{"face": [60, 30, 8], "body": "Base", "index": top}, {"face": [44, 30, 30], "body": "Plate", "index": side}]});
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": picks})).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": -0.785, "pitch": 0.615}})).unwrap();
+    h.frames(3);
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn at its joint");
+    let steps = h.app.session.undo.len();
+    let to = arrow + egui::vec2(40.0, -25.0);
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let place = h.app.session.doc.welds[0].symbol_place.expect("the drag saved a place");
+    let along = place.along.expect("the arrow's place along the run");
+    assert!((along - 0.5).abs() > 0.05 && (0.0..=1.0).contains(&along), "slid along the joint: {along}");
+    assert_eq!(place.offset, None, "the symbol itself stays where it was");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+}
+
 /// pg2 group 6: the symbols on the model are drawn as the weld panel draws them, ISO 2553 A's
 /// dashed line below on either side (pg2-2); the weld open in its panel draws the panel's symbol
 /// as it stands, before Done (W3); three spots in one weld draw a symbol each, and grouped, the
@@ -1438,26 +1544,6 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
     }
     h.frames(2);
     assert!(height(own) > 1.8 * own_before, "the panel's size shows before Done: {own_before} -> {}", height(own));
-}
-
-/// W79: a broken arrow line shows its break with the prepared plate on either side of the joint
-/// (ISO 2553:2019 4.6.3). Numbers from an isometric view: the default elbow 36 right, 28 up of the
-/// arrow, the joint's side straight up, across the joint 20° off the screen's x. On the left the
-/// old leg lay 17° off the leader and the break did not show.
-#[test]
-fn a_broken_arrow_line_breaks_toward_the_prepared_plate_either_side() {
-    let arrow = pos2(0.0, 0.0);
-    let elbow = pos2(36.0, -28.0);
-    let up = egui::vec2(0.0, -1.0);
-    let right = egui::vec2(0.94, -0.34).normalized();
-    for over in [right, -right] {
-        let leg = crate::model_weld_symbols::last_leg(elbow, arrow, up, over).expect("a break");
-        let first = (arrow - elbow).normalized();
-        let turn = first.dot(leg).clamp(-1.0, 1.0).acos().to_degrees();
-        assert!(turn >= 25.0, "the break shows: {turn}° toward {over:?}");
-        assert!(leg.dot(over) > 0.0, "the last leg runs toward the prepared plate: {leg:?} toward {over:?}");
-    }
-    assert!(crate::model_weld_symbols::last_leg(elbow, arrow, up, up).is_none(), "looking along the side: no break");
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted

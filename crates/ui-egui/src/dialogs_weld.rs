@@ -959,6 +959,7 @@ fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
 /// one edited now. A weld deleted since (an undo) leaves the list.
 fn list_made(app: &SolveApp, state: &mut WeldDialog) {
     let welds = &app.session.doc.welds;
+    state.panel.editing = state.editing.is_some();
     state.made.retain(|id| welds.iter().any(|w| w.id == *id));
     state.panel.made = state
         .made
@@ -1087,6 +1088,17 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             match look.and_then(|look| app.run("weld.symbol.look", json!({ "look": look }))) {
                 Ok(_) => d.error = None,
                 Err(error) => d.refuse(app, error),
+            }
+        }
+        // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
+        // made yet has none to reset)
+        WeldPanelEvent::SymbolPlaceReset => {
+            let Kind::Weld(state) = &d.kind else { return true };
+            if let Some(id) = state.editing {
+                match app.run("weld.symbol.place", json!({ "id": id, "reset": true })) {
+                    Ok(_) => d.error = None,
+                    Err(error) => d.refuse(app, error),
+                }
             }
         }
         _ => {}

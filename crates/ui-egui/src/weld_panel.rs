@@ -330,6 +330,8 @@ pub struct WeldPanelState {
     /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
     /// and whether it is the one edited now. The dialog fills it.
     pub made: Vec<(u64, String, bool)>,
+    /// A saved weld is edited (its 3D symbol can be reset, W17). The dialog fills it.
+    pub editing: bool,
 }
 
 impl Default for WeldPanelState {
@@ -413,6 +415,7 @@ impl Default for WeldPanelState {
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),
+            editing: false,
         }
     }
 }
@@ -707,6 +710,8 @@ pub enum WeldPanelEvent {
     EditMade(u64),
     /// The panel's symbol look made the design's default (W79).
     SymbolLookDefault,
+    /// The weld's 3D symbol back to its default place, as dragging left it (W17).
+    SymbolPlaceReset,
 }
 
 pub(super) fn tr(id: &str) -> &str {
@@ -778,11 +783,12 @@ pub(crate) fn diagram_height(t: &Tokens) -> f32 {
 }
 
 /// The pinned symbol. A click on it opens the panel's Symbol section on the next pass (this
-/// drawing only reads the panel), so it never reports a click of its own to the host.
+/// drawing only reads the panel). True when its Reset position button was clicked (W17).
 pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
-    if sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default()) {
+    let (open, reset) = sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default());
+    if open {
         state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
         ui.ctx().request_repaint();
     }
-    false
+    reset
 }

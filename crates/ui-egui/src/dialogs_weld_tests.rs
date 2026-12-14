@@ -298,6 +298,22 @@ fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
     assert_eq!(app.session.doc.weld_symbol_look, None, "one undo step");
 }
 
+/// W17: "Reset symbol position" puts the edited weld's dragged 3D symbol back in its default
+/// place, one undo step.
+#[test]
+fn weld_panel_resets_the_symbol_position() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let id = app.session.doc.welds[0].id;
+    app.run("weld.symbol.place", json!({ "id": id, "offset": [5.0, 10.0, 0.0], "along": 0.2 })).unwrap();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SymbolPlaceReset));
+    assert_eq!(app.session.doc.welds[0].symbol_place, None, "back in its default place");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.welds[0].symbol_place.is_some(), "one undo step");
+}
+
 #[test]
 fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     use crate::weld_panel::WeldType;

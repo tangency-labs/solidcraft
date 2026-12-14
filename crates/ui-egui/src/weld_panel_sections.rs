@@ -917,10 +917,13 @@ pub(super) fn show_contents_measured(
     solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
     // Two pinned rows: the live symbol (a click opens the Symbol section on the next pass), then
     // the shared Cancel / OK bar.
-    if chrome::symbol_band(ui, symbol_height, state, t, &mut measured) {
+    let (open, reset) = chrome::symbol_band(ui, symbol_height, state, t, &mut measured);
+    if open {
         state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
         ui.ctx().request_repaint();
         event = WeldPanelEvent::DefineSymbol;
+    } else if reset {
+        event = WeldPanelEvent::SymbolPlaceReset;
     }
     // One pinned section: the symbol row and the shared bar share the fill, with no rule between.
     // New weld bead occupies the left slot; the normal Cancel / OK pair stays on the right.
