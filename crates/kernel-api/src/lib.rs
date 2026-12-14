@@ -34,11 +34,11 @@ pub use cad_mesh::TessPlan;
 pub use cad_mesh::{DISPLAY_ANGLE, Mesh, MeshTolerance};
 
 /// The tolerance a body of size `size` is displayed at: a chord of a thousandth of it, at least
-/// a micron, and [`DISPLAY_ANGLE`]. The display mesh and the viewport's plan at Normal quality
-/// are made at it, in every build.
+/// a micron, and [`DISPLAY_ANGLE`] (cad-mesh's [`MeshTolerance::display_of`]). The display mesh and
+/// the viewport's plan at Normal quality are made at it, in every build.
 #[must_use]
 pub fn display_tolerance(size: f64) -> MeshTolerance {
-    MeshTolerance { chord: (size * 1e-3).max(1e-3), angle: Some(DISPLAY_ANGLE) }
+    MeshTolerance::display_of(size)
 }
 /// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
 /// without solidcore has them.
