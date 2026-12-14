@@ -16,6 +16,34 @@ macro_rules! sketch_target_doc {
     };
 }
 
+/// The params-doc note of the options every feature command shares (`FeatureCommon`, read by
+/// `features::add_feature`). `participants` is left out on purpose: the engine writes it itself
+/// when a feature is redefined.
+///
+/// - `feature_common_doc!()`: `name`, `body_name` and `body_names`.
+/// - `feature_common_doc!(all_bodies_touched)`: those, and `all_bodies_touched`, for a command
+///   whose contract takes it.
+/// - `feature_common_doc!(body_names)`: `body_names` alone, for a note that describes `name` and
+///   `body_name` in its own words because the command uses them differently.
+macro_rules! feature_common_doc {
+    () => {
+        concat!(
+            "; name?: string (the feature's name in the timeline; default: a numbered name such as Fillet1); ",
+            "body_name?: string (the new body's name: the first of body_names)",
+            feature_common_doc!(body_names)
+        )
+    };
+    (all_bodies_touched) => {
+        concat!(
+            feature_common_doc!(),
+            "; all_bodies_touched?: bool (the window's All. True with no targets: a Join, Cut or Intersect takes no default of the command's own, such as the body a profile's face is on or only the shown bodies, and changes every body it touches at each rebuild, hidden or not; a command with no such default works as without it)"
+        )
+    };
+    (body_names) => {
+        "; body_names?: [string] or one string (the new bodies' names, in the order the feature makes them, after body_name when that is given too; an empty entry keeps the default name; a name another body already has stays with that body, and the new body takes a default name; with the history rolled back, a name a later feature's body has is numbered: `B (2)`; more bodies than names are numbered after the first name: `Rib`, `Rib (2)`, `Rib (3)`…; with keep_removed, the names go to the bodies of the removed material). A body name has at most 128 characters and no control character (a line break, a tab)"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
