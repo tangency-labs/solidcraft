@@ -252,7 +252,26 @@ fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: 
 /// # Errors
 /// The kernel's refusal (a mesh body, or a join or difference it cannot make).
 pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
-    Solidcore.mirror_symmetric(parts, origin, normal)
+    if let Some(decided) = held_mirror_symmetric(parts, origin, normal) {
+        return decided.map(Some);
+    }
+    crate::held_kernel::reran(OpKind::Boolean.name(), || Solidcore.mirror_symmetric(parts, origin, normal))
+}
+
+/// [`mirror_symmetric`] decided by the kernel the route asks for booleans (solidcore decides it
+/// with a join and a difference) when it holds every part or imports the others: `None` when no
+/// kernel is asked, a part is a mesh, or the kernel does not decide it (solidcore does then).
+fn held_mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Option<Result<bool>> {
+    if parts.is_empty() || parts.iter().any(|b| b.is_mesh()) {
+        return None;
+    }
+    let what = OpKind::Boolean.name();
+    let operands = match crate::held_kernel::holds_all(parts, what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = operands.iter().map(crate::held_kernel::Operand::held).collect();
+    crate::held_kernel::ask(what, |k| k.mirror_symmetric(&held, origin, normal))
 }
 
 /// Boolean of two bodies. The result may be empty (`Ok(None)`) for a cut that removes
@@ -879,15 +898,19 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
 }
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
-/// polylines as lines.
+/// polylines as lines. Made by the registered kernel the route asks first for sweeps and adopted
+/// as [`sweep`]'s are, else by the kernel [`which`] names.
 ///
 /// # Errors
 /// As [`sweep`].
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
-    match which(OpKind::Sweep) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || {
-            Solidcore.sweep_points(plane, region, &adopt::point_path(path), &adopt::sweep_options(ctl))
-        }),
+    let op = OpKind::Sweep;
+    let (path, options) = (adopt::point_path(path), adopt::sweep_options(ctl));
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep_points(plane, region, &path, &options)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep_points(plane, region, &path, &options)),
     }
 }
 
@@ -1867,6 +1890,124 @@ mod tests {
             assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// A body a stub kernel holds: solidcore's body behind it is only the stub's way to answer,
+    /// never reached by the router (it is not the loopback, so the body has no solidcore form).
+    #[derive(Debug)]
+    struct Stubbed(&'static str, Body);
+
+    impl solidcraft_kernel_api::HeldBody for Stubbed {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId(self.0)
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            Ok(solidcraft_kernel_api::Exported { record: self.1.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Parts a kernel holds (a stub with no solidcore form of them, not the loopback) are decided
+    /// mirror-symmetric or not by that kernel, as solidcore decides them, asked once and with no
+    /// record of any part made. A kernel that does not decide it has solidcore decide it from the
+    /// parts' records: the same answers.
+    #[test]
+    fn a_registered_kernel_decides_whether_the_parts_it_holds_are_mirror_symmetric() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
+        use std::sync::{Arc, Mutex};
+        #[derive(Debug)]
+        struct Mirrors {
+            decides: bool,
+            asked: Mutex<usize>,
+        }
+        impl HeldKernel for Mirrors {
+            fn backend(&self) -> BackendId {
+                BackendId("mirrors")
+            }
+            fn mirror_symmetric(&self, parts: &[&dyn HeldBody], origin: Vec3, normal: Vec3) -> Option<std::result::Result<bool, BackendError>> {
+                *self.asked.lock().unwrap() += 1;
+                if !self.decides {
+                    return None;
+                }
+                let own: Vec<&Body> = parts.iter().map(|p| &p.as_any().downcast_ref::<Stubbed>().expect("its own part").1).collect();
+                Some(
+                    Solidcore
+                        .mirror_symmetric(&own, origin, normal)
+                        .map(|d| d.expect("solidcore decides"))
+                        .map_err(|e| BackendError::Invalid(e.to_string())),
+                )
+            }
+        }
+        let v = Vec3::new;
+        let (origin, normal) = (v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
+        let left = box_solid(v(-10.0, 0.0, 0.0), v(-2.0, 4.0, 3.0)).unwrap();
+        let cases = [
+            ("mirrored pair", box_solid(v(2.0, 0.0, 0.0), v(10.0, 4.0, 3.0)).unwrap(), true),
+            ("longer right part", box_solid(v(2.0, 0.0, 0.0), v(12.0, 4.0, 3.0)).unwrap(), false),
+        ];
+        for decides in [true, false] {
+            for (what, right, symmetric) in &cases {
+                let want = Solidcore.mirror_symmetric(&[&left, right], origin, normal).unwrap();
+                assert_eq!(want, Some(*symmetric), "{what}: solidcore's answer");
+                let kernel = Arc::new(Mirrors { decides, asked: Mutex::new(0) });
+                let held = |b: &Body| Body::held(Arc::new(Stubbed("mirrors", b.clone())));
+                let (a, b) = (held(&left), held(right));
+                let got = crate::held_kernel::with(kernel.clone(), || mirror_symmetric(&[&a, &b], origin, normal)).unwrap();
+                assert_eq!(got, want, "{what}, decides: {decides}");
+                assert_eq!(*kernel.asked.lock().unwrap(), 1, "{what}: the kernel holding the parts is asked");
+                let made = |p: &Body| p.held_record_reads().is_some_and(|(made, _)| made);
+                assert_eq!((made(&a), made(&b)), (!decides, !decides), "{what}: records made only when solidcore decides");
+            }
+        }
+    }
+
+    /// A sweep along a path through 3D sketch curves is made by the kernel the route asks for
+    /// sweeps (a stub with no solidcore form, not the loopback), given the path and options as
+    /// solidcore takes them, and held by it. A kernel that does not take it has solidcore's sweep:
+    /// the same record either way.
+    #[test]
+    fn a_registered_kernel_sweeps_along_a_3d_sketch_path() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel, SweepOptions};
+        use std::sync::{Arc, Mutex};
+        #[derive(Debug)]
+        struct Sweeps {
+            takes: bool,
+            asked: Mutex<usize>,
+        }
+        impl HeldKernel for Sweeps {
+            fn backend(&self) -> BackendId {
+                BackendId("sweeps")
+            }
+            fn sweep_points(
+                &self,
+                plane: &Plane,
+                region: &Region2,
+                path: &solidcraft_kernel_api::PointPath,
+                options: &SweepOptions,
+            ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+                *self.asked.lock().unwrap() += 1;
+                if !self.takes {
+                    return None;
+                }
+                let made = Solidcore.sweep_points(plane, region, path, options);
+                Some(made.map(|b| Arc::new(Stubbed("sweeps", b)) as Arc<dyn HeldBody>).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        let sq = Loop2::polygon(&[Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)]);
+        let region = Region2 { outer: sq, holes: vec![] };
+        let points = PointPath::polyline(vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 9.0)]);
+        let ctl = SweepControl { twist: 0.5, ..SweepControl::default() };
+        let want = sweep_point_path_with(&Plane::XY, &region, &points, &ctl).unwrap();
+        assert!(want.held_body().is_none(), "solidcore's own with no kernel registered");
+        for takes in [true, false] {
+            let kernel = Arc::new(Sweeps { takes, asked: Mutex::new(0) });
+            let got = crate::held_kernel::with(kernel.clone(), || sweep_point_path_with(&Plane::XY, &region, &points, &ctl)).unwrap();
+            assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
+            assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("sweeps")), "held by the kernel that swept it");
+            assert_eq!(got.record(), want.record(), "takes: {takes}");
         }
     }
 }

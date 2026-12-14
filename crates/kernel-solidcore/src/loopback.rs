@@ -743,6 +743,27 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         )
     }
 
+    fn sweep_points(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        path: &solidcraft_kernel_api::PointPath,
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep_points(plane, region, path, options))
+    }
+
+    fn mirror_symmetric(
+        &self,
+        parts: &[&dyn HeldBody],
+        origin: solidcore_record::Vec3,
+        normal: solidcore_record::Vec3,
+    ) -> Option<Result<bool, BackendError>> {
+        let own: Vec<&Body> = parts.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Some(crate::ops::mirror_symmetric(&own, origin, normal).map_err(BackendError::from))
+    }
+
     fn sweep_helix(
         &self,
         plane: &solidcore_record::Plane,
