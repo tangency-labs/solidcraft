@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -166,10 +166,22 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
+    // A point picked where no corner is can end at a circle's or an arc's outermost point along the
+    // dimension's own direction (#28247): the way the view shows that direction, in the model.
+    let along = match &request.kind {
+        KindParam::Linear { direction, .. }
+        | KindParam::Chain { direction, .. }
+        | KindParam::Baseline { direction, .. }
+        | KindParam::Ordinate { direction, .. } => {
+            let direction = (*direction).unwrap_or(LinearDirection::Aligned);
+            record.resolve_view(view).ok().and_then(|resolved| along_view(&resolved.basis, direction))
+        }
+        _ => None,
+    };
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| {
-        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+        doc.corner_reference_along(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name), along)
             .map_err(|why| bad(ADD, why.to_string()))
     };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));

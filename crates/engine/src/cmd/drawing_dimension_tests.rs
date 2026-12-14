@@ -2236,6 +2236,98 @@ fn an_overall_size_of_a_round_body_is_its_diameter() {
     assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
 }
 
+/// #28247: a ring of outer radius `R` = 50 and inner radius 40, 10 high along Z from the origin,
+/// called Ring, and a drawing of it, open, with its top view at 1:1. The top view sees both rims
+/// face on, so no corner marks the points on their left and right: the session and the view's id.
+fn ring_from_the_top() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "50", "unit": "mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "R", "height": 10, "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
+    drawn_from(s, NamedView::Top)
+}
+
+/// A horizontal or vertical dimension across a ring seen face on ends at its rims' outermost
+/// points (#28247): from x = -50 to 50 the outer rim reads 2 x 50 = 100, from -40 to 40 the inner
+/// rim reads 2 x 40 = 80, and from y = -50 to 50 vertically 100 again. A point picked where no
+/// corner is saves its rim's edge by name, as the outermost point that lies least far (`low`) or
+/// farthest (`high`) along the dimension; a corner there (where the rim meets its seam) stays a
+/// corner. After the design is saved and opened again the same record reads the same, and with
+/// `R` changed to 60 while the drawing is closed, the outer ones read 2 x 60 = 120.
+#[test]
+fn a_dimension_across_a_ring_seen_face_on_ends_at_its_rims_outermost_points() {
+    let (mut s, top) = ring_from_the_top();
+    let across =
+        |s: &mut Session, a: [f64; 3], b: [f64; 3], direction: &str| add(s, top, json!({"linear": {"a": a, "b": b, "direction": direction}}));
+    let outer = across(&mut s, [-50.0, 0.0, 10.0], [50.0, 0.0, 10.0], "horizontal");
+    reads(&outer, 100.0, "100.00");
+    assert_eq!(outer["exact"], json!(true), "{outer}");
+    let a = &outer["record"]["kind"]["linear"]["a"];
+    assert_eq!((a["extreme"].clone(), a["edges"].as_array().map(Vec::len)), (json!("low"), Some(1)), "{outer}");
+    let inner = across(&mut s, [-40.0, 0.0, 10.0], [40.0, 0.0, 10.0], "horizontal");
+    reads(&inner, 80.0, "80.00");
+    let upright = across(&mut s, [0.0, -50.0, 10.0], [0.0, 50.0, 10.0], "vertical");
+    reads(&upright, 100.0, "100.00");
+    let kind = &upright["record"]["kind"]["linear"];
+    assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{upright}");
+    assert_eq!(kind["a"]["edges"], kind["b"]["edges"], "one rim at both ends: {upright}");
+
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "ring-across.sc");
+    for (added, value, text) in [(&outer, 100.0, "100.00"), (&inner, 80.0, "80.00"), (&upright, 100.0, "100.00")] {
+        let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
+        reads(&read, value, text);
+        assert_eq!(read["record"]["kind"], added["record"]["kind"], "{read}");
+    }
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "60"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    for (added, value, text) in [(&outer, 120.0, "120.00"), (&upright, 120.0, "120.00"), (&inner, 80.0, "80.00")] {
+        let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+        reads(&read, value, text);
+        assert_eq!(read["record"]["kind"], added["record"]["kind"], "the rims' reference moved: {read}");
+    }
+}
+
+/// A point on a ring's rim is its outermost point only along the dimension's own direction
+/// (#28247): measured aligned there is none, so the corner's refusal stands, and so it does for a
+/// point on the rim that isn't the outermost one horizontally (x = 30, y = 40 on the outer rim).
+/// A point off every edge is no corner either.
+#[test]
+fn a_point_on_a_rim_is_its_outermost_point_only_along_the_dimensions_direction() {
+    let (mut s, top) = ring_from_the_top();
+    let v = ids::encode(top);
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let linear = |a: Value, b: Value, direction: &str| json!({"view": v, "kind": {"linear": {"a": a, "b": b, "direction": direction}}});
+    let cases = [
+        (linear(json!([-50, 0, 10]), json!([0, 50, 10]), "aligned"), "no corner at [-50, 0, 10]"),
+        (linear(json!([30, 40, 10]), json!([-50, 0, 10]), "horizontal"), "no corner at [30, 40, 10]"),
+        (linear(json!([-45, 0, 10]), json!([-50, 0, 10]), "horizontal"), "no corner at [-45, 0, 10]"),
+    ];
+    for (p, why) in cases {
+        let e = refused(&mut s, p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A bar 80 long with round ends of radius 6 and no flat end face (a 68 x 12 x 5 box from x = 6,
+/// joined to cylinders of radius 6 about x = 6 and x = 74), seen from the top: its overall length
+/// reads between its ends' outermost points, 6 + 68 + 6 = 80 (#28247).
+#[test]
+fn a_bars_length_over_its_round_ends_reads_between_their_outermost_points() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 68, "width": 12, "height": 5, "corner": [6, -6, 0], "body_name": "Bar"}));
+    for x in [6, 74] {
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 5, "base": [x, 0, 0], "operation": "join", "targets": ["Bar"]}));
+    }
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    let length = add(&mut s, top, json!({"linear": {"a": [0, 0, 5], "b": [80, 0, 5], "direction": "horizontal"}}));
+    reads(&length, 80.0, "80.00");
+    let kind = &length["record"]["kind"]["linear"];
+    assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{length}");
+}
+
 /// A shaft or sphere of radius 20 with the side past x = 12 cut away is 32 mm wide in the front
 /// view, from the tangent at x = -20 to the flat at x = 12. Each is saved as a faces dimension.
 #[test]
@@ -2849,6 +2941,7 @@ fn each_slot_reaches_its_own_reference() {
             edges: vec![format!("corner {name}")],
             centre: false,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         })
     };

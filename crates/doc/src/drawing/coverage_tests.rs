@@ -39,6 +39,7 @@ fn corner(edges: &[&str]) -> BodyPoint {
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     }
 }

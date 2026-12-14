@@ -310,7 +310,7 @@ impl End {
     }
 
     fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint, basis: Option<&Plane>) -> End {
-        match lookup.point(point, basis) {
+        match lookup.point(point, basis, None) {
             Ok(resolved) => End { status: Status::Ok, point: Some(resolved.at), exact: resolved.exact },
             Err(status) => End { status, point: None, exact: false },
         }
