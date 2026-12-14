@@ -1253,13 +1253,13 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        // A split strictly inside the interval (beyond `BSplineCurve::trim`'s `100 * scaled_zero`
-        // end-knot snap floor) may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting
-        // many tolerances away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 1e-4
-        // split on an R = 10_000 sphere seam is at `t = 3.5e-9`). Check 3D arc length against
-        // the end vertex's tolerance before collapsing onto the end vertex; keep the
-        // parameter-zero snap when the end vertex carries no positive tolerance.
-        let min_param_gap = 100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs());
+        // A split strictly inside the interval (beyond `BSplineCurve::trim`'s `scaled_zero`
+        // floor) may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many
+        // tolerances away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5
+        // split on an R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length
+        // against the end vertex's tolerance before collapsing onto the end vertex; keep
+        // the parameter-zero snap when the end vertex carries no positive tolerance.
+        let min_param_gap = crate::math::EFF_ZERO * (1.0 + parameter.abs());
         let mut near_start = parameter < interval.min() + min_param_gap;
         let mut near_end = parameter > interval.max() - min_param_gap;
         if !near_start && !near_end {
@@ -1603,7 +1603,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         new,
                         point,
                         parameter: split_parameter,
-                        scaled_zero: min_param_gap,
+                        scaled_zero: 100.0 * crate::math::EFF_ZERO * (1.0 + split_parameter.abs()),
                         orientation,
                         for_tessellation,
                     },
@@ -4783,11 +4783,13 @@ mod tests {
         assert_eq!(counts(&b), before);
     }
 
-    /// A near-end split inside `BSplineCurve::trim`'s `100 * EFF_ZERO` end-knot snap band
-    /// (e.g. `t = 5e-11` on a degree-1 B-spline with knots `[0, 0, 1e-8, 1, 1]`) must collapse
-    /// to the existing start vertex rather than leaving an untrimmed UV segment, while a split
-    /// above that floor (`t = 5e-9`, 3D distance `0.5 >> tol`) splits both the 3D edge and its
-    /// UV trim curves cleanly at the split point.
+    /// A near-end split inside `BSplineCurve::trim`'s `EFF_ZERO` floor (`t = 5e-13`)
+    /// collapses cleanly onto the existing start vertex; a split above `EFF_ZERO` where
+    /// the 3D distance exceeds vertex tolerance (`t = 5e-11`, 3D dist `0.005`, inside 2D
+    /// `BSplineCurve::trim`'s `100 * EFF_ZERO` band) splits the 3D edge cleanly at
+    /// `(0.005, 0, 0)` and drops its UV trim curves rather than leaving an untrimmed UV
+    /// segment; and a split above `100 * EFF_ZERO` (`t = 5e-9`, 3D dist `0.5`) splits both
+    /// the 3D edge and its UV trim curves cleanly at `(0.5, 0, 0)`.
     #[test]
     fn split_near_end_respects_bspline_trim_snap_floor() {
         use crate::curve::curve::Curve;
@@ -4880,7 +4882,7 @@ mod tests {
             key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
         };
 
-        // 1) Split at t = 5e-11 (inside BSplineCurve::trim's 1e-10 end-knot snap floor):
+        // 1) Split at t = 5e-13 (inside BSplineCurve::trim's 1e-12 scaled_zero floor):
         // collapses cleanly onto the existing start vertex without producing a half-trimmed edge.
         let mut k = Kernel::default();
         let (mut b, edge_id, start_vtx) = make_box_with_steep_bottom_edge(&mut k);
@@ -4893,12 +4895,48 @@ mod tests {
             key_of: &crate::topology::loopuse::notify_ref,
         };
         let out =
-            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref).unwrap();
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-13, &mut env, &curve_ref).unwrap();
         assert!(!out.split);
         assert_eq!(out.edges, None);
         assert_eq!(out.vertex, Some(start_vtx));
 
-        // 2) Split at t = 5e-9 (above 1e-10 floor, below EFF_ZERO_PARAM = 1e-8, 3D dist = 0.5):
+        // 2) Split at t = 5e-11 (above 1e-12 3D floor, inside 2D 1e-10 UV trim band,
+        // 3D dist = 0.005 >> tol): splits the 3D edge cleanly at (0.005, 0, 0) and drops
+        // the old UV trim curves so no mismatched half-trimmed UV curve remains.
+        let (mut b, edge_id, _start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref).unwrap();
+        assert!(out.split, "split at t = 5e-11 should succeed");
+        let split_edges = out
+            .edges
+            .expect("split at t = 5e-11 should return two edges");
+        let split_vtx = out
+            .vertex
+            .expect("split at t = 5e-11 should create a new vertex");
+        let split_pt = b.vertex(split_vtx).unwrap().point;
+        assert!(
+            split_pt.distance(Point3::new(0.005, 0.0, 0.0)) < 1e-9,
+            "{split_pt:?}"
+        );
+        for e in split_edges {
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let (uv, _) = eu1::uv_trim_curve(&b, eu).unwrap();
+                assert!(
+                    uv.is_none(),
+                    "UV trim curve on {e:?} should be dropped when split is inside 2D snap band"
+                );
+            }
+        }
+
+        // 3) Split at t = 5e-9 (above 1e-10 band, below EFF_ZERO_PARAM = 1e-8, 3D dist = 0.5):
         // splits cleanly and every resulting UV trim curve ends at the split point (0.5, 0, 0).
         let (mut b, edge_id, _start_vtx) = make_box_with_steep_bottom_edge(&mut k);
         let mut records = crate::topology::topology::NotifyRecords::new();

@@ -14348,14 +14348,14 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
             Ok(Some(res)) => {
                 let res = rt(&res);
                 let report = res.check(CheckLevel::All).unwrap();
-                if !report.is_valid() {
-                    failures.push(format!("origin g={g}: invalid: {}", report.text));
-                } else {
+                if report.is_valid() {
                     let got = res.volume(1e-7).unwrap();
                     let want = exact_vol(big_r, small_r, g);
                     if !got.is_finite() || (got - want).abs() > 1e-7 * want {
                         failures.push(format!("origin g={g}: vol={got:.6} vs want={want:.6}"));
                     }
+                } else {
+                    failures.push(format!("origin g={g}: invalid: {}", report.text));
                 }
             }
             Ok(None) => failures.push(format!("origin g={g}: empty result")),
@@ -14363,46 +14363,71 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         }
     }
 
-    // Far pose matching the corpus items (`-0.00002`, `+0.00002`, `+0.0001`).
-    let far = [100_000.0_f64, -200_000.0, 50_000.0];
-    for &g in &[-0.00002_f64, 0.00002, 0.0001] {
-        let torus = make_torus(far, big_r, small_r).unwrap();
-        let cutter = make_box(
-            [far[0] - half, far[1] + g, far[2] - half],
-            [2.0 * half, half - g, 2.0 * half],
-        )
-        .unwrap();
-        match boolean(torus, cutter, BooleanOp::Subtract) {
-            Ok(Some(res)) => {
-                let res = rt(&res);
-                let report = res.check(CheckLevel::All).unwrap();
-                if !report.is_valid() {
-                    failures.push(format!("far g={g}: invalid: {}", report.text));
-                } else {
-                    let got = res.volume(1e-7).unwrap();
-                    let want = exact_vol(big_r, small_r, g);
-                    if !got.is_finite() || (got - want).abs() > 1e-7 * want {
-                        failures.push(format!("far g={g}: vol={got:.6} vs want={want:.6}"));
+    // Turned, far, and turned+far poses matching all 12 rows of #32272's affected table.
+    let rot_a = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let rot_b = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [-2.0, 1.0, 0.5], 1.1).unwrap();
+    let shift = solidcore_ops::affine::translation([100_000.0, -200_000.0, 50_000.0]).unwrap();
+    for &(pose, do_turn, do_shift) in &[
+        ("turned", true, false),
+        ("far", false, true),
+        ("turned+far", true, true),
+    ] {
+        for &g in &[-0.00002_f64, 0.00002, 0.0001] {
+            let torus = make_torus([0.0, 0.0, 0.0], big_r, small_r).unwrap();
+            let cutter = make_box([-half, g, -half], [2.0 * half, half - g, 2.0 * half]).unwrap();
+            if do_turn {
+                torus.transform(&rot_a).unwrap();
+                torus.transform(&rot_b).unwrap();
+                cutter.transform(&rot_a).unwrap();
+                cutter.transform(&rot_b).unwrap();
+            }
+            if do_shift {
+                torus.transform(&shift).unwrap();
+                cutter.transform(&shift).unwrap();
+            }
+            match boolean(torus, cutter, BooleanOp::Subtract) {
+                Ok(Some(res)) => {
+                    let res = rt(&res);
+                    let report = res.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = res.volume(1e-7).unwrap();
+                        let want = exact_vol(big_r, small_r, g);
+                        if !got.is_finite() || (got - want).abs() > 1e-7 * want {
+                            failures.push(format!("{pose} g={g}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    } else {
+                        failures.push(format!("{pose} g={g}: invalid: {}", report.text));
                     }
                 }
+                Ok(None) => failures.push(format!("{pose} g={g}: empty result")),
+                Err(e) => failures.push(format!("{pose} g={g}: boolean failed: {e:?}")),
             }
-            Ok(None) => failures.push(format!("far g={g}: empty result")),
-            Err(e) => failures.push(format!("far g={g}: boolean failed: {e:?}")),
         }
     }
 
-    // Scale 1 control.
-    {
-        let torus = make_torus([0.0, 0.0, 0.0], 30.0, 8.0).unwrap();
-        let cutter = make_box([-46.0, 0.0001, -46.0], [92.0, 45.9999, 92.0]).unwrap();
-        let res = boolean(torus, cutter, BooleanOp::Subtract)
-            .unwrap()
-            .unwrap();
-        let res = rt(&res);
-        assert!(res.check(CheckLevel::All).unwrap().is_valid());
-        let got = res.volume(1e-7).unwrap();
-        let want = exact_vol(30.0, 8.0, 0.0001);
-        assert!((got - want).abs() <= 1e-7 * want);
+    // Scale 1 and scale 0.01 controls matching #32272's table.
+    for &(scale_name, s) in &[("scale1", 1.0_f64), ("scale0.01", 0.01_f64)] {
+        let sr_big = 30.0 * s;
+        let sr_small = 8.0 * s;
+        let sh = 46.0 * s;
+        for &g in &[-0.00002_f64, 0.00002, 0.0001] {
+            let torus = make_torus([0.0, 0.0, 0.0], sr_big, sr_small).unwrap();
+            let cutter = make_box([-sh, g, -sh], [2.0 * sh, sh - g, 2.0 * sh]).unwrap();
+            let res = boolean(torus, cutter, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let res = rt(&res);
+            assert!(
+                res.check(CheckLevel::All).unwrap().is_valid(),
+                "{scale_name} g={g} invalid"
+            );
+            let got = res.volume(1e-7).unwrap();
+            let want = exact_vol(sr_big, sr_small, g);
+            assert!(
+                (got - want).abs() <= 1e-7 * want,
+                "{scale_name} g={g}: vol={got} vs want={want}"
+            );
+        }
     }
 
     assert!(
