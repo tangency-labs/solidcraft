@@ -1141,7 +1141,7 @@ mod tests {
         let plate = box_solid(v(0.0, 0.0, 0.0), v(120.0, 120.0, 10.0)).unwrap();
         let cases = [
             (box_solid(v(30.0, 30.0, 6.0), v(50.0, 40.0, 10.0)).unwrap(), BoolOp::Cut, false, 800.0),
-            (box_solid(v(30.0, 30.0, 10.0), v(40.0, 40.0, 15.0)).unwrap(), BoolOp::Join, true, 500.0),
+            (box_solid(v(30.0, 30.0, 10.0), v(40.0, 40.0, 15.0)).unwrap(), BoolOp::Union, true, 500.0),
         ];
         for (other, op, joins, volume) in cases {
             let body = boolean(&plate, &other, op).unwrap().unwrap();
