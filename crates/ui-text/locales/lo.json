@@ -1,9 +1,22 @@
 {
+  "prefs.appearance.colour": "ສີ",
+  "prefs.live_preview": "ການສະແດງຕົວຢ່າງແບບສົດໆ",
+  "prefs.status_done": "ສຳເລັດ",
+  "prefs.status_error": "ຂໍ້ຜິດພາດ",
+  "prefs.status_selected": "ເລືອກແລ້ວ",
+  "prefs.status_warning": "ຄຳເຕືອນ",
+  "ui.axes": "ແກນຕ່າງໆ",
   "ui.colour_vision": "ການເບິ່ງເຫັນສີ",
   "ui.colour_vision_deutan": "ຕາບອດສີຂຽວ",
+  "ui.colour_vision_failed": "ບໍ່ສຳເລັດ",
+  "ui.colour_vision_fixed": "ກຳນົດຕິດແໜ້ນ",
   "ui.colour_vision_mode": "ຮູບແບບ",
   "ui.colour_vision_off": "ປິດ",
+  "ui.colour_vision_projected": "ສາຍພາບແລ້ວ",
   "ui.colour_vision_protan": "ຕາບອດສີແດງ",
   "ui.colour_vision_tritan": "ຕາບອດສີຟ້າ",
+  "ui.dark": "ມືດ",
+  "ui.draft": "ມຸມອຽງລອກແບບ",
+  "ui.light": "ແຈ້ງ",
   "ui.theme": "ຊຸດຮູບແບບ"
 }

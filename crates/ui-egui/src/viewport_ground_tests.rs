@@ -46,7 +46,7 @@ fn ground_ao_shares_the_selected_ground_plane_in_both_up_axes() {
 
 #[test]
 fn ground_ao_is_independent_of_the_ellipse_and_respects_visibility_and_view_style() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":3,"width":4,"height":12,"corner":[0,0,-20],"body_name":"Foot"})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.ui.ground_shadow = false;
@@ -82,7 +82,7 @@ fn ground_ao_is_independent_of_the_ellipse_and_respects_visibility_and_view_styl
 
 #[test]
 fn ground_ao_covers_a_live_preview_without_moving_the_existing_plane() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":3,"width":4,"height":12,"corner":[0,0,-20]})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.preferences.ambient_occlusion = true;
@@ -114,7 +114,7 @@ fn ground_ao_covers_a_live_preview_without_moving_the_existing_plane() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn ground_ao_draws_contact_pixels_without_an_ellipse_and_disappears_when_disabled() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":10,"width":10,"height":20,"corner":[-5,-5,0]})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.preferences.ambient_occlusion = true;

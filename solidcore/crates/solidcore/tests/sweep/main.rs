@@ -105,6 +105,8 @@ mod issue_479_taper_pivot;
 mod issue_948_ruled_skin_difference;
 #[path = "../issue_968_drafted_pocket_floor_cut.rs"]
 mod issue_968_drafted_pocket_floor_cut;
+#[path = "../loft_centerline.rs"]
+mod loft_centerline;
 #[path = "../loft_rails.rs"]
 mod loft_rails;
 #[path = "../prism_bridge.rs"]

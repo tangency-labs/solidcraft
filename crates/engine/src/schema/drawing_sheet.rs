@@ -144,7 +144,7 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
-    /// Its paper: `{"standard": "a3"}` (ISO A0 to A4, B and C sizes, US letter and the like) or
+    /// Its paper: `{"standard": "a3"}` (A0 to A5, GOST elongated formats such as `a2x3`, or a supported US size) or
     /// `{"custom": {"sides_mm": [w, h]}}`, each side above 0 and at most 5000 mm. Its border
     /// must lay out on it.
     #[serde(default, deserialize_with = "size", skip_serializing_if = "Option::is_none")]
@@ -182,7 +182,7 @@ pub struct SheetSettings {
     /// its block; the built-in block's are `title`, `identification_number`, `created_by`,
     /// `approved_by`, `date_of_issue`, `sheet`, `material`, `finish`, `mass`, `legal_owner`,
     /// `general_tolerances`, and ISO 7200's `scale`, `document_type`, `document_status`,
-    /// `language`, `revision` and `department`): `{cell: text}`, merged into the ones it has; `null` for a cell drops its
+    /// `language`, `revision`, `units` and `department`): `{cell: text}`, merged into the ones it has; `null` for a cell drops its
     /// override, `null` for all of them drops them all. The values are still worked out, and
     /// `drawing.inspect` shows them beside.
     #[serde(default, deserialize_with = "overrides", skip_serializing_if = "Option::is_none")]
@@ -248,7 +248,3 @@ pub struct SheetsResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_sheet_tests.rs"]
-mod tests;

@@ -2,7 +2,9 @@
 //!
 //! The plugin's WGSL is checked off the window thread and handed to the panel blur
 //! (`ui_kit::blur`), which then draws every see-through panel's backdrop with it. Whatever fails
-//! leaves the plain blur, with one line in the status bar.
+//! leaves the plain blur, with one line in the status bar. A chosen shader whose plugin is off or
+//! removed is no error: the plain blur draws, quietly, and the choice stays saved, so turning the
+//! plugin on or installing it again brings the backdrop back.
 
 use std::sync::{Arc, PoisonError};
 
@@ -74,11 +76,16 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let pending: Pending = Arc::default();
             let (slot, repaint, k, limit) = (pending.clone(), ctx.clone(), key.clone(), rs.device.limits().max_texture_dimension_2d);
-            std::thread::spawn(move || {
+            let spawned = crate::worker::spawn("panel shader loader", move || {
                 let result = crate::plugin_shaders::load(folder, k, Default::default(), limit);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                 repaint.request_repaint();
             });
+            // No thread to load it on: the next frame reports it like a shader that failed to load.
+            if let Err(e) = spawned {
+                *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e.to_string()));
+                ctx.request_repaint();
+            }
             app.plugin_panels.loading = Some((key, pending));
             return;
         }
@@ -126,7 +133,7 @@ fn drop_hook(app: &mut SolveApp) {
     }
 }
 
-/// A plugin turned off after its shader was set, or while it loads, drops it, saying so once.
+/// A plugin turned off after its shader was set, or while it loads, drops it quietly.
 fn allowed(app: &mut SolveApp, key: &str) -> bool {
     if key.is_empty() {
         return true;
@@ -162,11 +169,11 @@ pub(crate) fn forget(app: &mut SolveApp, plugin: &str) {
     }
 }
 
+/// The chosen shader's plugin is off or gone: the plain blur draws, with no status line, as the
+/// choice is the user's and still right once the plugin is back (#25140).
 fn missing(app: &mut SolveApp, key: &str) {
     app.plugin_panels.failed = Some(key.to_owned());
-    let message = format!("{} {key}: {}", solidcraft_ui_text::tr(UNREADABLE), tr!("prefs.background_shader_missing"));
-    log::warn!("{message}");
-    app.set_status(message, true);
+    log::info!("panel shader {key}: its plugin is not installed or is turned off; the plain blur draws");
 }
 
 #[cfg(test)]

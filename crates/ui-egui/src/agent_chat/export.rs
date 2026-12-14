@@ -84,7 +84,7 @@ pub(super) fn markdown_snapshot(items: &[Item], include_tools: bool) -> String {
                 push_tool_field(&mut output, "Input", arguments.as_deref(), "json");
                 push_tool_field(&mut output, "Output", result.as_deref(), "");
             }
-            Item::Notice { text, error } if include_tools => {
+            Item::Notice { text, error, .. } if include_tools => {
                 output.push_str(if *error { "## Notice (error)\n\n" } else { "## Notice\n\n" });
                 push_fenced(&mut output, text, "");
             }

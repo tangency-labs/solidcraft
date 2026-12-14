@@ -1,0 +1,77 @@
+{
+  "en": {
+    "ui.pen_detect": "Detect my pen",
+    "ui.pen_detect_cancelled": "No device selected. You can still discover buttons by pressing them.",
+    "ui.pen_detect_found": "Capabilities read from the digitizer descriptor. These may cover several pens; the last pen sample still shows only what your pen reports.",
+    "ui.pen_detect_unavailable": "The browser could not read a pen descriptor. Try pressing each pen button while hovering or touching the view.",
+    "ui.pen_detected": "Detected",
+    "ui.pen_discovery_hint": "Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.",
+    "ui.pen_proximity": "Proximity reporting"
+  },
+  "en-GB": {
+    "ui.pen_detect_found": "Capabilities read from the digitiser descriptor. These may cover several pens; the last pen sample still shows only what your pen reports."
+  },
+  "ar": {
+    "ui.pen_detect": "اكتشاف قلمي",
+    "ui.pen_detect_cancelled": "لم يتم تحديد جهاز. لا يزال بإمكانك اكتشاف الأزرار بالضغط عليها.",
+    "ui.pen_detect_found": "تمت قراءة القدرات من واصف جهاز التحويل الرقمي. قد تشمل عدة أقلام؛ لا تزال آخر عينة للقلم تعرض ما يبلّغ عنه قلمك فقط.",
+    "ui.pen_detect_unavailable": "تعذّر على المتصفح قراءة واصف القلم. جرّب الضغط على كل زر أثناء تحويم القلم فوق العرض أو ملامسته.",
+    "ui.pen_detected": "تم الاكتشاف",
+    "ui.pen_discovery_hint": "تظهر الأزرار عندما يبلّغ عنها القلم، بما في ذلك أثناء التحويم. لا تستطيع المتصفحات سرد الأزرار غير المضغوطة عبر أحداث المؤشر. بعض أزرار الممحاة تبلّغ فقط عند الملامسة.",
+    "ui.pen_proximity": "الإبلاغ عن القرب"
+  },
+  "de": {
+    "ui.pen_detect": "Meinen Stift erkennen",
+    "ui.pen_detect_cancelled": "Kein Gerät ausgewählt. Sie können Tasten weiterhin durch Drücken erkennen lassen.",
+    "ui.pen_detect_found": "Funktionen aus dem Digitalisierer-Deskriptor gelesen. Diese können für mehrere Stifte gelten; die letzte Stiftprobe zeigt weiterhin nur die Meldungen Ihres Stifts.",
+    "ui.pen_detect_unavailable": "Der Browser konnte keinen Stift-Deskriptor lesen. Drücken Sie jede Stifttaste beim Schweben über der Ansicht oder beim Berühren.",
+    "ui.pen_detected": "Erkannt",
+    "ui.pen_discovery_hint": "Tasten erscheinen, sobald der Stift sie meldet, auch beim Schweben. Browser können über Zeigerereignisse keine ungedrückten Tasten auflisten. Manche Radierertasten melden sich nur bei Berührung.",
+    "ui.pen_proximity": "Näherungsmeldung"
+  },
+  "he": {
+    "ui.pen_detect": "זיהוי העט שלי",
+    "ui.pen_detect_cancelled": "לא נבחר התקן. עדיין אפשר לגלות לחצנים באמצעות לחיצה עליהם.",
+    "ui.pen_detect_found": "היכולות נקראו ממתאר התקן הדיגיטציה. הן עשויות להתייחס לכמה עטים; דגימת העט האחרונה עדיין מציגה רק את מה שהעט שלך מדווח.",
+    "ui.pen_detect_unavailable": "הדפדפן לא הצליח לקרוא מתאר עט. נסו ללחוץ על כל לחצן בעת ריחוף מעל התצוגה או נגיעה בה.",
+    "ui.pen_detected": "זוהה",
+    "ui.pen_discovery_hint": "לחצנים מופיעים כשהעט מדווח עליהם, גם בעת ריחוף. דפדפנים אינם יכולים להציג לחצנים שלא נלחצו באמצעות אירועי מצביע. חלק מלחצני המחק מדווחים רק בעת נגיעה.",
+    "ui.pen_proximity": "דיווח קרבה"
+  },
+  "ja": {
+    "ui.pen_detect": "ペンを検出",
+    "ui.pen_detect_cancelled": "デバイスが選択されていません。ボタンを押して検出することもできます。",
+    "ui.pen_detect_found": "デジタイザーの記述子から機能を読み取りました。複数のペンに対応する場合があります。最後のペンサンプルには、お使いのペンが報告した内容だけが表示されます。",
+    "ui.pen_detect_unavailable": "ブラウザーがペンの記述子を読み取れませんでした。ビューの上でペンを浮かせるか接触させて、各ボタンを押してください。",
+    "ui.pen_detected": "検出済み",
+    "ui.pen_discovery_hint": "ボタンは、ペンを浮かせているときも含め、ペンが報告すると表示されます。ブラウザーはポインターイベントから未押下のボタンを一覧表示できません。一部の消しゴムボタンは接触時のみ報告されます。",
+    "ui.pen_proximity": "近接の報告"
+  },
+  "ko": {
+    "ui.pen_detect": "내 펜 감지",
+    "ui.pen_detect_cancelled": "장치를 선택하지 않았습니다. 버튼을 눌러 찾을 수도 있습니다.",
+    "ui.pen_detect_found": "디지타이저 설명자에서 기능을 읽었습니다. 여러 펜에 해당할 수 있으며, 마지막 펜 샘플에는 사용 중인 펜이 보고한 내용만 표시됩니다.",
+    "ui.pen_detect_unavailable": "브라우저가 펜 설명자를 읽지 못했습니다. 펜을 뷰 위에 띄우거나 접촉한 상태에서 각 버튼을 눌러 보세요.",
+    "ui.pen_detected": "감지됨",
+    "ui.pen_discovery_hint": "펜을 띄운 상태를 포함하여 펜이 보고하면 버튼이 나타납니다. 브라우저는 포인터 이벤트로 누르지 않은 버튼을 나열할 수 없습니다. 일부 지우개 버튼은 접촉할 때만 보고됩니다.",
+    "ui.pen_proximity": "근접 보고"
+  },
+  "vi": {
+    "ui.pen_detect": "Phát hiện bút của tôi",
+    "ui.pen_detect_cancelled": "Chưa chọn thiết bị. Bạn vẫn có thể phát hiện các nút bằng cách nhấn chúng.",
+    "ui.pen_detect_found": "Đã đọc khả năng từ bộ mô tả thiết bị số hóa. Thông tin này có thể áp dụng cho nhiều bút; mẫu bút cuối vẫn chỉ hiển thị những gì bút của bạn báo cáo.",
+    "ui.pen_detect_unavailable": "Trình duyệt không đọc được bộ mô tả bút. Hãy thử nhấn từng nút khi đưa bút lơ lửng trên vùng xem hoặc chạm vào đó.",
+    "ui.pen_detected": "Đã phát hiện",
+    "ui.pen_discovery_hint": "Các nút xuất hiện khi bút báo cáo chúng, kể cả khi bút đang lơ lửng. Trình duyệt không thể liệt kê các nút chưa nhấn qua sự kiện con trỏ. Một số nút tẩy chỉ báo cáo khi chạm.",
+    "ui.pen_proximity": "Báo cáo độ gần"
+  },
+  "zh": {
+    "ui.pen_detect": "检测我的笔",
+    "ui.pen_detect_cancelled": "未选择设备。您仍可通过按下按钮来发现它们。",
+    "ui.pen_detect_found": "已从数字化仪描述符读取功能。这些功能可能涵盖多支笔；最后一次笔采样仍仅显示您的笔所报告的内容。",
+    "ui.pen_detect_unavailable": "浏览器无法读取笔描述符。请尝试在视图上方悬停或接触视图时按下每个笔按钮。",
+    "ui.pen_detected": "已检测",
+    "ui.pen_discovery_hint": "笔报告按钮时，按钮就会显示，悬停时也一样。浏览器无法通过指针事件列出未按下的按钮。某些橡皮擦按钮仅在接触时报告。",
+    "ui.pen_proximity": "接近报告"
+  }
+}

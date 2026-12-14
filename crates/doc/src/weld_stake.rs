@@ -33,8 +33,9 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::{Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, develop, profiles};
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcraft_feature_sheet_metal::route as develop;
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, profiles};
 
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_weld};
 use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, add, corners, lay, scale};
@@ -245,7 +246,7 @@ pub struct StakeSite {
 /// and each stretch is inside the web or not by the kernel's classification of its middle; the
 /// web's middle is the middle of the stretch inside it nearest the line. The path is moved there:
 /// each piece sideways (an arc to the radius the web turns at), a corner to where the moved pieces
-/// meet ([`solidcraft_kernel::develop::crossings`]). A path with a corner that lies within the
+/// meet ([`solidcraft_feature_sheet_metal::route::crossings`]). A path with a corner that lies within the
 /// line's tolerance of the web's middle is kept as drawn.
 ///
 /// The snapped path is then checked whole, by the kernel's exact distance from each piece to the

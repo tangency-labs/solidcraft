@@ -107,6 +107,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         // The guest's stack is on this thread's: run it on a thread with room for the stack the
@@ -150,6 +151,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             format: exporter.id.clone(),
             plugin: package.manifest.name.clone(),
             warnings,
+            modelled_threads: None,
             param_warnings: Vec::new(),
         })
     }

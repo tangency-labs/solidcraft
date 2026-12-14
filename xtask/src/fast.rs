@@ -9,12 +9,12 @@
 //!    here.
 //! 2. Format (`cargo xtask fmt`, and solidcore/ when it changed).
 //! 3. The quick repository checks of `cargo xtask ci`: assets, lists, skills, layers,
-//!    ui-containers, mesh-decisions; shared when a selected package is a shared crate or a
-//!    manifest or the lockfile changed, licences when one of those changed, icons when an icon
-//!    file changed.
+//!    ui-containers, mesh-decisions; shared, building each shared crate the change can affect on
+//!    its own; licences when a manifest or the lockfile changed, icons when an icon file changed.
 //! 4. `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as `cargo xtask ci`
 //!    runs it (and reusing its build), so a change that breaks a dependent crate still fails.
-//! 5. The selected packages' tests, with nextest's `ci` profile (no heavy tests).
+//! 5. The selected packages' tests, with nextest's `ci` profile (no heavy tests), from the
+//!    workspace's test build (`cargo xtask ci`'s), graded against tests/KNOWN_FAILING_TESTS.
 //! 6. When solidcore/ code changed, as solidcore/AGENTS.md §4 asks: clippy over the whole
 //!    solidcore workspace; the tests of every solidcore crate except `goldens` and
 //!    `solidcore-ops` (the slow ones), which are tested only when the change touches them (a
@@ -30,11 +30,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const USAGE: &str = "usage: cargo xtask fast [--base REF] [-p PACKAGE]... [--units ID,...] [--no-tests] [--list] [-- TEST ARGS]";
-
-/// nextest's options for the workspace tests: CI's for a pull request. The `ci` profile's default
-/// filter leaves out the heavy tests, and `-E` the action matrix sample, which pull requests leave
-/// to the merge queue too (.github/workflows/ci.yml, "Run tests").
-const WORKSPACE_NEXTEST: [&str; 6] = ["--cargo-profile", "ci", "--profile", "ci", "-E", "not (binary(action_matrix) & test(=action_matrix_sample))"];
 
 /// solidcore crates whose tests are slow (the goldens crate's own tests are about three quarters of
 /// the suite's time, solidcore-ops' about a tenth): tested only when the change touches them.
@@ -141,13 +136,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("assets", crate::assets::run(root));
     step("lists", crate::lists::run(root, false));
     step("skills", crate::skills::run(root));
-    step("layers", crate::cmd_layers());
+    step("layers", crate::cmd_layers(o.base.as_deref()));
     step("ui-containers", crate::ui_containers::run(root));
+    step("ui-modules", crate::ui_modules::run(root, o.base.as_deref()));
     step("mesh-decisions", crate::mesh_decisions::run(root));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));
-    if manifests || sel.packages.iter().any(|p| matches!(crate::layers::classify(p), Some(crate::layers::Class::Shared))) {
-        step("shared", crate::shared::run(root));
-    }
+    step("shared", crate::shared::check(root, Some(&paths), crate::shared::Tests::Build));
     if manifests {
         step("licences --check", crate::licences::run(root, true));
     }
@@ -157,9 +151,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 
     let code_changed = sel.full || !sel.packages.is_empty() || !sel.solidcore.is_empty();
     if code_changed {
-        let mut c = crate::cargo();
-        c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
-        step("clippy", crate::run(c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings"));
+        let (c, what) = crate::clippy_workspace();
+        step("clippy", crate::run(c, what));
     } else {
         println!("fast: no code changed: no clippy or tests");
     }
@@ -168,7 +161,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     if o.no_tests {
         println!("fast: --no-tests: tests skipped");
     } else if !sel.packages.is_empty() {
-        step("tests", run_tests(crate::cargo(), "", nextest, &WORKSPACE_NEXTEST, &["--profile", "ci"], &sel.packages, &o.test_args));
+        step("tests", workspace_tests(root, nextest, &sel.packages, &o.test_args));
     }
     if sel.full && !o.no_tests {
         println!("fast: the change can also affect packages whose files did not change: CI tests them all; name some with -p");
@@ -319,11 +312,7 @@ fn parse_owners(out: &str) -> Result<(bool, BTreeSet<String>), String> {
 /// solidcore/ files that no build, test or goldens run reads (solidcore/scripts/ci/changes.sh's
 /// DOCS_ONLY), relative to solidcore/.
 fn solidcore_docs_only(path: &str) -> bool {
-    path.starts_with("plan/findings/")
-        || path.starts_with("plan/upstream-issues/")
-        || path.strip_prefix("plan/").is_some_and(|p| !p.contains('/') && p.ends_with(".md"))
-        || ["site/", "docs/", "assets/"].iter().any(|d| path.starts_with(d))
-        || (!path.contains('/') && path.ends_with(".md"))
+    ["docs/", "assets/"].iter().any(|d| path.starts_with(d)) || (!path.contains('/') && path.ends_with(".md"))
 }
 
 /// The solidcore crates the `solidcore/...` paths change, and whether another code file
@@ -404,6 +393,47 @@ fn add_packages(c: &mut Command, packages: &BTreeSet<String>) {
 
 fn flags(packages: &BTreeSet<String>) -> String {
     packages.iter().map(|p| format!("-p {p}")).collect::<Vec<_>>().join(" ")
+}
+
+/// nextest's `-E` for the selected workspace packages' tests, as CI runs them for a pull request:
+/// the `ci` profile's default filter leaves out the heavy tests, and this the action matrix sample,
+/// which pull requests leave to the merge queue too (.github/workflows/ci.yml, "Run tests").
+fn workspace_filter(packages: &BTreeSet<String>) -> String {
+    let packages: Vec<String> = packages.iter().map(|p| format!("package(={p})")).collect();
+    format!("({}) & {}", packages.join(" | "), crate::test_nextest::NOT_MATRIX_SAMPLE)
+}
+
+/// The selected workspace packages' tests. With nextest it builds the whole workspace's tests, as
+/// `cargo xtask ci` does, and runs only the selected packages' ones. `-p` would work out the
+/// dependencies' features for those packages alone, which makes builds of their own beside the
+/// workspace's: a change to the engine rebuilt solidcore and everything above it (23 minutes on a
+/// 16-thread laptop) for tests that `cargo xtask ci` had just built. The results are graded
+/// against tests/KNOWN_FAILING_TESTS as CI grades them, so a test known to fail doesn't fail the
+/// step and one that passes now says to remove its line. Without nextest, `cargo test -p`.
+fn workspace_tests(root: &Path, nextest: bool, packages: &BTreeSet<String>, extra: &[String]) -> Result<(), String> {
+    if !nextest {
+        return run_tests(crate::cargo(), "", false, &[], &["--profile", "ci"], packages, extra);
+    }
+    let filter = workspace_filter(packages);
+    // `local-ci` (it inherits `ci`) sets no JUnit path of its own, so the overlay's wins; the
+    // repository's `[profile.ci.junit]` would win over an overlay for `ci`.
+    let (overlay, report) = crate::test_nextest::junit_overlay("local-ci")?;
+    let mut c = crate::cargo();
+    if let Some(stack) = crate::test::stack_env(std::env::var_os("RUST_MIN_STACK").as_deref()) {
+        c.env("RUST_MIN_STACK", stack);
+    }
+    c.args(["nextest", "run", "--workspace", "--cargo-profile", "ci", "--profile", "local-ci", "--no-tests=pass", "--no-fail-fast", "-E", &filter]);
+    c.arg("--tool-config-file").arg(overlay);
+    if !extra.is_empty() {
+        c.arg("--").args(extra);
+    }
+    eprintln!("$ cargo nextest run --workspace --cargo-profile ci --profile local-ci -E '{filter}'");
+    let status = c.status().map_err(|e| format!("cargo nextest: failed to spawn: {e}"))?;
+    if !report.is_file() {
+        // nextest stopped before it ran a test: a build error, which it has reported.
+        return Err(format!("cargo nextest run: exited with {status}"));
+    }
+    crate::known_failing::grade_report(root, &report, status.code())
 }
 
 /// The packages' tests (each command line printed after `label`) with nextest (its options `nextest_args`) or, without it, `cargo test`
@@ -490,11 +520,11 @@ mod tests {
         let paths = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         let (crates, other) = solidcore_owners(
             &dirs,
-            &paths(&["solidcore/crates/solidcore-ops/src/lib.rs", "solidcore/docs/x.md", "solidcore/plan/findings/y.md", "solidcore/README.md"]),
+            &paths(&["solidcore/crates/solidcore-ops/src/lib.rs", "solidcore/docs/x.md", "solidcore/assets/y.svg", "solidcore/README.md"]),
         );
         assert_eq!(crates, set(&["solidcore-ops"]));
         assert!(!other);
-        let (crates, other) = solidcore_owners(&dirs, &paths(&["solidcore/Cargo.lock", "solidcore/plan/units/z.toml"]));
+        let (crates, other) = solidcore_owners(&dirs, &paths(&["solidcore/Cargo.lock", "solidcore/fixtures/z/cases.json"]));
         assert!(crates.is_empty());
         assert!(other);
     }
@@ -522,10 +552,14 @@ mod tests {
 
     #[test]
     fn workspace_tests_leave_out_what_pull_request_ci_leaves_out() {
-        assert_eq!(&WORKSPACE_NEXTEST[..4], ["--cargo-profile", "ci", "--profile", "ci"]);
         let ci = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows/ci.yml")).unwrap();
+        let not_sample = crate::test_nextest::NOT_MATRIX_SAMPLE;
         // The expression pull requests add to `default()` in ci.yml's "Run tests" step.
-        assert!(ci.contains(&format!("base='default() & {}'", WORKSPACE_NEXTEST[5])), "ci.yml no longer filters `{}`", WORKSPACE_NEXTEST[5]);
+        assert!(ci.contains(&format!("base='default() & {not_sample}'")), "ci.yml no longer filters `{not_sample}`");
+        assert_eq!(
+            workspace_filter(&set(&["solidcraft-engine", "solidcraft-io"])),
+            format!("(package(=solidcraft-engine) | package(=solidcraft-io)) & {not_sample}")
+        );
     }
 
     #[test]

@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{Design, analyse};
 use crate::Session;
@@ -266,6 +267,23 @@ fn the_design_open_in_the_session_is_skipped_and_the_rest_go_on() {
     // Updated in the session, it reads the subassembly that was saved.
     run(&mut s, "component.update_links", json!({}));
     assert!((volume(&mut s) - 9000.0).abs() < 1e-6);
+}
+
+/// The app runs a propagation on a scratch copy of its session, off the window thread: the copy
+/// has no file of its own, and still skips the design open in the session it copies.
+#[test]
+fn a_copy_of_the_session_skips_the_design_open_there_too() {
+    let t = tree("copy");
+    save_box(&t.child, 45.0);
+    let master_before = std::fs::read(&t.master).unwrap();
+    let s = open(&t.master);
+    let mut copy = s.scratch();
+    assert!(copy.path.is_none());
+    let r = run(&mut copy, "assembly.propagate", json!({"path": t.child, "root": t.root, "dry_run": false}));
+    let steps = r["steps"].as_array().unwrap();
+    assert_eq!((steps[0]["status"].as_str(), steps[1]["status"].as_str()), (Some("updated"), Some("skipped")), "{r}");
+    assert!(steps[1]["error"].as_str().unwrap().contains("open in the session"), "{r}");
+    assert_eq!(std::fs::read(&t.master).unwrap(), master_before, "the open design's file is not written");
 }
 
 use std::collections::BTreeSet;

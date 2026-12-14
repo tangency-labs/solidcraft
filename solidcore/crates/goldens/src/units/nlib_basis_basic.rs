@@ -479,7 +479,7 @@ fn gen_clamped_for_make(
 fn gen_make(rng: &mut Rng) -> Inputs {
     let mode = rng.unit();
     // Ends that differ by less than NL_PTOL are not rescaled; with degree 0 upstream
-    // then reads past U[m] (see plan/findings.md), so that mode uses degrees >= 1.
+    // then reads past U[m], so that mode uses degrees >= 1.
     let min_deg = u64::from((0.45..0.55).contains(&mode));
     let p = (min_deg + rng.below(6 - min_deg)) as usize;
     let q = (min_deg + rng.below(6 - min_deg)) as usize;

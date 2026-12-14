@@ -8,6 +8,7 @@
 //! answer, which a rigid chassis makes exact. The tilt that tips the assembly is the angle
 //! from vertical about the nearest edge, `atan(margin / height)`.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 
 use super::CommandSpec;
@@ -103,11 +104,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "`samples` needs a `study`"));
     }
     if params.study.is_some() {
-        let m = s.doc.assembly.studies.get(study_index(s, p, CMD)?).cloned().ok_or_else(|| bad(CMD, "study"))?;
-        let m = resolve_study(s, &m, CMD)?;
+        let raw = s.doc.assembly.studies.get(study_index(s, p, CMD)?).cloned().ok_or_else(|| bad(CMD, "study"))?;
+        let m = if raw.has_model_keys() { raw } else { resolve_study(s, &raw, CMD)? };
         let n = samples(p, &m, 3, CMD)?;
         let mut sample_rows: Vec<StabilitySample> = Vec::with_capacity(n);
-        let stopped = play(s, &m, n, false, CMD, |t, k| {
+        let stopped = play(s, &m, n, false, CMD, |t, k, _rebuilt| {
             let (com, _, points, _) = at_pose(t, &contacts, payload.as_ref())?;
             let (polygon, margin, stable, _) = polygon_and_margin(&points, com);
             let _ = polygon;
@@ -253,7 +254,7 @@ fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, bool) {
     let t = (ap[0] * ab[0] + ap[1] * ab[1]) / len2;
     let clamped = t.clamp(0.0, 1.0);
     let q = [a[0] + ab[0] * clamped, a[1] + ab[1] * clamped];
-    let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+    let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt();
     (d, (0.0..=1.0).contains(&t))
 }
 
@@ -291,7 +292,7 @@ fn tip_about(
         return None;
     }
     let about = [polygon[i], polygon[(i + 1) % polygon.len()]];
-    Some(TipInfo { about, angle_deg: (margin / height).atan().to_degrees() })
+    Some(TipInfo { about, angle_deg: (margin / height).det_atan().to_degrees() })
 }
 
 /// Warnings about the contacts' own shape: standing on a line, or not level.
@@ -313,8 +314,3 @@ fn append_contact_warnings(points: &[[f64; 3]], polygon: &[[f64; 2]], warnings: 
         }
     }
 }
-
-#[cfg(test)]
-#[path = "assembly_stability_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

@@ -2,10 +2,9 @@
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
+    weld_panel::{NoticeKind, Picks, WeldNotice, WeldPanelEvent, WeldPanelState},
 };
 use serde_json::{Value, json};
-use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
@@ -61,6 +60,19 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             size.insert(key.into(), json!(value));
         }
     }
+    // each half's height and the second half's face (W23): only while the switch is on, on a
+    // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
+    let halves = p.different_halves && p.weld_type == crate::weld_panel::WeldType::Fillet;
+    if halves {
+        use crate::weld_panel::Face;
+        if p.face != Face::Flat {
+            size.insert("h".into(), json!(p.first_height()));
+        }
+        if p.face2 != Face::Flat {
+            size.insert("h2".into(), json!(p.second_height()));
+        }
+    }
+    let face = crate::weld_panel::symbol::face_name;
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
     let root = ["as_welded", "melt_through", "backing_run"].get(p.root).copied().unwrap_or("as_welded");
@@ -74,7 +86,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match p.face {Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":face(p.face),
+        "face2":halves.then(|| face(p.face2)),
         "size_by_leg":p.size_by_leg,
         "blend_toes":p.blend_toes,
         "sheet_picked":p.sheet_picked,
@@ -86,6 +99,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "both_sides":p.both_sides,
         "staggered":p.staggered,
         "sharp_mitre":p.sharp_mitre,
+        // the toggle shows for edge welds only: no other weld takes it from a hidden panel
+        "wrap_corners":p.wrap_corners && p.weld_type == crate::weld_panel::WeldType::Edge,
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
         "field_weld":p.field_weld,
@@ -115,12 +130,17 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             let Kind::Weld(state) = &d.kind else { return true };
             let result = params(state).and_then(|p| app.run("weld.create", p));
             match result {
-                Ok(_) if event == WeldPanelEvent::Done => return false,
-                Ok(_) => {
+                Ok(created) => {
+                    // what the builder said of the weld just made, from the beads the evaluation
+                    // laid: shown in the panel kept open, or on the status line when it closes
+                    let told = built_notices(app, created["id"].as_u64());
+                    if event == WeldPanelEvent::Done {
+                        tell_on_status(app, &told);
+                        return false;
+                    }
                     if let Kind::Weld(state) = &mut d.kind {
-                        state.panel.picks = Picks::default();
-                        state.panel.notices.clear();
-                        state.panel.number = next_number(app);
+                        applied_again(app, state);
+                        state.panel.notices = told;
                     }
                     d.error = None;
                 }
@@ -134,55 +154,78 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     true
 }
 
-/// Use the same Panel placement and surface as the other tool dialogs.
-pub fn show(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog) {
-    // Undo or a programmatic create can change the next number while the form is open.
+/// After the shared tool host applied the dialog's weld (the production path, whose panel body
+/// emits no Done or New Bead): what the builder said of the weld just made, the design's newest,
+/// from the beads the evaluation laid. Kept open for the next bead (`again`), the panel shows
+/// every notice; closing, the status line tells them all.
+pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
+    // `weld.create` adds the new weld after the others
+    let newest = app.session.doc.welds.last().map(|w| w.id);
+    let told = built_notices(app, newest);
+    if !again {
+        tell_on_status(app, &told);
+    } else if let Kind::Weld(state) = &mut d.kind {
+        state.panel.notices = told;
+    }
+}
+
+/// Every notice of `told` on the status line, in the builder's order (a gap and a hole under the
+/// toe both); nothing when there is none.
+fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
+    let text = told.iter().filter_map(|n| n.text.as_deref()).collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        app.set_localized_status(text, false);
+    }
+}
+
+/// The shared tool host owns placement, keyboard routing, validation and actions.
+pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     if let Kind::Weld(state) = &mut d.kind {
         state.panel.number = next_number(app);
+        let requested = crate::weld_panel::show_body(host, &mut state.panel);
+        event(app, d, requested);
     }
-    let t = Tokens::get();
-    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    if !vp.is_finite() || !vp.is_positive() {
-        app.dialog = Some(d);
-        return;
-    }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
-    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    let docked = egui::pos2(side.anchor_x(placement), top);
-    let moved = crate::frame::dock_offset_of(ctx, side.dialog_offset_key(), d.opened);
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
-    let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
-    let panel = crate::ui_kit::Panel::new(tr!(app, "ui.weld.title"), egui::Id::unique("weld_create_panel"), anchor, drag_bounds, side, frame)
-        .width(t.form_card_width + 2.0 * (t.space_24 + t.space_16));
-    let frame = panel.positioned_frame(ctx);
-    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
-    let size = egui::vec2(
-        (panel.width.min(drag_bounds.width()) - frame.total_margin().sum().x).max(0.0),
-        (drag_bounds.bottom() - panel.bounded_anchor(ctx).y - gap - frame.total_margin().sum().y).max(0.0),
-    );
-    let mut painted = false;
-    let mut local = if let Kind::Weld(state) = &mut d.kind { std::mem::take(&mut state.panel) } else { WeldPanelState::default() };
-    let response = panel.window(ctx).fixed_size(size).show(ctx, |ui| {
-        painted = ui.is_visible() && !ui.is_sizing_pass();
-        let title = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(size.x, t.form_header_height));
-        crate::frame::drag_dock(ui, title, side.dialog_offset_key(), moved, panel.bounded_anchor(ctx) - docked);
-        crate::weld_panel::show_contents(ui, &mut local, &t, size.y, |ui| crate::dialogs::error_rows(app, ctx, &mut d, ui))
-    });
-    if let Kind::Weld(state) = &mut d.kind {
-        state.panel = local;
-    }
-    app.viewport.dialog_rect = response.as_ref().filter(|_| painted).map(|r| r.response.rect);
-    if let Some(rect) = app.viewport.dialog_rect {
-        crate::scenario::publish_rect("dialog:window", rect);
-        crate::scenario::publish_rect("dialog:outer", rect);
-        crate::scenario::publish_target("dialog:card", rect);
-    }
-    let requested = if std::mem::take(&mut d.confirm) { WeldPanelEvent::Done } else { response.and_then(|r| r.inner).unwrap_or_default() };
-    if event(app, &mut d, requested) {
-        app.dialog = Some(d);
-    }
+}
+
+/// The notices the weld panel words of weld `id`, as its beads were last laid (the model's
+/// `weld_notices`, #24180 W19): none when it is not built.
+pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
+    let Some(notices) = id.and_then(|id| app.session.model.weld_notices(id)) else {
+        return Vec::new();
+    };
+    notices
+        .iter()
+        .filter_map(|n| n.told())
+        .filter_map(|told| {
+            let value = |name: &str| told.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+            match told.code {
+                "stops_at_gap" => {
+                    let (stretches, length) = (value("stretches")?, value("length")?);
+                    let (stretches, length) = (format!("{stretches:.0}"), format!("{length:.1}"));
+                    let text = tr!(app, "ui.weld.notice.stops_at_gap", stretches = &stretches, length = &length);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text), action: None })
+                }
+                "hole_under_toe" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
+                }
+                "concavity_past_standard" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
+                    let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
+    state.panel.picks = Picks::default();
+    state.panel.notices.clear();
+    state.panel.number = next_number(app);
 }
 
 #[cfg(test)]

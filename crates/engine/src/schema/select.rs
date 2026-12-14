@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop` and
-//! `select.sharp_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
+//! `select.parallel_edges`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use crate::Sel;
@@ -42,7 +42,8 @@ pub enum SelectItem {
 /// both `index` and `point` (even `null`) is read as a [`Sel`], so is any other type; a face or
 /// edge with at most one of them is read as a [`PartialPick`], which reads only `body`, `index`
 /// and `point`.
-pub(crate) fn read_item(value: Value) -> Result<SelectItem, String> {
+#[doc(hidden)]
+pub fn read_item(value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
         return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
@@ -153,6 +154,23 @@ pub struct SameLookParams {
     pub face: Option<usize>,
 }
 
+/// Select every straight edge of a solid body that runs parallel to one straight edge of it (the
+/// edge itself included): four on a box. Directions are the edges' exact lines, never the mesh,
+/// and parallel means within a hundredth of a degree, either way along. `edge` is an edge index of
+/// `body`; both default to the selected edge, so the command runs with no parameters. A curved
+/// edge or a mesh body is refused. What it selects is `select.set`'s own reply. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ParallelEdgesParams {
+    /// The name of a solid body in the design. Default: the body of the selected edge.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The index of a straight edge of that body. Default: the selected edge.
+    #[serde(default)]
+    pub edge: Option<usize>,
+}
+
 /// Select the sharp edges of solid bodies: every edge between two faces whose outward normals
 /// turn by more than `angle_deg` across it somewhere along it (0 for faces that continue each
 /// other, 90 at a box's corner). The angle is measured on the faces' exact surfaces, never on the
@@ -215,7 +233,8 @@ pub struct EdgeLoopResult {
 /// `select.all`: in an open sketch it selects every curve of that sketch, construction curves
 /// too, and every point of it that is on no curve; projected geometry and the sketch's origin are
 /// left out. With a drawing open and the model not focused it selects the views, dimensions,
-/// balloons and notes on one of its sheets. Otherwise it selects every shown body. It replaces the selection; refused when that
+/// balloons, notes and tables on one of its sheets; placed images require explicit selection.
+/// Otherwise it selects every shown body. It replaces the selection; refused when that
 /// would be more than 10,000 items. Not an undo step. Ctrl+A (Cmd+A).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -348,7 +367,3 @@ pub struct BoundaryResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "select_tests.rs"]
-mod tests;

@@ -65,12 +65,21 @@ pub(crate) fn paint_two_lines(ui: &Ui, rect: egui::Rect, text: &str, font: egui:
 /// Paint one pixel-aligned text run with the requested interface weight.
 /// Clipped, device-pixel-snapped weighted text. Tokens: `font_section_tracking; caller supplies font/ink tokens`.
 pub fn paint_text(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool) {
-    paint_text_aligned(ui, rect, text, font, ink, spaced, false);
+    let _ = paint_text_elided(ui, rect, text, font, ink, spaced);
+}
+
+/// Like [`paint_text`], returning whether the text was elided to fit `rect`.
+pub(super) fn paint_text_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool) -> bool {
+    paint_text_aligned_elided(ui, rect, text, font, ink, spaced, false)
 }
 
 /// Like [`paint_text`], but with `middle` an ellipsis sits in the middle so a path's file name
 /// stays visible (#9081).
 pub(super) fn paint_text_aligned(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool, middle: bool) {
+    let _ = paint_text_aligned_elided(ui, rect, text, font, ink, spaced, middle);
+}
+
+fn paint_text_aligned_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool, middle: bool) -> bool {
     let size = font.size;
     let mut format = egui::TextFormat::simple(font.clone(), ink);
     if spaced {
@@ -85,12 +94,14 @@ pub(super) fn paint_text_aligned(ui: &Ui, rect: egui::Rect, text: &str, font: eg
     job.wrap.max_width = rect.width().max(0.0);
     job.wrap.max_rows = 1;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let elided = galley.elided;
     // Snap to whole device pixels: a fractional origin blurs every glyph edge.
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     let at = egui::pos2(snap(rect.left()), snap(rect.center().y - galley.size().y / 2.0 - rise));
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     painter.galley(at, galley, ink);
+    elided
 }
 
 /// [`egui::Painter::text`] whose vertically centred anchors (`LEFT_CENTER`, `CENTER_CENTER`,

@@ -16,8 +16,9 @@
 //! Ctrl+V pastes (one value over a range fills it), Ctrl+D fills the top row down, Delete and
 //! Backspace clear, Ctrl+A selects everything.
 //!
-//! Rows have one fixed height ([`table_row_height`]) and only the rows on screen are built,
-//! with one spacer above and one below, so a grid of 10,000 rows costs what its visible rows do.
+//! Rows have one fixed height ([`crate::table_row_height`], or [`crate::compact_table_row_height`]
+//! with [`Grid::compact`]) and only the rows on screen are built, with one spacer above and one
+//! below, so a grid of 10,000 rows costs what its visible rows do.
 
 use std::borrow::Cow;
 
@@ -26,8 +27,11 @@ use egui::{Event, Key, Response, Ui, vec2};
 use solidcraft_theme::Tokens;
 
 use super::grid_tsv::{read_tsv, write_tsv};
-use super::metrics::table_row_height;
+use super::metrics::TableDensity;
 use super::{Column, Table, table_custom};
+
+/// Fixed-width labels in a grid share the text inset of its built-in cells.
+pub(super) const GRID_CELL: &str = "sc_grid_cell";
 
 /// What a cell holds, which decides how it is drawn, edited and pasted into.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +207,8 @@ pub struct GridOutput {
     pub cancelled: Option<(String, usize)>,
     /// The add-row control was pressed: the source adds its draft row.
     pub add_row: bool,
+    /// How much wider the columns are than the grid's visible part ([`Table::overflow`]).
+    pub overflow: f32,
 }
 
 /// What [`GridSource::editor`] drew.
@@ -334,8 +340,10 @@ struct State {
     keyed: bool,
 }
 
-/// The keys that stay with a grid holding the keyboard, rather than moving egui's focus.
-const KEYS_STAY: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+/// The keys that stay with a grid holding the keyboard, rather than moving egui's focus. Esc too:
+/// egui drops the focus on Esc otherwise, before the grid reads its keys, and a range could not
+/// collapse.
+const KEYS_STAY: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
 
 /// Give the grid's focus target the keyboard when the grid asked for it (a click on a cell, a
 /// keyboard commit), unless the pointer is pressed or released this frame. The filter goes with
@@ -358,6 +366,7 @@ pub struct Grid<'a> {
     empty: &'a str,
     resize: Option<egui::Id>,
     filter: Option<&'a dyn Fn(usize) -> bool>,
+    density: TableDensity,
 }
 
 fn focus_id(state: egui::Id) -> egui::Id {
@@ -413,7 +422,21 @@ impl<'a> Grid<'a> {
     /// A grid whose state and handles go by `id` (as [`table_custom`]'s: its rows publish
     /// `dialog:table:{id}:{row key}`, and each cell `grid:{id}:{row key}:{column key}`).
     pub fn new(id: &'a str) -> Self {
-        Grid { id, state: None, empty: "", resize: None, filter: None }
+        Grid { id, state: None, empty: "", resize: None, filter: None, density: TableDensity::Regular }
+    }
+
+    /// Use denser rows ([`crate::compact_table_row_height`]) for long lists, dropping the extra
+    /// `space_8` from row height and matching cell padding. Regular grids stay unchanged unless
+    /// opted in. When embedded via [`Grid::show_in`], the outer [`Table`]'s density applies.
+    pub fn compact(mut self) -> Self {
+        self.density = TableDensity::Compact;
+        self
+    }
+
+    /// Set the grid's row density (`Regular` or `Compact`).
+    pub fn density(mut self, density: TableDensity) -> Self {
+        self.density = density;
+        self
     }
 
     /// Where the grid keeps its view state when not under [`Grid::state_of`] its id: a window
@@ -551,7 +574,7 @@ impl<'a> Grid<'a> {
             if target.has_focus() {
                 ui.memory_mut(|m| m.set_focus_lock_filter(focus, KEYS_STAY));
             }
-            let height = table_row_height();
+            let height = table.row_height();
             let top = ui.cursor().top();
             let clip = ui.clip_rect();
             let rows = shown.len();
@@ -582,7 +605,7 @@ impl<'a> Grid<'a> {
                 let selected = source.row_selected(source_row);
                 let response = table.row_visible(ui, &table_key, selected, true, |table_row| {
                     for (col, column) in columns.iter().enumerate() {
-                        table_row.cell(|ui| {
+                        table_row.cell_with_info(egui::UiStackInfo::default().with_tag(GRID_CELL), |ui| {
                             let rect = ui.max_rect();
                             if embedded {
                                 solidcraft_ui_registry::publish_rect(&format!("dialog:table:{id}:{key}:cell:{}", column.label), rect);
@@ -624,10 +647,15 @@ impl<'a> Grid<'a> {
                     out.add_row = true;
                 }
             }
+            out.overflow = table.overflow();
         };
+        let density = self.density;
         match table {
             Some(table) => draw(ui, table),
-            None => table_custom(ui, id, &layout, self.empty, draw),
+            None => table_custom(ui, id, &layout, self.empty, |ui, table| {
+                table.density(density);
+                draw(ui, table);
+            }),
         }
         pointer(ui, &mut state, source, &shown, &columns, &cells, clicks, &mut out);
         if !source.cell_ranges() {
@@ -814,6 +842,7 @@ fn draw_cell<S: GridSource>(
     let text = source.text(cell.source_row, col).into_owned();
     let message = source.message(cell.source_row, col).map(|(m, e)| (m.into_owned(), e));
     let refused = state.refused.iter().find(|(k, c, _)| k == cell.key && *c == col).map(|(_, _, m)| m.clone());
+    let mut control = rect;
     let mut response = ui.interact(rect, cell.sid.with(("cell", cell.key, col)), egui::Sense::click_and_drag());
     let error = message.as_ref().is_some_and(|(_, e)| *e) || refused.is_some();
     // What the cell shows: the source's own drawing, a control, or its text.
@@ -841,9 +870,11 @@ fn draw_cell<S: GridSource>(
         _ => source.draw(ui, cell.source_row, col),
     };
     if drawn.is_none() {
-        let inset = t.form_inset;
+        let inset = super::table::cell_inset(ui);
+        let control_height = super::table::cell_control_height(ui);
+        control = rect.shrink2(vec2(0.0, (rect.height() - control_height).max(0.0) / 2.0));
         if kind.types() {
-            ui.painter().rect_filled(rect.shrink2(vec2(0.0, (rect.height() - t.control_height).max(0.0) / 2.0)), t.control_radius, t.input_fill());
+            ui.painter().rect_filled(control, t.control_radius, t.input_fill());
         }
         let ink = if error {
             t.form_error
@@ -852,7 +883,7 @@ fn draw_cell<S: GridSource>(
         } else {
             t.form_dim
         };
-        let font = egui::FontId::monospace(t.font_label);
+        let font = cell_font();
         let text_rect = rect.shrink2(vec2(inset, 0.0));
         if matches!(kind, CellKind::Number { .. }) {
             let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x.min(text_rect.width());
@@ -872,7 +903,7 @@ fn draw_cell<S: GridSource>(
         ui.painter().rect_stroke(rect.shrink(0.5), t.control_radius, egui::Stroke::new(1.0, t.form_error), egui::StrokeKind::Inside);
     }
     if is_cursor && shows_focus && !error && !drawn.as_ref().is_some_and(|r| r.has_focus()) {
-        let focus_rect = drawn.as_ref().map_or(rect, |r| r.rect);
+        let focus_rect = drawn.as_ref().map_or(control, |r| r.rect);
         ui.painter().rect_stroke(focus_rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
     }
     let enabled = ui.is_enabled();
@@ -914,11 +945,17 @@ fn cell_name(cell: &Cell<'_>) -> String {
     format!("{column}, {}", cell.key)
 }
 
+/// The font a text cell is drawn, hit-tested and measured (`ContentWidth::cell_text`) in.
+pub(crate) fn cell_font() -> egui::FontId {
+    egui::FontId::monospace(Tokens::get().font_label)
+}
+
 /// The character a click at `pos` lands before, in a cell showing `text` from `rect`'s left inset.
 fn caret_at(ui: &Ui, text: &str, rect: egui::Rect, pos: egui::Pos2) -> usize {
     let t = Tokens::get();
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::monospace(t.font_label), t.form_ink);
-    galley.cursor_from_pos(vec2(pos.x - rect.left() - t.form_inset, galley.size().y / 2.0)).index.0
+    let inset = super::table::cell_inset(ui);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), cell_font(), t.form_ink);
+    galley.cursor_from_pos(vec2(pos.x - rect.left() - inset, galley.size().y / 2.0)).index.0
 }
 
 /// Hand back one cell's value as a gesture of its own (a dropdown pick, a check), unless the

@@ -99,9 +99,18 @@ openpgp-record = {
 - The signature is a standard detached OpenPGP signature (v4 signatures from GnuPG 2.2/2.4/2.5;
   EdDSA, ECDSA and RSA are all verifiable by the format's reader through `pgp`/rPGP).
 - Verification is in-process against the embedded public key, including a signature made by a
-  signing subkey (the usual YubiKey slot); no keyring and no GnuPG are needed. The OpenPGP key's
-  bindings, revocations and expiry are not evaluated here: the record proves which key signed, and
-  trusting that key is the reader's decision.
+  signing subkey (the usual YubiKey slot); no keyring and no GnuPG are needed. The embedded key's
+  self-signatures have to verify. A key that carries a revocation, or whose newest self-signature
+  says it has expired, makes the record invalid. The record proves which key signed; trusting that
+  key is the reader's decision.
+- Hash algorithms follow RFC 9580 section 9.5. The signature over the manifest, the key's
+  self-signatures and direct-key signatures, and every subkey binding and back-signature must use
+  SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256 or SHA3-512. MD5, SHA-1, RIPEMD-160 or an unknown
+  hash algorithm in any of them makes the record invalid. A revocation counts whatever hash it
+  uses. SolidCraft asks GnuPG for SHA-256 when it signs. A key with SHA-1 self-signatures from an
+  old GnuPG gets new SHA-2 ones when its expiry is renewed with GnuPG 2.2 or later; designs signed
+  after that verify. A design keeps the key as it was when it was signed, so an older signature
+  stays invalid.
 - The private key never enters the file, SolidCraft or a temporary file: GnuPG signs the manifest
   where the key lives, and only the signature and the public key are copied out.
 - The key's fingerprint and user id are derived from the embedded key when the record is read;
@@ -110,7 +119,8 @@ openpgp-record = {
   key, not just the one shown; anyone who receives the design sees them.
 - A signing subkey is accepted only when its binding to the primary key and its back-signature
   verify; the signature is then reported under the primary key's fingerprint, so trusting that
-  fingerprint covers its bound subkeys. Expiry and revocation are not evaluated by this profile.
+  fingerprint covers its bound subkeys. A subkey's own revocation and expiry are evaluated like
+  the primary key's.
 
 Manifest, CBOR map, no unknown keys. A COSE record's manifest requires `public_key`, the Ed25519
 key; an OpenPGP record's manifest omits it, because the record wrapper carries the transferable

@@ -1,7 +1,8 @@
 //! GLB export tests derived from glTF 2.0 and analytically known box geometry.
 
 use super::*;
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use solidcraft_color::srgb::decode8;
 use solidcraft_doc::appearance::{FaceLook, Look};
 use solidcraft_doc::pbr_appearance::PbrParameters;
@@ -20,6 +21,7 @@ fn model(body_count: usize) -> (Document, Model) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -455,7 +457,7 @@ fn closed_glass_writes_transmission_volume_dispersion_and_film() {
     assert_eq!(x["KHR_materials_ior"], json!({"ior": 1.6}));
     assert_eq!(x["KHR_materials_volume"]["thicknessFactor"], 10.0);
     near(x["KHR_materials_volume"]["attenuationDistance"].as_f64().unwrap(), 0.01);
-    assert_eq!(x["KHR_materials_volume"]["attenuationColor"], json!([1.0, (-0.5f64).exp(), (-1.0f64).exp()]));
+    assert_eq!(x["KHR_materials_volume"]["attenuationColor"], json!([1.0, (-0.5f64).det_exp(), (-1.0f64).det_exp()]));
     assert_eq!(x["KHR_materials_dispersion"], json!({"dispersion": 0.5}));
     assert_eq!(x["KHR_materials_iridescence"], json!({"iridescenceFactor": 1.0, "iridescenceIor": 1.38, "iridescenceThicknessMaximum": 300.0}));
     let used: Vec<&str> = doc["extensionsUsed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -473,7 +475,7 @@ fn thin_sheet_glass_tints_its_base_colour_and_has_no_volume() {
     let glass = optics(json!({"ior": 1.5, "absorption_per_mm": [0.5, 0.0, 0.25], "boundary": "thin_sheet", "thickness_mm": 2.0}));
     let (out, _) = parse(&glass_export(&model, &doc, glass).unwrap());
     let m = &out["materials"][0];
-    assert_eq!(m["pbrMetallicRoughness"]["baseColorFactor"], json!([(-1.0f64).exp(), 1.0, (-0.5f64).exp(), 1.0]));
+    assert_eq!(m["pbrMetallicRoughness"]["baseColorFactor"], json!([(-1.0f64).det_exp(), 1.0, (-0.5f64).det_exp(), 1.0]));
     assert_eq!(m["pbrMetallicRoughness"]["roughnessFactor"], 0.0, "Glass without a model is smooth");
     assert_eq!(m["extensions"], json!({"KHR_materials_transmission": {"transmissionFactor": 1.0}}));
     assert_eq!(out["extensionsUsed"], json!(["KHR_materials_transmission"]));
@@ -678,6 +680,7 @@ fn assembly() -> (Document, Model, ModelState) {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -1027,7 +1030,7 @@ fn canonical_mesh_keeps_body_offset_and_normals() {
         assert!((a - e).abs() < 1e-5, "{a} != {e}");
     }
     let normals = vectors(&gltf, &bin, &primitive["attributes"]["NORMAL"]);
-    assert!(normals.iter().any(|n| (n.x - 0.3_f64.cos()).abs() < 1e-6 && (n.y - 0.3_f64.sin()).abs() < 1e-6));
+    assert!(normals.iter().any(|n| (n.x - 0.3_f64.det_cos()).abs() < 1e-6 && (n.y - 0.3_f64.det_sin()).abs() < 1e-6));
 }
 
 /// Names are labels: different definitions named the same still have their own geometry.
@@ -1129,6 +1132,7 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
                     height: "18".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )

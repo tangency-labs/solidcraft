@@ -77,7 +77,7 @@ const BROWSER_LIMIT: &str = "forms.context.browser_limit";
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_simple_body(body: &doc::kernel::Body) -> bool {
-    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 
     let record = body.record();
     !body.is_mesh()
@@ -351,7 +351,7 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
         let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
-        solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
+        solidcraft_kernel::form_maths::occludes(origin, depth, hit)
     })
 }
 

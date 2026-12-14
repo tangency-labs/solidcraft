@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.drawing_balloon.reset_arrow_tip": "Reset Arrow Tip"
+  },
+  "ar": {
+    "ui.drawing_balloon.reset_arrow_tip": "إعادة تعيين طرف السهم"
+  },
+  "de": {
+    "ui.drawing_balloon.reset_arrow_tip": "Pfeilspitze zurücksetzen"
+  },
+  "es": {
+    "ui.drawing_balloon.reset_arrow_tip": "Restablecer punta de flecha"
+  },
+  "fr": {
+    "ui.drawing_balloon.reset_arrow_tip": "Réinitialiser la pointe de flèche"
+  },
+  "he": {
+    "ui.drawing_balloon.reset_arrow_tip": "איפוס קצה החץ"
+  },
+  "ja": {
+    "ui.drawing_balloon.reset_arrow_tip": "矢印の先端をリセット"
+  },
+  "ko": {
+    "ui.drawing_balloon.reset_arrow_tip": "화살표 끝 재설정"
+  },
+  "vi": {
+    "ui.drawing_balloon.reset_arrow_tip": "Đặt lại đầu mũi tên"
+  },
+  "zh": {
+    "ui.drawing_balloon.reset_arrow_tip": "重置箭头端点"
+  }
+}
