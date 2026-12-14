@@ -871,38 +871,42 @@ fn off_open_rim(side: f64, deep: f64, wall: impl Fn(f64) -> f64, cut: impl Fn(f6
     sum / (3.0 * f64::from(n))
 }
 
-/// A countersink (radius 4 at the plate's top, 2 at its flat bottom 4 deep) whose bottom circle
-/// just touches the plate's side, its mouth open there: the same chamfer and round of its rim on
-/// each of the plate's sides. Facing Y the cone's seam splits its wall into two faces, which
-/// meet again where the bottom touches the side: they go all the way round and leave no gap, and
-/// joined across the seam they were refused as too small for the blend (solidcraft#32170).
+/// Countersinks whose flat bottom's circle just touches the plate's side, their mouth open
+/// there: the same chamfer or round of the rim on each of the plate's sides. Facing Y the
+/// cone's seam splits its wall into two faces, which meet again where the bottom touches the
+/// side: they go all the way round and leave no gap, and joined across the seam they were
+/// refused as too small for the blend (solidcraft#32170).
 #[test]
 fn an_open_countersink_that_touches_the_side_takes_its_rim_s_blend_on_every_side() {
     all_fixes();
-    let (top, bottom, deep) = (4.0, 2.0, 4.0);
-    let slant = f64::hypot(deep, top - bottom);
-    let (sin, cos) = ((top - bottom) / slant, deep / slant);
-    let wall = |z: f64| top - z * sin / cos;
     let mut failed = Vec::new();
-    for (kind, size, off) in [
-        (
-            Blend::Chamfer,
-            3.0,
-            off_open_rim(bottom, 3.0 * cos, wall, |z| {
-                top + 3.0 - z * (1.0 + sin) / cos
-            }),
-        ),
-        (
-            Blend::Round,
-            2.0,
-            off_open_rim(bottom, 2.0 * (1.0 - sin), wall, |z| {
-                top + 2.0 * (1.0 - sin) / cos - (z * (4.0 - z)).sqrt()
-            }),
-        ),
+    // the radii at the plate's top and at the bottom, the depth, the blend and its size
+    for (top, bottom, deep, kind, size) in [
+        (4.0, 2.0, 4.0, Blend::Chamfer, 2.5),
+        (4.0, 2.0, 4.0, Blend::Chamfer, 3.0),
+        (4.0, 2.0, 4.0, Blend::Round, 2.0),
+        (2.0, 1.0, 4.0, Blend::Chamfer, 1.5),
+        (2.0, 1.0, 4.0, Blend::Round, 2.0),
+        (3.0, 1.0, 8.0, Blend::Chamfer, 2.0),
+        (3.0, 1.0, 8.0, Blend::Round, 2.0),
+        (3.0, 0.5, 11.0, Blend::Chamfer, 0.8),
     ] {
+        let slant = f64::hypot(deep, top - bottom);
+        let (sin, cos) = ((top - bottom) / slant, deep / slant);
+        let wall = |z: f64| top - z * sin / cos;
+        let off = if matches!(kind, Blend::Chamfer) {
+            off_open_rim(bottom, size * cos, wall, |z| {
+                top + size - z * (1.0 + sin) / cos
+            })
+        } else {
+            off_open_rim(bottom, size * (1.0 - sin), wall, |z| {
+                top + size * (1.0 - sin) / cos - (z * (2.0 * size - z)).sqrt()
+            })
+        };
         for facing in [0.0, 90.0, 180.0, 270.0_f64] {
-            // the side the mouth is open to, `facing` degrees from +X, and the rim's two ends 60
-            // degrees either side of it
+            // the side the mouth is open to, `facing` degrees from +X; the rim's two ends lie
+            // `end` degrees either side of it
+            let end = (bottom / top).acos().to_degrees();
             let at = |r: f64, deg: f64| {
                 let (sin, cos) = deg.to_radians().sin_cos();
                 [r * cos, r * sin]
@@ -912,7 +916,7 @@ fn an_open_countersink_that_touches_the_side_takes_its_rim_s_blend_on_every_side
             let sink = make_cone([x, y, 20.0 - deep], bottom, top, deep).unwrap();
             let b = boolean(plate, sink, BooleanOp::Subtract).unwrap().unwrap();
             let given = volume(&b);
-            let mut edges: Vec<usize> = [61.0, 180.0, 299.0]
+            let mut edges: Vec<usize> = [end + 1.0, 180.0, 359.0 - end]
                 .map(|deg| {
                     let [u, v] = at(top, facing + deg);
                     edge_near(&b, [x + u, y + v, 20.0])
@@ -923,11 +927,13 @@ fn an_open_countersink_that_touches_the_side_takes_its_rim_s_blend_on_every_side
                 Ok((got, _)) if (given - got - off).abs() < 1e-3 => {}
                 Ok((got, _)) => {
                     failed.push(format!(
-                        "{kind:?} facing {facing}: {} for {off}",
+                        "{kind:?} {size} on {top}, {bottom}, {deep} facing {facing}: {} for {off}",
                         given - got
                     ));
                 }
-                Err(e) => failed.push(format!("{kind:?} facing {facing}: {e}")),
+                Err(e) => failed.push(format!(
+                    "{kind:?} {size} on {top}, {bottom}, {deep} facing {facing}: {e}"
+                )),
             }
         }
     }
