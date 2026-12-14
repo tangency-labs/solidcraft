@@ -8,13 +8,14 @@ use serde_json::Value;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::TypedContract;
-use crate::schema::dock::{DockCloseParams, DockOpenParams, DockReply, DockRunParams, MAX_COMMAND, MAX_TOOL_SET_ID, MAX_TOOL_SETS};
+use crate::schema::dock::{DockCloseParams, DockCommandsParams, DockOpenParams, DockReply, DockRunParams, MAX_COMMAND, MAX_TOOL_SET_ID, MAX_TOOL_SETS};
 use crate::schema::output_schema_for;
 use crate::{Result, Session};
 
 const OPEN_CONTRACT: TypedContract<DockOpenParams> = TypedContract::new();
 const CLOSE_CONTRACT: TypedContract<DockCloseParams> = TypedContract::new();
 const RUN_CONTRACT: TypedContract<DockRunParams> = TypedContract::new();
+const COMMANDS_CONTRACT: TypedContract<DockCommandsParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("app.dock.open", "Open FieldCraft", crate::checked!("app.dock.open", open))
@@ -25,8 +26,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("{} → running: false; the window asks the app to close (it keeps its unsaved changes for recovery) and shows the 3D view again"),
     CommandSpec::new("app.dock.run", "Run in FieldCraft", crate::checked!("app.dock.run", run))
         .icon("display").noundo().doc_only().contract(&RUN_CONTRACT).output(output_schema_for::<DockReply>)
-        .params("command: a method of FieldCraft's control channel (engine.execute, job.status, ui.inspect, …); params?: its parameters → command, params, result: FieldCraft's reply; runs inside the FieldCraft open in this window, as its own control channel would, so one control channel drives both apps; refused when none is open; a long job is best started with params.wait false and followed with job.status"),
+        .params("command: a command of FieldCraft's catalogue (app.dock.commands: mesh.tet.generate, solve.run, …); params?: its parameters → command, params, result: FieldCraft's reply; runs inside the FieldCraft open in this window, as its own buttons and scripts run it, so one control channel drives both apps; a long command answers when its job ends; refused when none is open, and for a command FieldCraft does not have or cannot run now"),
+    CommandSpec::new("app.dock.commands", "FieldCraft's commands", crate::checked!("app.dock.commands", list))
+        .icon("display").noundo().doc_only().contract(&COMMANDS_CONTRACT).output(output_schema_for::<DockReply>)
+        .params("{} → commands: FieldCraft's catalogue (name, title, description, params and result as JSON Schema, effect, long, enabled with its reason); what app.dock.run runs; refused when none is open"),
 ];
+
+fn list(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "app.dock.commands";
+    let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
+    let _: DockCommandsParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    serde_json::to_value(DockReply::default()).map_err(|e| bad(cmd, e.to_string()))
+}
 
 fn run(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "app.dock.run";
@@ -80,10 +91,12 @@ mod tests {
         assert_eq!(v, json!({"app": "fieldcraft"}));
         let v = s.execute("app.dock.close", &json!({})).unwrap();
         assert_eq!(v, json!({"running": false}));
-        let v = s.execute("app.dock.run", &json!({"command": "engine.execute", "params": {"command": "mesh.generate"}})).unwrap();
-        assert_eq!(v, json!({"command": "engine.execute", "params": {"command": "mesh.generate"}}));
-        let v = s.execute("app.dock.run", &json!({"command": "ui.inspect"})).unwrap();
-        assert_eq!(v, json!({"command": "ui.inspect", "params": {}}));
+        let v = s.execute("app.dock.run", &json!({"command": "mesh.tet.generate", "params": {"size": 3}})).unwrap();
+        assert_eq!(v, json!({"command": "mesh.tet.generate", "params": {"size": 3}}));
+        let v = s.execute("app.dock.run", &json!({"command": "solve.run"})).unwrap();
+        assert_eq!(v, json!({"command": "solve.run", "params": {}}));
+        let v = s.execute("app.dock.commands", &json!({})).unwrap();
+        assert_eq!(v, json!({}));
     }
 
     #[test]
@@ -98,5 +111,6 @@ mod tests {
         assert!(s.execute("app.dock.run", &json!({"command": ""})).is_err());
         assert!(s.execute("app.dock.run", &json!({"command": "x".repeat(129)})).is_err());
         assert!(s.execute("app.dock.run", &json!({})).is_err());
+        assert!(s.execute("app.dock.commands", &json!({"unknown": true})).is_err());
     }
 }

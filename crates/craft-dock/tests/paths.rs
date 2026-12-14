@@ -31,7 +31,10 @@
 //!   ending the session ([`the_host_answers_and_refuses_by_the_envelope`]);
 //! - a frame on its way when its textures are replaced ([`a_frame_in_flight_across_a_new_pool_keeps_the_session`]),
 //!   a request left open when the guest goes ([`a_request_open_when_the_guest_goes_fails`]), and an
-//!   answer after its request timed out ([`a_late_answer_after_a_timeout_keeps_the_session`]).
+//!   answer after its request timed out ([`a_late_answer_after_a_timeout_keeps_the_session`]);
+//! - feature `commands`: the catalogues and runs both ways, a refusal
+//!   ([`the_catalogues_and_runs_go_both_ways`]), and a long command's progress and cancel
+//!   ([`a_long_command_reports_progress_and_stops_on_cancel`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
 // backend) and which GPU ran it; the allowance for tests covers only the test functions.
@@ -680,6 +683,196 @@ fn eframe_app_runs_the_hosts_command() {
     assert_eq!(echoed, Ok(serde_json::json!({"mesh": 3})));
     let refused = refused.expect_err("the unknown command's failure");
     assert_eq!((refused.class, refused.code.as_str()), (Class::Unavailable, "commands.unknown"));
+    close(&mut host);
+}
+
+/// The app's catalogue for [`CatalogueApp`]: `echo`, and `count`, a long command.
+fn catalogue_app_commands() -> Vec<craft_dock::commands::CommandSpec> {
+    use craft_dock::commands::{CommandSpec, Effect, Enabled};
+    let spec = |name: &str, long: bool| CommandSpec {
+        name: name.into(),
+        title: name.into(),
+        description: format!("the test app's {name}"),
+        params: serde_json::json!({"type": "object"}),
+        result: serde_json::json!({}),
+        effect: Effect::Read,
+        long,
+        enabled: Enabled::YES,
+    };
+    vec![spec("echo", false), spec("count", true)]
+}
+
+/// How far [`CatalogueApp`]'s `count` goes before it ends by itself.
+const COUNT_TO: f64 = 10_000.0;
+
+/// Publishes its catalogue; `count` counts up one each pass, saying how far it is, until the host
+/// cancels it. Once it has the host's catalogue it runs the host's `host.echo` and a command the
+/// host does not offer, then reports both answers by running `host.done`.
+#[derive(Default)]
+struct CatalogueApp {
+    counting: Option<(u64, f64)>,
+    asked_host: bool,
+    echo: Option<u64>,
+    refused: Option<u64>,
+    answers: std::collections::HashMap<u64, Result<serde_json::Value, craft_dock::envelope::Failure>>,
+    reported: bool,
+}
+
+impl eframe::App for CatalogueApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        use craft_dock::commands;
+        let ctx = ui.ctx().clone();
+        commands::publish(&ctx, catalogue_app_commands());
+        for run in commands::take_runs(&ctx) {
+            match run.command.as_str() {
+                "echo" => commands::answer(&ctx, run.req, Ok(run.params)),
+                "count" => self.counting = Some((run.req, 0.0)),
+                other => commands::answer(&ctx, run.req, Err(commands::unknown(other))),
+            }
+        }
+        for req in commands::take_cancels(&ctx) {
+            if self.counting.is_some_and(|(counting, _)| counting == req) {
+                self.counting = None;
+                commands::answer(&ctx, req, Err(craft_dock::envelope::Failure::cancelled()));
+            }
+        }
+        if let Some((req, done)) = &mut self.counting {
+            *done += 1.0;
+            commands::progress(&ctx, *req, *done, Some(COUNT_TO), Some(format!("counted {done}")));
+            if *done >= COUNT_TO {
+                commands::answer(&ctx, *req, Ok(serde_json::json!({"counted": *done})));
+                self.counting = None;
+            }
+            ctx.request_repaint();
+        }
+        if !self.asked_host && commands::host_catalogue(&ctx).is_some_and(|catalogue| catalogue.find("host.echo").is_some()) {
+            self.asked_host = true;
+            self.echo = Some(commands::run_on_host(&ctx, "host.echo", serde_json::json!({"x": 1}), None));
+            self.refused = Some(commands::run_on_host(&ctx, "host.nothing", serde_json::json!({}), None));
+        }
+        self.answers.extend(commands::take_host_answers(&ctx));
+        if let (false, Some(echo), Some(refused)) = (self.reported, self.echo, self.refused)
+            && let (Some(echoed), Some(Err(failure))) = (self.answers.get(&echo), self.answers.get(&refused))
+        {
+            self.reported = true;
+            let report = serde_json::json!({"echoed": echoed.clone().ok(), "refused": failure.code});
+            commands::run_on_host(&ctx, "host.done", report, None);
+        }
+    }
+}
+
+/// The run of the guest's catalogue app.
+fn run_catalogue_app() {
+    let options = craft_dock::eframe_guest::Options { commands: true, ..Default::default() };
+    craft_dock::eframe_guest::run(&app("CatalogueApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(CatalogueApp::default()))))
+        .expect("eframe guest");
+}
+
+/// The host's catalogue for the guest: `host.echo` and `host.done`.
+fn host_commands() -> Vec<craft_dock::commands::CommandSpec> {
+    catalogue_app_commands()
+        .into_iter()
+        .take(1)
+        .flat_map(|spec| ["host.echo", "host.done"].map(|name| craft_dock::commands::CommandSpec { name: name.into(), long: false, ..spec.clone() }))
+        .collect()
+}
+
+/// Each side lists the other's catalogue and runs its commands: the host lists the app's and runs
+/// `echo`; the app, given the host's catalogue, runs `host.echo`, and a command the host does not
+/// offer is refused `Unavailable` (`commands.unknown`) without reaching the host.
+#[test]
+fn the_catalogues_and_runs_go_both_ways() {
+    if craft_dock::is_docked() {
+        return run_catalogue_app();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_catalogues_and_runs_go_both_ways", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    host.set_catalogue(host_commands());
+    // The app publishes in its first pass: list once it said its catalogue changed.
+    until("the app's catalogue", || {
+        poll(&mut host, &mut seen);
+        seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
+    });
+    let listed = host.list_commands(None).expect("list");
+    let catalogue = until("the app's catalogue", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Catalogue { req, result } if *req == listed => Some(result.clone()),
+            _ => None,
+        })
+    })
+    .expect("a catalogue");
+    assert_eq!(catalogue.commands, catalogue_app_commands());
+    let echo = host.run("echo", serde_json::json!({"y": 2}), None).expect("run");
+    let report = until("the app's runs of the host's commands", || {
+        poll(&mut host, &mut seen);
+        let mut report = None;
+        for event in std::mem::take(&mut seen) {
+            match event {
+                HostEvent::RunRequested { req, name, params, .. } if name == "host.echo" => {
+                    host.answer_run(req, Ok(params)).expect("answer");
+                }
+                HostEvent::RunRequested { req, name, params, .. } if name == "host.done" => {
+                    host.answer_run(req, Ok(serde_json::json!({}))).expect("answer");
+                    report = Some(params);
+                }
+                other => seen.push(other),
+            }
+        }
+        report
+    });
+    assert_eq!(report, serde_json::json!({"echoed": {"x": 1}, "refused": "commands.unknown"}));
+    let echoed = seen.iter().find_map(|event| match event {
+        HostEvent::Ran { req, result } if *req == echo => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(echoed, Some(Ok(serde_json::json!({"y": 2}))));
+    close(&mut host);
+}
+
+/// A long command says how far it is (`core.progress`, its count rising) while it runs, and the
+/// host's cancel stops it: its answer is `Cancelled`.
+#[test]
+fn a_long_command_reports_progress_and_stops_on_cancel() {
+    if craft_dock::is_docked() {
+        return run_catalogue_app();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_long_command_reports_progress_and_stops_on_cancel", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        pump(&mut host);
+        host.is_connected().then_some(())
+    });
+    let count = host.run("count", serde_json::json!({}), None).expect("run");
+    let progress = |seen: &[HostEvent]| {
+        seen.iter()
+            .filter_map(|event| match event {
+                HostEvent::Progress(progress) if progress.req == count => Some(progress.done),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    until("progress on the count", || {
+        seen.extend(pump(&mut host));
+        (progress(&seen).len() >= 3).then_some(())
+    });
+    let done = progress(&seen);
+    assert!(done.windows(2).all(|pair| pair[0] < pair[1]), "the count rises: {done:?}");
+    assert!(host.cancel(count).expect("cancel"));
+    let answer = until("the count's answer", || {
+        seen.extend(pump(&mut host));
+        seen.iter().find_map(|event| match event {
+            HostEvent::Ran { req, result } if *req == count => Some(result.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(answer.map_err(|failure| failure.class), Err(Class::Cancelled));
     close(&mut host);
 }
 

@@ -304,6 +304,11 @@ impl<S: MessageSender, K> Peer<S, K> {
         self.agreed.is_some() && !self.ended
     }
 
+    /// Whether the other side's request `req` waits for this side's answer.
+    pub fn awaits(&self, req: u64) -> bool {
+        self.incoming.is_open(req)
+    }
+
     /// Read what the transport delivered.
     pub fn receive<R: Message, N: Message, H>(&mut self, received: Received<Envelope, H>) -> Option<Inbound<R, N, K, H>> {
         if self.ended {
@@ -555,6 +560,114 @@ impl<S: MessageSender, K> Peer<S, K> {
         Inbound::Ended { reason: reason.to_owned(), unanswered: self.outgoing.drain() }
     }
 }
+
+/// `params` as they travel.
+pub(crate) fn params_of<T: Serialize>(params: &T) -> Result<Value> {
+    serde_json::to_value(params).map_err(|e| crate::Error(format!("a message did not write: {e}")))
+}
+
+/// The methods or notes one side sends of one feature or more: each variant's name, the feature and
+/// version that has it, and its params; for a method, also its result's type (read in the
+/// document's test). It implements [`Message`].
+macro_rules! messages {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty) $(-> $result:ty)?,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant($params),)*
+        }
+
+        impl $crate::session::Message for $name {
+            fn decode(name: &str, params: serde_json::Value) -> std::result::Result<Self, $crate::session::Decode> {
+                match name {
+                    $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| $crate::session::Decode::BadParams(e.to_string())),)*
+                    // A list with no messages reads nothing of the params.
+                    _ => {
+                        drop(params);
+                        Err($crate::session::Decode::Unknown)
+                    }
+                }
+            }
+
+            fn name(&self) -> &'static str {
+                match *self { $(Self::$variant(_) => $wire,)* }
+            }
+
+            fn requires(&self) -> (&'static str, u32) {
+                match *self { $(Self::$variant(_) => $feature,)* }
+            }
+
+            fn params(&self) -> $crate::Result<serde_json::Value> {
+                match *self { $(Self::$variant(ref params) => $crate::session::params_of(params),)* }
+            }
+        }
+
+        #[cfg(test)]
+        impl $name {
+            /// The result of `method` read as its type and written again: what a side that answers
+            /// it sends. `None` for no such method.
+            #[allow(dead_code, reason = "a list of notes has no results")]
+            pub(crate) fn result_again(method: &str, result: serde_json::Value) -> Option<std::result::Result<serde_json::Value, String>> {
+                match method {
+                    $($($wire => Some(
+                        serde_json::from_value::<$result>(result)
+                            .map_err(|e| e.to_string())
+                            .and_then(|typed| serde_json::to_value(typed).map_err(|e| e.to_string())),
+                    ),)?)*
+                    _ => {
+                        drop(result);
+                        None
+                    }
+                }
+            }
+        }
+    };
+}
+
+/// One side's methods or notes of several features joined into one, each feature's list a
+/// [`messages!`] of its own module: a name goes to the list that has it.
+macro_rules! compose {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $variant:ident($list:ty),)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant($list),)*
+        }
+
+        impl $crate::session::Message for $name {
+            fn decode(name: &str, params: serde_json::Value) -> std::result::Result<Self, $crate::session::Decode> {
+                $(match <$list as $crate::session::Message>::decode(name, params.clone()) {
+                    Err($crate::session::Decode::Unknown) => {}
+                    decoded => return decoded.map(Self::$variant),
+                })*
+                Err($crate::session::Decode::Unknown)
+            }
+
+            fn name(&self) -> &'static str {
+                match self { $(Self::$variant(message) => $crate::session::Message::name(message),)* }
+            }
+
+            fn requires(&self) -> (&'static str, u32) {
+                match self { $(Self::$variant(message) => $crate::session::Message::requires(message),)* }
+            }
+
+            fn params(&self) -> $crate::Result<serde_json::Value> {
+                match self { $(Self::$variant(message) => $crate::session::Message::params(message),)* }
+            }
+        }
+
+        #[cfg(test)]
+        impl $name {
+            /// The result of `method` read as its type and written again, by the list that has it.
+            #[allow(dead_code, reason = "a list of notes has no results")]
+            pub(crate) fn result_again(method: &str, result: serde_json::Value) -> Option<std::result::Result<serde_json::Value, String>> {
+                None$(.or_else(|| <$list>::result_again(method, result.clone())))*
+            }
+        }
+    };
+}
+
+pub(crate) use {compose, messages};
 
 #[cfg(test)]
 mod tests {

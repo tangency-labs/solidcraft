@@ -13,7 +13,9 @@
 //! - [`session`]: the handshake that agrees the features, how a session ends, and [`session::Peer`],
 //!   one side's dispatch: every feature's requests and notes pass through it, typed by
 //!   [`session::Message`].
-//! - [`protocol`]: the methods and notes of the presentation and the features.
+//! - [`protocol`]: the methods and notes of the presentation and the features, each side's joined
+//!   into the one list the session reads (`AnyHostRequest`, …).
+//! - [`commands`]: feature `commands`, the catalogues and runs both ways, in a module of its own.
 //! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
 //! - [`locate`]: finding another Craft app's program on this computer.
 //! - [`guest`] / [`host`]: the two roles, independent of any UI toolkit beyond `egui::Event`.

@@ -223,7 +223,16 @@ impl<A: DockableApp> Shell<A> {
                 | HostEvent::View(_)
                 | HostEvent::LookTaken { .. }
                 | HostEvent::Modified(_)
-                | HostEvent::Progress(_) => {}
+                | HostEvent::Progress(_)
+                | HostEvent::Catalogue { .. }
+                | HostEvent::CommandsChanged { .. }
+                | HostEvent::RunCancelled(_) => {}
+                // The shell offers its partner no commands (its catalogue is empty).
+                HostEvent::RunRequested { req, name, .. } => {
+                    if let Err(e) = hosted.host.answer_run(req, Err(crate::commands::unknown(&name))) {
+                        log::info!("the partner's run of `{name}` was not answered: {e}");
+                    }
+                }
                 HostEvent::Copied(text) => ctx.copy_text(text),
             }
         }

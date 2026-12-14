@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::{CORE, Decode, Empty, Message};
+use crate::session::{CORE, Empty, compose, messages};
 
 /// Feature `frames`: the desktop's shared textures, frames, size, visibility and input. A desktop
 /// host requires it.
@@ -37,9 +37,8 @@ pub const POPUPS: (&str, u32) = ("popups", 1);
 /// (the depth texture is version 2).
 pub const LAYER3D: (&str, u32) = ("layer3d", 1);
 
-/// Feature `commands`, version 1: the host runs one of the guest's own commands by name
-/// (`commands.run`). The catalogue (`commands.list`) is version 2.
-pub const COMMANDS: (&str, u32) = ("commands", 1);
+/// Feature `commands`: the catalogues and runs both ways ([`crate::commands`]).
+pub use crate::commands::COMMANDS;
 
 /// Feature `design`: the host names its open design's file as the guest's geometry (`design.open`,
 /// `design.change`, `design.close`). The file is named, never sent.
@@ -69,6 +68,8 @@ pub mod codes {
     pub const DESIGN_UNREADABLE: &str = "design.unreadable";
     /// `commands.run`: the command ran and failed.
     pub const COMMAND_FAILED: &str = "commands.failed";
+    /// `commands.run`: the command cannot run now (`enabled` says why).
+    pub const COMMAND_DISABLED: &str = "commands.disabled";
     /// `commands.run`: the side has no such command.
     pub const UNKNOWN_COMMAND: &str = "commands.unknown";
     /// `look.set`: the guest cannot take the look.
@@ -471,13 +472,6 @@ pub struct DesignChange {
     pub bodies: Vec<String>,
 }
 
-/// `commands.run`: run the side's command `name` with `params`, as its own control channel would.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Run {
-    pub name: String,
-    pub params: Value,
-}
-
 /// `look.set`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookSet {
@@ -525,67 +519,6 @@ pub struct Focus {
 // The messages each side sends
 // ---------------------------------------------------------------------------------------------
 
-fn params_of<T: Serialize>(params: &T) -> crate::Result<Value> {
-    serde_json::to_value(params).map_err(|e| crate::Error(format!("a message did not write: {e}")))
-}
-
-/// The methods or notes one side sends: each variant's name, the feature and version that has it,
-/// and its params; for a method, also its result's type (read in the document's test).
-macro_rules! messages {
-    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty) $(-> $result:ty)?,)* }) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq)]
-        pub enum $name {
-            $($(#[$vmeta])* $variant($params),)*
-        }
-
-        impl Message for $name {
-            fn decode(name: &str, params: Value) -> Result<Self, Decode> {
-                match name {
-                    $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| Decode::BadParams(e.to_string())),)*
-                    // A list with no messages reads nothing of the params.
-                    _ => {
-                        drop(params);
-                        Err(Decode::Unknown)
-                    }
-                }
-            }
-
-            fn name(&self) -> &'static str {
-                match *self { $(Self::$variant(_) => $wire,)* }
-            }
-
-            fn requires(&self) -> (&'static str, u32) {
-                match *self { $(Self::$variant(_) => $feature,)* }
-            }
-
-            fn params(&self) -> crate::Result<Value> {
-                match *self { $(Self::$variant(ref params) => params_of(params),)* }
-            }
-        }
-
-        #[cfg(test)]
-        impl $name {
-            /// The result of `method` read as its type and written again: what a side that answers
-            /// it sends. `None` for no such method.
-            #[allow(dead_code, reason = "a list of notes has no results")]
-            pub(crate) fn result_again(method: &str, result: Value) -> Option<Result<Value, String>> {
-                match method {
-                    $($($wire => Some(
-                        serde_json::from_value::<$result>(result)
-                            .map_err(|e| e.to_string())
-                            .and_then(|typed| serde_json::to_value(typed).map_err(|e| e.to_string())),
-                    ),)?)*
-                    _ => {
-                        drop(result);
-                        None
-                    }
-                }
-            }
-        }
-    };
-}
-
 messages! {
     /// The notes a host sends.
     pub enum HostNote {
@@ -628,14 +561,39 @@ messages! {
         "document.save" (DOCUMENT) => Save(Empty) -> SaveOutcome,
         "design.open" (DESIGN) => DesignOpen(DesignOpen) -> Empty,
         "design.change" (DESIGN) => DesignChange(DesignChange) -> Empty,
-        "commands.run" (COMMANDS) => Run(Run) -> Value,
         "look.set" (LOOK) => LookSet(LookSet) -> Empty,
     }
 }
 
-messages! {
-    /// The requests a guest sends: none of a feature yet (the session's own are the session's).
-    pub enum GuestRequest {}
+compose! {
+    /// Everything a host may send a guest as a request: what a guest's side reads.
+    pub enum AnyHostRequest {
+        Base(HostRequest),
+        Commands(crate::commands::Request),
+    }
+}
+
+compose! {
+    /// Everything a host may send a guest as a note.
+    pub enum AnyHostNote {
+        Base(HostNote),
+        Commands(crate::commands::Note),
+    }
+}
+
+compose! {
+    /// Everything a guest may send a host as a request: what a host's side reads.
+    pub enum AnyGuestRequest {
+        Commands(crate::commands::Request),
+    }
+}
+
+compose! {
+    /// Everything a guest may send a host as a note.
+    pub enum AnyGuestNote {
+        Base(GuestNote),
+        Commands(crate::commands::Note),
+    }
 }
 
 /// How the wire writes what the crate keeps in plain arrays.
@@ -682,7 +640,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{GuestNote, GuestRequest, HelloFields, HostNote, HostRequest, WelcomeFields, fields_of, read_fields};
+    use super::{AnyGuestNote, AnyGuestRequest, AnyHostNote, AnyHostRequest, HelloFields, WelcomeFields, fields_of, read_fields};
     use crate::envelope::{self, Cancel, Envelope, Note, Progress, Request, Response};
     use crate::session::{self, Empty, Goodbye, Hello, Message, SessionError, Welcome};
 
@@ -714,8 +672,8 @@ mod tests {
         match method {
             session::HELLO => hello_again(params),
             session::CLOSE | session::PING => again::<Empty>(params),
-            _ if sender == "host" => HostRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
-            _ => GuestRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ if sender == "host" => AnyHostRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ => AnyGuestRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
         }
     }
 
@@ -726,8 +684,8 @@ mod tests {
             envelope::PROGRESS => again::<Progress>(params),
             session::GOODBYE => again::<Goodbye>(params),
             session::ERROR => again::<SessionError>(params),
-            _ if sender == "host" => HostNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
-            _ => GuestNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ if sender == "host" => AnyHostNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ => AnyGuestNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
         }
     }
 
@@ -736,8 +694,8 @@ mod tests {
         match method {
             session::HELLO => welcome_again(result),
             session::CLOSE | session::PING => again::<Empty>(result),
-            _ if asker == "host" => HostRequest::result_again(method, result).ok_or("an unknown method")?,
-            _ => GuestRequest::result_again(method, result).ok_or("an unknown method")?,
+            _ if asker == "host" => AnyHostRequest::result_again(method, result).ok_or("an unknown method")?,
+            _ => AnyGuestRequest::result_again(method, result).ok_or("an unknown method")?,
         }
     }
 
