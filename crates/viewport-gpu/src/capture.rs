@@ -811,6 +811,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
     let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    // The entries the faces with a pattern take, by body, by the face whose own pattern it is
+    // (`None`: the body's) and by colour: each names its pattern's record.
+    let mut patterned: HashMap<(usize, Option<u32>, [u8; 4]), Option<PaletteIndex>> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
@@ -821,7 +824,26 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key), slot);
-            let col = match own.get(mi).and_then(|o| o.get(&key)) {
+            // A face with a pattern is drawn in an entry of its own, which carries the pattern
+            // in place of a finish. Where the palette has no room for it, the face is plain.
+            let face = mesh.tri_face.get(ti).copied();
+            let pattern = m.pattern_at(face).and_then(|shade| {
+                let of = face.filter(|f| m.face_patterns.iter().any(|(i, _)| i == f));
+                *patterned.entry((mi, of, rgba)).or_insert_with(|| {
+                    let palette = Arc::make_mut(&mut sc.palette);
+                    let record = palette.add_pattern(shade)?;
+                    let i = palette.own_entry(rgba)?;
+                    palette.set_procedure(i, Some(record));
+                    if by_part {
+                        palette.set_hatch(i, m.hatch);
+                    }
+                    if slot != crate::view::UNMOVED_SLOT {
+                        palette.set_motion(i, slot);
+                    }
+                    Some(i)
+                })
+            });
+            let col = match pattern.as_ref().or_else(|| own.get(mi).and_then(|o| o.get(&key))) {
                 Some(i) => *i,
                 None => match finish {
                     None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
@@ -1051,6 +1073,8 @@ mod tests {
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
+            pattern: None,
+            face_patterns: Vec::new(),
             values: None,
             motion_slot: 0,
         };
@@ -1591,12 +1615,49 @@ mod tests {
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
+            pattern: None,
+            face_patterns: Vec::new(),
             values: None,
             motion_slot: 0,
         };
         let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() });
         assert_eq!(sc.tris.len(), 0);
         assert_eq!(color(&sc, &sc.glass), Some([0, 255, 0, 128]), "the face's own colour at the body's alpha");
+    }
+
+    /// A body with a procedural pattern is drawn in entries that name the pattern's record; a
+    /// face with a plain look of its own on it, and a plain body beside it, name none.
+    #[test]
+    fn a_patterned_body_draws_in_entries_that_name_its_record() {
+        use solidcraft_viewport::pattern::{Pattern, PatternShade, Stop};
+        let shade = PatternShade {
+            pattern: Pattern { period_mm: 4.0, stops: [Stop { srgb: [0.5, 0.4, 0.3], at: 0.0 }; 4], ..Default::default() },
+            to_pattern: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        };
+        let procedure_of = |sc: &GpuScene, rgba: [u8; 4]| {
+            let slot = (0..sc.palette.len()).find(|i| sc.palette.get(crate::view::PaletteIndex(*i as u32)) == Some(rgba))?;
+            Some(sc.palette.materials().get(slot).map_or(0, |m| m.procedure))
+        };
+        let patterned = || SceneMesh { pattern: Some(shade), ..SceneMesh::solid(sheet(), Rgb(200, 30, 30)) };
+        let plain = SceneMesh::solid(sheet(), Rgb(30, 30, 200));
+        let sc = scene_geometry(&Scene { meshes: vec![patterned(), plain], ..Default::default() });
+        let record = procedure_of(&sc, [200, 30, 30, 255]).unwrap();
+        assert_ne!(record, 0, "the patterned body's entry names a record");
+        assert_eq!(procedure_of(&sc, [30, 30, 200, 255]), Some(0), "the plain body's names none");
+        // The record holds the pattern's id, then its texels.
+        assert!(sc.palette.len() > record as usize + solidcraft_viewport::pattern::TEXELS * 2);
+        // The same colour on a plain body is not drawn with the pattern.
+        let twin = SceneMesh::solid(sheet(), Rgb(200, 30, 30));
+        let sc = scene_geometry(&Scene { meshes: vec![twin, patterned()], ..Default::default() });
+        let entries: Vec<u32> = (0..sc.palette.len())
+            .filter(|i| sc.palette.get(crate::view::PaletteIndex(*i as u32)) == Some([200, 30, 30, 255]))
+            .map(|i| sc.palette.materials().get(i).map_or(0, |m| m.procedure))
+            .collect();
+        assert!(entries.contains(&0) && entries.iter().any(|r| *r != 0), "{entries:?}");
+        // A face in a plain look of its own is plain on a patterned body.
+        let painted = SceneMesh { face_colors: vec![(0, Rgb(0, 255, 0), None)], ..patterned() };
+        let sc = scene_geometry(&Scene { meshes: vec![painted], ..Default::default() });
+        assert_eq!(procedure_of(&sc, [0, 255, 0, 255]), Some(0));
     }
 
     #[test]

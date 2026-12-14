@@ -168,7 +168,9 @@ impl VisualPreset {
             ));
         };
         let pbr = PbrParameters::new(recipe.metallic, recipe.roughness, recipe.dielectric_ior).map_err(|e| DocError::Invalid(e.to_string()))?;
-        Ok(Look { name: self.name.into(), color: recipe.color, opacity: 1.0, pbr: Some(pbr) })
+        // A starter wood is drawn with its procedural pattern.
+        let pattern = if self.category == Category::Wood { crate::starter_woods::pattern(self.id).map(Box::new) } else { None };
+        Ok(Look { name: self.name.into(), color: recipe.color, opacity: 1.0, pbr: Some(pbr), pattern })
     }
 }
 

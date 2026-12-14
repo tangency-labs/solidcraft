@@ -1492,6 +1492,11 @@ fn build_scene(
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        // Procedural patterns, as the viewport draws them (not on a body drawn in another colour).
+        let plain = selected || s.colored_components.is_some() || component_color(s, body.component).is_some();
+        let pattern = if plain { None } else { s.doc.model_body_pattern(body) };
+        let face_patterns =
+            if plain { Vec::new() } else { s.doc.face_colors(body).into_iter().filter_map(|(f, l)| Some((f as u32, l.pattern_on(body)?))).collect() };
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
@@ -1501,6 +1506,8 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
+            pattern,
+            face_patterns,
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
