@@ -2860,7 +2860,7 @@ pub fn run() -> eframe::Result {
             look: false,
         };
         craft_dock::eframe_guest::run(
-            &craft_dock::AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION")),
+            &solidcraft_ui_egui::dock_workspace::app_info(),
             Vec::new(),
             guest,
             Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)),
