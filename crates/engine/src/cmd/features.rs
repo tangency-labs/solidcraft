@@ -864,7 +864,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 }
 
 /// The sketch a feature uses: `sketch` param, the active sketch, or the last sketch.
-pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
+pub(crate) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
         let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
@@ -1267,25 +1267,29 @@ pub(super) fn cross_component_profile_frame_for(s: &Session, consumer: u64, kind
         return None;
     }
     let (consumer_world, lca_world) = if consumer == s.active_component {
-        let cw = s.active_component_frame();
-        let lw = if lca == 0 {
-            solidcraft_doc::IDENTITY
-        } else if let Some(path) = &s.active_occurrence_path
-            && let Some(pos) = path.iter().position(|occ_id| s.doc.occurrences.iter().any(|o| o.id == *occ_id && o.component == lca))
-            && let Ok(p) = s.occurrence_placement(&path[..=pos])
-            && p.component == lca
-        {
-            p.world
-        } else {
-            placed.component_transform(lca)
-        };
-        (cw, lw)
+        (s.active_component_frame(), active_ancestor_frame(s, &placed, lca))
     } else {
         (placed.component_transform(consumer), placed.component_transform(lca))
     };
     let lca_inv = solidcraft_doc::mat_inverse(&lca_world)?;
     let consumer_in_lca = solidcraft_doc::mat_mul(&lca_inv, &consumer_world);
     solidcraft_doc::is_placement(&consumer_in_lca).then_some(consumer_in_lca)
+}
+
+/// Where the component `ancestor`, the active component's or above it, is shown: along the
+/// occurrence path the active component was activated at, else at its first placement.
+pub(crate) fn active_ancestor_frame(s: &Session, placed: &solidcraft_doc::Document, ancestor: u64) -> solidcraft_doc::Mat {
+    if ancestor == 0 {
+        solidcraft_doc::IDENTITY
+    } else if let Some(path) = &s.active_occurrence_path
+        && let Some(pos) = path.iter().position(|occ_id| s.doc.occurrences.iter().any(|o| o.id == *occ_id && o.component == ancestor))
+        && let Ok(p) = s.occurrence_placement(&path[..=pos])
+        && p.component == ancestor
+    {
+        p.world
+    } else {
+        placed.component_transform(ancestor)
+    }
 }
 
 fn cross_component_profile_frame(s: &Session, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
@@ -1606,7 +1610,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
     let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.record() == b.record())
+        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
     };
     let changed: Vec<&str> = st
         .bodies
@@ -2468,6 +2472,13 @@ fn thin_regions(
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the
 /// side(s), a second distance, a start offset, a taper, and from an object.
 pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> {
+    // `extent` is only the keyword; an object (the shape a feature stores) or any other value
+    // would be dropped unseen, with the distance and taper beside it used instead (#31759).
+    if p.get("extent").is_some_and(|v| {
+        !v.is_null() && !str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all") || e.eq_ignore_ascii_case("to_next"))
+    }) {
+        return Err(bad(cmd, "`extent` must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)"));
+    }
     let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
@@ -5570,7 +5581,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
         return Err(bad(cmd, format!("`{reference}` supplies direction {k}'s extent and spacing")));
     }
     let mut target = match super::construct::geo_form(value) {
-        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None },
+        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
         Ok(GeoForm::Saved(target)) => target,
         _ => super::construct::geo(s, Some(value), cmd, &reference)?,

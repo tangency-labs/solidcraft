@@ -101,6 +101,7 @@ pub use cmd::annotation_plane_now;
 pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
+pub use cmd::dimension_operands;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
@@ -1695,6 +1696,10 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// The provenance stamp a STEP export of this copy carries instead of its own: the design's,
+    /// made before the copy was edited (#24613, a file with its threads modelled). `None`: the
+    /// session's own stamp.
+    pub(crate) stamp_as: Option<solidcraft_io::export_stamp::ExportStamp>,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
@@ -2348,7 +2353,7 @@ fn collect_doc_import_payloads(
             if let Some(records) = records
                 && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
             {
-                let bytes = records.digest().map_or(0, |d| d.bytes);
+                let bytes = solidcraft_kernel::records_digest(records).map_or(0, |d| d.bytes);
                 added = added.saturating_add(bytes);
             }
         }
@@ -2582,6 +2587,7 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            stamp_as: None,
             background_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
@@ -6192,6 +6198,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             defer_edit_refresh: false,
@@ -6436,6 +6443,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: None,
             background_checks: false,
             defer_edit_refresh: false,

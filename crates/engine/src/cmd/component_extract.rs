@@ -88,10 +88,11 @@ fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Resul
     Ok(Shape::of(a)?.matches(&Shape::of(b)?))
 }
 
-/// Whether two B-rep bodies hold equal records: a body built again from the same inputs, which
-/// costs a comparison rather than two integrations of its faces.
+/// Whether two B-rep bodies have the same content ([`solidcraft_kernel::Body::same_content`]): a
+/// body built again from the same inputs, which costs a comparison rather than two integrations
+/// of its faces.
 fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    !a.is_mesh() && !b.is_mesh() && a.record() == b.record()
+    !a.is_mesh() && !b.is_mesh() && a.same_content(b)
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
@@ -1635,7 +1636,8 @@ fn open_linked(
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
     if let Some(row) = link.configuration {
         if part.doc.configs.row_identity(row) != link.configuration_identity {
-            return Err(format!("{shown}: configuration `{row}` was replaced; select a configuration again"));
+            let why = super::configuration_mismatch(&part.doc, row);
+            return Err(format!("{shown}: configuration `{row}` {why}; select a configuration again"));
         }
         part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
     }
@@ -3698,6 +3700,32 @@ mod tests {
             assert!(dir.join(name).is_file(), "{name}");
         }
         assert_eq!(names[..2], ["_AUX.scprt", "_nul.scprt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two components whose names differ only in Unicode form (`é` as one character, or as `e`
+    /// with a combining accent) are one file name on macOS: each still gets a part file of its own.
+    #[test]
+    fn split_all_gives_names_of_one_unicode_spelling_their_own_files() {
+        let dir = folder("split-forms");
+        let mut s = Session::default();
+        for (name, x, height) in [("\u{c9}tag\u{e8}re", 0, 10), ("E\u{301}tage\u{300}re", 20, 20)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": height, "corner": [x, 0, 0], "body_name": format!("H{height}")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let out = s.execute("component.split_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        let files: Vec<PathBuf> = out["parts"].as_array().unwrap().iter().map(|p| PathBuf::from(p["path"].as_str().unwrap())).collect();
+        let keys: std::collections::BTreeSet<String> = files.iter().map(|f| solidcraft_io::vfs::name_key(&f.to_string_lossy())).collect();
+        assert_eq!(keys.len(), 2, "{files:?}");
+        // Each part file holds its own component's box.
+        for (file, (body, volume)) in files.iter().zip([("H10", 1_000_000), ("H20", 2_000_000)]) {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": file}));
+            assert_eq!(volumes(&part).get(body), Some(&volume), "{}", file.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
