@@ -495,6 +495,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         marker,
         next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         next_component_color_index,
         occurrences,
