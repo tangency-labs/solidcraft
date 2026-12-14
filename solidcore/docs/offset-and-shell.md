@@ -278,13 +278,14 @@ passes the kernel's status. That mapping is open.
 
 ### 4.3 Room for an inward wall
 
-Before an inward shell or faces moved inward, ops asks `shell_wall_room` (`offset/wall_room.rs`)
-for a witness: a point inside the solid certified farther than the wall plus 5 tol from every
-offset face, so a cavity at least 10 tol (1e-4 mm) across, whatever the part's size or the wall
-(solidcraft#27213; the margin was max(10 tol, 1e-3 wall), which refused a 0.02 mm cavity under a
-12.49 mm wall). The search starts from 5 × 5 samples per face: a direct step of the wall plus
-10 tol inward, then a climb away from the nearest offset face that halves a step that would not
-go deeper, so it closes in on the middle of a slab or the centre of a ball. A witness is
+Before an inward shell or faces moved inward, ops asks `offset/wall_room.rs` for a witness:
+a point inside the solid certified farther from every offset face than the wall plus half the
+required cavity width. For a sealed shell the width is the body's zone tolerance, the separation
+used for distinct vertices. The constructed cavity is still checked by the shell operation.
+An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
+The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
+required width. Then it climbs away from the nearest offset face, halving a step that fails to
+gain depth, so it closes in on the middle of a slab or the centre of a ball. A witness is
 certified by lower bounds on the face distances: the exact distance from the whole plane or
 sphere for a face on one (`plane_distance_lower_bound`, `sphere_distance_lower_bound`), else
 the NURBS patches' (`face_distance_lower_bound`), which closes in on a cylinder, cone or torus
