@@ -184,7 +184,7 @@ use crate::topology::VertexId;
 mod imprint_ends;
 
 use super::p1::proto::{
-    are_connected, can_imprint, find_position_from_pcs, topo_dimension, ED_TOL_FACTOR,
+    are_connected, can_imprint, find_position_from_pcs, seam_curve, topo_dimension, ED_TOL_FACTOR,
 };
 use super::p1::{
     EdgeDefId, EdgeDefinition, ProtoEdgeId, ProtoGeometry, ProtoTopology, ProtoTopologyManager,
@@ -2991,13 +2991,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
     /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
-    /// stretch on a face that must be absorbed into `vd0` instead of creating a dangling degree-1
-    /// spur on that face.
+    /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face
+    /// or a spurious closed loop on a seam (tangency-labs/solidcore#3651).
     ///
     /// Absorbs only when:
-    /// - `vd0` lies on a face in at least one B-rep (sharp edge-edge crossings stay split),
-    /// - at most one other proto edge meets `pv` (so splitting `vd0` into two vertices joined by
-    ///   `pe` cannot close a face loop: at least one end would have no other edge on the face),
+    /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
+    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`
+    ///   and the whole stretch projects to one point there within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
     /// - every edge definition's certified convex hull stays within the grazing span around
@@ -3019,24 +3019,43 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let v0 = self.vd_ref(vd0)?;
         let on_face = v0.src_topo_type(1) == PointClassType::Face
             || v0.src_topo_type(2) == PointClassType::Face;
-        if !on_face {
-            return Ok(None);
-        }
-        let mut other_pes: Vec<ProtoEdgeId> = self
-            .proto_vertex(pv)
-            .ok_or(dangling("proto vertex is deleted"))?
-            .proto_edges()
-            .iter()
-            .copied()
-            .filter(|&other| other != pe)
-            .collect();
-        other_pes.sort_unstable();
-        other_pes.dedup();
-        if other_pes.len() > 1 {
-            return Ok(None);
-        }
         let centre = v0.position();
         let vd_tol = v0.tolerance(k);
+        let seam_axis = if on_face {
+            let mut other_pes: Vec<ProtoEdgeId> = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .proto_edges()
+                .iter()
+                .copied()
+                .filter(|&other| other != pe)
+                .collect();
+            other_pes.sort_unstable();
+            other_pes.dedup();
+            if other_pes.len() > 1 {
+                return Ok(None);
+            }
+            None
+        } else {
+            // Both copies would inherit the seam classification. If they split the
+            // seam at one place, the imprint closes a loop on the periodic face
+            // while the other operand gets two vertices on its trim.
+            if v0.src_topo_type(1) != PointClassType::Edge
+                || v0.src_topo_type(2) != PointClassType::Edge
+                || min2(centre.distance(pt0), centre.distance(pt1)) > vd_tol
+            {
+                return Ok(None);
+            }
+            let a = seam_curve(brep, v0.brep_point_classif(1))?;
+            let b = seam_curve(brep, v0.brep_point_classif(2))?;
+            let Some(CurveKind::Line(line)) = a.xor(b).map(Curve::kind) else {
+                return Ok(None);
+            };
+            let Some((_, axis)) = line.line_vector().length_and_unit() else {
+                return Ok(None);
+            };
+            Some(axis)
+        };
         if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
             return Ok(None);
         }
@@ -3063,6 +3082,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     || from_ends > chord_bound
                 {
                     return Ok(None);
+                }
+                if let Some(axis) = seam_axis {
+                    // Projection is linear. Twice the largest displacement bounds
+                    // the projected diameter, including hull error and rounding
+                    // of the unit direction, subtraction and dot product.
+                    let delta = hp - centre;
+                    let offset = delta.dot(axis).abs() + gamma(16) * delta.length() + err;
+                    if !offset.is_finite() || 2.0 * offset > min2(vd_tol, pe_tol) {
+                        return Ok(None);
+                    }
                 }
                 max_cover = max2(max_cover, needed);
                 hull.push((hp, err));

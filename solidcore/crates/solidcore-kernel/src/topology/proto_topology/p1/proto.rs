@@ -367,7 +367,7 @@ pub struct PositionFromPcs {
 /// # Errors
 ///
 /// Those of [`vertex::seam_edge`], [`vertex::is_seam_edge`] and [`edge::curve`].
-fn seam_curve<'g, O: ClassObject>(
+pub(in super::super) fn seam_curve<'g, O: ClassObject>(
     geometry: &'g impl ClassGeometry<O>,
     pc: &PointClassification<O>,
 ) -> Result<Option<&'g Curve>> {
