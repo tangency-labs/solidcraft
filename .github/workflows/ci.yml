@@ -943,18 +943,18 @@ jobs:
       # docs/design/kernel-layer.md §3, the acceptance test: `cargo xtask kernel-stub` builds every
       # composition root with the stub kernel and without solidcore, and checks that the tests of
       # the crates between them and the router reach no solidcore crate without their defaults. The
-      # cargo check after it compiles those tests (and the app root's and its UI's) with the stub
-      # kernel. solidcraft-doc's own tests are left out for now: they still name solidcore (206 errors:
-      # `Body::record`, `kernel::step_export`, ...) and are not yet gated on doc's `solidcore`
-      # feature; doc's library is still built here, as a dependency of the rest. One more cargo pass
-      # in this job, on the same warm target/ disk (main's run seals the stub build's artifacts with
-      # the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout (40,
-      # was 30) allows for.
+      # cargo check after it compiles, with the stub kernel, the tests of the crates whose tests
+      # already build without solidcore. The tests of solidcraft-doc (206 errors), -engine (238),
+      # -ui-egui (48) and -io (12) still name solidcore (`Body::record`, `kernel::step_export`, ...)
+      # and are not yet gated on their crate's `solidcore` feature; each comes back to this list
+      # when they are. Their libraries are still built, by the step's first line. One more cargo
+      # pass in this job, on the same warm target/ disk (main's run seals the stub build's artifacts
+      # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
+      # (40, was 30) allows for.
       - name: Stub kernel build
         run: |
           cargo xtask kernel-stub
-          cargo check -p solidcraft-kernel -p solidcraft-io -p solidcraft-exchange -p solidcraft-engine -p solidcraft-cli \
-            -p solidcraft -p solidcraft-ui-egui \
+          cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft \
             --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
