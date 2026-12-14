@@ -75,7 +75,11 @@
     "prefs.pen.wheel_slot": "Konum {number}"
   },
   "uk": {
-    "prefs.pen.wheel_slot": "Позиція {number}"
+    "prefs.pen.wheel_down": "Перемістити вниз",
+    "prefs.pen.wheel_hint": "Сім позицій за годинниковою стрілкою від верхньої. У власних колесах пункт «Більше» лишається для повного меню. Скидання відновлює колесо на основі вибору.",
+    "prefs.pen.wheel_selection": "З вибору",
+    "prefs.pen.wheel_slot": "Позиція {number}",
+    "prefs.pen.wheel_up": "Перемістити вгору"
   },
   "vi": {
     "prefs.pen.wheel_down": "Chuyển xuống",

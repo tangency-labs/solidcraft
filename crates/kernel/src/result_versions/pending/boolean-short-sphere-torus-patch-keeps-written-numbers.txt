@@ -1,0 +1,1 @@
+boolean: a sphere or torus face whose short patch does not prove the surface SMLib's test fits to it is read as the one it was written as, where the form proves that one (#31382)
