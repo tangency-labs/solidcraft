@@ -1024,10 +1024,6 @@ mod tests {
     /// about the mirrored centre and axis, and at each of its parameters is at the mirror
     /// image of the source's point. The body stays valid.
     fn a_mirrored_patch_is_the_torus(k: &mut Kernel, mut b: Brep, major: f64, minor: f64) {
-        eprintln!(
-            "PROBE {:?}",
-            crate::topology::brep::validation::standing(k, &mut b).map(|s| s.check)
-        );
         assert!(level2_valid(k, &mut b));
         let face = p1::faces(&b, None).unwrap()[0];
         let domain = b.face(face).unwrap().uv_domain;
