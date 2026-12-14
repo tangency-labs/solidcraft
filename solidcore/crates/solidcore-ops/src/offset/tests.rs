@@ -2856,6 +2856,7 @@ fn a_thin_plate_end_moves_inward_along_its_length() {
 /// An off-axis cut leaves two ends on a thin annulus. On one end, a straight
 /// inward ray can enter the bore before it reaches the requested depth.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_planar_cut_moves_inward_along_a_thin_ring() {
     all_fixes();
     let (outer, inner, height, cut) = (25.0, 23.0, 15.0, 15.0);
