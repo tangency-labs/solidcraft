@@ -1,0 +1,28 @@
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+index b5a503b..b036a9f 100644
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -1085,16 +1085,20 @@ impl Run {
+                     let needle=format!("var h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);");
+                     if src.contains(&needle) {
+                         eprintln!("rt nearest hook {fun}");
++                        let guard=if std::env::var("RT_SECONDARY_ONLY").as_deref()==Ok("1") {"ray.state.y!=MISS && "} else {""};
++                        eprintln!("primary protection={guard}");
+                         if fun=="fast_filtered" {
+-                            src=src.replacen(&needle,r#"
++                            let code=r#"
+                             var h=Hit(FAR,MISS,1u);
+                             if ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {
+                                 h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);
+                             }
+-                            if h.error!=0u {h=fast_filtered(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}"#,1);
++                            if h.error!=0u {h=fast_filtered(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}"#;
++                            let code=code.replacen("if ray.medium.w",&format!("if {guard}ray.medium.w"),1);
++                            src=src.replacen(&needle,&code,1);
+                             continue;
+                         }
+-                        src=src.replacen(&needle,&format!("var h=Hit(FAR,MISS,0u); if ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {{h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);}} else {{h.error=1u;}} if h.error!=0u {{h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}}"),1);
++                        src=src.replacen(&needle,&format!("var h=Hit(FAR,MISS,0u); if {guard}ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {{h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);}} else {{h.error=1u;}} if h.error!=0u {{h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}}"),1);
+                     }
+                 }
+                 src
