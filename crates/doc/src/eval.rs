@@ -4118,6 +4118,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::SurfaceTrim { with: None, tool, tool_body, curves, .. } if tool.is_some() || tool_body.is_some() || curves.is_some())
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved trims of a surface by a tool face, a cutting sheet or curves in a design with
+        // components, which cut a sheet of another, moved component where it is modelled rather
+        // than where the tool is shown, rebuild once.
+        "trim-tool-shown-frame".hash(&mut h);
+    }
     if (matches!(&f.kind, FeatureKind::SurfaceTrim { with: Some(_), .. })
         || matches!(f.kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. }))
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -8717,8 +8725,21 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::SurfaceBoundary { sketch, .. } => {
             read_mapped_sketch(&mut reads, sketch.0);
         }
-        FeatureKind::SurfaceTrim { curves: Some(c), .. } => {
-            read_mapped_sketch(&mut reads, c.sketch.0);
+        // A trim by a tool face, a cutting sheet or curves cuts its sheet where the sheet and the
+        // tool are shown (#31859): moving either one's part cuts it again.
+        FeatureKind::SurfaceTrim { body, tool, tool_body, curves, with, .. } => {
+            if with.is_none() && (tool.is_some() || tool_body.is_some() || curves.is_some()) {
+                reads.placed_body(st, body);
+                if let Some(tool) = tool {
+                    reads.placed_body(st, &tool.body);
+                }
+                if let Some(name) = tool_body {
+                    reads.placed_body(st, name);
+                }
+            }
+            if let Some(c) = curves {
+                read_mapped_sketch(&mut reads, c.sketch.0);
+            }
         }
         FeatureKind::SurfaceExtrude { sketch, .. } | FeatureKind::SurfaceRevolve { sketch, .. } if f.profile_frame.is_none() => {
             read_mapped_sketch(&mut reads, sketch.0);
@@ -27385,6 +27406,14 @@ fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
     groups.iter().all(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() <= 1)
 }
 
+/// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
+/// (#6478), as the kernel judges it ([`kernel::Body::blends_kept_apart_from`]): every group of
+/// faces the blends changed lies near the picks of exactly one copy, `copies` holding each copy's
+/// pick points.
+fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
+    after.blends_kept_apart_from(before, copies)
+}
+
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
 /// one blend of each copy after the other would make them. Each blend rebuilds the whole body and
 /// checks the whole result for openings, so one per copy grows with the copies: 96 copies of a
@@ -27447,25 +27476,23 @@ fn fillet_copies_together(
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
-    // No copy's edges may meet another copy's before any is blended: where they do (rounds on one
-    // shared face), nothing is blended here, so the one-by-one path does no work twice.
-    if !copies_apart(&before.body, &copies.concat(), found.len()) {
-        return Ok(false);
-    }
+    // Copies whose edges share no face or vertex cannot meet. Copies on one shared face (rims of
+    // holes on a plate's top) are blended together too, and their result is kept only where
+    // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
+    let apart = copies_apart(&before.body, &copies.concat(), found.len());
     // The first copy on its own: the faces one copy adds.
     let Some(made) = blend(&before, first)? else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
     let all = || -> Option<ModelBody> {
         let added = one.body.face_count().checked_sub(before.body.face_count())?;
-        // The other copies' edges, picked on that result, must not meet across copies.
+        // The other copies' edges, picked on that result.
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
-        if !copies_apart(&one.body, &pts, found.len()) {
-            return None;
-        }
+        let apart = apart && copies_apart(&one.body, &pts, found.len());
         let together = blend(&one, &pts).ok()??;
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
-        (expected == Some(together.body.face_count())).then(|| one.remade(together))
+        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
+            .then(|| one.remade(together))
     };
     let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
         // The first copy's blend is redone one by one: work done twice, counted for the tests.

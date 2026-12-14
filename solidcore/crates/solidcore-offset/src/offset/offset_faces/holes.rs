@@ -49,9 +49,9 @@ pub(super) struct Hole {
 /// A cylinder: a point of its axis, its unit axis, its radius, and the x axis of its own
 /// frame where it has one (so a drill along it starts its seam where the wall does).
 #[derive(Clone, Copy)]
-struct Cylinder {
+pub(super) struct Cylinder {
     origin: Vec3,
-    axis: Vec3,
+    pub(super) axis: Vec3,
     radius: f64,
     x_axis: Option<Vec3>,
 }
@@ -59,7 +59,7 @@ struct Cylinder {
 /// The cylinder face `f` lies on, exactly ([`analytic_of`]: its own surface, or a NURBS or
 /// sweep proved to be one, as an extruded circle is), or `None` for a face on another
 /// surface.
-fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Cylinder>> {
+pub(super) fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Cylinder>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };

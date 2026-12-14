@@ -6767,6 +6767,30 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
     }
 }
 
+/// Refs #6129: the triage's Ø20 x 20 cylinder stays curved and accepts a chamfer
+/// after a 10 mm modelled thread, rather than turning the whole body into facets.
+#[test]
+fn a_partly_threaded_cylinder_keeps_curved_faces_and_takes_a_chamfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":20}));
+    run(&mut s, "solid.thread", json!({"face":[10,0,15],"length":"10 mm","modeled":true}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert!(body["face_types"]["cylinder"].as_u64().unwrap_or(0) > 0, "{measured}");
+    let before = body["volume_mm3"].as_f64().unwrap();
+    // The M20 coarse groove (pitch 2.5) cannot reach below radius 8 mm:
+    // ISO 724 root radius = 10 - 1.226869 * 2.5 / 2 > 8.
+    assert!(before > PI * 8.0 * 8.0 * 20.0 && before < PI * 10.0 * 10.0 * 20.0, "{measured}");
+    run(&mut s, "solid.chamfer", json!({"edges":[[10,0,0]],"distance":0.5}));
+    let after = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(after["body_count"], 1);
+    assert_eq!(after["bodies"][0]["closed"], true);
+    // A 45-degree rim chamfer removes integral_0^d pi*(R²-(R-d+z)²) dz.
+    let removed = PI * (10.0 * 0.5 * 0.5 - 0.5 * 0.5 * 0.5 / 3.0);
+    assert!((before - after["bodies"][0]["volume_mm3"].as_f64().unwrap() - removed).abs() < 1e-6, "{after}");
+}
+
 /// Refs #4085: an automatic modelled thread on a 7 mm shaft used to choose M6
 /// and then refuse the shaft. ISO M7 has a 1 mm pitch. Its threaded solid must
 /// fit inside the original cylinder and contain the cylinder at its minor radius.

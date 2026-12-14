@@ -4837,9 +4837,13 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
-    // Every saved file carries the old default limit; it reads as no limit.
-    if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
-        p.agent_chat_turn_limit = 0;
+    // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
+    // limit, once. 24 chosen from then on (what "Limited" starts at) stays.
+    if !p.agent_chat_turn_limit_migrated {
+        if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
+            p.agent_chat_turn_limit = 0;
+        }
+        p.agent_chat_turn_limit_migrated = true;
     }
     // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
     // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
@@ -5081,6 +5085,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
+        o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
@@ -15481,6 +15486,14 @@ mod tests {
         assert_eq!(Prefs::default().agent_chat_turn_limit, 0);
         assert_eq!(migrate(lenient(&json!({"agent_chat_turn_limit": 24}))).agent_chat_turn_limit, 0, "the old default reads as no limit");
         assert_eq!(lenient(&json!({"agent_chat_turn_limit": 10})).agent_chat_turn_limit, 10);
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "msaa": "lots"})).agent_chat_turn_limit, 0);
+        // 24 is what "Limited" starts at: chosen now, it is still there after a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"agent_chat_turn_limit": crate::agent_chat::gate::SEEDED_TURN_LIMIT})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.agent_chat_turn_limit, 24, "a chosen limit stays on");
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "agent_chat_turn_limit_migrated": true, "msaa": "lots"})).agent_chat_turn_limit, 24);
     }
 
     #[test]
