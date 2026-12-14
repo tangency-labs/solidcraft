@@ -251,6 +251,53 @@ fn weld_size_up_to_clicked_in_the_live_panel_measures_and_lets_go() {
     assert!(error.is_some() || a.parse::<f64>().is_ok_and(|a| a > 0.0), "measured or refused: a {a:?}, error {error:?}");
 }
 
+/// pg2 W7 as he does it: the T's faces clicked in the view, Size up to's box clicked on screen,
+/// then the web's top clicked in the view (he saw nothing happen). The test above hands the
+/// dialog its event and picks; this one clicks, so a click lost on the way shows here.
+#[test]
+fn weld_size_up_to_clicked_on_screen_measures_and_lets_go() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    // the iso view looks from +x, -y, +z: the base's top right of the web and the web's +x face show
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.app.start("weld.create");
+    h.frames(2);
+    let looks = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().expect("the Weld panel stays open");
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.size_target_active, state.size_from, state.panel.size.a.clone(), d.inputs[0].items.clone(), d.error.clone())
+    };
+    for at in [[15.0, 0.0, 0.0], [4.0, 0.0, 15.0]] {
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(looks(&h).3.len(), 2, "the T's two faces picked: {:?}", looks(&h));
+    // as in the app: the bead's preview drawn before the box is clicked
+    h.frames_after_preview(3);
+    // the size row is below the card's fold: the widget step scrolls it up (its click lands on
+    // the row's label, which does nothing), then the box itself is clicked
+    h.step(&json!({"widget":"Size up to"})).unwrap();
+    h.frames_after_preview(2);
+    assert!(!looks(&h).0, "a click on the label arms nothing: {:?}", looks(&h));
+    // the web's top face, then its top edge on the +x side
+    for (what, reach) in [("face", [0.0, 0.0, 30.0]), ("edge", [4.0, 0.0, 30.0])] {
+        let at = solidcraft_ui_registry::rect_of("dialog:action:size_up_to").expect("Size up to's box is shown").center();
+        h.step(&json!({"click":[at.x, at.y]})).unwrap();
+        h.frames_after_preview(2);
+        assert!(looks(&h).0, "the box clicked is armed ({what}): {:?}", looks(&h));
+        h.step(&json!({"click":{"world":reach}})).unwrap();
+        h.frames_after_preview(3);
+        let (active, armed, a, picks, error) = looks(&h);
+        println!("W7 on screen, {what}: a {a:?}, armed {armed:?}, picks {picks:?}, error {error:?}");
+        assert!(!active, "the box lets go once the web's top {what} is clicked: a {a:?}, armed {armed:?}, picks {picks:?}, error {error:?}");
+        assert_eq!(picks.len(), 2, "the reach is no joint pick ({what}): {picks:?}");
+        assert!(error.is_some() || a.parse::<f64>().is_ok_and(|a| a > 0.0), "measured or refused ({what}): a {a:?}, error {error:?}");
+        // what he sees: the size box on screen shows the number measured, not its old text
+        assert!(error.is_some() || !h.widgets(&a).is_empty(), "the size box shows {a:?} ({what}): {:?}", h.widgets("3"));
+    }
+}
+
 #[test]
 fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     use crate::weld_panel::WeldType;
