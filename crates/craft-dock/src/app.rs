@@ -97,9 +97,8 @@ pub fn run(app: impl DockableApp, partner: Option<Partner>) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 
 fn run_docked(mut app: impl DockableApp) -> Result<()> {
-    let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() };
     // The shell shows the app's own title and menu while its host has it in a window of its own.
-    let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::protocol::UNDOCK], Vec::new(), &device)?;
+    let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::protocol::UNDOCK], Vec::new(), &crate::guest::default_device)?;
     let mut offscreen = OffscreenUi::new(&guest, app.name());
     let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
 
@@ -108,14 +107,14 @@ fn run_docked(mut app: impl DockableApp) -> Result<()> {
         if let Some(enabled) = step.tool_sets {
             env.enabled_tool_sets = if enabled.is_empty() { app.docked_default() } else { enabled };
         }
-        let repaint_delay = offscreen.frame(guest, target, |ui| {
+        let output = offscreen.frame(guest, target, |ui| {
             env.docked = !crate::undock::undocked(ui.ctx());
             app.ui(ui, &mut env);
         })?;
         if std::mem::take(&mut env.changed) {
             guest.tool_sets_changed(env.enabled_tool_sets.clone())?;
         }
-        Ok(crate::eframe_guest::Pass { repaint_delay, close: false })
+        Ok(crate::eframe_guest::Pass { repaint_delay: output.repaint_delay, close: false, window: output.window })
     })
 }
 
@@ -374,7 +373,12 @@ impl<A: DockableApp> eframe::App for Shell<A> {
                     ui.centered_and_justified(|ui| ui.label("The app is in a window of its own."));
                 } else {
                     let window = ui.ctx().input(|input| input.viewport().inner_rect);
-                    hosted.panel_at = window.map(|window| ui.max_rect().translate(window.min.to_vec2()));
+                    // The window system places windows in its own points, egui's times the zoom.
+                    let zoom = ui.ctx().zoom_factor();
+                    hosted.panel_at = window.map(|window| {
+                        let at = ui.max_rect().translate(window.min.to_vec2());
+                        egui::Rect::from_min_max((at.min.to_vec2() * zoom).to_pos2(), (at.max.to_vec2() * zoom).to_pos2())
+                    });
                     hosted.panel.show(ui, &mut hosted.host, render_state);
                 }
             });

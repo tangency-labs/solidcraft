@@ -194,6 +194,28 @@ enum Asked {
     UndockIn,
 }
 
+/// What the host does not send while the guest is in a window of its own: everything about the
+/// surfaces it does not show (their size, visibility, placement, camera, input and frames).
+fn about_surfaces(note: &HostNote) -> bool {
+    matches!(
+        note,
+        HostNote::Resize(_)
+            | HostNote::Shown(_)
+            | HostNote::FrameNext(_)
+            | HostNote::Pointer(_)
+            | HostNote::Key(_)
+            | HostNote::Text(_)
+            | HostNote::Focus(_)
+            | HostNote::Paste(_)
+            | HostNote::PartPlaced(_)
+            | HostNote::Camera(_)
+    )
+}
+
+/// How long a move between the panel and the guest's own window may take before it fails: opening
+/// a window and drawing its first frame takes a fraction of it.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub use crate::session::CLOSE_GRACE;
 
 pub struct Host {
@@ -260,6 +282,8 @@ pub struct Host {
     commands: commands::Side,
     /// The guest is in a window of its own (feature `undock`), from `undock.out` until `undock.in`.
     undocked: bool,
+    /// The last `undock.out` or `undock.in` sent: only its answer can change where the guest is.
+    last_move: Option<u64>,
 }
 
 impl Host {
@@ -325,6 +349,7 @@ impl Host {
             modifiers: egui::Modifiers::NONE,
             commands: commands::Side::default(),
             undocked: false,
+            last_move: None,
         })
     }
 
@@ -333,6 +358,13 @@ impl Host {
         let mut events = Vec::new();
         self.send_releases(&mut events);
         for expired in self.peer.expire(Instant::now()) {
+            // A move out that took too long is undone: the guest is taken back, whatever it did.
+            if matches!(expired.kind, Asked::UndockOut)
+                && self.last_move == Some(expired.req)
+                && let Err(e) = self.dock()
+            {
+                log::info!("the guest was not taken back after its move timed out: {e}");
+            }
             events.extend(failed(expired.req, expired.kind, expired.failure));
         }
         while self.exited.is_none() {
@@ -355,8 +387,8 @@ impl Host {
                     return;
                 }
                 // A guest that could not open its window stays in the host's surfaces.
-                if matches!(kind, Asked::UndockOut) && outcome.is_err() {
-                    self.undocked = false;
+                if matches!(kind, Asked::UndockOut) && outcome.is_err() && self.last_move == Some(req) {
+                    self.dock_state();
                 }
                 match answered(req, kind, outcome) {
                     Ok(event) => events.extend(event),
@@ -385,6 +417,7 @@ impl Host {
                     events.extend(failed(req, kind, session::ended(&reason)));
                 }
                 self.exited = Some(reason.clone());
+                self.undocked = false;
                 events.push(HostEvent::Exited(reason));
             }
         }
@@ -555,6 +588,9 @@ impl Host {
 
     /// Send `note` when its feature was agreed; a failed send ends the session.
     fn note(&mut self, events: &mut Vec<HostEvent>, note: HostNote) {
+        if self.undocked && about_surfaces(&note) {
+            return;
+        }
         if let Err(e) = self.peer.note(&note, Vec::new()) {
             let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
             self.take(events, ended);
@@ -564,6 +600,9 @@ impl Host {
     /// [`Host::note`] without anywhere to report a failure; the next `poll` reports the closed
     /// channel.
     fn note_quietly(&mut self, note: HostNote) {
+        if self.undocked && about_surfaces(&note) {
+            return;
+        }
         if let Err(e) = self.peer.note(&note, Vec::new()) {
             log::info!("{} was not sent: {e}", session::Message::name(&note));
         }
@@ -763,7 +802,6 @@ impl Host {
     /// now. A guest whose panel is hidden draws only its placed parts, or nothing, in that pass, so
     /// it keeps up with what the host sends it (a design, a view) without drawing its panel.
     pub fn begin_frame(&mut self) {
-        // Undocked, the guest's window paces it.
         if self.frame_requested && self.peer.is_running() && !self.undocked {
             self.frame_requested = false;
             let time_ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -966,17 +1004,38 @@ impl Host {
     /// its [`HostEvent::Undocked`] answer carries. Refused when the session did not agree
     /// [`crate::protocol::UNDOCK`].
     pub fn undock(&mut self, rect: Option<[f32; 4]>) -> Result<u64> {
-        let req = self.peer.request(Asked::UndockOut, &HostRequest::UndockOut(UndockOut { rect }), None)?;
+        let req = self.peer.request(Asked::UndockOut, &HostRequest::UndockOut(UndockOut { rect }), Some(MOVE_TIMEOUT))?;
         self.undocked = true;
+        self.last_move = Some(req);
         Ok(req)
     }
 
     /// Take the guest back into the host's surfaces (feature `undock`), which the caller shows
     /// again. Returns the request's id, which its [`HostEvent::Docked`] answer carries.
     pub fn dock(&mut self) -> Result<u64> {
-        let req = self.peer.request(Asked::UndockIn, &HostRequest::UndockIn(Empty {}), None)?;
-        self.undocked = false;
+        let req = self.peer.request(Asked::UndockIn, &HostRequest::UndockIn(Empty {}), Some(MOVE_TIMEOUT))?;
+        self.last_move = Some(req);
+        self.dock_state();
         Ok(req)
+    }
+
+    /// The guest is in the host's surfaces again: tell it how they are now, which it was not told
+    /// while it was out.
+    fn dock_state(&mut self) {
+        self.undocked = false;
+        self.send_resize();
+        self.note_quietly(HostNote::Shown(Shown { shown: self.shown }));
+        let popups = self.speaks(POPUPS);
+        let placed: Vec<HostNote> = self.parts.iter().map(|placed| placed.note(popups)).collect();
+        for note in placed {
+            self.note_quietly(note);
+        }
+        if let Some(camera) = self.camera {
+            self.note_quietly(HostNote::Camera(camera));
+        }
+        // The guest leaves its window without the keyboard; the host's next input gives it back.
+        self.focused.clear();
+        self.focus_sent = false;
     }
 
     /// Whether the guest is in a window of its own: from [`Host::undock`] until [`Host::dock`], or

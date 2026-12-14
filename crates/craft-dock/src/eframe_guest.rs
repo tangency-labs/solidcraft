@@ -16,7 +16,7 @@ use crate::envelope::Failure;
 use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
 use crate::protocol::{Surface, ToolSet, codes};
 use crate::session::{AppInfo, Reason};
-use crate::ui::{OffscreenUi, Target};
+use crate::ui::{OffscreenUi, Target, WindowFrame};
 use crate::{Error, Result};
 
 /// How the guest draws: what the app's window would be given.
@@ -86,11 +86,10 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);
     }
-    let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() };
     let parts = options.parts.clone();
     let mut guest = match &options.device {
         Some(device) => Guest::connect_with(app, tool_sets, &features, parts, device.as_ref())?,
-        None => Guest::connect_with(app, tool_sets, &features, parts, &default_device)?,
+        None => Guest::connect_with(app, tool_sets, &features, parts, &crate::guest::default_device)?,
     };
     let mut offscreen = OffscreenUi::with_options(&guest, &app.name, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
@@ -162,7 +161,7 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         if let Some(text) = output.copied {
             guest.copied(text)?;
         }
-        Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close) })
+        Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close), window: output.window })
     });
     app.on_exit();
     if result.is_err() {
@@ -190,6 +189,16 @@ pub(crate) struct Pass {
     pub repaint_delay: Duration,
     /// The app closed itself.
     pub close: bool,
+    /// What became of a pass drawn into the guest's own window.
+    pub window: Option<WindowFrame>,
+}
+
+/// The host's move the guest has made but not answered yet: answered once a frame is drawn in the
+/// new place.
+#[derive(Clone, Copy)]
+enum Move {
+    Out(u64),
+    In(u64),
 }
 
 /// How long to wait for a texture to come back when the host holds all of them.
@@ -226,8 +235,7 @@ pub(crate) fn pace(
     // The user closed the undocked window, or it failed: the host is told, and decides.
     let mut window_closed = false;
     let mut undocked = offscreen.undocked();
-    // The host's `undock.out` and `undock.in`, answered once a frame is drawn in the new place.
-    let mut moves: Vec<u64> = Vec::new();
+    let mut moving: Option<Move> = None;
     let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
     // A frame can be drawn into the window, or when the panel has a free texture, or when the host
     // hides the panel and only the placed parts are drawn.
@@ -346,11 +354,12 @@ pub(crate) fn pace(
                     changed = true;
                 }
                 GuestEvent::UndockOut { req, rect } => {
+                    overtake(guest, moving.take())?;
                     let rect = rect.map(|[x, y, width, height]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height)));
                     match offscreen.undock(guest, rect) {
                         Ok(()) => {
                             log::info!("undocked: drawing into a window of its own on the same device ({})", guest.adapter.get_info().name);
-                            moves.push(req);
+                            moving = Some(Move::Out(req));
                         }
                         Err(e) => guest.undock_answer(req, Err(Failure::refused(codes::UNDOCK_REFUSED, e.to_string())))?,
                     }
@@ -360,9 +369,10 @@ pub(crate) fn pace(
                     may_draw = true;
                 }
                 GuestEvent::UndockIn { req } => {
+                    overtake(guest, moving.take())?;
                     offscreen.dock();
                     log::info!("docked: drawing into the host's panel again");
-                    moves.push(req);
+                    moving = Some(Move::In(req));
                     undocked = false;
                     changed = true;
                     may_draw = true;
@@ -404,7 +414,10 @@ pub(crate) fn pace(
                 designs: std::mem::take(&mut designs),
             };
             let pass = draw(guest, offscreen, Target::Nothing, step)?;
-            if pass.close {
+            // Undocked, the app's own Close takes it back into the host, not away.
+            if pass.close && undocked {
+                window_closed = true;
+            } else if pass.close {
                 guest.goodbye(Reason::Closed);
                 return Ok(());
             }
@@ -442,11 +455,23 @@ pub(crate) fn pace(
             designs: std::mem::take(&mut designs),
         };
         let pass = draw(guest, offscreen, target, step)?;
-        for req in moves.drain(..) {
-            guest.undock_answer(req, Ok(()))?;
-        }
+        moving = match (moving, &pass.window) {
+            // In its own window once a frame shows there; a window that failed refuses the move, and
+            // the guest is back in the host's surfaces as the host thinks it is.
+            (Some(Move::Out(req)), Some(WindowFrame::Presented)) => guest.undock_answer(req, Ok(())).map(|()| None)?,
+            (Some(Move::Out(req)), Some(WindowFrame::Failed(reason))) => {
+                undocked = false;
+                guest.undock_answer(req, Err(Failure::refused(codes::UNDOCK_REFUSED, reason.clone()))).map(|()| None)?
+            }
+            // Back once a frame is drawn for the host's surfaces.
+            (Some(Move::In(req)), None) => guest.undock_answer(req, Ok(())).map(|()| None)?,
+            (still, _) => still,
+        };
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
-        if pass.close {
+        // Undocked, the app's own Close takes it back into the host, not away.
+        if pass.close && undocked {
+            window_closed = true;
+        } else if pass.close {
             guest.goodbye(Reason::Closed);
             return Ok(());
         }
@@ -455,5 +480,15 @@ pub(crate) fn pace(
         // tooltip); either way the frame is asked of the host when it is due.
         changed = pass.repaint_delay.is_zero();
         repaint_at = (!changed && pass.repaint_delay < Duration::from_secs(3600)).then(|| started + pass.repaint_delay);
+    }
+}
+
+/// Answer a move the host overtook with a newer one before it was done: one back in was done, one
+/// out had not shown yet.
+fn overtake(guest: &mut Guest, moving: Option<Move>) -> Result<()> {
+    match moving {
+        Some(Move::In(req)) => guest.undock_answer(req, Ok(())),
+        Some(Move::Out(req)) => guest.undock_answer(req, Err(Failure::refused(codes::UNDOCK_REFUSED, "taken back before its window showed"))),
+        None => Ok(()),
     }
 }
