@@ -816,6 +816,12 @@ pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -
     split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
+/// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
+/// the tool missed it).
+pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    split_or_none(body, faces, tool)
+}
+
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
@@ -1139,6 +1145,30 @@ pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
     (0..body.face_count())
         .filter_map(|i| body.planar_face(i))
         .any(|p| solidcore_ops::cap::is_square_plane_at_height(a3(p.origin), a3(p.normal()), a3(plane.origin), n, height, tol))
+}
+
+/// Whether the swept body's named end cap lies on the target plane and faces its specified side.
+pub fn has_sweep_end_cap_at(body: &Body, plane: &Plane, positive: bool) -> bool {
+    let Some(history) = body.history() else { return false };
+    let tol = body.record().tolerance.min(0.25 * body.size());
+    let normal = plane.normal();
+    history
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| face.origins.contains(&FaceOrigin::Cap { end: true }))
+        .filter_map(|(i, _)| body.planar_face(i))
+        .any(|cap| {
+            let outward = cap.normal();
+            solidcore_ops::revolve_plane::sweep_end_cap_faces(
+                [cap.origin.x, cap.origin.y, cap.origin.z],
+                [outward.x, outward.y, outward.z],
+                [plane.origin.x, plane.origin.y, plane.origin.z],
+                [normal.x, normal.y, normal.z],
+                positive,
+                tol,
+            )
+        })
 }
 
 /// The record edges of the section a split made (the faces with no origin in the body it

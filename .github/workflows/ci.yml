@@ -1191,8 +1191,8 @@ jobs:
               base="default() & $base"
             fi
           fi
-          junit=${CARGO_TARGET_DIR:-target}/nextest/$profile/junit.xml
-          rm -f "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
+          junit=target/nextest/$profile/junit.xml
+          rm -f "$junit" "target/nextest/ci/junit.xml"
           # Pull requests test the affected packages (scripts/ci/affected.py). They build the whole
           # workspace and select the packages' tests with a filter: `-p` for a few packages resolves
           # features for those alone, so most crates got other metadata than main's build and were
@@ -1234,8 +1234,8 @@ jobs:
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           # The timings are uploaded from the `ci` profile's place, whichever profile ran.
           if [ "$profile" != ci ] && [ -f "$junit" ]; then
-            mkdir -p "${CARGO_TARGET_DIR:-target}/nextest/ci"
-            cp "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
+            mkdir -p "target/nextest/ci"
+            cp "$junit" "target/nextest/ci/junit.xml"
           fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
@@ -1297,7 +1297,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit
-          path: ${{ env.CARGO_TARGET_DIR || 'target' }}/nextest/ci/junit.xml
+          path: target/nextest/ci/junit.xml
           retention-days: 7
 
   gpu-path-tests:
@@ -1408,7 +1408,7 @@ jobs:
           # queue, main and nightly all run every one of them, as before. `count` deals the tests
           # out in turn (27 each); `hash` split them 41/40/27 across three shards.
           # Graded against tests/KNOWN_FAILING_TESTS, as in Native Linux tests.
-          junit=${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml
+          junit=target/nextest/ci/junit.xml
           rm -f "$junit"
           # A UI-only change needs its progressive renderer, not the unrelated GPU crate tests.
           scope=(-p solidcraft-gpu -p solidcraft-ui-egui)
@@ -1431,7 +1431,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-gpu-${{ matrix.shard }}
-          path: ${{ env.CARGO_TARGET_DIR || 'target' }}/nextest/ci/junit.xml
+          path: target/nextest/ci/junit.xml
           retention-days: 7
 
   action-matrix:

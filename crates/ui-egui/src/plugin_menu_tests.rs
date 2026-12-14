@@ -2761,6 +2761,39 @@ fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungroup
     assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
 }
 
+/// #29501: a `-` among a group's entries is a line between their rows, in the ribbon button's
+/// menu and in the Plugins menu's nested group.
+#[test]
+fn ribbon_group_separator_draws_a_line_between_its_neighbours_in_both_menus() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups = serde_json::from_value(json!([{"label":"Gears","entries":["bevel","-","spur","-","inspect"]}])).unwrap();
+    app.plugin_menu.listed = vec![plugin];
+    let ids = |items: &[crate::ui_kit::Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&ribbon_group_rows(&app, "plugin_group:gears:0")), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    let menu = rows(&app);
+    // every entry is in the group, so the plugin's submenu holds the one nested group
+    assert_eq!(ids(&menu[3].children[0].children), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    assert_eq!(ribbon_buttons(&app).iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_group:gears:0"], "a separator is not a button");
+}
+
+/// A separator whose neighbour is left out of the menu does not end up first, last or doubled.
+#[test]
+fn ribbon_group_separators_collapse_around_entries_left_out() {
+    let group: solidcraft_engine::plugin::RibbonGroup =
+        serde_json::from_value(json!({"label":"Gears","entries":["a","-","b","-","c","-","d"]})).unwrap();
+    let shown = |keep: &[&str]| {
+        let rows = group_rows(&group, |name| keep.contains(&name.as_str()).then(|| crate::ui_kit::Item::action(name, name, "")));
+        rows.iter().map(|i| i.id.clone()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(shown(&["a", "b", "c", "d"]), "a - b - c - d");
+    assert_eq!(shown(&["b", "c", "d"]), "b - c - d", "none first");
+    assert_eq!(shown(&["a", "b", "c"]), "a - b - c", "none last");
+    assert_eq!(shown(&["a", "d"]), "a - d", "one line, not three");
+    assert_eq!(shown(&["c"]), "c");
+    assert_eq!(shown(&[]), "");
+}
+
 #[test]
 fn plugins_menu_without_ribbon_groups_is_unchanged() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
