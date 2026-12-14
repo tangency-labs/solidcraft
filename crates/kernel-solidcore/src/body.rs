@@ -6298,6 +6298,10 @@ mod lump_tests;
 mod mesh_memo_tests;
 
 #[cfg(test)]
+#[path = "mesh_shared_tests.rs"]
+mod mesh_shared_tests;
+
+#[cfg(test)]
 #[path = "contact_meshes_tests.rs"]
 mod contact_meshes_tests;
 
