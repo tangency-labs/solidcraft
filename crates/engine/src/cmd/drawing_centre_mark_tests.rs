@@ -902,6 +902,67 @@ fn a_dimension_between_centre_marks_lines_and_circles_follows_the_holes() {
     assert_eq!((a, b), (&CentreEnd::Mark(copied_mark), &CentreEnd::Line(copied_line)), "on the copies");
     assert_eq!(inspect(&mut s, &json!(ids::encode(copied.id)))["text"], "30.00");
 }
+fn centre_angle(view: u64, a: Value, b: Value) -> Value {
+    json!({"view": ids::encode(view), "kind": {"centre_angle": {"a": a, "b": b}}})
+}
+
+/// An angle between two radii of a pitch circle reads at its centre from one hole to the next, 120°
+/// for three holes and not the 60° between their lines; between centre lines, or a radius and a
+/// line, it reads the smaller angle between lines. It is lost while the circle is deleted, and an
+/// undo finds it again; a view copied with it copies it onto the copies. The other side of two
+/// radii and a hole the circle doesn't have are refused.
+#[test]
+fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
+    use solidcraft_doc::drawing::dimension::{AngleLine, DimensionKind};
+
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let line = |s: &mut Session, a: usize, b: usize| {
+        run(s, "drawing.center_line.add", json!({"view": on_view, "a": centre(rims[a]), "b": centre(rims[b]), "overshoot_mm": 2.0}))["line"].clone()
+    };
+    let (across, slanted) = (line(&mut s, 1, 2), line(&mut s, 0, 1));
+    let radius = |hole: usize| json!({"radius": {"circle": circle, "hole": hole}});
+    let value = |read: &Value| read["value"].as_f64().unwrap();
+
+    let at_centre = run(&mut s, DIMENSION_ADD, centre_angle(view, radius(0), radius(1)));
+    assert_eq!(at_centre["status"], "ok", "{at_centre}");
+    assert!((value(&at_centre) - 120.0).abs() < 1e-6, "from one hole to the next: {at_centre}");
+    let lines = run(&mut s, DIMENSION_ADD, centre_angle(view, json!({"line": across}), json!({"line": slanted})));
+    assert!((value(&lines) - 60.0).abs() < 1e-6, "{lines}");
+    let square = run(&mut s, DIMENSION_ADD, centre_angle(view, radius(0), json!({"line": across})));
+    assert!((value(&square) - 90.0).abs() < 1e-6, "{square}");
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let mut round = centre_angle(view, radius(0), radius(2));
+    round["kind"]["centre_angle"]["other_side"] = json!(true);
+    assert!(s.execute(DIMENSION_ADD, &round).is_err(), "no other side at the centre yet");
+    let why = s.execute(DIMENSION_ADD, &centre_angle(view, radius(0), radius(5))).unwrap_err().to_string();
+    assert!(why.contains("has no hole 5"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+
+    run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
+    let lost = run(&mut s, DIMENSION_INSPECT, json!({"dimension": at_centre["dimension"]}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert_eq!(lost["why"], format!("pitch circle `{}` no longer exists", circle.as_str().unwrap()), "{lost}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((value(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": at_centre["dimension"]}))) - 120.0).abs() < 1e-6);
+
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": on_view, "sheet": sheet}));
+    let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let copied_circle = d.centre_circles.iter().find(|c| c.view == copy_view).unwrap().id;
+    let at_copy = d
+        .dimensions
+        .iter()
+        .find(|x| x.view == copy_view && matches!(&x.kind, DimensionKind::CentreAngle { b: AngleLine::Radius { .. }, .. }))
+        .unwrap();
+    let DimensionKind::CentreAngle { a: AngleLine::Radius { circle: on, .. }, .. } = &at_copy.kind else { panic!("an angle at the centre") };
+    assert_eq!(*on, copied_circle, "on the circle's copy");
+    assert!((value(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(at_copy.id)}))) - 120.0).abs() < 1e-6);
+}
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date

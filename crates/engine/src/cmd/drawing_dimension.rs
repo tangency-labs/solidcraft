@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
-    ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_centres, check_chain_length,
+    AngleLine, Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge,
+    ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_centres, check_chain_length,
     check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
@@ -35,9 +35,9 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, ArrowResult, CandidateResult, CentreEndParam, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
-    EditParams, EditResult, FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam,
-    ToleranceParam,
+    AddParams, AngleLineParam, ArrowResult, CandidateResult, CentreEndParam, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet,
+    EdgeParam, EditParams, EditResult, FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam,
+    SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -75,7 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
              {centres: {a, b: each {mark: a centre mark's id}, {line_end: {line: a centre line's id, end: a or b}}, {line: a centre \
              line's id}, {circle: a pitch circle's id} (its centre), {point: a corner} or {edge: a straight edge}, the centre ones on \
              the same view; direction?, reading?: as a linear one's: between points as a linear one, square to a line (aligned and \
-             projected only), between two parallel lines; it follows the model through them and is lost while one is deleted}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
+             projected only), between two parallel lines; it follows the model through them and is lost while one is deleted}}, \
+             {centre_angle: {a, b: each {line: a centre line's id}, {edge: a straight edge} or {radius: {circle: a pitch circle's id, \
+             hole: its hole's number from 0}}, reading?, other_side?: as an angle's: between lines as an angle, between two radii of \
+             one pitch circle the angle at its centre from one hole to the other (no other_side)}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
@@ -210,6 +213,10 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             check_centres(&a, &b, direction, reading).map_err(|why| bad(ADD, why.to_string()))?;
             DimensionKind::Centres { a, b, direction, reading }
         }
+        KindParam::CentreAngle { a, b, reading, other_side } => {
+            let line_of = |line: AngleLineParam| angle_line(&record, view, line, &edge);
+            DimensionKind::CentreAngle { a: line_of(a)?, b: line_of(b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+        }
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
         KindParam::Cone { face: f } => DimensionKind::Cone { face: face(&f)? },
@@ -334,6 +341,26 @@ fn centre_end(
         }
         CentreEndParam::Point(point) => CentreEnd::Point(corner(&point)?),
         CentreEndParam::Edge(line) => CentreEnd::Edge(edge(&line)?),
+    })
+}
+
+/// Line `line` of a new angle between centre lines on view `view` of `record`: a centre line, or a
+/// radius of a pitch circle of the view through one of its holes, by id, or a straight edge picked
+/// as `edge` picks one.
+fn angle_line(record: &Drawing, view: u64, line: AngleLineParam, edge: &impl Fn(&EdgeParam) -> Result<ModelEdge>) -> Result<AngleLine> {
+    Ok(match line {
+        AngleLineParam::Line(line) => {
+            on_view(record.centre_line(line.0).map(|l| l.view), view, "centre line", line.0)?;
+            AngleLine::Line(line.0)
+        }
+        AngleLineParam::Edge(picked) => AngleLine::Edge(edge(&picked)?),
+        AngleLineParam::Radius { circle, hole } => {
+            let named = record.centre_circle(circle.0);
+            on_view(named.map(|c| c.view), view, "pitch circle", circle.0)?;
+            let through = named.and_then(|c| c.holes.get(hole)).cloned();
+            let hole = through.ok_or_else(|| bad(ADD, format!("pitch circle {} has no hole {hole}", ids::encode(circle.0))))?;
+            AngleLine::Radius { circle: circle.0, hole }
+        }
     })
 }
 
@@ -667,7 +694,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         }
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
-        DimensionKind::Pitch { .. } | DimensionKind::Centres { .. } => None,
+        DimensionKind::Pitch { .. } | DimensionKind::Centres { .. } | DimensionKind::CentreAngle { .. } => None,
     };
     found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
 }
@@ -694,7 +721,9 @@ fn slots(kind: &DimensionKind) -> String {
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
         DimensionKind::Pitch { .. } => "none: it measures a pitch circle by its id, so undo the circle's delete or dimension the circle again".into(),
-        DimensionKind::Centres { .. } => "none: it measures between centres, so undo a delete or dimension them again".into(),
+        DimensionKind::Centres { .. } | DimensionKind::CentreAngle { .. } => {
+            "none: it measures between centre annotations by their ids, so undo a delete or dimension them again".into()
+        }
     }
 }
 
@@ -987,7 +1016,7 @@ fn change(
             check_centres(a, b, to, read).map_err(|why| bad(EDIT, why.to_string()))?;
             (*direction, *reading) = (to, read);
         }
-        DimensionKind::Angle { reading, other_side, .. } => {
+        DimensionKind::Angle { reading, other_side, .. } | DimensionKind::CentreAngle { reading, other_side, .. } => {
             if set.direction.is_some() {
                 return Err(bad(EDIT, "an angle has no `direction`: it measures between its edges' lines"));
             }
@@ -1058,7 +1087,9 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
         DimensionKind::Linear { direction, reading, .. }
         | DimensionKind::Length { direction, reading, .. }
         | DimensionKind::Centres { direction, reading, .. } => (Some(*direction), Some(*reading), false, false),
-        DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
+        DimensionKind::Angle { reading, other_side, .. } | DimensionKind::CentreAngle { reading, other_side, .. } => {
+            (None, Some(*reading), *other_side, false)
+        }
         DimensionKind::Radial { diameter, .. } | DimensionKind::Pitch { diameter, .. } => (None, None, false, *diameter),
         DimensionKind::Chain { direction, .. }
         | DimensionKind::Baseline { direction, .. }

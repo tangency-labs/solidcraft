@@ -682,6 +682,9 @@ pub enum CentreObject {
     Mark(u64),
     Line(u64),
     Circle(u64),
+    /// A pitch circle's radial line through one of its holes: the circle, and the hole's number in
+    /// the circle's list.
+    Radius(u64, usize),
 }
 
 /// A manual centre annotation of a view on a sheet ([`centre_at`]).
@@ -692,10 +695,10 @@ pub struct CentreHit {
     /// How far the point is from it, on paper.
     pub distance_mm: f64,
     /// Its strokes as the sheet draws them, in paper millimetres from the sheet's lower-left corner:
-    /// what a tool shades. A pitch circle's round ones only.
+    /// what a tool shades. A pitch circle's round ones, or a radius's own.
     pub path: Vec<Seg2>,
     /// Its centre as the sheet draws it, on paper: a mark's, where its arms' lines cross, or a pitch
-    /// circle's. None for a line.
+    /// circle's. None for a line or a radius.
     pub centre: Option<Vec2>,
     /// How far its view is turned on its sheet, as `path` and `centre` are drawn ([`LineHit::turn`]).
     pub turn: crate::drawing_dimension_paper::Turn,
@@ -704,9 +707,9 @@ pub struct CentreHit {
 /// The manual centre annotation under `point_mm` on sheet `sheet` of the drawing open, within
 /// `band_mm`: of the strokes the sheet draws for its centre marks, centre lines and pitch circles,
 /// the nearest ([`nearest_stroke`]), as the sheet shows them now, drawing nothing
-/// ([`line_shown_at`]). A pitch circle's radial line through a hole isn't the circle, and an
-/// automatic mark has no record to name. What the Dimension tool weighs against the model line
-/// there to dimension to one.
+/// ([`line_shown_at`]). A pitch circle's radial line through a hole is that hole's radius, not the
+/// circle, and an automatic mark has no record to name. What the Dimension tool weighs against the
+/// model line there to dimension to one.
 pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
     // Asked as the pointer moves: a drawing with no manual centre annotation isn't looked at.
     let d = s.drawing(CMD)?;
@@ -723,33 +726,49 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
         },
         _ => None,
     };
-    // A pitch circle is picked by its round strokes, the others by all theirs.
-    let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
-    let counts = |object: CentreObject, item: &Item| !matches!(object, CentreObject::Circle(_)) || round(item);
-    let mut found: Option<(&Group, u64, CentreObject, f64)> = None;
+    let mut found: Option<(&Group, u64, CentreObject, usize, f64)> = None;
     for (group, (view, object)) in answer.scene.groups.iter().filter_map(|group| Some((group, object(group)?))) {
-        let strokes = group.items.iter().enumerate().filter(|(_, item)| counts(object, item));
-        if let Some((_, distance)) = nearest_indexed_stroke(strokes, point_mm, band_mm)
+        if let Some((at, distance)) = nearest_indexed_stroke(group.items.iter().enumerate(), point_mm, band_mm)
             && found.is_none_or(|(.., nearest)| distance <= nearest)
         {
-            found = Some((group, view, object, distance));
+            found = Some((group, view, object, at, distance));
         }
     }
-    let Some((group, view, object, distance_mm)) = found else { return Ok(None) };
+    let Some((group, view, mut object, at, distance_mm)) = found else { return Ok(None) };
+    let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
+    let circle_centre = group.items.iter().find_map(|item| match item {
+        Item::Stroke { path, .. } if round(item) => path.iter().find_map(|seg| match seg {
+            Seg2::Arc { center, .. } => Some(*center),
+            _ => None,
+        }),
+        _ => None,
+    });
+    // A pitch circle's other strokes are its radial lines, one hole's after another's.
+    let rays = match object {
+        CentreObject::Circle(_) => circle_centre.map(|centre| radial_rays(&group.items, centre, round)).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let ray = rays.get(at).copied().flatten();
+    if let (CentreObject::Circle(circle), Some(hole)) = (object, ray) {
+        object = CentreObject::Radius(circle, hole);
+    }
+    let shaded = |i: usize, item: &Item| match object {
+        CentreObject::Circle(_) => round(item),
+        CentreObject::Radius(..) => rays.get(i).copied().flatten() == ray,
+        CentreObject::Mark(_) | CentreObject::Line(_) => true,
+    };
     let path: Vec<Seg2> = group
         .items
         .iter()
-        .filter_map(|item| match item {
-            Item::Stroke { path, .. } if counts(object, item) => Some(path.iter().copied()),
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            Item::Stroke { path, .. } if shaded(i, item) => Some(path.iter().copied()),
             _ => None,
         })
         .flatten()
         .collect();
     let centre = match object {
-        CentreObject::Circle(_) => path.iter().find_map(|seg| match seg {
-            Seg2::Arc { center, .. } => Some(*center),
-            _ => None,
-        }),
+        CentreObject::Circle(_) => circle_centre,
         // Its arms lie on two lines through its centre, gapped or not: any two that cross meet there.
         CentreObject::Mark(_) => {
             let arms: Vec<[Vec2; 2]> = path
@@ -762,11 +781,40 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
             let first = arms.first().copied();
             first.and_then(|first| arms.iter().find_map(|arm| cad_geom::line_pair::crossing(first, *arm, solidcraft_geom::LINEAR_TOL).ok()))
         }
-        CentreObject::Line(_) => None,
+        CentreObject::Line(_) | CentreObject::Radius(..) => None,
     };
     let turn = crate::drawing_dimension_paper::Turn::of(s.drawing_scenes.views.get(&view).map_or(0.0, |entry| entry.view.rotation));
     Ok(Some(CentreHit { view, object, distance_mm, path, centre, turn }))
 }
+
+/// For each of a pitch circle's items, the number of the hole whose radial line it draws, or none
+/// for its round strokes: the circle draws one radial line per hole in its holes' order, each
+/// perhaps broken into pieces where a dimension crosses it, all on the ray from `centre` through
+/// the hole. A new ray is the next hole.
+fn radial_rays(items: &[Item], centre: Vec2, round: impl Fn(&Item) -> bool) -> Vec<Option<usize>> {
+    let mut last: Option<(Vec2, usize)> = None;
+    items
+        .iter()
+        .map(|item| {
+            let Item::Stroke { path, .. } = item else { return None };
+            if round(item) {
+                return None;
+            }
+            let way = path.first().and_then(|seg| (seg.point_at(0.5) - centre).normalized())?;
+            let hole = match last {
+                Some((before, hole)) if before.cross(way).abs() <= RAY_SINE && before.dot(way) > 0.0 => hole,
+                Some((_, hole)) => hole + 1,
+                None => 0,
+            };
+            last = Some((way, hole));
+            Some(hole)
+        })
+        .collect()
+}
+
+/// Two pieces of one radial line lie on one ray from the circle's centre: the sine between their
+/// ways is at most this, a millionth of a radian.
+const RAY_SINE: f64 = 1e-6;
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
 /// sheet a command asks to draw.

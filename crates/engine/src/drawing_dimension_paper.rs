@@ -15,7 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace, at_pitch_centre};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
@@ -489,6 +489,11 @@ fn pieces(
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
         (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
+        // Two radii of a pitch circle run out from its centre: the side the holes are on, as a cone's.
+        (DimensionKind::CentreAngle { a, b, other_side, .. }, &[a0, a1, b0, b1]) => {
+            let side = if at_pitch_centre(a, b) { (a1 - a0).dot(b1 - b0) < 0.0 } else { *other_side };
+            Some(vec![angular([a0, a1], [b0, b1], side, offset, place, text())?])
+        }
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
         // larger side when they are more than a right angle apart.
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
@@ -607,7 +612,7 @@ pub(crate) fn dragged(
             Ok((encode_text(&DimFrame::Linear { p0: *first, p1: *last, dir: coords.unit }, p).y, place))
         }
         // Its arc is the offset's size round the vertex, its text towards its place.
-        (DimensionKind::Angle { .. } | DimensionKind::Cone { .. }, &[a0, a1, b0, b1], _) => {
+        (DimensionKind::Angle { .. } | DimensionKind::Cone { .. } | DimensionKind::CentreAngle { .. }, &[a0, a1, b0, b1], _) => {
             let vertex = meet([a0, a1], [b0, b1]).ok_or(NotDragged::NoPlace)?;
             Ok(match drag {
                 Drag::Text(p) => (p.dist(vertex).copysign(offset), TextPlace::At([p.x, p.y])),

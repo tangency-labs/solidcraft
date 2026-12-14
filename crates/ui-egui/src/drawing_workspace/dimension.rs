@@ -83,11 +83,13 @@ impl CentrePicked {
     /// None for anything else, which has no one point or line.
     fn end(&self, app: &SolveApp) -> Option<Value> {
         match self {
-            CentrePicked::Centre(hit) => Some(match hit.object {
-                CentreObject::Mark(id) => json!({"mark": ids::encode(id)}),
-                CentreObject::Line(id) => json!({"line": ids::encode(id)}),
-                CentreObject::Circle(id) => json!({"circle": ids::encode(id)}),
-            }),
+            CentrePicked::Centre(hit) => match hit.object {
+                CentreObject::Mark(id) => Some(json!({"mark": ids::encode(id)})),
+                CentreObject::Line(id) => Some(json!({"line": ids::encode(id)})),
+                CentreObject::Circle(id) => Some(json!({"circle": ids::encode(id)})),
+                // A radius measures only an angle.
+                CentreObject::Radius(..) => None,
+            },
             CentrePicked::Model(picked) if picked.is_outline() => None,
             CentrePicked::Model(picked) => match picked.on_view() {
                 Shape::Straight(_) => Some(json!({"edge": picked.edge()})),
@@ -95,6 +97,39 @@ impl CentrePicked {
                 _ => None,
             },
         }
+    }
+
+    /// The line `drawing.dimension.add` takes for it in an angle between centre lines: a centre line
+    /// or a pitch circle's radius by id, or a straight model edge. None for anything else.
+    fn angle_line(&self) -> Option<Value> {
+        match self {
+            CentrePicked::Centre(hit) => match hit.object {
+                CentreObject::Line(id) => Some(json!({"line": ids::encode(id)})),
+                CentreObject::Radius(circle, hole) => Some(json!({"radius": {"circle": ids::encode(circle), "hole": hole}})),
+                CentreObject::Mark(_) | CentreObject::Circle(_) => None,
+            },
+            CentrePicked::Model(picked) if picked.is_outline() => None,
+            CentrePicked::Model(picked) => matches!(picked.on_view(), Shape::Straight(_)).then(|| json!({"edge": picked.edge()})),
+        }
+    }
+
+    /// Its line on the view's own axes, before the view's turn, for a line or a radius.
+    fn line_on_view(&self) -> Option<[Vec2; 2]> {
+        match self {
+            CentrePicked::Centre(hit) if matches!(hit.object, CentreObject::Line(_) | CentreObject::Radius(..)) => {
+                let (first, last) = (hit.path.first()?.point_at(0.0), hit.path.last()?.point_at(1.0));
+                Some([first, last].map(|p| hit.turn.back(p)))
+            }
+            CentrePicked::Centre(_) => None,
+            CentrePicked::Model(picked) => match picked.on_view() {
+                Shape::Straight(ends) => Some(ends),
+                _ => None,
+            },
+        }
+    }
+
+    fn is_radius(&self) -> bool {
+        matches!(self, CentrePicked::Centre(CentreHit { object: CentreObject::Radius(..), .. }))
     }
 
     /// Where it is on the view's own axes, before the view's turn: a point, or none for a line.
@@ -128,11 +163,25 @@ impl CentreDraft {
             let CentrePicked::Centre(CentreHit { object: CentreObject::Circle(circle), .. }) = &self.first else { return None };
             return Some(json!({"view": view, "kind": {"pitch": {"circle": ids::encode(*circle)}}, "text_to_mm": [at.x, at.y]}));
         };
-        let (a, b) = (self.first.end(app)?, second.end(app)?);
         let turn = match &self.first {
             CentrePicked::Centre(hit) => hit.turn,
             CentrePicked::Model(picked) => picked.turn,
         };
+        // Two lines that meet, or a pitch circle's radius with a line: the angle between them, in
+        // the sector the pointer is in; two radii, the angle at the circle's centre.
+        if let Some((one, other)) = self.first.line_on_view().zip(second.line_on_view()) {
+            let meet = smaller_angle(one, other);
+            let radii = (self.first.is_radius(), second.is_radius());
+            if meet.is_some() || radii.0 || radii.1 {
+                let (a, b) = (self.first.angle_line()?, second.angle_line()?);
+                let t = turn.back(at);
+                let outside = |(vertex, d0, sweep): (Vec2, Vec2, f64)| !(in_sector(d0, sweep, t - vertex) || in_sector(-d0, sweep, t - vertex));
+                let other_side = !(radii.0 && radii.1) && meet.is_some_and(outside);
+                let kind = json!({"centre_angle": {"a": a, "b": b, "other_side": other_side}});
+                return Some(json!({"view": view, "kind": kind, "line_through_mm": [at.x, at.y]}));
+            }
+        }
+        let (a, b) = (self.first.end(app)?, second.end(app)?);
         let direction = match (self.first.point_on_view(), second.point_on_view()) {
             (Some(p), Some(q)) => axis_name(linear_axis(p, q, turn.back(at))),
             _ => "aligned",
