@@ -1625,11 +1625,12 @@ impl Annotation {
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, and a
-    /// balloon's number its parts list and the design's parts.
+    /// drawing's unit and language, a
+    /// balloon's number its parts list and the design's parts, and a dimension on centre annotations
+    /// those annotations: where they are, and how far their strokes run along its extension lines.
     fn reads_document(&self) -> bool {
         match self {
-            Annotation::Dimension(_) => false,
+            Annotation::Dimension(d) => !d.kind.centre_annotations().is_empty(),
             Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }

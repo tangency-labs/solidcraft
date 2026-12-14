@@ -6072,6 +6072,41 @@ fn a_dimension_does_not_break_the_centre_line_it_measures() {
     assert!(near(&pieces, &[(115.0, 164.0), (166.0, 185.0)]), "only the other dimension breaks it: {pieces:?}");
     assert_eq!(bytes(&crossed.scene), bytes(&built(&s, sheet).scene));
 }
+/// A dimension square to a centre line uses the line as its extension line there (#32487): while the
+/// line runs past the dimension line, the dimension draws no extension line of its own up it. With
+/// the line's overshoot cut to 2 mm the dimension line lies past it, and its extension line starts a
+/// gap past the line's new end. The provider reads it again on the line's edit alone, as a one-shot
+/// build draws it.
+#[test]
+fn a_dimension_square_to_a_centre_line_starts_its_extension_line_past_the_line() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let kind = json!({"centres": {"a": {"line": ids::encode(line)}, "b": {"point": [0, 0, 20]}}});
+    let own = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": kind}));
+    let dimension = ids::decode(own["dimension"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": own["dimension"], "set": {"text": {"at": [0.0, 20.0]}}}));
+    // The strokes of the dimension that run up the sheet at the line's x.
+    let up_the_line = |view: &SheetView| {
+        let Item::Stroke { path, .. } = &group_of(&view.scene, line).items[0] else { panic!("expected stroke") };
+        let x = path[0].start().x;
+        let strokes = group_of(&view.scene, dimension).items.iter().filter_map(|item| match item {
+            Item::Stroke { path, .. } => Some((path[0].start(), path[path.len() - 1].end())),
+            _ => None,
+        });
+        strokes.filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 && (a.y - b.y).abs() > 1e-6).collect::<Vec<_>>()
+    };
+    let long = settled(&mut s, sheet);
+    assert_eq!(up_the_line(&long), Vec::new(), "the line serves as the extension line");
+
+    run(&mut s, "drawing.center_line.edit", json!({"line": ids::encode(line), "overshoot_mm": 2.0}));
+    let short = settled(&mut s, sheet);
+    let ends = pieces_along_y(group_of(&short.scene, line));
+    let top = ends.iter().flat_map(|(a, b)| [*a, *b]).fold(f64::MIN, f64::max);
+    let extension = up_the_line(&short);
+    assert_eq!(extension.len(), 1, "an extension line past the shorter line: {extension:?}");
+    let start = extension[0].0.y.min(extension[0].1.y);
+    assert!((start - (top + crate::drawing_dimension_paper::GAP_MM)).abs() < 1e-6, "a gap past the line's end at {top}: {extension:?}");
+    assert_eq!(bytes(&short.scene), bytes(&built(&s, sheet).scene));
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]
