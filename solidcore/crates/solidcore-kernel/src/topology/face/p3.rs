@@ -113,6 +113,8 @@ use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
+use crate::geom::check_memo;
+use crate::geom::content::{ContentId, Digest};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
@@ -1170,9 +1172,80 @@ fn planar_loop_orientation(
     )
 }
 
-/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// Not upstream: the key of the 3D walk of a face loop ([`loop_orientation_walk`]), the digest
+/// of all it reads: face `f`'s surface, tolerance and parameter domain
+/// ([`check_memo::surface_id`]); for each of `edgeuses` in order its sense and its edge's curve,
+/// interval and tolerance ([`check_memo::edge_geometry_id`]); the B-rep's tolerance, which sets
+/// the floor of the planar shortcut ([`planar_loop_orientation`]); all under the kernel's inputs
+/// ([`check_memo::salt`]). The walk reads no vertex position and not the face's sense on its
+/// surface. Its answer is a function of these alone (its sample budget and passes are
+/// constants), so a loop met again with the same content walks to the same answer: a blend's
+/// candidate results, refused and built again with other edges, carry the same corner patch,
+/// each walked again at seconds a time. `None` when the memo is off, or a part has no digest (a
+/// blend's own definition).
+fn loop_walk_key(k: &Kernel, b: &Brep, f: FaceId, edgeuses: &[EdgeuseId]) -> Option<ContentId> {
+    let mut d = Digest::new();
+    d.tag(0x100F);
+    d.hashed(&check_memo::salt(k, false)?);
+    d.hashed(&check_memo::surface_id(b, f)?);
+    d.f64(b.tolerance());
+    d.usize(edgeuses.len());
+    for &eu in edgeuses {
+        d.hashed(&eu1::orientation(b, eu).ok()?);
+        d.hashed(&check_memo::edge_geometry_id(b, eu1::edge(b, eu).ok()??)?);
+    }
+    Some(d.finish())
+}
+
+/// Upstream's `SmOrientType` code of `o`, as the check memo keeps it.
+const fn orient_code(o: OrientType) -> u8 {
+    match o {
+        OrientType::Unknown => 0,
+        OrientType::Same => 1,
+        OrientType::Opposite => 2,
+    }
+}
+
+/// The orientation of upstream's `SmOrientType` code `code` ([`orient_code`]).
+const fn orient_of_code(code: u8) -> OrientType {
+    match code {
+        1 => OrientType::Same,
+        2 => OrientType::Opposite,
+        _ => OrientType::Unknown,
+    }
+}
+
+/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses
+/// ([`loop_orientation_walk`]). Not upstream: without `uv_bounds` asked for, an answer the walk
+/// gave before for the same content is taken ([`loop_walk_key`]); the walk reads nothing else
+/// and changes nothing, so its answer is the same.
 fn loop_orientation_3d(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+    uv_bounds: Option<&mut Extent2d>,
+) -> Result<OrientType> {
+    let key = if uv_bounds.is_none() {
+        loop_walk_key(k, b, f, edgeuses)
+    } else {
+        None
+    };
+    if let Some(found) = key.and_then(|key| check_memo::loop_walk(k, key)) {
+        return Ok(orient_of_code(found));
+    }
+    #[cfg(test)]
+    tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
+    let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
+    if let Some(key) = key {
+        check_memo::keep_loop_walk(k, key, orient_code(found));
+    }
+    Ok(found)
+}
+
+/// The defining-geometry walk itself (upstream's).
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn loop_orientation_walk(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -3450,7 +3523,7 @@ mod tests {
     use crate::geom::object::{NotifyOperation, ObjectRef};
     use crate::kernel::Kernel;
     use crate::math::det;
-    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
     use crate::primitive::api_trim_ops::create_planar_faces;
     use crate::topology::edge::NotifyEnv;
     use crate::topology::loopuse::notify_ref;
@@ -3464,6 +3537,156 @@ mod tests {
         pub(super) static EDGE_USE_WALKS: Cell<u64> = const { Cell::new(0) };
         /// Vertex uses a face's notifications pass the notice to ([`super::notify_loops`]).
         pub(crate) static VERTEX_USE_NOTICES: Cell<u64> = const { Cell::new(0) };
+        /// 3D walks of a face loop run ([`super::loop_orientation_3d`]).
+        pub(super) static LOOP_WALKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A face loop's 3D walk met again with the same content takes the answer the walk gave
+    /// before, without walking: a blend's candidate results, each refused and built again,
+    /// carried the same corner patch, walked again at seconds a time. With the memos off (the
+    /// check's verify mode) it walks every time, to the same answer.
+    #[test]
+    fn a_loop_walked_before_is_not_walked_again() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        let second = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        // A copy of the body, built anew: the same content, the same answer, no walk.
+        let copy = create_planar_faces(&mut k, &curves).unwrap();
+        let copy_face = copy.faces().ids().next().unwrap();
+        let copy_outer = copy.face(copy_face).unwrap().loops[0];
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &copy, copy_face, copy_outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1);
+        // The verify mode walks each time.
+        k.memoize_curve_caches = false;
+        let off = walks();
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - off, 2);
+    }
+
+    /// The B-rep's tolerance is in the walk's key: it sets the floor of the planar shortcut
+    /// inside the walk, so a loop of arcs on a plane that the shortcut settles at one B-rep
+    /// tolerance and hands to the sampled walk at another is walked again under the other, not
+    /// given the first's kept answer.
+    #[test]
+    fn a_loop_under_another_brep_tolerance_is_walked_again() {
+        let half = |from: f64, to: f64| {
+            Curve::from(create_arc(crate::math::Point3::ZERO, 30.0, from, to).unwrap())
+        };
+        let curves = [half(0.0, 180.0), half(180.0, 360.0)];
+        let mut k = Kernel::default();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let (lu, _) = super::lu1::loop_loopuses(&b, outer).unwrap();
+        let edgeuses = super::lu1::edgeuses(&b, lu, None, None).unwrap();
+        let fine = b.tolerance();
+        // a floor (2 tol L, L about 190 mm) well past the disc's area (about 2,830 mm²)
+        let coarse = 100.0;
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_some());
+        let fine_key = super::loop_walk_key(&k, &b, face, &edgeuses).unwrap();
+        b.set_tolerance(coarse);
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_none());
+        assert_ne!(
+            super::loop_walk_key(&k, &b, face, &edgeuses).unwrap(),
+            fine_key
+        );
+        b.set_tolerance(fine);
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let at_fine = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 1);
+        b.set_tolerance(coarse);
+        let at_coarse = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 2, "not the fine tolerance's kept answer");
+        assert_eq!(at_coarse, at_fine);
+        // each tolerance's answer is kept under its own key
+        b.set_tolerance(fine);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            at_fine
+        );
+        assert_eq!(walks() - before, 2);
+    }
+
+    /// The 3D walk of a loop through a singular point of its surface, the apex of a cone
+    /// sector: asked
+    /// again, it is the memo's answer, without walking; the verify mode walks again, to the
+    /// same answer. (The primitive's UV trims join up at the apex, so
+    /// [`super::compute_loop_orientation`] takes the UV path there; the walk is asked for
+    /// directly, as the check's 3D request does.)
+    #[test]
+    fn a_loop_through_a_cone_apex_is_walked_once() {
+        let mut k = Kernel::default();
+        // a quarter of the cone: the walk of a whole cone's loop ends on another periodic
+        // copy of its start, which is Unknown
+        let b = crate::primitive::api_primitives::create_partial_cone(
+            &mut k,
+            crate::math::Point3::ZERO,
+            20.0,
+            0.0,
+            30.0,
+            0.0,
+            90.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                b.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .unwrap();
+        let apex_loop = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap();
+        assert_ne!(first, super::OrientType::Unknown);
+        assert_eq!(walks() - before, 1);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        k.memoize_curve_caches = false;
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 2, "the verify mode walks");
     }
 
     #[derive(Debug)]

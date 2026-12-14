@@ -2552,7 +2552,7 @@ fn saved_tangent_plane_follows_a_verified_merged_surface_alias() {
     let body = &state.bodies[hit.body];
     assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], format!("F{}:side:c", id(&cold, "Base")));
     let plane = crate::view::construction_planes(&cold).into_iter().find(|p| p.1 == "Touch").unwrap().2;
-    assert!(cad_geom::sketch::plane_normal(&plane).dot(Vec3::X) > 1.0 - 1e-10);
+    assert!(cad_geom::sketch::plane_normal(&plane).x > 1.0 - 1e-10);
     assert!((plane.origin.x - 5.0).abs() < 1e-10);
     // Two joined cylinders: pi * r² * (h1 + h2) = 500 pi mm³.
     assert!(has_volume(&cold, "Body1", 500.0 * std::f64::consts::PI));
