@@ -42,61 +42,61 @@
 
 use std::collections::{HashMap, HashSet};
 
-use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
-use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
+use solidcore::blend::blend_corner::crossing_ends::{CrossingEndPlan, plan as crossing_end_plan};
+use solidcore::blend::blend_corner::mixed_saddle::{MixedSaddlePlan, mixed_saddle_plan};
 use solidcore::blend::blend_corner::rollover::{
-    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
-    RollOverKind,
+    RollOver, RollOverKind, chain_off_seams, concave_chain, concave_chain_ends, has_end_arc,
+    is_concave_chain,
 };
 use solidcore::blend::blend_corner::separate_ends::{
-    plan as separate_end_plan, SectionKind, SeparateEndPlan,
+    SectionKind, SeparateEndPlan, plan as separate_end_plan,
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, law_corner_where_it_closes, BlendRefusal, NotBlendable,
-    SetbackTooShortWhy,
+    BlendRefusal, NotBlendable, SetbackTooShortWhy, chain_continuation, chains_among,
+    law_corner_where_it_closes,
 };
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    turn_seams, TurnedSeam,
+    TurnedSeam, seam_turns_for_open_round, seam_turns_off_chain, seams_back,
+    sphere_seam_turns_off_chain, turn_seams,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    BAND_CHAIN_TANGENCY, FilletObject, FilletSession,
 };
-use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fit_search::candidate_under;
-use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
+use solidcore::blend::pinched_wall::{PinchedWall, plan as pinched_wall_plan};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
-use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
+use solidcore::blend::touching_faces::{TouchingRound, plan as touching_plan, round_face};
 use solidcore::error::blend::BlendFailure;
-use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::geom::attribute::{Attribute, AttributeHandle, AttributeHandlers, Behavior, ids};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
-use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
-use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
-use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
+use solidcore::topology::brep::p3::{DeleteFaceOptions, brep_copy, brep_copy_mapped, delete_face};
+use solidcore::topology::brep::p5::{StitchAndOrientOptions, stitch_and_orient};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
+use solidcore::topology::{EdgeId, FaceId, VertexId, edge, vertex};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
+use crate::body::{Body, Contract, Expect, FinishJudge, Proof, finish, finish_under};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -108,13 +108,13 @@ mod rim_cone;
 mod room;
 mod wall_carried_down;
 pub use carry_on::{
-    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
-    StepFailure,
+    Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure, carry_on, carry_on_loop,
+    fill_past_rim,
 };
 pub use rim_cone::chamfer_end_by_cone;
-pub use room::{band_room, BandRoom, EndRoom, Room};
+pub use room::{BandRoom, EndRoom, Room, band_room};
 pub use solidcore::blend::fit_search::{
-    fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
+    FIT_CANDIDATES, FitRefusal, FitSearch, fit_step, largest_that_fits,
 };
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
@@ -6327,7 +6327,7 @@ pub fn fill_past_rim_ordered(
     edges: &[usize],
     reach: f64,
 ) -> Result<Option<FillPastRim>> {
-    use solidcore::blend::fill_past_rim::{plan, Bound, Piece};
+    use solidcore::blend::fill_past_rim::{Bound, Piece, plan};
     use solidcore_record::{Loop2, Region2, Seg2, Vec2};
     if edges.is_empty() || !size_ok(reach) {
         return Err(Error::Argument);
@@ -6547,7 +6547,7 @@ fn blend_running_out(
     judge: Option<FinishJudge>,
     narrow_only: bool,
 ) -> Result<Option<Vec<usize>>> {
-    use solidcore::blend::run_out::{plan, plan_past_narrow_ends, RunOutKind};
+    use solidcore::blend::run_out::{RunOutKind, plan, plan_past_narrow_ends};
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
         Blend::Round => RunOutKind::Round,

@@ -11,23 +11,23 @@
 //!   on (the wedges left out), less the walls' foot carried down, taken off the body;
 //! - the pieces joined, the result checked, and the body takes it.
 
+use solidcore::EntityRef;
 use solidcore::blend::wall_carried_down::{
-    edge_between, lie_on, marks_of, may_apply, plan, same_volume, stands_upright, Prism, Stroke,
-    TangentEnd, WallCarriedDown,
+    Prism, Stroke, TangentEnd, WallCarriedDown, edge_between, lie_on, marks_of, may_apply, plan,
+    same_volume, stands_upright,
 };
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::math::Vec3;
 use solidcore::topology::{Brep, EdgeId};
-use solidcore::EntityRef;
 
 use super::{
-    blend_expect, blend_impl_in, done, picked_on, untagged, Asked, Blend, BlendOptions, Blended,
-    Corners, EdgeTurn, InTurn, Picked, TurnMade, PICKED_ID, TURN_MADE_ID,
+    Asked, Blend, BlendOptions, Blended, Corners, EdgeTurn, InTurn, PICKED_ID, Picked,
+    TURN_MADE_ID, TurnMade, blend_expect, blend_impl_in, done, picked_on, untagged,
 };
 use crate::body::{Body, Expect};
-use crate::boolean::{boolean_with, BooleanOp};
+use crate::boolean::{BooleanOp, boolean_with};
 use crate::session::{read_body, with_body};
-use crate::sweep::{extrude, Curve, DraftCorner};
+use crate::sweep::{Curve, DraftCorner, extrude};
 use crate::{Error, FitKind, Result, RoomReason};
 
 /// The call's name in the session's records.

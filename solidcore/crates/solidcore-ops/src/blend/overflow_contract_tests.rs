@@ -15,8 +15,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::blend::{blend, Blend, Corners};
-use crate::{session, Body};
+use crate::blend::{Blend, Corners, blend};
+use crate::{Body, session};
 use serde_json::Value;
 use solidcore_record::brep::Brep;
 

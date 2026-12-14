@@ -193,9 +193,9 @@ fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
 #[test]
 fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     use solidcore::primitive::api_primitives::{create_box, create_plane};
-    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-    use solidcore::topology::brep::SolidTest;
     use solidcore::topology::NamingScheme;
+    use solidcore::topology::brep::SolidTest;
+    use solidcore::topology::brep::validation::{CheckLevel, check_brep};
     let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
     let moved = |k: &mut Kernel| {
         let mut b = boxed(k);
@@ -205,15 +205,19 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     };
     let mut k = Kernel::default();
     let mut input = boxed(&mut k);
-    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
-        .unwrap()
-        .is_valid());
+    assert!(
+        check_brep(&mut k, &mut input, CheckLevel::Level2)
+            .unwrap()
+            .is_valid()
+    );
     let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
 
     let mut made = moved(&mut k);
-    assert!(!check_brep(&mut k, &mut made, CheckLevel::Level2)
-        .unwrap()
-        .is_valid());
+    assert!(
+        !check_brep(&mut k, &mut made, CheckLevel::Level2)
+            .unwrap()
+            .is_valid()
+    );
     assert_eq!(
         done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
         Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
@@ -246,9 +250,11 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
 
     // a sheet's result is not held to it
     let mut input = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
-    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
-        .unwrap()
-        .is_valid());
+    assert!(
+        check_brep(&mut k, &mut input, CheckLevel::Level2)
+            .unwrap()
+            .is_valid()
+    );
     let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
     let mut made = moved(&mut k);
     assert_eq!(
@@ -266,8 +272,8 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
 fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward() {
     use solidcore::primitive::api_primitives::create_box;
     use solidcore::topology::brep::p1::regions;
-    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-    use solidcore::topology::brep::{is_outward_solid, SolidTest};
+    use solidcore::topology::brep::validation::{CheckLevel, check_brep};
+    use solidcore::topology::brep::{SolidTest, is_outward_solid};
     let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
     let mut k = Kernel::default();
     let mut input = boxed(&mut k);
@@ -275,9 +281,11 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
         let g = input.region_mut(r).unwrap();
         g.is_void = 1 - g.is_void;
     }
-    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
-        .unwrap()
-        .is_valid());
+    assert!(
+        check_brep(&mut k, &mut input, CheckLevel::Level2)
+            .unwrap()
+            .is_valid()
+    );
     let mut copy = brep_copy(&mut k, &input).unwrap();
     assert!(!is_outward_solid(&mut k, &mut copy).unwrap());
     let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();

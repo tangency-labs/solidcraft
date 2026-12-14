@@ -15,20 +15,20 @@ use super::ball_regular::{ball_section_at, rolls_a_ball};
 use super::fit_size::BallSearch;
 use super::tangent_rollover::{classify, contact_at, is_ball_at, off, side_of};
 use super::{FilletBody, FilletObject, FilletSession, SolverObject};
-use crate::blend::blend_refusal::{continuation_at, law_ends_apart, round_too_small, BlendRefusal};
+use crate::blend::blend_refusal::{BlendRefusal, continuation_at, law_ends_apart, round_too_small};
+use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_executive::p1::SmoothSequenceAccess;
 use crate::blend::fillet_executive::p3::{FilletExecutive, FitKind};
-use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
 use crate::blend::fillet_standard_solver::p1::FilletLaw;
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{
-    Bound, Failure, Fit, FitMeasure, SolidError, TargetEdge, SM_ERR, SM_ERR_INVALID_INPUT,
+    Bound, Failure, Fit, FitMeasure, SM_ERR, SM_ERR_INVALID_INPUT, SolidError, TargetEdge,
 };
 use crate::math::Point3;
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, edge};
 use crate::{EntityRef, Kernel, Result};
 
 const OP: &str = "blend::fillet_executive::session::edge_refusals";
