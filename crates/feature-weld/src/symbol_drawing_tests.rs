@@ -712,7 +712,7 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     unpatterned(draw(&n, a(IdentificationLine::Above)));
 }
 
-const EVERY_KIND: [Kind; 20] = [
+const EVERY_KIND: [Kind; 21] = [
     Kind::Fillet,
     Kind::SquareButt,
     Kind::SingleVButt,
@@ -729,11 +729,50 @@ const EVERY_KIND: [Kind; 20] = [
     Kind::ResistanceSpot,
     Kind::Seam,
     Kind::ResistanceSeam,
+    Kind::Stake,
     Kind::Stud,
     Kind::Surfacing,
     Kind::BackingRun,
     Kind::BackingStrip,
 ];
+
+/// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
+/// reference line; 5.13 and Table 6 No. 5.3: its size d, the width at the faying surface, to its
+/// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.
+#[test]
+fn a_stake_weld_stands_on_its_point_sized_at_the_faying_surface() {
+    let seam = WeldSide { kind: Kind::Seam, size: Some(Size::Nominal(2.4)), length_mm: None, intermittent: None, contour: None };
+    let n = Weld { arrow_side: Some(seam), other_side: Some(fillet(5.0)), all_round: false, field: false, tail: None };
+    let bare = n.clone().as_stake(None).arrow_side.unwrap();
+    assert_eq!((bare.kind, bare.size), (Kind::Stake, None), "no width yet: no size");
+    let n = n.as_stake(Some(1.62));
+    let stake = n.arrow_side.clone().unwrap();
+    assert_eq!((stake.kind, stake.size), (Kind::Stake, Some(Size::Nominal(1.62))));
+    assert_eq!(n.other_side.as_ref().unwrap().kind, Kind::Fillet);
+    let one = Weld { other_side: None, ..n };
+    let d = draw(&one, Convention::Iso2553_2019B);
+    let triangle: Vec<(Vec2, Vec2)> = d
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Stroke { path, closed: true, .. } if path.len() == 3 => {
+                Some(path.iter().filter_map(|s| if let Seg2::Line { a, b } = s { Some((*a, *b)) } else { None }).collect())
+            }
+            _ => None,
+        })
+        .unwrap();
+    // the point sits on the reference line; the base, across from it, is half as wide as it stands high
+    let point = triangle[0].1;
+    assert!(reference_strokes(&d).iter().any(|(a, _)| (a.y - point.y).abs() < 1e-9), "{triangle:?}");
+    let (base_a, base_b) = triangle[2];
+    assert!((base_a.y - base_b.y).abs() < 1e-9, "{triangle:?}");
+    assert!(((base_a.y - point.y).abs() - 2.0 * (base_a.x - base_b.x).abs()).abs() < 1e-9, "{triangle:?}");
+    assert!(d.text.iter().any(|t| t.text == "1.62"), "{:?}", d.text.iter().map(|t| &t.text).collect::<Vec<_>>());
+    // AWS A2.4:2012 has no stake weld symbol: the seam's circle, no triangle
+    let aws = draw(&one, Convention::AwsA2_4_2020);
+    assert!(!aws.items.iter().any(|item| matches!(item, Item::Stroke { path, closed: true, .. } if path.len() == 3)));
+    assert!(aws.items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if matches!(path.as_slice(), [Seg2::Arc { .. }]))));
+}
 
 #[test]
 fn every_kind_draws_on_either_side_in_every_convention() {

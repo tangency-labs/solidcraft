@@ -280,6 +280,16 @@ pub struct WeldPanelState {
     /// How an edge weld's cap turns its path's corners, by its place in
     /// [`solidcraft_engine::doc::weld::CORNERS`]: mitred (the default), rounded, wrapped.
     pub corners: usize,
+    /// How a fillet's beads meet round an outside corner of its path: wrapped (0, the default)
+    /// or mitred (1). Rounded is wrapped on a fillet, whose root runs on the corner.
+    pub fillet_corners: usize,
+    /// Corners clicked in the view to turn on their own, against the Corners choice (pg2 W2),
+    /// saved with the weld.
+    pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
+    /// The path's corners as the preview's builder tells them: each one's point, how it turns
+    /// (mitred, rounded or wrapped), and whether it can turn another way. Drawn in the view to be
+    /// clicked.
+    pub preview_corners: Vec<([f64; 3], &'static str, bool)>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -287,6 +297,14 @@ pub struct WeldPanelState {
     /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
     /// rod or a tube): all around by itself, so no ends and no other side are offered.
     pub closed_run: bool,
+    /// A seam weld is a stake weld, as read from the parts (its pick on a skin with a web
+    /// standing under it): its own size sketch and its depth into the web.
+    pub stake: bool,
+    /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
+    /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
+    pub stake_size: Option<f64>,
+    /// A point of a sketch is among the picks: "All points of this sketch" is offered.
+    pub sketch_points: bool,
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
@@ -385,11 +403,17 @@ impl Default for WeldPanelState {
             last_end: 0,
             sharp_mitre: false,
             corners: 0,
+            fillet_corners: 0,
+            corners_at: Vec::new(),
+            preview_corners: Vec::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
             all_around: false,
             closed_run: false,
+            stake: false,
+            stake_size: None,
+            sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
@@ -471,6 +495,54 @@ impl WeldPanelState {
             }
         };
         &mut self.sections[at]
+    }
+
+    /// How a corner not clicked turns: the Corners choice of the weld type shown.
+    pub fn corner_default(&self) -> &'static str {
+        if self.weld_type == WeldType::Edge {
+            solidcraft_engine::doc::weld::CORNERS.get(self.corners).copied().unwrap_or("mitred")
+        } else if self.fillet_corners == 1 {
+            "mitred"
+        } else {
+            "wrapped"
+        }
+    }
+
+    /// How a click turns a corner that turns `now` (pg2 W2): a fillet's swaps between mitred and
+    /// wrapped, an edge weld's goes on through mitred, rounded and wrapped.
+    pub fn corner_next(&self, now: &str) -> &'static str {
+        let shapes = solidcraft_engine::doc::weld::CORNERS;
+        if self.weld_type == WeldType::Edge {
+            let k = shapes.iter().position(|c| *c == now).unwrap_or(0);
+            shapes.get((k + 1) % shapes.len()).copied().unwrap_or("mitred")
+        } else if now == "mitred" {
+            "wrapped"
+        } else {
+            "mitred"
+        }
+    }
+
+    /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
+    /// corner turned back to the Corners choice is no longer kept on its own.
+    pub fn turn_corner(&mut self, at: [f64; 3], now: &str) {
+        let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
+            (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
+        };
+        let next = self.corner_next(now);
+        self.corners_at.retain(|c| !same(c));
+        if next != self.corner_default() {
+            self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });
+        }
+    }
+
+    /// "Wrap all corners": the clicked corners forgotten and the Corners choice set to wrapped.
+    pub fn wrap_all_corners(&mut self) {
+        self.corners_at.clear();
+        if self.weld_type == WeldType::Edge {
+            self.corners = 2;
+        } else {
+            self.fillet_corners = 0;
+        }
     }
 
     /// Where the length `number` of a side's row stands on its run (6d), its own start and length
@@ -605,7 +677,13 @@ impl WeldPanelState {
                     letters.push("h");
                 }
             }
-            WeldType::Seam => letters.push("w"),
+            WeldType::Seam => {
+                letters.push("w");
+                // a stake weld's depth into the web
+                if self.stake {
+                    letters.push("s");
+                }
+            }
         }
         letters
     }
@@ -721,6 +799,8 @@ pub enum WeldPanelEvent {
     WeldStretch(usize, usize),
     /// The fillet's size measured up to the last pick.
     SizeUpTo,
+    /// Every lone point of the sketch a point was picked from, as places of their own.
+    AllSketchPoints,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
     /// The panel's symbol look made the design's default (W79).

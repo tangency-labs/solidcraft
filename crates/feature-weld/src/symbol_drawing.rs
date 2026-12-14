@@ -69,6 +69,9 @@ pub enum Kind {
     Seam,
     /// A resistance seam, between the sheets: drawn on the middle of the reference line.
     ResistanceSeam,
+    /// A stake weld, a beam weld through a flange into the web under it (ISO 2553:2019 3.23,
+    /// Table 1 No. 22): a narrow triangle standing on its point.
+    Stake,
     Stud,
     Surfacing,
     /// A backing run on the side away from a groove weld.
@@ -96,6 +99,7 @@ impl Kind {
             Self::ResistanceSpot => "resistance spot",
             Self::Seam => "seam",
             Self::ResistanceSeam => "resistance seam",
+            Self::Stake => "stake",
             Self::Stud => "stud",
             Self::Surfacing => "surfacing",
             Self::BackingRun => "backing run",
@@ -121,12 +125,29 @@ impl Kind {
 
     /// The kinds that take one plain size (a diameter, a width, a thickness).
     fn takes_nominal(self) -> bool {
-        matches!(self, Self::Edge | Self::Plug | Self::Spot | Self::ResistanceSpot | Self::Seam | Self::ResistanceSeam | Self::Stud | Self::Surfacing)
+        matches!(
+            self,
+            Self::Edge
+                | Self::Plug
+                | Self::Spot
+                | Self::ResistanceSpot
+                | Self::Seam
+                | Self::ResistanceSeam
+                | Self::Stake
+                | Self::Stud
+                | Self::Surfacing
+        )
     }
 
     /// A spot weld, made by resistance or by fusion.
     pub fn is_spot(self) -> bool {
         matches!(self, Self::Spot | Self::ResistanceSpot)
+    }
+
+    /// The shape drawn for this kind: AWS A2.4:2012 has no stake weld symbol, so there a stake
+    /// weld keeps the seam's.
+    fn drawn(self, aws: bool) -> Self {
+        if aws && self == Self::Stake { Self::Seam } else { self }
     }
 
     /// Drawn on the middle of the reference line, whichever side it is given on.
@@ -271,6 +292,20 @@ fn dimension(value: f64) -> Result<()> {
 }
 
 impl Weld {
+    /// A seam's symbol drawn as the stake weld it is (laid through a flange into a web), sized by
+    /// `d`, its width at the faying surface (ISO 2553:2019 5.13, Table 6 No. 5.3), or with no
+    /// size while it has none. Other kinds are kept.
+    #[must_use]
+    pub fn as_stake(mut self, d: Option<f64>) -> Self {
+        for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
+            if matches!(side.kind, Kind::Seam | Kind::ResistanceSeam | Kind::Stake) {
+                side.kind = Kind::Stake;
+                side.size = d.map(Size::Nominal);
+            }
+        }
+        self
+    }
+
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
@@ -451,7 +486,7 @@ impl Weld {
         let right = labels.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.width_mm).fold(0.0, f64::max);
         let mut symbol_width = g;
         for s in [&self.arrow_side, &self.other_side].into_iter().flatten() {
-            symbol_width = symbol_width.max(elementary_size(s.kind, aws, g)?.0);
+            symbol_width = symbol_width.max(elementary_size(s.kind.drawn(aws), aws, g)?.0);
         }
         let x = 3.0 * h + left;
         let end = x + symbol_width + right + 3.0 * h;
@@ -505,9 +540,9 @@ impl Weld {
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
                 let (y, sign) = position(side);
-                let (w, height) = elementary_size(s.kind, aws, g)?;
+                let (w, height) = elementary_size(s.kind.drawn(aws), aws, g)?;
                 let y = if s.kind.is_centred() { y - sign * height / 2.0 } else { y };
-                elementary(&mut drawing.items, s.kind, x, y, w, sign * height, d);
+                elementary(&mut drawing.items, s.kind.drawn(aws), x, y, w, sign * height, d);
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
                     // kernel takes each as its own direction.
@@ -657,6 +692,7 @@ fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
         (Kind::Edge, _) => (0.6 * g, g),
         (Kind::Plug | Kind::BackingStrip, _) => (1.2 * g, 0.6 * g),
         (Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud, _) => (g, g),
+        (Kind::Stake, _) => (0.5 * g, g),
         (Kind::Surfacing, _) => (1.6 * g, 0.4 * g),
         (Kind::BackingRun, _) => (g, 0.5 * g),
     })
@@ -762,6 +798,8 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
                 stroke(items, vec![line(center.x - reach, center.y + reach, center.x + reach, center.y - reach)], false, d);
             }
         }
+        // its point on the line, its base away from it
+        Kind::Stake => stroke(items, vec![line(x, y + h, x + w / 2.0, y), line(x + w / 2.0, y, x + w, y + h), line(x + w, y + h, x, y + h)], true, d),
         // two beads side by side on the surface
         Kind::Surfacing => {
             let (sign, radius) = (h.signum(), w / 4.0);

@@ -202,6 +202,102 @@ fn weld_size_up_to_box_takes_the_next_pick_once_and_lets_go() {
     assert!(!state.panel.size_target_active);
 }
 
+/// pg2 W7: Size up to through the live panel, as clicked: the T's two faces picked in the view,
+/// the box clicked (orange), then the face the weld reaches picked: the box lets go and the size
+/// is measured or refused, never left waiting (he saw it stay orange).
+#[test]
+fn weld_size_up_to_clicked_in_the_live_panel_measures_and_lets_go() {
+    use crate::weld_panel::WeldType;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &state.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
+    };
+    // what the weld reaches: the web's top, 30 above the base
+    let (base, web, reach) =
+        (face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]), face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0]), face("Web", [0.0, 0.0, 1.0], [0.0, 0.0, 30.0]));
+    h.app.start("weld.create");
+    h.frames(2);
+    let click_in_view = |h: &mut crate::scenario::Harness, sel: Sel| {
+        let session = &h.app.session;
+        h.app.dialog.as_mut().expect("the Weld panel is open").pick(session, sel);
+        h.frames(3);
+    };
+    click_in_view(&mut h, base);
+    click_in_view(&mut h, web);
+    let looks = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().expect("the Weld panel stays open");
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.weld_type, state.panel.size_target_active, state.panel.size.a.clone(), d.inputs[0].items.len(), d.error.clone())
+    };
+    assert_eq!(looks(&h).0, WeldType::Fillet, "the T's faces mean a fillet");
+    // the box clicked: the event its pick box sends (the size row is off the harness's screen)
+    let mut d = h.app.dialog.take().expect("the Weld panel is open");
+    assert!(event(&mut h.app, &mut d, WeldPanelEvent::SizeUpTo));
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert!(looks(&h).1, "the box clicked is armed (orange): {:?}", looks(&h));
+    click_in_view(&mut h, reach);
+    let (_, active, a, picks, error) = looks(&h);
+    assert!(!active, "the box lets go once the reach is picked: a {a:?}, {picks} picks, error {error:?}");
+    assert_eq!(picks, 2, "the reach is no joint pick");
+    // (the number is weld.size_up_to's, tested in the engine: here only that one arrives)
+    println!("W7 size up to: a {a:?}, error {error:?}");
+    assert!(error.is_some() || a.parse::<f64>().is_ok_and(|a| a > 0.0), "measured or refused: a {a:?}, error {error:?}");
+}
+
+/// pg2 W7 as he does it: the T's faces clicked in the view, Size up to's box clicked on screen,
+/// then the web's top clicked in the view (he saw nothing happen). The test above hands the
+/// dialog its event and picks; this one clicks, so a click lost on the way shows here.
+#[test]
+fn weld_size_up_to_clicked_on_screen_measures_and_lets_go() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    // the iso view looks from +x, -y, +z: the base's top right of the web and the web's +x face show
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.app.start("weld.create");
+    h.frames(2);
+    let looks = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().expect("the Weld panel stays open");
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.size_target_active, state.size_from, state.panel.size.a.clone(), d.inputs[0].items.clone(), d.error.clone())
+    };
+    for at in [[15.0, 0.0, 0.0], [4.0, 0.0, 15.0]] {
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(looks(&h).3.len(), 2, "the T's two faces picked: {:?}", looks(&h));
+    // as in the app: the bead's preview drawn before the box is clicked
+    h.frames_after_preview(3);
+    // the size row is below the card's fold: the widget step scrolls it up (its click lands on
+    // the row's label, which does nothing), then the box itself is clicked
+    h.step(&json!({"widget":"Size up to"})).unwrap();
+    h.frames_after_preview(2);
+    assert!(!looks(&h).0, "a click on the label arms nothing: {:?}", looks(&h));
+    // the web's top face, then its top edge on the +x side
+    for (what, reach) in [("face", [0.0, 0.0, 30.0]), ("edge", [4.0, 0.0, 30.0])] {
+        let at = solidcraft_ui_registry::rect_of("dialog:action:size_up_to").expect("Size up to's box is shown").center();
+        h.step(&json!({"click":[at.x, at.y]})).unwrap();
+        h.frames_after_preview(2);
+        assert!(looks(&h).0, "the box clicked is armed ({what}): {:?}", looks(&h));
+        h.step(&json!({"click":{"world":reach}})).unwrap();
+        h.frames_after_preview(3);
+        let (active, armed, a, picks, error) = looks(&h);
+        println!("W7 on screen, {what}: a {a:?}, armed {armed:?}, picks {picks:?}, error {error:?}");
+        assert!(!active, "the box lets go once the web's top {what} is clicked: a {a:?}, armed {armed:?}, picks {picks:?}, error {error:?}");
+        assert_eq!(picks.len(), 2, "the reach is no joint pick ({what}): {picks:?}");
+        assert!(error.is_some() || a.parse::<f64>().is_ok_and(|a| a > 0.0), "measured or refused ({what}): a {a:?}, error {error:?}");
+        // what he sees: the size box on screen shows the number measured, not its old text
+        assert!(error.is_some() || !h.widgets(&a).is_empty(), "the size box shows {a:?} ({what}): {:?}", h.widgets("3"));
+    }
+}
+
 #[test]
 fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     use crate::weld_panel::WeldType;
@@ -612,6 +708,47 @@ fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
     assert_eq!(state.panel.sections, dialog.panel.sections);
 }
 
+/// pg2 W2: the corners the preview tells reach the panel; a click turns a corner the other way,
+/// saved by its point, and a corner turned back to the Corners choice is no longer kept; Edit
+/// Weld keeps the clicked corners; Wrap all corners forgets them and sets the choice to wrapped.
+#[test]
+fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_them() {
+    use crate::weld_panel::WeldType;
+    let (a, b) = ([0.0, 0.0, 0.0], [40.0, 0.0, 0.0]);
+    let preview = |corners| solidcraft_engine::weld_beads::WeldPreview { corners, ..Default::default() };
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(WeldType::Fillet);
+    show_preview(&mut dialog, Ok(preview(vec![(a, "wrapped", true), (b, "wrapped", false)])));
+    assert_eq!(dialog.panel.preview_corners, vec![(a, "wrapped", true), (b, "wrapped", false)]);
+    dialog.panel.turn_corner(a, "wrapped");
+    assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"mitred"}]));
+    // built again it reads mitred: a click turns it back to wrapped, the Corners choice
+    show_preview(&mut dialog, Ok(preview(vec![(a, "mitred", true), (b, "wrapped", false)])));
+    dialog.panel.turn_corner(a, "mitred");
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // with Corners set to mitred, a corner clicked to wrapped is kept
+    dialog.panel.fillet_corners = 1;
+    dialog.panel.turn_corner(a, "mitred");
+    assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"wrapped"}]));
+    let mut app = app();
+    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    assert_eq!(app.session.doc.welds[0].settings.corners_at, dialog.panel.corners_at);
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+    assert_eq!(state.panel.corners_at, dialog.panel.corners_at);
+    dialog.panel.wrap_all_corners();
+    assert!(dialog.panel.corners_at.is_empty() && dialog.panel.fillet_corners == 0);
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // no clicked corners for a weld type whose corners do not turn
+    dialog.panel.turn_corner(b, "wrapped");
+    dialog.panel.pick_type(WeldType::Butt);
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // an edge weld's corner goes on through mitred, rounded and wrapped
+    dialog.panel.pick_type(WeldType::Edge);
+    assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c)), ["rounded", "wrapped", "mitred"]);
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;
@@ -632,6 +769,13 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(params(&dialog).unwrap()["corners"], "rounded");
     dialog.panel.pick_type(WeldType::Butt);
     assert!(params(&dialog).unwrap()["corners"].is_null());
+    // a fillet's own choice (pg2): wrapped by default, sent as nothing; mitred when chosen
+    dialog.panel.pick_type(WeldType::Fillet);
+    assert!(params(&dialog).unwrap()["corners"].is_null());
+    dialog.panel.fillet_corners = 1;
+    assert_eq!(params(&dialog).unwrap()["corners"], "mitred");
+    dialog.panel.fillet_corners = 0;
+    dialog.panel.pick_type(WeldType::Butt);
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;

@@ -37,8 +37,8 @@
 //!   ([`plate`]).
 
 use solidcraft_kernel::api::Vec3;
-pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, BeadStop, JointRead, Meet, Placed, Run, Size, StopCause};
+pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
@@ -187,6 +187,9 @@ pub struct FilletWeld<'a> {
     pub start_at: Option<[f64; 3]>,
     /// The ends of each span: at its start and at its end.
     pub ends: [End; 2],
+    /// How two beads meet round an outside corner of the path: wrapped round it or mitred, single
+    /// corners as picked, and whether the corners are read back ([`Fillet::corners`]).
+    pub corner: OutsideCorners,
     /// The document's standard family and the weld's quality level, for the notices.
     pub family: Family,
     pub level: Level,
@@ -377,6 +380,8 @@ pub struct Fillet {
     /// The row is laid over several joints meeting end to end (#24180 W10): `run` is the path's
     /// two ends (one point where it closes), not a straight run to drag From/To along.
     pub chained: bool,
+    /// The path's outside corners of two beads, as `body` turns them (pg2 W2).
+    pub corners: Vec<CornerRead>,
 }
 
 /// Where a row starts: face `face` of the weld's part `part` (0 its part, then its others in
@@ -514,11 +519,11 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     // a row over several edges: each edge's own stretches, within its stops where it has some
     let mut bodies = groups.iter().map(|(shapes, spans, along)| {
         let within = if along.is_empty() { within.clone() } else { stretches_within(along, &within) };
-        bead::weld(weld.part, &runs, sagitta, spans, &within, *shapes)
+        bead::weld(weld.part, &runs, sagitta, spans, &within, *shapes, &weld.corner)
     });
-    let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
-    let more = bodies.collect::<std::result::Result<Vec<Body>, KernelError>>()?;
-    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained })
+    let (body, corners) = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
+    let more = bodies.map(|b| b.map(|(body, _)| body)).collect::<std::result::Result<Vec<Body>, KernelError>>()?;
+    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, corners })
 }
 
 /// Each edge's stretches `along` (#24180 W10) within its stretches `stops` (one per edge, or none;
@@ -1463,8 +1468,13 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     hole_notices(&parts, &joints, &numbers, sagitta, &spans, &mut notices)?;
     let mut bodies = Vec::with_capacity(groups.len());
     let mut stopped = Vec::new();
+    let mut corners = Vec::new();
     for (shapes, group, along) in &groups {
-        let (body, at) = bead::weld_among(&parts, &joints, sagitta, group, *shapes, &stops, along)?;
+        let (body, at, read) = bead::weld_among(&parts, &joints, sagitta, group, *shapes, &stops, along, &weld.corner)?;
+        // the first body's corners: the one `body` below
+        if bodies.is_empty() {
+            corners = read;
+        }
         bodies.push(body);
         for s in at {
             if !stopped.contains(&s) {
@@ -1483,7 +1493,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let mut bodies = bodies.into_iter();
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)?;
     let more: Vec<Body> = bodies.collect();
-    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained })
+    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, corners })
 }
 
 /// The width of a fillet's face, between its toes, at the angle `angle` (radians) between its
@@ -1566,6 +1576,7 @@ mod tests {
             start: None,
             start_at: None,
             ends: [End::Square; 2],
+            corner: OutsideCorner::Wrap.into(),
             family: Family::Iso,
             level: Level::C,
         }

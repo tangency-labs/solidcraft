@@ -209,7 +209,14 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     let (Some(pa), Some(pb)) = (part(a), part(b)) else {
         return Ok(None);
     };
-    let Some(joint) = joint_of(settings, [pa, pb], DEFAULT_REACH_MM)? else {
+    // the usual reach first, then as far as the weld bridges (a V on a strip: 22 mm), as the weld
+    // tool looks: searched that far at once, a thin plate's far edges read as joints too
+    let wide = crate::weld_joints::max_gap(settings, None).map_or(DEFAULT_REACH_MM, |g| g.mm.max(DEFAULT_REACH_MM));
+    let mut joint = joint_of(settings, [pa, pb], DEFAULT_REACH_MM)?;
+    if joint.is_none() && wide > DEFAULT_REACH_MM {
+        joint = joint_of(settings, [pa, pb], wide)?;
+    }
+    let Some(joint) = joint else {
         return Ok(None);
     };
     let across = settings.side == "other" && !settings.both_sides;

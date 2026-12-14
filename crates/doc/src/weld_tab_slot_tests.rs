@@ -4,6 +4,7 @@
 use solidcraft_kernel::{BoolOp, boolean, box_solid};
 
 use super::*;
+use crate::weld_edge::EdgeCorner;
 
 fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
     box_solid(a.into(), b.into()).unwrap()

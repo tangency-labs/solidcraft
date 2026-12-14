@@ -201,6 +201,28 @@ pub enum EdgeCorner {
     Round,
 }
 
+/// How an edge weld's cap turns each corner of its path: `all` of them, but those `at` a point
+/// turned on their own (pg2 W2, clicked in the Weld panel's preview).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EdgeCorners {
+    pub all: EdgeCorner,
+    pub at: Vec<([f64; 3], EdgeCorner)>,
+}
+
+impl EdgeCorners {
+    /// How the corner at `point` turns.
+    pub fn of(&self, point: [f64; 3]) -> EdgeCorner {
+        let same = |p: &[f64; 3]| (0..3).all(|k| (p[k] - point[k]).abs() <= crate::weld_build::CORNER_SAME_MM);
+        self.at.iter().find(|(p, _)| same(p)).map_or(self.all, |&(_, corner)| corner)
+    }
+}
+
+impl From<EdgeCorner> for EdgeCorners {
+    fn from(all: EdgeCorner) -> Self {
+        Self { all, at: Vec::new() }
+    }
+}
+
 /// What the user asked of an edge weld along a found joint ([`edge_weld_found_as`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EdgeAsked {
@@ -260,6 +282,9 @@ pub enum EdgeNotice {
     Drift { by: f64 },
     /// The cap was asked `asked` wide, wider than the plates' stack: it spans the stack, `spans` wide.
     Wider { asked: f64, spans: f64 },
+    /// The cap turns a corner of the path at `at` (as [`EdgeCorners::of`] it): the Weld panel
+    /// draws it to be clicked (pg2 W2).
+    Corner { at: [f64; 3] },
 }
 
 /// An edge weld's body, and what the user should know about it.
@@ -293,13 +318,15 @@ pub fn edge_weld_shaped(weld: &EdgeWeld, ends: [EdgeEnd; 2]) -> Result<Edge> {
     edge_weld_cornered(weld, ends, EdgeCorner::Wrap)
 }
 
-/// [`edge_weld_shaped`] with the path's corners turned as `corner` says: wrapped round, or run on
-/// to a sharp mitre ([`EdgeCorner`]).
+/// [`edge_weld_shaped`] with the path's corners turned as `asked` says, each corner as its own
+/// point asks: wrapped round, rounded, or run on to a sharp mitre ([`EdgeCorner`]). Each corner is
+/// told ([`EdgeNotice::Corner`]).
 ///
 /// # Errors
 /// Those of [`edge_weld_shaped`]; [`EdgeRefusal::Invalid`] for a sharp corner whose point passes
 /// the model's size limit.
-pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorner) -> Result<Edge> {
+pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<EdgeCorners>) -> Result<Edge> {
+    let asked = asked.into();
     let n_pieces = weld.path.len();
     if !(weld.across.len() == 1 || weld.across.len() == n_pieces) {
         return bad("an edge weld needs one pair of toes, or one per piece of its path");
@@ -373,11 +400,14 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
     // them tangent, which the kernel cannot join (not a closed solid)
     let turns = corners(&laid, n, tol / narrowest)?;
     let mut bodies = Vec::new();
+    let mut told = Vec::new();
     for notice in &turns {
         let SeamNotice::Corner { joint, angle } = *notice;
         let (_, b) = laid[joint - 1].ends();
         let (_, t1) = laid[joint - 1].tangents();
         let (t2, _) = laid[joint].tangents();
+        let corner = asked.of(b);
+        told.push(EdgeNotice::Corner { at: b });
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
         let r = wide * (1.0 + (angle.abs() / 2.0).tan()) + height + 1.0;
         let sec = section(joint - 1);
@@ -420,9 +450,31 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
     let body = match bodies.len() {
         0 => return bad("an edge weld cut away whole by its ends"),
         1 => bodies.remove(0),
-        _ => solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?,
+        _ => {
+            let all: Vec<&Body> = bodies.iter().collect();
+            match solidcraft_kernel::union_all(&all) {
+                Ok(body) => body,
+                // the kernel's one-call union refuses some rounded corners (the convex cap at a 45°
+                // turn, its point on the pieces' meeting edge) whose bodies it joins two at a time:
+                // joined so, the straight pieces first
+                Err(e) => one_by_one(&all.iter().rev().copied().collect::<Vec<_>>())?.ok_or(e)?,
+            }
+        }
     };
-    Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).collect() })
+    Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).chain(told).collect() })
+}
+
+/// `bodies` joined one at a time, in order; none where a union leaves nothing.
+fn one_by_one(bodies: &[&Body]) -> std::result::Result<Option<Body>, KernelError> {
+    let Some((first, rest)) = bodies.split_first() else { return Ok(None) };
+    let mut joined = (*first).clone();
+    for body in rest {
+        match solidcraft_kernel::boolean(&joined, body, BoolOp::Union)? {
+            Some(both) => joined = both,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(joined))
 }
 
 /// Edge welds on `legs` that run on from one to the next over a fold of the parts (an edge's end
@@ -430,13 +482,14 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
 /// last's end shaped as `ends` say, square where legs meet. Over an outside fold the cap flows
 /// round, the section at the fold turned about the fold's edge on to the next leg, so it covers the
 /// edge; in an inside fold each leg stops at the mitre. Each leg's own corners are turned as
-/// `corner` says.
+/// `corners` says.
 ///
 /// # Errors
 /// Those of [`edge_weld_cornered`] for each leg; [`EdgeRefusal::Invalid`] for no legs, or legs that
 /// do not meet end to start, fold about anything but their cap's width, or change width or face
 /// at the fold.
-pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corner: EdgeCorner) -> Result<Edge> {
+pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corners: impl Into<EdgeCorners>) -> Result<Edge> {
+    let corners = corners.into();
     let Some(last) = legs.len().checked_sub(1) else {
         return bad("an edge weld with no legs");
     };
@@ -446,7 +499,7 @@ pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corner: EdgeCorne
     let mut notices = Vec::new();
     for (i, leg) in legs.iter().enumerate() {
         let own = [if i == 0 { ends[0] } else { EdgeEnd::Square }, if i == last { ends[1] } else { EdgeEnd::Square }];
-        let e = edge_weld_cornered(leg, own, corner)?;
+        let e = edge_weld_cornered(leg, own, corners.clone())?;
         notices.extend(e.notices);
         pieces.push(Some(e.body));
     }
@@ -1289,23 +1342,30 @@ enum Meeting {
 ///
 /// # Errors
 /// The errors of the kernel calls that read the caps.
-pub fn edge_welds_joined(runs: Vec<EdgeRun>, corner: EdgeCorner) -> Result<Vec<(Edge, bool)>> {
+pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) -> Result<Vec<(Edge, bool)>> {
+    let corners = corners.into();
     let n = runs.len();
     // each run's group (named by the first run in it), its ends that go on into another run,
-    // and the turns, each with a run of its group
+    // and the turns, each with a run of its group, and the corners turned, told (pg2 W2)
     let mut group: Vec<usize> = (0..n).collect();
     let mut joined = vec![[false; 2]; n];
     let mut turns: Vec<(usize, Body)> = Vec::new();
+    let mut told: Vec<(usize, EdgeNotice)> = Vec::new();
     for i in 0..n {
         for j in i + 1..n {
             for (ei, ej) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                if joined[i][ei] || joined[j][ej] || apart(runs[i].path[ei], runs[j].path[ej]) > MEET {
+                let at = runs[i].path[ei];
+                if joined[i][ei] || joined[j][ej] || apart(at, runs[j].path[ej]) > MEET {
                     continue;
                 }
+                let corner = corners.of(at);
                 match meeting(&runs[i], ei, &runs[j], ej, corner)? {
                     Meeting::Apart => continue,
                     Meeting::Touching => {}
-                    Meeting::Turned(made) => turns.extend(made.into_iter().map(|turn| (i, turn))),
+                    Meeting::Turned(made) => {
+                        turns.extend(made.into_iter().map(|turn| (i, turn)));
+                        told.push((i, EdgeNotice::Corner { at }));
+                    }
                 }
                 joined[i][ei] = true;
                 joined[j][ej] = true;
@@ -1328,6 +1388,8 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>, corner: EdgeCorner) -> Result<Vec<(
         let welds: Vec<Edge> = members.iter().filter_map(|&i| edges.get_mut(i).and_then(Option::take)).collect();
         let (mine, rest): (Vec<(usize, Body)>, Vec<(usize, Body)>) = turns.into_iter().partition(|(i, _)| group[*i] == g);
         turns = rest;
+        let (corners_told, rest): (Vec<(usize, EdgeNotice)>, Vec<(usize, EdgeNotice)>) = told.into_iter().partition(|(i, _)| group[*i] == g);
+        told = rest;
         if welds.len() < 2 {
             out.extend(welds.into_iter().map(|e| (e, false)));
             continue;
@@ -1335,7 +1397,10 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>, corner: EdgeCorner) -> Result<Vec<(
         let closed = members.iter().all(|&i| joined[i] == [true, true]);
         let bodies: Vec<&Body> = welds.iter().map(|e| &e.body).chain(mine.iter().map(|(_, turn)| turn)).collect();
         match solidcraft_kernel::union_all(&bodies) {
-            Ok(body) => out.push((Edge { body, notices: welds.into_iter().flat_map(|e| e.notices).collect() }, closed)),
+            Ok(body) => {
+                let notices = welds.into_iter().flat_map(|e| e.notices).chain(corners_told.into_iter().map(|(_, n)| n)).collect();
+                out.push((Edge { body, notices }, closed));
+            }
             // the kernel does not join them: each is shown as it is, the turns between them
             Err(_) => {
                 out.extend(welds.into_iter().map(|e| (e, false)));

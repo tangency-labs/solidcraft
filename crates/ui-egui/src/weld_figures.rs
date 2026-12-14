@@ -772,6 +772,11 @@ impl Drawing<'_> {
     }
 
     fn seam(&self) {
+        // a stake weld (only it has a depth s): across a skin into the web standing under it
+        if self.shows("s") {
+            self.stake();
+            return;
+        }
         let t = self.tokens;
         // from above: the seam runs along the lap
         self.part(pos2(14.0, 10.0), pos2(162.0, 34.0));
@@ -787,6 +792,27 @@ impl Drawing<'_> {
             self.dimension("w", pos2(73.0, 52.0), pos2(103.0, 52.0), false);
             self.label("w", pos2(108.0, 52.0), 0.0);
         }
+    }
+
+    /// A stake weld across: the skin, the web standing under it, and the fusion zone from the
+    /// skin's top through it, `s` into the web.
+    fn stake(&self) {
+        let t = self.tokens;
+        self.part(pos2(14.0, 40.0), pos2(162.0, 52.0));
+        self.part(pos2(78.0, 52.0), pos2(98.0, 90.0));
+        let zone = [pos2(74.0, 40.0), pos2(102.0, 40.0), pos2(92.0, 72.0), pos2(84.0, 72.0)];
+        self.fill(&zone, t.accent);
+        self.outline(&zone);
+        if self.shows("w") {
+            self.leader(pos2(74.0, 38.0), pos2(74.0, 24.0));
+            self.leader(pos2(102.0, 38.0), pos2(102.0, 24.0));
+            self.dimension("w", pos2(74.0, 27.0), pos2(102.0, 27.0), false);
+            self.label("w", pos2(107.0, 27.0), 0.0);
+        }
+        self.leader(pos2(100.0, 52.0), pos2(124.0, 52.0));
+        self.leader(pos2(94.0, 72.0), pos2(124.0, 72.0));
+        self.dimension("s", pos2(120.0, 52.0), pos2(120.0, 72.0), false);
+        self.label("s", pos2(125.0, 62.0), 0.0);
     }
 
     fn tack(&self) {

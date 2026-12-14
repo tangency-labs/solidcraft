@@ -28,6 +28,15 @@ pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backin
 /// the corner's inside like a flat bar, its outside an arc as wide as the bead), or wrapped (the
 /// section turned about the path's corner).
 pub const CORNERS: &[&str] = &["mitred", "rounded", "wrapped"];
+
+/// One corner of a weld's path turned on its own (pg2 W2: clicked in the Weld panel's preview).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CornerAt {
+    /// The corner's point, as the build read it.
+    pub at: [f64; 3],
+    /// How it turns, one of [`CORNERS`].
+    pub corners: String,
+}
 /// The roots on a backing strip, the only ones a `backing` pick goes with.
 pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 /// ISO 6947:2019 main welding positions.
@@ -44,7 +53,8 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
         "edge" => &["w", "h", "c"],
-        "seam" => &["w", "l"],
+        // (s: a stake weld's depth into the web)
+        "seam" => &["w", "l", "s"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
         "surfacing" => &["t", "w", "n"],
@@ -262,6 +272,11 @@ pub struct WeldSettings {
     /// Left out of the file when empty.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub corners: String,
+    /// Corners turned on their own, against `corners` (pg2 W2); "Wrap all corners" clears them.
+    /// shortcut: kept by point, so a part that moves leaves them behind (the corners then turn
+    /// as `corners`); follow them as picks are followed if that bites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corners_at: Vec<CornerAt>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -384,6 +399,7 @@ impl Default for WeldSettings {
             sharp_mitre: false,
             wrap_corners: false,
             corners: String::new(),
+            corners_at: Vec::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -702,7 +718,10 @@ impl WeldSettings {
         if !["standard", "flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if !(self.corners.is_empty() || CORNERS.contains(&self.corners.as_str())) {
+        if !(self.corners.is_empty() || CORNERS.contains(&self.corners.as_str()))
+            || self.corners_at.len() > MAX_PICKS
+            || self.corners_at.iter().any(|c| !CORNERS.contains(&c.corners.as_str()) || !c.at.iter().all(|v| v.is_finite()))
+        {
             return Err("unknown corner shape".into());
         }
         // an edge weld needs no size: its cap spans the stack at its default face

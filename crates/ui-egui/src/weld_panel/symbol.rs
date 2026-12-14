@@ -124,7 +124,9 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
 }
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    settings(state, true)?.symbol()
+    let record = settings(state, true)?.symbol()?;
+    // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
+    Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
 }
 /// Manufacturing side. A weld on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {
@@ -134,6 +136,9 @@ fn on_other_side(state: &WeldPanelState) -> bool {
 /// The symbol's shape alone (no size, contour or length), drawn while a size box holds no number.
 fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
     let mut record = settings(state, false).ok()?.symbol().ok()?;
+    if state.stake {
+        record = record.as_stake(None);
+    }
     for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
         side.size = None;
         side.length_mm = None;

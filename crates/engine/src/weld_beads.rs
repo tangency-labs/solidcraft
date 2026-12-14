@@ -245,6 +245,9 @@ pub struct WeldPreview {
     /// The lengths of an intermittent row in space, one entry per side built, with the run they
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
+    /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, how it
+    /// turns (one of [`solidcraft_doc::weld::CORNERS`]), and whether it can turn another way.
+    pub corners: Vec<([f64; 3], &'static str, bool)>,
 }
 
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
@@ -272,9 +275,42 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
                     _ => None,
                 })
                 .collect(),
+            corners: built
+                .notices
+                .iter()
+                .filter_map(|n| match *n {
+                    WeldNotice::Corner { at, corners, swaps } => Some((at, corners, swaps)),
+                    _ => None,
+                })
+                .collect(),
             beads: built.bodies,
         })
         .map_err(|e| e.to_string())
+}
+
+/// A ghost corner of the Weld panel's preview (pg2 W2): the corner's point, the piece of bead a
+/// click there would give, and that piece's edges as lines, which the view draws dashed.
+pub struct CornerGhost {
+    pub at: [f64; 3],
+    pub body: Body,
+    pub edges: Vec<Vec<[f64; 3]>>,
+}
+
+/// How far (mm) a ghost corner's edge lines may stray from its edges.
+const GHOST_EDGE_TOLERANCE: f64 = 0.05;
+
+/// The ghost of each corner `(at, turns to)` of the weld `settings` on the model `world`
+/// ([`solidcraft_doc::weld_build::corner_ghosts`]). Slow like the preview: for a thread of its own.
+pub fn weld_corner_ghosts(settings: &WeldSettings, world: &ModelState, turned: &[([f64; 3], &str)]) -> Vec<CornerGhost> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::corner_ghosts(settings, &parts, turned)
+        .into_iter()
+        .map(|(at, body)| {
+            let lines = body.edge_polylines(GHOST_EDGE_TOLERANCE).unwrap_or_default();
+            let edges = lines.into_iter().map(|line| line.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect();
+            CornerGhost { at, body, edges }
+        })
+        .collect()
 }
 
 /// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
@@ -296,6 +332,22 @@ pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<
 pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
+}
+
+/// Whether a seam weld of `settings` is a stake weld on the model `world`: its pick on a skin
+/// with a web standing under it ([`solidcraft_doc::weld_build::seam_is_stake`]). False for
+/// another weld type. For a thread of its own, like the preview.
+pub fn weld_is_stake(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::seam_is_stake(settings, &parts)
+}
+
+/// The size a stake weld's symbol carries on the model `world`: its width at the faying surface
+/// ([`solidcraft_doc::weld_build::stake_size`]). None for another weld, or a stake weld with no
+/// width yet. For a thread of its own, like the preview.
+pub fn weld_stake_size(settings: &WeldSettings, world: &ModelState) -> Option<f64> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::stake_size(settings, &parts)
 }
 
 /// `beads` as the view's bodies of the weld named `name`: weld blue, "W1 fillet 1".
