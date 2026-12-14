@@ -8,6 +8,8 @@
 macro_rules! graphics_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Allow simpler display meshes during navigation. The settled view keeps its selected detail.
+            adaptive_mesh_detail: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.adaptive_mesh_detail");
             /// Soft contact shading in the GPU viewport; optional and applied immediately.
             ambient_occlusion: bool = false, PAGE_GRAPHICS;
             /// Optional schematic markings on threaded cylindrical walls; off for new and older preferences.

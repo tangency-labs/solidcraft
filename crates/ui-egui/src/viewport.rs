@@ -2069,7 +2069,7 @@ pub(crate) fn body_out_of_scope(app: &SolveApp, b: &solidcraft_engine::doc::Mode
 /// and the original settled path. Coarse also partitions and culls the still frame.
 fn spatial_lod_px(quality: &str, moving: bool, adaptive: bool) -> Option<f32> {
     match quality {
-        "coarse" => Some(if moving { 4.0 } else { 2.0 }),
+        "coarse" => Some(if moving && adaptive { 4.0 } else { 2.0 }),
         "normal" if moving && adaptive => Some(2.0),
         "fine" if moving && adaptive => Some(1.5),
         "ultra" if moving && adaptive => Some(1.0),
@@ -2080,7 +2080,10 @@ fn spatial_lod_px(quality: &str, moving: bool, adaptive: bool) -> Option<f32> {
 /// Large assemblies in adaptive Coarse mode spend fewer pixels on moving frames. Count the
 /// document's placements in constant time, without placing the assembly again during a drag.
 fn coarse_motion_scale(app: &SolveApp) -> bool {
-    app.preferences.display_quality == "coarse" && app.preferences.supersampling_adaptive && app.session.doc.occurrences.len() >= 128
+    app.preferences.display_quality == "coarse"
+        && app.preferences.adaptive_mesh_detail
+        && app.preferences.supersampling_adaptive
+        && app.session.doc.occurrences.len() >= 128
 }
 
 /// How many times the viewport's pixels to draw this frame each way (#1288; 1: off): the
@@ -11969,7 +11972,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             coarse_lod_px: if crate::file_load::browser_preview(app) {
                 Some(4.0)
             } else {
-                spatial_lod_px(&app.preferences.display_quality, occlusion, app.preferences.supersampling_adaptive)
+                spatial_lod_px(&app.preferences.display_quality, occlusion, app.preferences.adaptive_mesh_detail)
             },
             edge_px,
             product: false,
@@ -18368,7 +18371,8 @@ mod tests {
             assert_eq!(spatial_lod_px(quality, false, true), None);
             assert_eq!(spatial_lod_px(quality, true, false), None);
         }
-        assert_eq!(spatial_lod_px("coarse", true, false), Some(4.0));
+        assert_eq!(spatial_lod_px("coarse", true, true), Some(4.0));
+        assert_eq!(spatial_lod_px("coarse", true, false), Some(2.0));
         assert_eq!(spatial_lod_px("coarse", false, true), Some(2.0));
     }
 
@@ -18398,6 +18402,9 @@ mod tests {
             (1..=128).map(|id| serde_json::from_value(serde_json::json!({"id": id, "component": 1, "name": "part"})).unwrap()).collect();
         assert_eq!(draw(&mut app, 2.0, 0.1), (0.75, false));
         assert_eq!(draw(&mut app, 2.0 + SS_SETTLE + 0.1, 0.1), (1.5, true));
+        app.preferences.adaptive_mesh_detail = false;
+        assert_eq!(draw(&mut app, 2.8, 0.15).0, 1.0);
+        app.preferences.adaptive_mesh_detail = true;
         app.preferences.supersampling_adaptive = false;
         assert_eq!(draw(&mut app, 3.0, 0.2).0, 1.5);
     }
