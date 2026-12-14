@@ -423,14 +423,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     kernel::trim_keep(sheet, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
                 }
             };
-            let trimmed = match placed {
+            let made = Traced::step(trimmed, &[&mb.traced()]);
+            // The move back is a step of its own: it records the faces against the trim's, not
+            // against the sheet's.
+            let made = match placed {
                 Some(m) => {
                     let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{body}`'s placement cannot be inverted")))?;
-                    kernel::transform_matrix(&trimmed, back)?
+                    Traced::step(kernel::transform_matrix(&made.body, back)?, &[&made])
                 }
-                None => trimmed,
+                None => made,
             };
-            let made = Traced::step(trimmed, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(made);
             }
