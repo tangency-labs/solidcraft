@@ -1,1 +1,0 @@
-sketch: a projected edge picked on a split of a curved face (a Split Face edge across a cylinder) resolves to that split, not the nearest rim (#31921)

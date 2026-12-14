@@ -2905,6 +2905,18 @@ pub fn graphics_backend_label(backend: &str) -> String {
     }
 }
 
+/// Whether `saved`, the graphics card named in Preferences › Graphics, is `listed`, a card the
+/// graphics API lists. One card has another name under each API: OpenGL adds the driver's
+/// suffix after a slash (`NVIDIA GeForce RTX 3080/PCIe/SSE2`) where Direct3D 12 and Vulkan
+/// don't, so a card chosen under one API is still found after switching to the other. Case is
+/// ignored, as the start-up choice does; a part of a name is never enough.
+pub fn same_graphics_card(saved: &str, listed: &str) -> bool {
+    fn card(name: &str) -> &str {
+        name.split('/').next().unwrap_or(name).trim()
+    }
+    saved.eq_ignore_ascii_case(listed) || (!card(saved).is_empty() && card(saved).eq_ignore_ascii_case(card(listed)))
+}
+
 /// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
 /// isn't a mass unit reads as kilograms, the mass kind's default, and a mass that isn't a number as a dash.
 pub fn show_mass(app: &SolveApp, grams: f64) -> String {
@@ -12159,6 +12171,117 @@ mod tests {
         h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
         h.step(&json!({"click":{"handle":"dialog:list:graphics_card:auto"}})).unwrap();
         assert!(h.app.preferences.graphics_adapter.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card Windows reports twice (once more for a virtual monitor's driver) is one choice: the
+    /// card is saved by its name. The list shows it once, and the next card below it (#32060).
+    #[test]
+    fn graphics_card_picker_lists_a_card_reported_twice_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        // The second report of the card is told apart only by its description: the name decides.
+        let card = ("Discrete card".to_string(), "Discrete card (DiscreteGpu, Dx12)".to_string());
+        let again = ("Discrete card".to_string(), "Discrete card (VirtualGpu, Dx12)".to_string());
+        let software = ("Basic Render Driver".to_string(), "Basic Render Driver (Cpu, Dx12)".to_string());
+        h.app.services.graphics_adapters = vec![card, again, software];
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:0").is_some(), "the card is listed");
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:2").is_none(), "the card is listed once");
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:1"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Basic Render Driver", "the second entry is the next card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:0"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Discrete card");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card has another name under each graphics API (OpenGL adds `/PCIe/SSE2`): one chosen
+    /// under OpenGL is still the chosen card under Direct3D 12, without the "unavailable" or
+    /// "not used" notice. A card that is really gone still reads Automatic, with the notice.
+    #[test]
+    fn graphics_card_chosen_under_another_api_stays_chosen() {
+        let dx12 = vec![
+            ("Intel(R) UHD Graphics 630".to_string(), "Intel(R) UHD Graphics 630 (IntegratedGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "nvidia geforce rtx 3080"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3090/PCIe/SSE2"), None);
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce"), None, "a part of the name is not the card");
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, ""), None);
+        let gl = vec![("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string())];
+        assert_eq!(super::graphics::saved_graphics_card(&gl, "NVIDIA GeForce RTX 3080"), Some(0));
+        // Both names listed: the whole name in another case wins over the same card's other name,
+        // as start-up's choice does, so the list shows the card the window gets.
+        let both = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&both, "nvidia geforce rtx 3080/pcie/sse2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&both, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = dx12;
+        h.app.viewport.adapter = "Dx12 · NVIDIA GeForce RTX 3080".into();
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)"), "the card is shown as chosen: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("is unavailable") || t.contains("was not used")), "no notice: {texts:?}");
+
+        h.app.preferences.graphics_adapter = "Removed GPU".into();
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "Automatic"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("The saved graphics card is unavailable")), "{texts:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card chosen in Preferences applies at the next start: until then the window still runs
+    /// on the card it started with, and the page does not say the choice "was not used" (it was
+    /// not tried yet). A card saved at start that the window did not get still says so (#8341),
+    /// and so does choosing that card again. A host that does not say which card the window
+    /// started with keeps the old comparison with the saved choice.
+    #[test]
+    fn graphics_card_chosen_since_start_is_not_called_unused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-since-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · Microsoft Basic Render Driver".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let unused = |h: &mut crate::scenario::Harness| painted_texts(h).iter().any(|t| t.contains("was not used"));
+
+        // Started on WARP as chosen, then the RTX chosen: it applies at the next start.
+        h.app.services.graphics_adapter_at_start = Some("Microsoft Basic Render Driver".into());
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080".into();
+        assert!(!unused(&mut h), "a card chosen since start is not called unused");
+        // Started on Automatic, then the RTX chosen: the same.
+        h.app.services.graphics_adapter_at_start = Some(String::new());
+        assert!(!unused(&mut h));
+
+        // The RTX was saved at start, yet the window runs on WARP: not used (#8341), also when
+        // chosen again under another API's name.
+        h.app.services.graphics_adapter_at_start = Some("NVIDIA GeForce RTX 3080".into());
+        assert!(unused(&mut h), "the card saved at start was not used");
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        assert!(unused(&mut h));
+        // A host that does not say: the saved choice is compared, as before.
+        h.app.services.graphics_adapter_at_start = None;
+        assert!(unused(&mut h));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
