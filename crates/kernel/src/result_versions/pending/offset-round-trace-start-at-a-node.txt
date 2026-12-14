@@ -1,1 +1,0 @@
-offset: a round put back beside a moved face whose edge starts where its two faces touch traces that edge from the touching point along the edge (#31466)
