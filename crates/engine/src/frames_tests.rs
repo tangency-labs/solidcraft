@@ -2978,6 +2978,143 @@ fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works
     assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
 }
 
+/// Surface Trim on a part moved and turned, with the part, the root or another component active,
+/// the moves captured or not: the points to keep and a cutting plane are read where the part is
+/// shown. A 20 x 10 floor (XY, x -10…10) and a 10 x 20 wall (YZ, z -10…10) cut by each other keep
+/// the floor's x 0…10 and the wall's z 0…10; the floor cut by the plane x = 2 keeps x 2…10. With the
+/// root or another component active the keep points stayed in the world (or in the active
+/// component's frame): the mutual trim kept the wall's lower half without a word, and the plane
+/// was refused ("the tool does not cross the selected faces"). With the part active, a tool face
+/// and curves (cut along the part's Z) trim as before.
+#[test]
+fn surface_trim_keeps_and_planes_map_into_a_moved_and_turned_part() {
+    let sheets = |s: &mut Session| {
+        for (plane, name, p0, p1) in [("XY", "Floor", [-10, 0], [10, 10]), ("YZ", "Wall", [0, -10], [10, 10])] {
+            let sketch = format!("{name} sketch");
+            run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        }
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(s, "sketch.line", json!({"points": [[3, -1], [3, 11]], "ids": ["c"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let x_span = |s: &Session, body: &str| {
+        let (lo, hi) = own_bounds(s, body);
+        (lo.x, hi.x, lo.z, hi.z)
+    };
+    let close = |got: (f64, f64, f64, f64), want: (f64, f64, f64, f64)| {
+        [(got.0, want.0), (got.1, want.1), (got.2, want.2), (got.3, want.3)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
+    };
+    for placing in PLACINGS {
+        let (mut s, f) = turned_part(sheets, true, placing);
+        let mutual = json!({"body": "Floor", "keep": shown(&f, 5.0, 5.0, 0.0), "with": "Wall", "keep_with": [shown(&f, 0.0, 5.0, 5.0)]});
+        run(&mut s, "surface.trim", mutual);
+        let (floor, wall) = (x_span(&s, "Floor"), x_span(&s, "Wall"));
+        assert!(close(floor, (0.0, 10.0, 0.0, 0.0)), "{placing:?}: floor {floor:?}");
+        assert!(close(wall, (0.0, 0.0, 0.0, 10.0)), "{placing:?}: wall {wall:?}");
+
+        let (mut s, f) = turned_part(sheets, true, placing);
+        let n = solidcraft_doc::apply_vector(&f, Vec3::new(1.0, 0.0, 0.0));
+        let plane =
+            json!({"body": "Floor", "plane": {"origin": shown(&f, 2.0, 0.0, 0.0), "normal": [n.x, n.y, n.z]}, "keep": shown(&f, 5.0, 5.0, 0.0)});
+        run(&mut s, "surface.trim", plane);
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (2.0, 10.0, 0.0, 0.0)), "{placing:?}: floor cut by the plane {floor:?}");
+    }
+    for captured in [true, false] {
+        let (mut s, f) = turned_part(sheets, true, (Active::Part, captured));
+        run(
+            &mut s,
+            "surface.trim",
+            json!({"body": "Floor", "tool": {"body": "Wall", "point": shown(&f, 0.0, 5.0, 5.0)}, "keep": shown(&f, 5.0, 5.0, 0.0)}),
+        );
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (0.0, 10.0, 0.0, 0.0)), "captured {captured}: floor cut by the wall's face {floor:?}");
+
+        let (mut s, f) = turned_part(sheets, true, (Active::Part, captured));
+        let z = solidcraft_doc::apply_vector(&f, Vec3::new(0.0, 0.0, 1.0));
+        let curves = json!({"sketch": "Cut", "direction": [z.x, z.y, z.z]});
+        run(&mut s, "surface.trim", json!({"body": "Floor", "curves": curves, "keep": shown(&f, 5.0, 5.0, 0.0)}));
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (3.0, 10.0, 0.0, 0.0)), "captured {captured}: floor cut along the curves {floor:?}");
+    }
+}
+
+/// Edit Feature, with the root active, of a trim by curves made in a part moved and turned: the window
+/// gives the saved cut direction back as it is, in the part's frame, and it was turned a second
+/// time. A direction changed in the edit is still given in the world.
+#[test]
+fn redefining_a_trim_by_curves_in_a_turned_part_keeps_its_direction() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Floor sketch"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Floor sketch", "body_name": "Floor"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(s, "sketch.line", json!({"points": [[3, -1], [3, 11]], "ids": ["c"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let saved = |s: &Session, id: u64| match s.doc.feature(id).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::SurfaceTrim { curves: Some(c), .. }) => c.direction.map(|d| d.0),
+        _ => None,
+    };
+    let (mut s, f) = turned_part(build, true, (Active::Part, true));
+    let z = solidcraft_doc::apply_vector(&f, Vec3::new(0.0, 0.0, 1.0));
+    let curves = json!({"sketch": "Cut", "curves": ["c"], "direction": [z.x, z.y, z.z]});
+    let made = run(&mut s, "surface.trim", json!({"body": "Floor", "curves": curves, "keep": shown(&f, 5.0, 5.0, 0.0)}));
+    let id = made["feature"].as_u64().unwrap();
+    let before = saved(&s, id).unwrap();
+    assert!(near(before, Vec3::new(0.0, 0.0, 1.0)), "{before:?}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    let kept = json!({"sketch": "Cut", "curves": ["c"], "direction": [before.x, before.y, before.z]});
+    let params = json!({"body": "Floor", "curves": kept, "keep": shown(&f, 5.0, 5.0, 0.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.trim", "params": params}));
+    assert_eq!(saved(&s, id), Some(before));
+    let (lo, hi) = own_bounds(&s, "Floor");
+    assert!((lo.x - 3.0).abs() < 1e-6 && (hi.x - 10.0).abs() < 1e-6, "{lo:?} {hi:?}");
+
+    let tilted = solidcraft_doc::apply_vector(&f, Vec3::new(1.0, 0.0, 1.0));
+    let new = json!({"sketch": "Cut", "curves": ["c"], "direction": [tilted.x, tilted.y, tilted.z]});
+    let params = json!({"body": "Floor", "curves": new, "keep": shown(&f, 5.0, 5.0, 0.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.trim", "params": params}));
+    let after = saved(&s, id).unwrap();
+    assert!(near(after, Vec3::new(1.0, 0.0, 1.0)), "{after:?}");
+}
+
+/// A mutual trim's points to keep on the other sheet go into the frame of the sheet trimmed, as
+/// the first sheet's do, not into the other sheet's own.
+#[test]
+fn a_mutual_trims_other_keep_points_go_into_the_first_sheets_frame() {
+    let sheet = |s: &mut Session, plane: &str, name: &str, p0: [i32; 2], p1: [i32; 2]| {
+        let sketch = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+    };
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    sheet(&mut s, "XY", "Floor", [-10, 0], [10, 10]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Second", "grounded": false}));
+    sheet(&mut s, "YZ", "Wall", [0, -10], [10, 10]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5], "capture": true}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Second:1", "translate": [37, -12, 7], "capture": true}));
+    // The floor is shown moved by (37, -12, 5) and the wall 2 mm higher.
+    let params = json!({"body": "Floor", "keep": [42, -7, 5], "with": "Wall", "keep_with": [[37, -7, 12]]});
+    let made = run(&mut s, "surface.trim", params);
+    let Some(solidcraft_doc::FeatureKind::SurfaceTrim { keep_with, .. }) = made["feature"].as_u64().and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+    else {
+        panic!("no trim")
+    };
+    let kept: Vec<Vec3> = keep_with.iter().map(|p| p.0).collect();
+    assert!(kept.len() == 1 && near(kept[0], Vec3::new(0.0, 5.0, 7.0)), "{kept:?}");
+}
+
 /// A cut whose tool grows by 1 mm on one face picked on it, in a part moved and turned, with the
 /// part, the root or another component active, the moves captured or not: the 10 x 10 tool through
 /// the 30 x 20 x 10 block grows on its x = 20 face only, so the hole is 11 x 10 and the block keeps

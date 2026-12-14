@@ -1421,9 +1421,29 @@ fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option
 
 /// [`sheet_of`]'s sewn pieces as one piece again, to be joined with others unsewn.
 pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, None)
+}
+
+/// [`sewn`], each piece's edges first split at every vertex of another piece that lies on them
+/// within `tol` ([`without_t_junctions`], as [`stitch`] splits them): a face extended past a
+/// corner of the face it was sewn to (its side running on free past the corner), or two faces
+/// cut where they meet whose edges along the meeting end at different points, sew again where
+/// their edges coincide.
+pub(crate) fn sewn_split_within(pieces: Vec<(Brep, Vec<FaceProv>)>, tol: f64) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, Some(tol))
+}
+
+/// The pieces joined in canonical order, with each piece's edges split first at the vertices of
+/// the others within `split` when given ([`without_t_junctions`]), stitched, each face the face
+/// its piece says ([`sewn`], [`sewn_split_within`]).
+fn sewn_pieces(pieces: Vec<(Brep, Vec<FaceProv>)>, split: Option<f64>) -> Result<(Brep, Vec<FaceProv>)> {
     let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = parts.canonical()?;
+    let c = match split {
+        Some(tol) => without_t_junctions(c, &offsets, tol)?,
+        None => c,
+    };
     let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
     let (body, faces) = stitch_joined(&c.brep, faces)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
