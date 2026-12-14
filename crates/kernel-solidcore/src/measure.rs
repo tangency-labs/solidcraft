@@ -5,6 +5,7 @@ use solidcraft_geom::prelude::*;
 use crate::Result;
 use crate::body::Body;
 use crate::topo::merged_topology;
+pub use solidcraft_kernel_api::extreme::{Extreme, ExtremeCentre, ExtremeMeasure, ExtremeTouch};
 pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
@@ -245,6 +246,46 @@ pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]>
     levels_along(b, &plane)
 }
 
+/// Where `b` reaches an extreme ([`solidcraft_kernel_api::Measures::extreme`]): solidcore-ops' `Body::extreme` on
+/// the body's exact form, over its faces `faces` and edges `edges` (record indices), or the whole body where both
+/// are empty, the tied parts named by their record indices.
+pub fn extreme(b: &Body, faces: &[usize], edges: &[usize], measure: ExtremeMeasure, then: &[Vec3], tol: f64) -> Result<Extreme> {
+    use solidcore_ops::extreme as ops_extreme;
+    let _span = solidcraft_profile::span("kernel", "extreme");
+    let form =
+        b.ops_body_result("the body's extreme", || crate::KernelError::Invalid("a mesh body has no exact faces to find an extreme on".into()))?;
+    let (ops, order) = &*form;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let vec = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let centre = |c: ExtremeCentre| match c {
+        ExtremeCentre::Point(p) => ops_extreme::ExtremeCentre::Point(arr(p)),
+        ExtremeCentre::Axis { origin, direction } => ops_extreme::ExtremeCentre::Axis { origin: arr(origin), direction: arr(direction) },
+    };
+    let measure = match measure {
+        ExtremeMeasure::Along(d) => ops_extreme::ExtremeMeasure::Along(arr(d)),
+        ExtremeMeasure::Farthest(c) => ops_extreme::ExtremeMeasure::Farthest(centre(c)),
+        ExtremeMeasure::Nearest(c) => ops_extreme::ExtremeMeasure::Nearest(centre(c)),
+    };
+    let then: Vec<[f64; 3]> = then.iter().map(|&d| arr(d)).collect();
+    let found =
+        ops.extreme(order, faces, edges, measure, &then, tol).map_err(|e| crate::KernelError::Invalid(format!("the extreme can't be found: {e}")))?;
+    let touches = found
+        .touches
+        .iter()
+        .map(|t| match *t {
+            ops_extreme::ExtremeTouch::Vertex { vertex, point } => ExtremeTouch::Vertex { vertex, point: vec(point) },
+            ops_extreme::ExtremeTouch::EdgePoint { edge, point } => ExtremeTouch::EdgePoint { edge, point: vec(point) },
+            ops_extreme::ExtremeTouch::Edge { edge } => ExtremeTouch::Edge { edge },
+            ops_extreme::ExtremeTouch::FacePoint { face, point } => ExtremeTouch::FacePoint { face, point: vec(point) },
+            ops_extreme::ExtremeTouch::Face { face } => ExtremeTouch::Face { face },
+            ops_extreme::ExtremeTouch::Ring { face, centre, axis, radius } => {
+                ExtremeTouch::Ring { face, centre: vec(centre), axis: vec(axis), radius }
+            }
+        })
+        .collect();
+    Ok(Extreme { levels: found.levels, touches })
+}
+
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
@@ -385,6 +426,30 @@ mod tests {
         let got = measure_mass(&ring).unwrap().volume;
         assert!((got - want).abs() < 1e-3 * want, "{got} against {want}");
         assert!(measure(&ring).unwrap().merged.faces > 0);
+    }
+
+    /// The 10 mm cube from the origin: along z its top face ties with its four corners; then
+    /// along x and y the corner (10, 10, 10) is left. From the z axis its farthest is the upright
+    /// edge at x = y = 10, whole, at sqrt 200; z then leaves its top end. A mesh body is refused.
+    #[test]
+    fn a_box_reaches_its_extremes_through_the_adapter() {
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let up = ExtremeMeasure::Along(Vec3::Z);
+        let e = extreme(&block, &[], &[], up, &[], 1e-6).unwrap();
+        assert!((e.levels[0] - 10.0).abs() <= 1e-9, "{e:?}");
+        assert_eq!(e.point(), None, "{e:?}");
+        assert!(e.touches.iter().any(|t| matches!(t, ExtremeTouch::Face { .. })), "{e:?}");
+        let e = extreme(&block, &[], &[], up, &[Vec3::X, Vec3::Y], 1e-6).unwrap();
+        let corner = e.point().expect("one corner");
+        assert!((corner - Vec3::new(10.0, 10.0, 10.0)).len() <= 1e-6, "{e:?}");
+
+        let axis = ExtremeMeasure::Farthest(ExtremeCentre::Axis { origin: Vec3::ZERO, direction: Vec3::Z });
+        let e = extreme(&block, &[], &[], axis, &[], 1e-6).unwrap();
+        assert!((e.levels[0] * e.levels[0] - 200.0).abs() <= 1e-6, "{e:?}");
+        assert!(e.touches.iter().any(|t| matches!(t, ExtremeTouch::Edge { .. })), "{e:?}");
+        let e = extreme(&block, &[], &[], axis, &[Vec3::Z], 1e-6).unwrap();
+        let top = e.point().expect("the edge's top end");
+        assert!((top - Vec3::new(10.0, 10.0, 10.0)).len() <= 1e-6, "{e:?}");
     }
 
     /// A box's reach along a plane's normal, from the plane: away from the origin, and on a
