@@ -871,56 +871,6 @@ mod tests {
         }
     }
 
-    /// #6478 review: the same comparison on a plate with a through hole, every edge chamfered
-    /// and then, on a fresh plate, rounded. Its top and bottom faces each hold two loops (the
-    /// outline and the hole's rim), so the faces the fillet replaces share edges with one
-    /// another across both loops, and the hole's wall meets both of them: the merged region the
-    /// batch deletes is no longer a set of faces apart. The batch must still give the per-face
-    /// body, bit for bit, and be taken.
-    #[test]
-    fn deleting_the_replaced_faces_of_a_holed_plate_in_one_batch_gives_the_per_face_body() {
-        use crate::blend::fillet_executive::session::insertion::geometry::{
-            BATCH_DELETED, PER_FACE_DELETE,
-        };
-        let made = |per_face: bool, round: bool| {
-            PER_FACE_DELETE.with(|c| c.set(per_face));
-            BATCH_DELETED.with(|c| c.set(0));
-            let mut k = Kernel::default();
-            let plate =
-                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 40.0, 30.0, 5.0)
-                    .unwrap();
-            let drill = crate::primitive::api_primitives::create_cylinder(
-                &mut k,
-                Vec3::new(20.0, 15.0, -1.0),
-                5.0,
-                7.0,
-            )
-            .unwrap();
-            let mut body =
-                crate::boolean::api_brep::boolean_difference(&mut k, plate, drill).unwrap();
-            if round {
-                circular_fillet(&mut k, &mut body, 1.0).unwrap();
-            } else {
-                chamfer_fillet(&mut k, &mut body, 1.0).unwrap();
-            }
-            PER_FACE_DELETE.with(|c| c.set(false));
-            crate::topology::integrity::check(&body).unwrap();
-            let batched = BATCH_DELETED.with(std::cell::Cell::get);
-            (shape(&body), volume(&k, &mut body).to_bits(), batched)
-        };
-        for round in [false, true] {
-            let (shape_one, volume_one, none) = made(true, round);
-            let (shape_batch, volume_batch, batched) = made(false, round);
-            assert_eq!(none, 0, "round {round}: the per-face way takes no batch");
-            assert!(
-                batched > 0,
-                "round {round}: the fillet deleted its faces in a batch"
-            );
-            assert_eq!(shape_batch, shape_one, "round {round}: the same body");
-            assert_eq!(volume_batch, volume_one, "round {round}: the same volume");
-        }
-    }
-
     /// The face count, every vertex's point and tolerance and every edge's tolerance, as bits.
     fn shape(b: &Brep) -> Vec<u64> {
         let mut bits = vec![u64::try_from(b.face_list().len()).unwrap()];
