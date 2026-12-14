@@ -6829,6 +6829,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The look every weld symbol in the 3D view takes where its own leaves a part unset (W79);
+    /// none: the view's own. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld_symbol_place::checked_look")]
+    pub weld_symbol_look: Option<crate::weld_symbol_place::Look>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7244,6 +7248,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_symbol_look: None,
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),

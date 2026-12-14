@@ -170,5 +170,65 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
             render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
         }
+        // one symbol per spot, or one for an even row of them, d ○ n (e) (ISO 2553:2019 5.8;
+        // English for now, as the rest of the panel's new rows)
+        if state.weld_type == WeldType::Spot && state.spot_points.len() > 1 {
+            render(sink, [Field::toggle("spots_grouped", "One symbol for the row of spots", &mut state.spots_grouped)]);
+        }
     });
+}
+
+/// The 3D symbol's look sizes the panel offers, screen points (any size in range comes by
+/// `weld.symbol.look`).
+const FONT_SIZES: [f64; 8] = [10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0];
+const FONT_SIZE_LABELS: [&str; 9] = ["Default", "10 pt", "12 pt", "14 pt", "16 pt", "20 pt", "24 pt", "32 pt", "48 pt"];
+const LINE_WIDTHS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
+const LINE_WIDTH_LABELS: [&str; 7] = ["Default", "0.5 pt", "1 pt", "1.5 pt", "2 pt", "3 pt", "4 pt"];
+const FONT_LABELS: [&str; 3] = ["Default", "Proportional", "Monospace"];
+
+/// The choice standing for `value` among `values`, after "Default": the nearest.
+fn nearest(values: &[f64], value: Option<f64>) -> usize {
+    value.map_or(0, |v| 1 + (0..values.len()).min_by(|&a, &b| (values[a] - v).abs().total_cmp(&(values[b] - v).abs())).unwrap_or(0))
+}
+
+/// The 3D symbol's look (W79): colour, font, font size (which scales the whole symbol) and line
+/// width; "Default" takes the design's default look. English for now, as the rest of the panel's
+/// new rows.
+pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
+    use solidcraft_engine::doc::weld_symbol_place::Font;
+    let look = &mut state.symbol_look;
+    let mut font = match look.font {
+        None => 0,
+        Some(Font::Proportional) => 1,
+        Some(Font::Monospace) => 2,
+    };
+    let (mut size, mut line) = (nearest(&FONT_SIZES, look.font_size), nearest(&LINE_WIDTHS, look.line_width));
+    let shown = (font, size, line);
+    let (mut reset, mut make_default) = (false, false);
+    let rows = vec![
+        Field::text("symbol_colour", "Colour", &mut state.symbol_colour, "Default (#RRGGBB)"),
+        Field::choice("symbol_font", "Font", &mut font, &FONT_LABELS),
+        Field::choice("symbol_font_size", "Font size", &mut size, &FONT_SIZE_LABELS),
+        Field::choice("symbol_line_width", "Line width", &mut line, &LINE_WIDTH_LABELS),
+        Field::action("symbol_look_reset", "Use the design's default", true, &mut reset),
+        Field::action("symbol_look_default", "Make this the design's default", true, &mut make_default),
+    ];
+    host.show([Field::section("symbol_look", "Symbol look", false, rows)]);
+    // only what was changed is written back: a size set by command stays as it is
+    if font != shown.0 {
+        look.font = [None, Some(Font::Proportional), Some(Font::Monospace)].get(font).copied().flatten();
+    }
+    if size != shown.1 {
+        look.font_size = size.checked_sub(1).and_then(|i| FONT_SIZES.get(i)).copied();
+    }
+    if line != shown.2 {
+        look.line_width = line.checked_sub(1).and_then(|i| LINE_WIDTHS.get(i)).copied();
+    }
+    if reset {
+        *look = Default::default();
+        state.symbol_colour.clear();
+    }
+    if make_default {
+        *event = WeldPanelEvent::SymbolLookDefault;
+    }
 }

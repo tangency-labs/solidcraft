@@ -11898,6 +11898,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // The GD&T tool's place on its plane, or a placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
+            } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
+                // A weld's symbol: its weld selected, or opened in the Weld panel on a double-click.
             } else if crate::pencil::tap_ends_chain(app, &proj, p) {
                 crate::tools::finish(app);
             } else if app.tool.is_some() {

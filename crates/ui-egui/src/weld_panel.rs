@@ -275,8 +275,9 @@ pub struct WeldPanelState {
     pub ends: usize,
     pub last_end: usize,
     pub sharp_mitre: bool,
-    /// An edge weld's cap wrapped round its path's corners instead of following the material.
-    pub wrap_corners: bool,
+    /// How an edge weld's cap turns its path's corners, by its place in
+    /// [`solidcraft_engine::doc::weld::CORNERS`]: mitred (the default), rounded, wrapped.
+    pub corners: usize,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -287,6 +288,14 @@ pub struct WeldPanelState {
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
+    /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
+    pub spots_grouped: bool,
+    /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
+    pub spot_points: Vec<[f64; 3]>,
+    /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
+    pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
+    /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
+    pub symbol_colour: String,
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
@@ -322,6 +331,8 @@ pub struct WeldPanelState {
     /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
     /// and whether it is the one edited now. The dialog fills it.
     pub made: Vec<(u64, String, bool)>,
+    /// A saved weld is edited (its 3D symbol can be reset, W17). The dialog fills it.
+    pub editing: bool,
 }
 
 impl Default for WeldPanelState {
@@ -371,7 +382,7 @@ impl Default for WeldPanelState {
             ends: 0,
             last_end: 0,
             sharp_mitre: false,
-            wrap_corners: false,
+            corners: 0,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -380,6 +391,10 @@ impl Default for WeldPanelState {
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
+            spots_grouped: false,
+            spot_points: Vec::new(),
+            symbol_look: Default::default(),
+            symbol_colour: String::new(),
             passes_shown: false,
             passes_layout: String::new(),
             penetration_shown: false,
@@ -401,6 +416,7 @@ impl Default for WeldPanelState {
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),
+            editing: false,
         }
     }
 }
@@ -574,7 +590,7 @@ impl WeldPanelState {
                     _ => {}
                 }
             }
-            // an edge weld's width: empty, the two plate edges together
+            // an edge weld's width: empty, each plate edge melted at most 2 mm (EDGE_MELT)
             WeldType::Edge => {
                 letters.push("w");
                 if curved {
@@ -693,6 +709,10 @@ pub enum WeldPanelEvent {
     SizeUpTo,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
+    /// The panel's symbol look made the design's default (W79).
+    SymbolLookDefault,
+    /// The weld's 3D symbol back to its default place, as dragging left it (W17).
+    SymbolPlaceReset,
 }
 
 pub(super) fn tr(id: &str) -> &str {
@@ -764,11 +784,12 @@ pub(crate) fn diagram_height(t: &Tokens) -> f32 {
 }
 
 /// The pinned symbol. A click on it opens the panel's Symbol section on the next pass (this
-/// drawing only reads the panel), so it never reports a click of its own to the host.
+/// drawing only reads the panel). True when its Reset position button was clicked (W17).
 pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
-    if sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default()) {
+    let (open, reset) = sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default());
+    if open {
         state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
         ui.ctx().request_repaint();
     }
-    false
+    reset
 }

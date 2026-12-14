@@ -21,6 +21,10 @@ pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
+/// How a bead turns its path's corners (`corners`): run on to a sharp mitre, rounded (bent round
+/// the corner's inside like a flat bar, its outside an arc as wide as the bead), or wrapped (the
+/// section turned about the path's corner).
+pub const CORNERS: &[&str] = &["mitred", "rounded", "wrapped"];
 /// The roots on a backing strip, the only ones a `backing` pick goes with.
 pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 /// ISO 6947:2019 main welding positions.
@@ -250,6 +254,11 @@ pub struct WeldSettings {
     pub sharp_mitre: bool,
     /// An edge weld's cap wrapped round its path's corners instead of following the material.
     pub wrap_corners: bool,
+    /// How the bead turns its path's corners, one of [`CORNERS`] (pg2, 12 Dec: edge welds and
+    /// fillets share it); empty, as older designs: the type's own (`wrap_corners`, `sharp_mitre`).
+    /// Left out of the file when empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub corners: String,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -309,6 +318,15 @@ pub struct WeldSettings {
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plain_texture: bool,
+    /// A spot weld's spots labelled once, d ○ n (e) (ISO 2553:2019 5.8), where they lie evenly
+    /// spaced in a row ([`WeldSettings::spot_row`]); otherwise, and by default, one symbol per
+    /// spot. Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spots_grouped: bool,
+    /// How its symbol looks in the 3D view (W79): a part left unset takes the design's default
+    /// ([`crate::weld_symbol_place::Look`]). Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_look: Option<crate::weld_symbol_place::Look>,
     /// The stretch of its joint the weld runs along, where another part stands on the joint and
     /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
     /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
@@ -362,6 +380,7 @@ impl Default for WeldSettings {
             staggered: false,
             sharp_mitre: false,
             wrap_corners: false,
+            corners: String::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -387,6 +406,8 @@ impl Default for WeldSettings {
             tail_text: None,
             filler: None,
             plain_texture: false,
+            spots_grouped: false,
+            symbol_look: None,
             stretch: None,
             contact: None,
             other_side: None,
@@ -449,9 +470,10 @@ impl WeldSettings {
     fn symbol_tail(&self, tack: bool) -> Option<String> {
         use solidcraft_feature_weld::symbol_drawing::MAX_TAIL_BYTES;
         let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
+        let tack = tack.then(|| self.tack_note());
         let parts: Vec<&str> = [
             self.process.as_deref(),
-            tack.then_some("tack"),
+            tack.as_deref(),
             self.quality.as_deref(),
             self.position.as_deref(),
             self.filler.as_deref(),
@@ -475,6 +497,45 @@ impl WeldSettings {
             tail.truncate(end);
         }
         Some(tail)
+    }
+
+    /// A spot weld's spots as a row: their count and their spacing centre to centre, where there
+    /// are two or more, one after another the same distance apart, all on one straight line (the
+    /// first to the last is the spacings added up). None otherwise: they cannot be labelled once.
+    pub fn spot_row(&self) -> Option<(u16, f64)> {
+        // shortcut: equal within 0.01 mm, the smallest step the panel's sizes are typed in; a row
+        // placed by clicks is seldom that even, by a pattern or a sketch it is exact
+        const EVEN_MM: f64 = 0.01;
+        let points: Vec<[f64; 3]> = self.picks.get("point")?.iter().filter_map(|p| p.point).collect();
+        let apart = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let (first, last) = (*points.first()?, *points.last()?);
+        let pitch = apart(first, *points.get(1)?);
+        let n = points.len();
+        let even = points.windows(2).all(|w| matches!(w, [a, b] if (apart(*a, *b) - pitch).abs() <= EVEN_MM));
+        let straight = (apart(first, last) - pitch * (n - 1) as f64).abs() <= EVEN_MM;
+        if !(even && straight && pitch > EVEN_MM) {
+            return None;
+        }
+        Some((u16::try_from(n).ok()?, pitch))
+    }
+
+    /// A tack weld's tail entry: `tack` and its lengths as an intermittent weld writes them, n × l
+    /// (e) (ISO 2553:2019 5.3.2.1). Tacks take the basic symbol, with nothing on the line (4.2), so
+    /// their sizes are complementary information in the tail (4.8 e). Pitch mode gives no count
+    /// (the tacks run the whole joint), count mode no spacing (it follows the joint's length).
+    fn tack_note(&self) -> String {
+        let mm = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+        let Some(&l) = self.size.get("l") else { return "tack".into() };
+        let count = match self.tack_mode.as_str() {
+            "count" => self.size.get("n").map(|&n| mm(n)),
+            "points" => self.picks.get("point").map(|p| p.len().to_string()),
+            _ => None,
+        };
+        // a tack's e is its pitch, centre to centre; the symbol's (e) is the gap between tacks
+        let gap = self.size.get("e").filter(|_| self.tack_mode == "pitch").map(|&e| e - l).filter(|&g| g > 0.0);
+        let lengths = count.map_or_else(|| mm(l), |n| format!("{n}\u{d7}{}", mm(l)));
+        let spacing = gap.map_or_else(String::new, |g| format!(" ({})", mm(g)));
+        format!("tack {lengths}{spacing}")
     }
 
     /// Build the annotation from evaluated settings, also used by the form: every weld type and
@@ -563,8 +624,10 @@ impl WeldSettings {
             };
             self.size.get(key).map(|value| Size::Nominal(*value))
         };
+        // every weld laid in lengths along its joint writes them n × l (e) (ISO 2553:2019 5.3.2,
+        // 5.7, 5.9); spots and studs in series are counted, not laid in lengths (5.8, 5.11)
         let spans = self.spans.as_ref().filter(|s| {
-            kind == Kind::Fillet
+            !matches!(kind, Kind::Spot | Kind::ResistanceSpot | Kind::Stud | Kind::Surfacing)
                 && !self.staggered
                 && !self.all_around
                 && (2..=10000).contains(&s.count)
@@ -572,7 +635,7 @@ impl WeldSettings {
                 && dimension(s.pitch_mm)
                 && s.pitch_mm >= s.length_mm + MIN_DIMENSION_MM
         });
-        let side = WeldSide {
+        let mut side = WeldSide {
             kind,
             size,
             length_mm: spans.map(|s| s.length_mm),
@@ -587,6 +650,16 @@ impl WeldSettings {
                 _ => Some(Contour::Convex),
             },
         };
+        // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
+        // No. 5.1); otherwise each spot has a symbol of its own. shortcut: AWS A2.4's series form
+        // is not drawn yet, so an AWS weld keeps one symbol per spot; add it when asked for.
+        if kind.is_spot()
+            && self.spots_grouped
+            && self.symbol_standard != "aws_a2_4_2020"
+            && let Some((count, pitch_mm)) = self.spot_row()
+        {
+            side.intermittent = Some(Intermittent { count: Some(count), pitch_mm });
+        }
         // a groove welded from one side: its backing run or strip is drawn on the side away
         let backing = (butt && !double && !self.both_sides)
             .then_some(match self.root.as_str() {
@@ -596,7 +669,8 @@ impl WeldSettings {
             })
             .flatten()
             .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None });
-        let (arrow_side, other_side) = if self.both_sides || double {
+        // an X or a K welded from one side shows the side welded only, as its bead does
+        let (arrow_side, other_side) = if self.both_sides {
             (Some(side.clone()), Some(side))
         } else if self.side == "other" {
             (backing, Some(side))
@@ -620,6 +694,9 @@ impl WeldSettings {
         if !["standard", "flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
+        if !(self.corners.is_empty() || CORNERS.contains(&self.corners.as_str())) {
+            return Err("unknown corner shape".into());
+        }
         // an edge weld needs no size: its cap spans the stack at its default face
         if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
@@ -635,6 +712,9 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if let Some(look) = &self.symbol_look {
+            look.validate()?;
         }
         if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
             return Err("a source id belongs to a spot weld's point".into());

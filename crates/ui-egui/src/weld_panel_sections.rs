@@ -318,8 +318,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         }
         // (main's both-sides toggle is the side choice above here)
         if state.weld_type == WeldType::Edge {
-            // the cap follows the material (a mitre at a square corner) unless wrapped round
-            render(sink, [Field::toggle("wrap_corners", tr!("ui.weld.wrap_corners"), &mut state.wrap_corners)]);
+            // how the cap turns a corner of its path: a mitre (following the material), rounded
+            // like a bent bar, or wrapped round. English for now, as the Length section.
+            render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
         }
     });
 }
@@ -806,6 +807,7 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     // how it looks and how it is made, last (the symbol has a window of its own)
     look::show(host, state);
     look::process(host, state);
+    look::symbol(host, state, &mut event);
     // a box asked for that this pass did not show is not waited for
     state.focus_dimension = None;
     event
@@ -916,10 +918,13 @@ pub(super) fn show_contents_measured(
     solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
     // Two pinned rows: the live symbol (a click opens the Symbol section on the next pass), then
     // the shared Cancel / OK bar.
-    if chrome::symbol_band(ui, symbol_height, state, t, &mut measured) {
+    let (open, reset) = chrome::symbol_band(ui, symbol_height, state, t, &mut measured);
+    if open {
         state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
         ui.ctx().request_repaint();
         event = WeldPanelEvent::DefineSymbol;
+    } else if reset {
+        event = WeldPanelEvent::SymbolPlaceReset;
     }
     // One pinned section: the symbol row and the shared bar share the fill, with no rule between.
     // New weld bead occupies the left slot; the normal Cancel / OK pair stays on the right.

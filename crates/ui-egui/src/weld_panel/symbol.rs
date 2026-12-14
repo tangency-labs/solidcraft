@@ -49,7 +49,20 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     size.insert(key.into(), value);
                 }
             }
-            WeldType::Plug | WeldType::Tack => {}
+            // a tack's lengths go in its tail (`WeldSettings::symbol`), as its mode saves them
+            WeldType::Tack => {
+                let second = match state.tack_mode {
+                    1 => Some(("n", &state.size.n)),
+                    2 => None,
+                    _ => Some(("e", &state.size.e)),
+                };
+                for (key, value) in std::iter::once(("l", &state.size.l)).chain(second) {
+                    if let Some(value) = crate::ui_kit::parse_number(value) {
+                        size.insert(key.into(), value);
+                    }
+                }
+            }
+            WeldType::Plug => {}
         }
     }
     let spans = if state.spans && sized {
@@ -67,12 +80,23 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         Some(other) => Some(solidcraft_engine::doc::weld::WeldOtherSide::of(&settings(other, sized)?)),
         None => None,
     };
+    // the spots where they are, for a row labelled once (`WeldSettings::spot_row`)
+    let spot_picks: Vec<solidcraft_engine::doc::weld::WeldPick> = if state.weld_type == WeldType::Spot && state.spots_grouped {
+        state.spot_points.iter().filter_map(|p| serde_json::from_value(serde_json::json!({ "point": p })).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    let picks = if spot_picks.is_empty() { Default::default() } else { std::iter::once(("point".to_owned(), spot_picks)).collect() };
     Ok(WeldSettings {
         other_side,
+        picks,
+        spots_grouped: state.spots_grouped,
+        symbol_standard: state.symbol_standard.clone(),
         weld_type: typ.into(),
         size,
         size_by_leg: state.size_by_leg,
         groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
+        tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
         face: match state.face {
@@ -235,4 +259,27 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
         crate::weld_symbol_paint::paint(&drawing, |point| fit.map(point), fit.pixels_per_mm, ink, 1.0, &painter);
     }
     defined
+}
+
+/// The 3D symbol look the panel stands for (W79): its font, size and line width, and the colour
+/// typed, #RRGGBB (empty: the design's).
+pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
+    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour(&state.symbol_colour)?, ..state.symbol_look })
+}
+
+fn colour(text: &str) -> Result<Option<[u8; 3]>, String> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.is_empty() {
+        return Ok(None);
+    }
+    let byte = |at: usize| hex.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+    match (hex.len(), hex.bytes().all(|b| b.is_ascii_hexdigit()), byte(0), byte(2), byte(4)) {
+        (6, true, Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
+        _ => Err("The symbol colour must be #RRGGBB, for example #1F6FD1.".to_owned()),
+    }
+}
+
+/// A colour as the panel's colour box shows it.
+pub(crate) fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
 }

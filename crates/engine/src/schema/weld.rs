@@ -107,6 +107,7 @@ mod tests {
                 "all_around",
                 "blend_toes",
                 "both_sides",
+                "corners",
                 "density",
                 "different_halves",
                 "ends",
@@ -141,8 +142,10 @@ mod tests {
                 "size_by_leg",
                 "spans",
                 "spot_look",
+                "spots_grouped",
                 "staggered",
                 "symbol",
+                "symbol_look",
                 "symbol_standard",
                 "tack_mode",
                 "tail_text",
@@ -433,6 +436,35 @@ mod tests {
             assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
         }
     }
+    /// W79: a weld's own symbol look comes with weld.create and is set by weld.symbol.look, as is
+    /// the design's default (no id), each one undo step; hostile looks are refused.
+    #[test]
+    fn weld_symbol_look() {
+        use solidcraft_doc::weld_symbol_place::{Font, Look};
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        // a symbol-only weld (no picks): the base refuses a fillet placed at one point (weld_symbol_place)
+        let create = json!({"weld_type":"fillet","symbol_look":{"colour":[200,30,30],"font_size":20}});
+        let id = s.execute("weld.create", &create).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(s.doc.welds[0].settings.symbol_look, Some(Look { colour: Some([200, 30, 30]), font_size: Some(20.0), ..Default::default() }));
+        let schema = serde_json::to_value(output_schema_for::<WeldSymbolLooked>()).unwrap();
+        let reply = s.execute("weld.symbol.look", &json!({"look":{"font":"monospace","line_width":2}})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}\n{schema}");
+        assert_eq!(s.doc.weld_symbol_look, Some(Look { font: Some(Font::Monospace), line_width: Some(2.0), ..Default::default() }));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.weld_symbol_look, None, "one undo step");
+        s.execute("weld.symbol.look", &json!({"id":id,"look":{}})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.symbol_look, None, "an empty look is the default, saved as nothing");
+        for bad in [
+            json!({"look":{"font_size":500}}),
+            json!({"id":id,"look":{"line_width":-1}}),
+            json!({"id":id + 1000,"look":{}}),
+            json!({"look":{"font":"comic"}}),
+            json!({"look":{"glow":1}}),
+        ] {
+            assert!(s.execute("weld.symbol.look", &bad).is_err(), "{bad}");
+        }
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","symbol_look":{"font_size":0}})).is_err());
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -513,6 +545,10 @@ pub struct WeldCreateParams {
     /// Default: false.
     #[serde(default)]
     pub wrap_corners: Option<bool>,
+    /// How the bead turns its path's corners, for edge welds and fillets alike: mitred, rounded
+    /// or wrapped. Omitted: the type's own (an edge weld's wrap_corners).
+    #[serde(default)]
+    pub corners: Option<String>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
@@ -568,6 +604,10 @@ pub struct WeldCreateParams {
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
+    /// Spots evenly spaced in a row drawn as one symbol, d ○ n (e) (ISO 2553:2019 5.8). Default:
+    /// false, one symbol per spot.
+    #[serde(default)]
+    pub spots_grouped: Option<bool>,
     /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
     /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
     #[serde(default)]
@@ -585,6 +625,35 @@ pub struct WeldCreateParams {
     #[serde(default)]
     #[schemars(with = "Option<SymbolSchema>")]
     pub symbol: Option<solidcraft_feature_weld::symbol_drawing::Weld>,
+    /// How its symbol looks in the 3D view; a part left out takes the design's default.
+    #[serde(default)]
+    #[schemars(with = "Option<SymbolLookSchema>")]
+    pub symbol_look: Option<solidcraft_doc::weld_symbol_place::Look>,
+}
+
+/// How a weld symbol looks in the 3D view (W79); a part left out takes the design's default, then
+/// the view's own.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SymbolLookSchema {
+    // a part left unset is left out of a reply, as the saved look writes it
+    /// sRGB, each 0 to 255.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<[u8; 3]>,
+    /// Every line's width, screen points, 0.1 to 10.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub font: Option<SymbolFont>,
+    /// The lettering's height, screen points, 4 to 72; the whole symbol scales with it.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+}
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+pub enum SymbolFont {
+    Proportional,
+    Monospace,
 }
 
 /// Non-destructive testing of one weld.
@@ -877,6 +946,30 @@ pub struct WeldSymbolPlaced {
     pub offset: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Set how weld symbols look in the 3D view (W79): one weld's own look, or with no id the design's
+/// default, which every symbol takes where its own leaves a part unset.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSymbolLookParams {
+    /// One weld, by the identity weld.create returned; left out: the design's default.
+    pub id: Option<u64>,
+    /// The whole look, replacing the one there; left out or empty: back to the default.
+    #[serde(default)]
+    #[schemars(with = "Option<SymbolLookSchema>")]
+    pub look: Option<solidcraft_doc::weld_symbol_place::Look>,
+}
+/// The look now set; left out: the default.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSymbolLooked {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<SymbolLookSchema>")]
+    pub look: Option<solidcraft_doc::weld_symbol_place::Look>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

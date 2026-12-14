@@ -5,7 +5,7 @@ use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind,
     WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
-    WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -20,10 +20,11 @@ const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
 const SYMBOL_DELETE: TypedContract<WeldSymbolDeleteParams> = TypedContract::new();
+const SYMBOL_LOOK: TypedContract<WeldSymbolLookParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>)
         .params("id?: weld graphic identity; ids?: several, removed in one undo step → deleted (the first), all? (when several)"),
@@ -42,6 +43,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
+    CommandSpec::new("weld.symbol.look", "Weld Symbol Look", crate::checked!("weld.symbol.look", symbol_look))
+        .icon("weld").contract(&SYMBOL_LOOK).output(output_schema_for::<WeldSymbolLooked>)
+        .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace, font_size?: screen points 4..72, scales the whole symbol}, replacing the look there; left out or {}: back to the default → id?, look?"),
 ];
 /// What a symbol drawing saves with a weld.
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
@@ -363,8 +367,10 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("root_gap".into(), serde_json::json!(value));
     }
-    let settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
     settings.validate().map_err(|e| bad(cmd, e))?;
+    // the default look saves nothing
+    settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
     let symbol = symbol.or_else(|| settings.symbol().ok());
@@ -439,4 +445,28 @@ fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
         .map_err(|e| bad(CMD, e.to_string()))
+}
+/// W79: one weld's symbol look, or with no id the design's default.
+// shortcut: a weld's own look changes its settings, so its bead is built again off the window
+// thread (and on undo); skip that if it shows as slow, by leaving `symbol_look` out of the bead
+// cache's settings comparison in weld_beads.rs.
+fn symbol_look(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.symbol.look";
+    let params: WeldSymbolLookParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let look = params.look.filter(|look| !look.is_default());
+    if let Some(look) = &look {
+        look.validate().map_err(|e| bad(CMD, e))?;
+    }
+    // asking for the look it already has changes nothing (no undo step)
+    match params.id {
+        Some(id) => {
+            let index = s.doc.welds.iter().position(|w| w.id == id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
+            if s.doc.welds[index].settings.symbol_look != look {
+                s.doc_mut().welds[index].settings.symbol_look = look;
+            }
+        }
+        None if s.doc.weld_symbol_look != look => s.doc_mut().weld_symbol_look = look,
+        None => {}
+    }
+    serde_json::to_value(WeldSymbolLooked { id: params.id, look, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

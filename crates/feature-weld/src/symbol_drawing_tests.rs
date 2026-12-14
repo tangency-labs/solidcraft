@@ -775,6 +775,28 @@ fn a_weld_between_the_sheets_straddles_the_reference_line() {
     }
 }
 
+/// Spots in series are a count and a spacing centre to centre, n (e), with no length (ISO
+/// 2553:2019 5.8, Table 6 No. 5.1); AWS A2.4's form is not drawn, and a length is refused.
+#[test]
+fn spots_in_series_are_written_n_e() {
+    for kind in [Kind::ResistanceSpot, Kind::Spot] {
+        let side = WeldSide {
+            kind,
+            size: Some(Size::Nominal(6.0)),
+            length_mm: None,
+            intermittent: Some(Intermittent { count: Some(5), pitch_mm: 25.0 }),
+            contour: None,
+        };
+        let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
+        let d = draw(&n, a(IdentificationLine::Below));
+        assert_eq!(label(&d, TextRole::Length(Side::Arrow)).text, "5 (25)", "{kind:?}");
+        assert!(n.draw(Convention::AwsA2_4_2020, Style::default(), number, metric).is_err());
+        let mut long = n.clone();
+        long.arrow_side.as_mut().unwrap().length_mm = Some(10.0);
+        assert!(long.validate().is_err(), "{kind:?}");
+    }
+}
+
 #[test]
 fn unequal_legs_and_plain_sizes_are_written_per_convention() {
     let mut n = note();

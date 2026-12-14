@@ -70,6 +70,73 @@ impl Placement {
     }
 }
 
+/// The smallest and largest lettering height a symbol's look takes, screen points.
+pub const FONT_SIZES: std::ops::RangeInclusive<f64> = 4.0..=72.0;
+/// The thinnest and thickest line a symbol's look takes, screen points.
+pub const LINE_WIDTHS: std::ops::RangeInclusive<f64> = 0.1..=10.0;
+
+/// The lettering of a weld symbol in the 3D view: the view's proportional font or its monospace one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Font {
+    Proportional,
+    Monospace,
+}
+
+/// How a weld symbol looks in the 3D view (W79), saved on the weld (`WeldSettings::symbol_look`)
+/// and as the design's default (`Document::weld_symbol_look`). A part left unset takes the
+/// design's default, then the view's own: the theme's text colour and body font, lines a tenth of
+/// the lettering height (ISO 3098-2 lettering B, as ISO 2553:2019 4.1 asks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Look {
+    /// sRGB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<[u8; 3]>,
+    /// Every line's width (arrow line, reference line, symbol), screen points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<Font>,
+    /// The lettering's height, screen points; the whole symbol scales with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+}
+
+impl Look {
+    /// Nothing set: the default look.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Refuses a font size outside [`FONT_SIZES`] and a line width outside [`LINE_WIDTHS`].
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.font_size.is_some_and(|h| !FONT_SIZES.contains(&h)) {
+            return Err(format!("a symbol's font size is {} to {} points", FONT_SIZES.start(), FONT_SIZES.end()));
+        }
+        if self.line_width.is_some_and(|d| !LINE_WIDTHS.contains(&d)) {
+            return Err(format!("a symbol's line width is {} to {} points", LINE_WIDTHS.start(), LINE_WIDTHS.end()));
+        }
+        Ok(())
+    }
+
+    /// This look, each part it leaves unset taken from `under`.
+    pub fn or(self, under: Self) -> Self {
+        Self {
+            colour: self.colour.or(under.colour),
+            line_width: self.line_width.or(under.line_width),
+            font: self.font.or(under.font),
+            font_size: self.font_size.or(under.font_size),
+        }
+    }
+}
+
+/// The design's default look as a file gives it; one that is out of range is dropped (the view's
+/// own look shows), never refused.
+pub fn checked_look<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Look>, D::Error> {
+    Ok(Option::<Look>::deserialize(d)?.filter(|look| look.validate().is_ok() && !look.is_default()))
+}
+
 /// Where a weld's joint is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tie {
@@ -77,6 +144,9 @@ pub struct Tie {
     pub run: [[f64; 3]; 2],
     /// Unit direction off the joint toward the side the leader comes from.
     pub side: [f64; 3],
+    /// Unit direction across the joint toward the member prepared alone, which the arrow line
+    /// breaks to point at (ISO 2553:2019 4.6.3); None: a straight arrow line.
+    pub prepared: Option<[f64; 3]>,
 }
 
 /// A tie with a placement applied: where the display draws the arrow and the elbow.
@@ -88,6 +158,8 @@ pub struct Resolved {
     pub elbow: Option<[f64; 3]>,
     /// As [`Tie::side`].
     pub side: [f64; 3],
+    /// As [`Tie::prepared`].
+    pub prepared: Option<[f64; 3]>,
 }
 
 impl Tie {
@@ -95,7 +167,7 @@ impl Tie {
     /// the side has no length.
     pub fn new(run: [[f64; 3]; 2], side: [f64; 3]) -> Option<Self> {
         let side = place::unit_side(side)?;
-        place::finite_run(run).then_some(Self { run, side })
+        place::finite_run(run).then_some(Self { run, side, prepared: None })
     }
 
     /// The joint's frame: along the run, toward the side, across both (right-handed, unit).
@@ -112,17 +184,12 @@ impl Tie {
     pub fn resolve(&self, placement: &Placement) -> Resolved {
         let arrow = self.at(placement.along.unwrap_or(0.5));
         let elbow = placement.offset.map(|o| place::elbow(self.run, self.side, arrow, o));
-        Resolved { arrow, elbow, side: self.side }
+        Resolved { arrow, elbow, side: self.side, prepared: self.prepared }
     }
 }
 
-/// Where the joint of a weld with `settings` is now, `parts` being the parts its picks name, as
-/// placed now (as for [`crate::weld_build::build_weld`]). None when the weld's joint is no longer
-/// found between its parts, a part its picks name is gone, or the weld saved no point at all.
-///
-/// # Errors
-/// The kernel's failure reading a face or an edge while finding the joint.
-pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+/// [`weld_tie`] without the prepared member.
+fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
     let saved = || {
         let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
@@ -148,6 +215,62 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     let across = settings.side == "other" && !settings.both_sides;
     let side = if across { joint.air.map(|v| -v) } else { joint.air };
     Ok(Tie::new(joint.path, side))
+}
+
+/// Where the joint of a weld with `settings` is now, `parts` the model's parts as placed now (as
+/// for [`crate::weld_build::build_weld`]: a groove picked on one plate finds the other among
+/// them). None when the weld's joint is no longer found, a part its picks name is gone, or the
+/// weld saved no point at all.
+///
+/// # Errors
+/// The kernel's failure reading a face or an edge while finding the joint.
+pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+    let Some(mut tie) = joint_tie(settings, parts)? else {
+        return Ok(None);
+    };
+    tie.prepared = prepared_toward(settings, parts, &tie);
+    Ok(Some(tie))
+}
+
+/// The unit direction across the joint toward a member prepared alone, which the arrow line breaks
+/// to point at (ISO 2553:2019 4.6.3); None for any other weld, or no side to tell.
+fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) -> Option<[f64; 3]> {
+    let [cut, other] = crate::weld_build::prepared_part_of(settings, parts)?;
+    let middle = |i: usize| {
+        let b = parts.get(i)?.1.exact_bounds().ok()?;
+        Some([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0])
+    };
+    let to = middle(cut)?;
+    let across = if tie.run[0] == tie.run[1] {
+        // shortcut: a weld tied at its saved point (one face picked) has no run here, so across
+        // is from the other plate's middle to the cut one's, square to the side: exact for plates
+        // side by side as long; upgrade to the groove's own run if a short plate beside a long
+        // one shows the break askew
+        let from = middle(other)?;
+        let d: [f64; 3] = std::array::from_fn(|k| to[k] - from[k]);
+        let up: f64 = (0..3).map(|k| d[k] * tie.side[k]).sum();
+        let flat: [f64; 3] = std::array::from_fn(|k| d[k] - up * tie.side[k]);
+        let length = place::length(flat);
+        // plates stacked along the side say no side
+        (length.is_finite() && length > 1e-6).then(|| flat.map(|v| v / length))?
+    } else {
+        // across the joint's own frame, toward the side the cut plate's middle lies on
+        let [_, _, across] = tie.frame();
+        let at = tie.at(0.5);
+        let reach: f64 = (0..3).map(|k| (to[k] - at[k]) * across[k]).sum();
+        // a plate whose middle lies on the joint's own plane says no side
+        (reach.is_finite() && reach.abs() > 1e-6).then(|| across.map(|v| v * reach.signum()))?
+    };
+    Some(across)
+}
+
+/// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from
+/// above, for a symbol per spot. Empty for another weld type.
+pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {
+    if settings.weld_type != "spot" {
+        return Vec::new();
+    }
+    settings.picks.get(POINT_GROUP).into_iter().flatten().filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
 }
 
 /// The point a pick saved: a fixed point, or where an edge or face was picked.

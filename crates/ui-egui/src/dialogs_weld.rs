@@ -564,8 +564,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // staggered: a fillet's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
-        // the toggle shows for edge welds only: no other weld takes it from a hidden panel
-        "wrap_corners":p.wrap_corners && p.weld_type == crate::weld_panel::WeldType::Edge,
+        // the choice shows for edge welds only: no other weld takes it from a hidden panel
+        "corners":solidcraft_engine::doc::weld::CORNERS.get(p.corners).filter(|_| p.weld_type == crate::weld_panel::WeldType::Edge),
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
         "field_weld":p.field_weld,
@@ -578,6 +578,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
+        "spots_grouped":p.spots_grouped && p.weld_type == WeldType::Spot,
+        // a colour still being typed does not stop the preview: Done refuses it
+        "symbol_look":crate::weld_panel::symbol::look(p).unwrap_or(p.symbol_look),
         "reference_plane":"sketch",
         "density":(!p.density.trim().is_empty()).then_some(&p.density),
         "overlap":(overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap),
@@ -724,7 +727,7 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
         WeldType::Fillet => &[("a", 3.0)],
         // (the face height its empty box shows)
         WeldType::Butt => &[("h", 1.0)],
-        // (an edge weld with no width typed is as wide as the two plate edges together)
+        // (an edge weld with no width typed melts each plate edge at most 2 mm, EDGE_MELT)
         WeldType::Edge => &[],
         WeldType::Seam => &[("w", 6.0)],
         WeldType::Plug => &[],
@@ -794,11 +797,23 @@ fn chips(d: &mut Dialog, removed: bool) {
         input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
     }
     let groups = groups(state, &input.items);
+    // where the spots are, for the panel's symbol of a row of them (d ○ n (e))
+    let spot_points: Vec<[f64; 3]> = input
+        .items
+        .iter()
+        .zip(&groups)
+        .filter(|(_, group)| **group == Some("point"))
+        .filter_map(|(sel, _)| match sel {
+            Sel::Edge { point, .. } | Sel::Face { point, .. } | Sel::Vertex { point, .. } => Some([point.x, point.y, point.z]),
+            _ => None,
+        })
+        .collect();
     let (shown, roles): (Vec<String>, Vec<usize>) =
         input.items.iter().zip(groups).filter_map(|(sel, group)| Some((chip(sel)?, role_of(state, group)))).unzip();
     state.panel.picks = Picks::default();
     *state.panel.pick_list() = shown;
     state.panel.pick_roles = roles;
+    state.panel.spot_points = spot_points;
 }
 
 /// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
@@ -837,12 +852,19 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
+    p.spots_grouped = s.spots_grouped;
+    let look = s.symbol_look.unwrap_or_default();
+    p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
+    p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
     // the other side's own weld, in a panel of its own
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();
         shape_from(&mut panel, &other);
         Box::new(panel)
     });
+    // corners as saved; older designs by their wrap box (wrapped, else mitred)
+    let corners = solidcraft_engine::doc::weld::CORNERS;
+    p.corners = corners.iter().position(|c| *c == s.corners).unwrap_or(if s.wrap_corners { 2 } else { 0 });
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();
@@ -953,6 +975,7 @@ fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
 /// one edited now. A weld deleted since (an undo) leaves the list.
 fn list_made(app: &SolveApp, state: &mut WeldDialog) {
     let welds = &app.session.doc.welds;
+    state.panel.editing = state.editing.is_some();
     state.made.retain(|id| welds.iter().any(|w| w.id == *id));
     state.panel.made = state
         .made
@@ -1032,7 +1055,12 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     match event {
         WeldPanelEvent::Cancel => return false,
         WeldPanelEvent::Done | WeldPanelEvent::NewBead => {
-            let result = request(d).and_then(|p| app.run("weld.create", p));
+            let result = request(d).and_then(|p| {
+                if let Kind::Weld(state) = &d.kind {
+                    crate::weld_panel::symbol::look(&state.panel)?;
+                }
+                app.run("weld.create", p)
+            });
             match result {
                 Ok(created) => {
                     // what the builder said of the weld just made, from the beads the evaluation
@@ -1067,6 +1095,28 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::PicksChanged => chips(d, true),
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
+        // W79: the panel's symbol look as the design's default, one undo step of its own
+        WeldPanelEvent::SymbolLookDefault => {
+            let look = match &d.kind {
+                Kind::Weld(state) => crate::weld_panel::symbol::look(&state.panel),
+                _ => return true,
+            };
+            match look.and_then(|look| app.run("weld.symbol.look", json!({ "look": look }))) {
+                Ok(_) => d.error = None,
+                Err(error) => d.refuse(app, error),
+            }
+        }
+        // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
+        // made yet has none to reset)
+        WeldPanelEvent::SymbolPlaceReset => {
+            let Kind::Weld(state) = &d.kind else { return true };
+            if let Some(id) = state.editing {
+                match app.run("weld.symbol.place", json!({ "id": id, "reset": true })) {
+                    Ok(_) => d.error = None,
+                    Err(error) => d.refuse(app, error),
+                }
+            }
+        }
         _ => {}
     }
     true
@@ -1146,7 +1196,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     // the pick whose row is under the pointer is lit in the view, as other tools' lists light theirs
     let hovered = match (&d.kind, d.inputs.first()) {
-        (Kind::Weld(state), Some(input)) => state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned(),
+        (Kind::Weld(state), Some(input)) => {
+            state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned()
+        }
         _ => None,
     };
     let hovered = hovered.map(|sel| (0, sel));

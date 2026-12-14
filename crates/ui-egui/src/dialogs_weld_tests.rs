@@ -271,6 +271,49 @@ fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     assert_eq!(app.session.doc.welds.len(), 1);
 }
 
+/// W79: the panel's symbol look is saved with the weld (a colour that is not #RRGGBB refused),
+/// opens again with it, and "Make this the design's default" sets the design's look, one undo step.
+#[test]
+fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
+    use solidcraft_engine::doc::weld_symbol_place::{Font, Look};
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.symbol_colour = "#12ab".into();
+    state.panel.symbol_look = Look { font: Some(Font::Monospace), font_size: Some(20.0), ..Default::default() };
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    assert!(app.session.doc.welds.is_empty() && d.error.is_some(), "a bad colour is refused, nothing saved");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.symbol_colour = "#12ab34".into();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let saved = Look { colour: Some([0x12, 0xab, 0x34]), font: Some(Font::Monospace), font_size: Some(20.0), line_width: None };
+    assert_eq!(app.session.doc.welds[0].settings.symbol_look, Some(saved));
+    let id = app.session.doc.welds[0].id;
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.panel.symbol_colour.as_str(), state.panel.symbol_look), ("#12AB34", Look { colour: None, ..saved }));
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SymbolLookDefault));
+    assert_eq!(app.session.doc.weld_symbol_look, Some(saved));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.weld_symbol_look, None, "one undo step");
+}
+
+/// W17: "Reset symbol position" puts the edited weld's dragged 3D symbol back in its default
+/// place, one undo step.
+#[test]
+fn weld_panel_resets_the_symbol_position() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let id = app.session.doc.welds[0].id;
+    app.run("weld.symbol.place", json!({ "id": id, "offset": [5.0, 10.0, 0.0], "along": 0.2 })).unwrap();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SymbolPlaceReset));
+    assert_eq!(app.session.doc.welds[0].symbol_place, None, "back in its default place");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.welds[0].symbol_place.is_some(), "one undo step");
+}
+
 #[test]
 fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     use crate::weld_panel::WeldType;
@@ -418,9 +461,9 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         let supported = true;
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
         if tack {
-            // ISO 2553 basic symbol: "tack" follows the process in the tail.
+            // ISO 2553 basic symbol: "tack" and its lengths follow the process in the tail.
             let tail = p["process"].as_str().map_or_else(|| "tack".to_owned(), |process| format!("{process}/tack"));
-            assert_eq!(p["symbol"]["tail"], tail.as_str());
+            assert!(p["symbol"]["tail"].as_str().is_some_and(|got| got.starts_with(&tail)), "{}", p["symbol"]["tail"]);
         } else if supported {
             assert_eq!(p["symbol"]["tail"], p["process"]);
         }
@@ -463,7 +506,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
 }
 
 /// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap
-/// spans the whole stack (`an_edge_weld_with_no_width_spans_the_whole_stack` builds it); a typed
+/// melts each plate edge at most 2 mm (`an_edge_weld_with_no_width_melts_each_edge_at_most_2_mm`
+/// builds it); a typed
 /// width is saved. Seam and surfacing keep their 6 mm width.
 #[test]
 fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
@@ -577,12 +621,12 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
         app.run("weld.create", p).unwrap();
         assert_eq!(app.session.doc.welds.len(), 1);
     }
-    // Wrap corners round, set on an edge weld, is not sent for a butt weld (its toggle is hidden)
+    // the corners, set on an edge weld, are not sent for a butt weld (its choice is hidden)
     dialog.panel.pick_type(WeldType::Edge);
-    dialog.panel.wrap_corners = true;
-    assert_eq!(params(&dialog).unwrap()["wrap_corners"], true);
+    dialog.panel.corners = 1;
+    assert_eq!(params(&dialog).unwrap()["corners"], "rounded");
     dialog.panel.pick_type(WeldType::Butt);
-    assert_eq!(params(&dialog).unwrap()["wrap_corners"], false);
+    assert!(params(&dialog).unwrap()["corners"].is_null());
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;
