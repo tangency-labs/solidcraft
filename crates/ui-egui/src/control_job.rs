@@ -2008,7 +2008,7 @@ impl SolveApp {
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -2179,6 +2179,9 @@ impl SolveApp {
                     continue;
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                // The change computed beside the window is applied on it: a frame stuck in that
+                // names it (#29140), as `run_control` names the shown tab's.
+                let _named = crate::frame_watch::background_request(frame_watch, &job.req);
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
