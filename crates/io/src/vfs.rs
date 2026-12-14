@@ -1068,7 +1068,7 @@ pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileS
     design_path_refusal(path, design).is_none().then(|| stat(path))
 }
 
-/// A font read may also use Windows' installed-font folders. This grant applies
+/// A font read may also use the installed-font folders. This grant applies
 /// only to font reads, never to general file access or writes.
 fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
@@ -1084,25 +1084,17 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     }
 }
 
-fn windows_font_dirs() -> Vec<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
-        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
-        if let Some(local) = env("LOCALAPPDATA") {
-            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
-        }
-        dirs
-    }
-    #[cfg(not(windows))]
-    Vec::new()
+/// The folders installed fonts are looked up in (#29975): the system's, the user's and the
+/// ones `SOLIDCRAFT_FONT_DIRS` names. Single files in that list are not granted.
+fn installed_font_dirs() -> Vec<std::path::PathBuf> {
+    solidcraft_doc::sketch::font_dirs().into_iter().filter(|d| d.is_dir()).collect()
 }
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), installed_font_dirs()).map_err(|e| e.to_string()));
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -2207,6 +2199,34 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An agent reads the fonts installed on this computer, on every system (#29975).
+    #[test]
+    fn an_agent_reads_an_installed_font() {
+        let mut folders = super::installed_font_dirs();
+        let mut font = None;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttf")) {
+                    font = Some(path);
+                }
+            }
+            if font.is_some() {
+                break;
+            }
+        }
+        // A machine with no installed TrueType font has nothing to read.
+        let Some(font) = font else { return };
+        super::install_checks();
+        super::scoped(Some(super::PathScope::new([])), || {
+            let read = solidcraft_doc::sketch::font_data(Some(&font.to_string_lossy()));
+            assert!(read.is_ok(), "{font:?}: {:?}", read.err());
+            assert!(super::check(&font.to_string_lossy()).is_err());
+        });
     }
 
     /// The font file a design's sketch text names follows the same rule.
