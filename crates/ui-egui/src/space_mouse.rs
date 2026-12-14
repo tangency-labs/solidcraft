@@ -828,9 +828,8 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     // Then the user's choice of which motion drives which axis (invert and speed then go with the
     // axis, not the motion). After the settle: that works on the device's own calibrated axes.
     let axes = reassigned(axes, app.preferences.space_mouse_axis_source);
-    // Back at rest: the next push picks what the view turns around afresh.
     if !axes.moving() {
-        app.viewport.device_pivot = None;
+        crate::navigation::device_at_rest(app);
     }
     // Only the window with focus: with two windows open, the cap moves the one being used, not both.
     if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !axes.moving() || !ctx.input(|i| i.focused) {
@@ -1766,8 +1765,10 @@ mod tests {
         assert_eq!(app.viewport.device_pivot, None, "a pan alone turns around nothing");
         frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [300, 0, 0], rotation: [300, 0, 0] }, 0.016);
         assert!(app.viewport.device_pivot.is_some(), "a turn holds a point");
+        assert!(app.viewport.device_turning, "the cap is turning");
         frame(&mut app, &ctx, DriverMapping::default(), Axes::default(), 0.016);
         assert_eq!(app.viewport.device_pivot, None, "at rest it is let go");
+        assert!(!app.viewport.device_turning, "at rest the turn is over");
     }
 
     /// Target camera moves the camera the way the cap goes, so every axis moves the view the other
