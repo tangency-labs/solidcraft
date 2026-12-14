@@ -54,6 +54,11 @@ pub const LOOK: (&str, u32) = ("look", 1);
 /// (`clipboard.copied`), and a paste into the guest brings the host's (`clipboard.paste`).
 pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
 
+/// Feature `iframe`: the presentation on the web, the guest's own page in the host's `iframe`.
+/// What a host on the web requires; the guest there lists it and none of the desktop's
+/// presentation (`frames`, `surfaces`, `popups`, `layer3d`).
+pub const IFRAME: (&str, u32) = ("iframe", 1);
+
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
 pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK];
 

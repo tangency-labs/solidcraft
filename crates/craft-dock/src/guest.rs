@@ -247,7 +247,7 @@ impl Guest {
             [CORE, FRAMES, TOOL_SETS, CLIPBOARD].iter().chain(features).map(|(name, version)| ((*name).to_owned(), *version)).collect();
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
-        let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
+        let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, token: None, fields };
         let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;

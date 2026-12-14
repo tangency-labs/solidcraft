@@ -17,7 +17,7 @@ use std::process::{Child, Command};
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{MessageReceiver, MessageSender, Received};
+use super::{Binding, MaybeSend, MessageReceiver, MessageSender, Received};
 
 /// Set in a guest's environment. Its presence is what makes an app run docked.
 pub const ENV_CHANNEL: &str = "CRAFT_DOCK_CHANNEL";
@@ -72,6 +72,8 @@ type Frame = (Vec<u8>, Vec<Fd>);
 impl MessageSender for Sender {
     type Handle = Fd;
 
+    const BINDING: Binding = Binding::Desktop;
+
     fn send<M: Serialize>(&mut self, message: &M, handles: Vec<Fd>) -> io::Result<()> {
         self.send_frame(&encode(message)?, &handles)
     }
@@ -83,7 +85,7 @@ impl MessageReceiver for Receiver {
     fn listen<M, F>(mut self, mut deliver: F) -> io::Result<()>
     where
         M: DeserializeOwned,
-        F: FnMut(Received<M, Fd>) + Send + 'static,
+        F: FnMut(Received<M, Fd>) + MaybeSend + 'static,
     {
         std::thread::Builder::new().name("craft-dock reader".into()).spawn(move || {
             loop {

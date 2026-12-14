@@ -8,7 +8,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// `std`'s `Instant` has no clock in the browser's wasm; this one reads `performance.now()` there.
+use web_time::Instant;
 
 use serde::de::{self, Deserializer};
 use serde::ser::{SerializeMap, Serializer};
@@ -279,6 +282,13 @@ impl<K> Outgoing<K> {
         let deadline = timeout.map(|after| (Instant::now() + after, after));
         self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false, grace: None, settled: false });
         Request { req, method: method.to_owned(), params, timeout_ms }
+    }
+
+    /// The next id, for a request the session sends and tracks itself (`session.ping`,
+    /// `session.renew`): ids stay unique among all of this side's open requests.
+    pub fn reserve(&mut self) -> u64 {
+        self.last += 1;
+        self.last
     }
 
     /// The answer to `res` came: what that request was. `None`: no such request is open, a
