@@ -198,9 +198,16 @@ impl Request {
     fn request_cancelled(&self) -> bool {
         self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
     }
-    pub(crate) fn sheet_batch(folder: &str, drawing: u64, format: &'static str, files: Vec<(u64, String)>, stamp: Option<bool>) -> Self {
+    pub(crate) fn sheet_batch(
+        folder: &str,
+        drawing: u64,
+        format: &'static str,
+        files: Vec<(u64, String)>,
+        stamp: Option<bool>,
+        lines: serde_json::Map<String, Value>,
+    ) -> Self {
         let mut request = Self::new(folder, Kind::ExportSheet);
-        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp }));
+        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp, lines }));
         request
     }
     /// It adds what it reads to the active design.
@@ -305,6 +312,8 @@ struct SheetBatch {
     drawing: u64,
     format: &'static str,
     stamp: Option<bool>,
+    /// The line choices each sheet's export takes, as one file's would: `lines` and `line_colours`.
+    lines: serde_json::Map<String, Value>,
     files: Vec<(u64, String)>,
 }
 
@@ -1538,9 +1547,16 @@ fn start(app: &mut SolveApp) {
 
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
     scratch.plugin_limits = app.session.plugin_limits;
+    scratch.libraries = std::sync::Arc::clone(&app.session.libraries);
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
     if insert {
         scratch.selection = app.session.selection.clone();
+    }
+    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // requests answer with every feature checked (`control::agent_background_checks`); the
+    // window's own insert shows at the speed of the read.
+    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
+        scratch.set_answers_import_checks(true);
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -2216,6 +2232,9 @@ fn compute_sheet_batch(
                 if let Some(stamp) = batch.stamp {
                     params["stamp"] = json!(stamp);
                 }
+                for (key, value) in &batch.lines {
+                    params[key.as_str()] = value.clone();
+                }
                 match session.execute("drawing.export", &params) {
                     Ok(reply) => exports.push(reply),
                     Err(error) => {
@@ -2420,6 +2439,8 @@ fn show_provisional(app: &mut SolveApp) {
     }
     app.home.open = false;
     crate::open_meshing::start(app, None);
+    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
+    crate::documents::show_opened_home(app);
     let tab = app.docs.active_tab();
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
@@ -2617,6 +2638,22 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
+/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
+/// the design opened behind the one shown, and the turn goes on with it there.
+const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
+     keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
+     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
+
+/// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
+/// goes on with behind the shown one. A reply that is not an object is left as it is.
+fn mark_opened_behind(result: &mut Value) {
+    if let Some(reply) = result.as_object_mut() {
+        reply.insert("background".into(), Value::Bool(true));
+        reply.insert("note".into(), Value::String(OPENED_IN_BACKGROUND.into()));
+    }
+}
+
 /// A design opened while the person is busy goes in a new tab behind the one shown.
 fn behind(app: &mut SolveApp, mut running: Running) {
     if running.cancelled() {
@@ -2639,11 +2676,13 @@ fn behind(app: &mut SolveApp, mut running: Running) {
         && !app.edit_in_place.pending_matches(&request.path)
         && request.chat_turn.is_some();
     let opened_turn = request.chat_turn.clone();
+    let mut result = made.result;
     match opened {
         Ok(()) => {
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
+                crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
             }
             if rebind_agent_tab
@@ -2651,6 +2690,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 && let Some(tab_id) = crate::documents::tab_for_uid(app, uid)
             {
                 crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+                // Not shown: the reply says so, so the next refused command is no surprise.
+                mark_opened_behind(&mut result);
             }
             // A recovered design takes its entry with it into the background tab: saved there
             // first, so the old entry can go without the design being lost to a crash.
@@ -2659,8 +2700,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
-            app.say_link_open_warning(&made.result);
-            request.answer(Ok(made.result));
+            app.say_link_open_warning(&result);
+            request.answer(Ok(result));
         }
         Err(e) => {
             crate::operations::ended(app, &key, Outcome::Failed(e.clone()));
@@ -2921,7 +2962,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // In place of the saved model the person may have turned around: their view stays.
                     if provisional.is_some() {
                         app.cam = camera;
+                        // Nor framed again once the layout is known: the meshing above asked for it.
+                        app.pending_fit = None;
                         crate::open_meshing::keep_camera(app);
+                    } else if request.kind == Kind::Open {
+                        // A design with a Home view of its own comes up at it (#28968).
+                        crate::documents::show_opened_home(app);
                     }
                     crate::frame_watch::step(app, "start meshing and frame");
                     // A caller that said which way is up has been answered: no offer to stand the part up.
@@ -2932,10 +2978,20 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
+                        // Print faces the open left out (#30189) replace only the plain opened
+                        // status; any other notice keeps the status line.
+                        let left_out = crate::print_face_ui::left_out_names(app, &made.result)
+                            .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
                             app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else {
                             // Built here, outside the window's language scope: in the language
                             // chosen, as the other statuses of this file are.
@@ -2960,6 +3016,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 "file_load.opened"
                             };
                             app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, true);
+                            }
                         }
                         if !request.insert() {
                             app.say_newer_file();
@@ -3362,6 +3421,7 @@ mod tests {
             },
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
         let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
@@ -4028,6 +4088,48 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Measure the lock pass of a frame in which designs open (the same writes as the refresh
+    /// every minute): how long the window thread spends in it, and how many lock files are already
+    /// there when it returns. Every lock is then checked to be this app's, and closing removes them
+    /// all. `cargo test -p solidcraft-ui-egui --lib -- file_load::tests::locks_tick_bench --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn locks_tick_bench() {
+        use solidcraft_engine::io::design_lock;
+        const DESIGNS: usize = 16;
+        const ROUNDS: usize = 5;
+        let ctx = egui::Context::default();
+        let (mut tick_ns, mut at_return, mut settled) = (0u128, 0usize, 0usize);
+        for round in 0..ROUNDS {
+            let dir = std::env::temp_dir().join(format!("solidcraft-locks-bench-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files: Vec<_> = (0..DESIGNS).map(|i| dir.join(format!("design-{i}.sc"))).collect();
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            crate::open_elsewhere::start(&mut app);
+            app.session.path = Some(files[0].to_string_lossy().into_owned());
+            for file in &files[1..] {
+                let mut session = Session::default();
+                session.path = Some(file.to_string_lossy().into_owned());
+                crate::documents::open_tab_behind(&mut app, session).unwrap();
+            }
+            let start = std::time::Instant::now();
+            crate::open_elsewhere::tick(&mut app, &ctx);
+            tick_ns += start.elapsed().as_nanos();
+            at_return += files.iter().filter(|f| design_lock::read(f).is_some()).count();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while files.iter().any(|f| design_lock::read(f).is_none()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            settled += files.iter().filter(|f| design_lock::read(f).is_some_and(|l| l.is_mine())).count();
+            crate::open_elsewhere::close(&mut app);
+            assert!(files.iter().all(|f| !design_lock::lock_path(f).exists()), "closing removes every lock");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(settled, DESIGNS * ROUNDS, "every open design gets this app's lock");
+        println!("LOCKS_TICK designs={DESIGNS} rounds={ROUNDS} settled={settled} written_at_return={at_return} tick_us={}", tick_ns / 1000);
+    }
+
     #[test]
     fn finished_open_reuses_existing_dirty_tab_and_scope_still_applies() {
         let mut app = SolveApp::new(Session::default(), Default::default());
@@ -4264,7 +4366,7 @@ M30
             .enumerate()
             .map(|(i, sheet)| (sheet.id, folder.join(format!("{}.{}", i + 1, format)).to_string_lossy().into_owned()))
             .collect();
-        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None };
+        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None, lines: Default::default() };
         (session, batch)
     }
 
@@ -4318,7 +4420,8 @@ M30
     /// Exercise the real response and status landing without starting another worker.
     #[cfg(not(target_arch = "wasm32"))]
     fn land_batch_for_test(h: &mut crate::scenario::Harness, batch: &SheetBatch, job: Job, progress: Arc<Progress>) -> Value {
-        let mut request = Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp);
+        let mut request =
+            Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp, batch.lines.clone());
         let (sender, response) = std::sync::mpsc::channel();
         request.reply = Some(sender);
         let before = h.app.session.doc.clone();
@@ -4402,7 +4505,13 @@ M30
             assert!(std::fs::read_to_string(h.dir.join("1.svg")).unwrap().contains("<svg"));
             assert!(!h.dir.join("2.svg").exists());
             assert!(!h.dir.join("3.svg").exists());
-            let written = SheetBatch { drawing: batch.drawing, format: batch.format, files: batch.files[..1].to_vec(), stamp: batch.stamp };
+            let written = SheetBatch {
+                drawing: batch.drawing,
+                format: batch.format,
+                files: batch.files[..1].to_vec(),
+                stamp: batch.stamp,
+                lines: batch.lines.clone(),
+            };
             assert_batch_replies(failure.partial_result.as_ref().unwrap(), &written, &findings);
             let original_error = failure.text.clone();
             let response = land_batch_for_test(&mut h, &batch, Err(failure), progress);
@@ -4815,6 +4924,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
         assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
@@ -4833,6 +4943,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         assert!(saved_picture(preview).is_none());
     }

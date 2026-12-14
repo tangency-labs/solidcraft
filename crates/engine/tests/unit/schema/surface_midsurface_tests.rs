@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -164,7 +165,6 @@ fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
 /// 40 x 30 and lies halfway up its 2, not at the origin.
 #[test]
 fn a_placed_plates_midsurface_is_where_the_plate_is() {
-    use cad_values::Vec3;
     use solidcraft_geom::MeshGeom;
     // A body's own placement applies within a component (a part), as an inserted part's does.
     let mut s = crate::session();
@@ -188,6 +188,73 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
         (sheet.max.z, mid_z),
     ] {
         assert!((got - want).abs() < 1e-6, "{sheet:?} against {plate:?}");
+    }
+    // The plate moved on to 200 along x (only its offset changes): the midsurface is built again
+    // and goes with it, 100 further, not left where the plate was.
+    s.doc_mut().body_offsets.insert("Plate".into(), solidcraft_doc::rigid(Vec3::new(200.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    let world = s.world_state().unwrap();
+    let bounds = |n: &str| world.bodies.iter().find(|b| b.definition_name() == n).map(|b| b.mesh().bounds()).unwrap_or_else(|| panic!("{n}"));
+    let (moved, again) = (bounds("Plate"), bounds(&name));
+    assert!((moved.min.x - plate.min.x - 100.0).abs() < 1e-6, "{moved:?} against {plate:?}");
+    assert!((again.min.x - moved.min.x).abs() < 1e-6 && (again.max.x - moved.max.x).abs() < 1e-6, "{again:?} against {moved:?}");
+    // From the root, whose frame is not the part's, the plate's midsurface is refused, as a
+    // reduced mesh is: its sheets would be placed by the root, away from the plate.
+    s.execute("component.activate", &json!({"component": "root"})).unwrap_or_else(|e| panic!("{e}"));
+    let before = s.doc.features.len();
+    let error = s.execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "5 mm"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("activate the solid's component"), "{error}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// With no `max_thickness`, the limit suggested lies past the `min_thickness` given. A plate 2
+/// thick suggests 2 x 1.5 = 3 when probed from 0; with a minimum of 3.5 the probe takes no wall
+/// under 3.5 and finds none, so the scan looks as far as a fifth of the plate's size (more than
+/// 3.5) and is not refused for a limit below its minimum.
+#[test]
+fn a_suggested_limit_lies_past_the_minimum_given() {
+    let mut s = plate(ParamCheck::Off);
+    let reply = s.execute("surface.midsurface_analyze", &json!({"body": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    let limit = reply.get("max_thickness").and_then(Value::as_f64);
+    assert!(limit.is_some_and(|m| (m - 3.0).abs() < 1e-9), "{reply}");
+    let reply = s.execute("surface.midsurface_analyze", &json!({"body": "Plate", "min_thickness": "3.5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let limit = reply.get("max_thickness").and_then(Value::as_f64);
+    assert!(limit.is_some_and(|m| m > 3.5), "{reply}");
+}
+
+/// A sheet whose stored name another body holds is numbered `BodyN` instead. Built from a plate
+/// placed 100 along x, it first takes the plate's placement; given a placement of its own (0 along
+/// x, 50 up), it is built again in the plate's frame and placed by that alone, so it spans the
+/// plate's 0..40 in x again, not 100..140 from a cached sheet that still holds the plate's 100.
+#[test]
+fn a_numbered_sheets_own_placement_builds_it_again() {
+    use solidcraft_geom::MeshGeom;
+    let mut s = Session::default();
+    s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    s.doc_mut().body_offsets.insert("Plate".into(), solidcraft_doc::rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    s.execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    // The stored name is now one the plate holds: the sheet falls back to a numbered name.
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or_else(|| panic!("no feature"));
+    if let Some(f) = s.doc_mut().features.last_mut() {
+        f.body_names = vec!["Plate".into()];
+    }
+    s.refresh();
+    let name = s.model.state().bodies.iter().find(|b| b.feature == id).map(|b| b.name.clone()).unwrap_or_else(|| panic!("no sheet"));
+    assert!(solidcraft_doc::is_counted_body_name(&name), "{name}");
+    let bounds = |s: &Session, n: &str| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == n).map(|b| b.mesh().bounds()).unwrap_or_else(|| panic!("{n}"))
+    };
+    let (plate, placed) = (bounds(&s, "Plate"), bounds(&s, &name));
+    assert!((placed.min.x - plate.min.x).abs() < 1e-6 && (placed.max.x - plate.max.x).abs() < 1e-6, "{placed:?} against {plate:?}");
+    s.doc_mut().body_offsets.insert(name.clone(), solidcraft_doc::rigid(Vec3::new(0.0, 0.0, 50.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    let own = bounds(&s, &name);
+    let mid_z = 0.5 * (plate.min.z + plate.max.z);
+    for (got, want) in [(own.min.x, plate.min.x - 100.0), (own.max.x, plate.max.x - 100.0), (own.min.z, mid_z + 50.0)] {
+        assert!((got - want).abs() < 1e-6, "{own:?} against {plate:?}");
     }
 }
 
@@ -307,6 +374,66 @@ fn a_rib_along_a_tube_is_reported_not_joined() {
     assert!(joints_of(&analysis, "circle").is_empty(), "{analysis}");
     let (_, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
     assert!(warning.contains("a joint with the round wall"), "{warning}");
+}
+
+/// A floor 100 x 100 x 4 with two ribs 3 thick and 20 tall through it, one along x and one along
+/// y, crossing at the origin. The analysis lists the joints the build makes between them: a T of
+/// each rib on the floor's halfway plane z = 2, the floor's four pairs and the rib's two on it,
+/// the rib's whole length; and the X where the ribs cross, on x = y = 0 from z = 2 to z = 24 (the
+/// ribs' four pairs). Built: the floor 100 x 100 and each rib 100 x 22, 14400 in all, with no
+/// joint left unmade. The reply fits its schema.
+#[test]
+fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
+        ("solid.box", json!({"length": 100, "width": 3, "height": 24, "corner": [-50, -1.5, 0], "operation": "join", "targets": ["Part"]})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 24, "corner": [-1.5, -50, 0], "operation": "join", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &analysis), "{analysis}");
+    let ends = |j: &Value| -> Vec<Vec<f64>> {
+        let mut e: Vec<Vec<f64>> = serde_json::from_value(j.get("ends").cloned().unwrap_or(Value::Null)).unwrap_or_else(|e| panic!("{e}: {j}"));
+        e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        e
+    };
+    let pairs = |j: &Value| j.get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
+    let near = |got: Vec<Vec<f64>>, want: [[f64; 3]; 2]| {
+        got.len() == 2 && got.iter().zip(want).all(|(g, w)| g.len() == 3 && g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-9))
+    };
+    let tees = joints_of(&analysis, "t");
+    assert_eq!(tees.len(), 2, "{analysis}");
+    assert!(tees.iter().any(|j| pairs(j) == 6 && near(ends(j), [[-50.0, 0.0, 2.0], [50.0, 0.0, 2.0]])), "{analysis}");
+    assert!(tees.iter().any(|j| pairs(j) == 6 && near(ends(j), [[0.0, -50.0, 2.0], [0.0, 50.0, 2.0]])), "{analysis}");
+    let crosses = joints_of(&analysis, "x");
+    assert!(crosses.len() == 1 && pairs(&crosses[0]) == 4 && near(ends(&crosses[0]), [[0.0, 0.0, 2.0], [0.0, 0.0, 24.0]]), "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "l").is_empty(), "{analysis}");
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 14400.0).abs() < 1e-6, "{area}");
+    assert!(!warning.contains("a joint"), "{warning}");
+}
+
+/// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
+/// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
+/// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
+/// the floor's pair and the rib's, with why, never left out nor said `not_joined`. The reply fits
+/// its schema.
+#[test]
+fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
+        ("solid.fillet", json!({"edges": [[50, 50, 2], [-50, 50, 2], [-50, -50, 2], [50, -50, 2]], "radius": 5})),
+        ("solid.box", json!({"length": 40, "width": 3, "height": 24, "corner": [-20, -1.5, 0], "operation": "join", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &analysis), "{analysis}");
+    let unread = joints_of(&analysis, "unread");
+    assert_eq!(unread.len(), 1, "{analysis}");
+    let pairs = unread[0].get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
+    let why = unread[0].get("why").and_then(Value::as_str).unwrap_or_default();
+    assert!(pairs == 2 && why.contains("has curved edges in its outline"), "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "t").is_empty(), "{analysis}");
 }
 
 #[test]

@@ -4,7 +4,9 @@
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
+use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
@@ -72,6 +74,16 @@ impl Curves for Solidcore {
         curve::closest_point(curve, p, tolerance).map_err(refused)
     }
 
+    fn ellipse_closest(
+        &self,
+        ellipse: &Curve,
+        range: [f64; 2],
+        target: &EllipseTarget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EllipseClosest, CurveRefused> {
+        curve::ellipse_closest(ellipse, range, target, cancelled).map_err(refused)
+    }
+
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
         curve::plane_crossings(curve, interval, plane).map_err(refused)
     }
@@ -102,6 +114,10 @@ impl Curves for Solidcore {
 
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
         curve::arc_length(curve, interval).map_err(refused)
+    }
+
+    fn ellipse_length_in_plane(&self, center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused> {
+        curve::ellipse_length_in_plane(center, major_end, normal, minor_radius).map_err(refused)
     }
 
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {

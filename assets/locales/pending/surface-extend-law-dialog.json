@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.extend_continue": "Continue",
+    "ui.extend_law": "Law",
+    "ui.extend_type_tip": "Continue: the surface goes on past the edges as the Continuity row sets it (Natural, Tangent (G1) or Curvature (G2)). Law: a strip built from the picked edges (trimmed edges too) that leaves them at the Angle you set: 0° is tangent to the surface, a positive angle turns toward the side the face's normal points to, and the angle stays between -90° and 90°."
+  },
+  "ar": {
+    "ui.extend_continue": "استمرار",
+    "ui.extend_law": "قانون",
+    "ui.extend_type_tip": "استمرار: يمتد السطح بعد الحواف كما يحدده صف الاستمرارية (طبيعي أو مماس (G1) أو انحناء (G2)). قانون: شريط يُبنى من الحواف المختارة (والحواف المقصوصة أيضًا) ويغادرها بالزاوية التي تحددها: 0° مماس للسطح، والزاوية الموجبة تميل نحو الجهة التي يشير إليها اتجاه الوجه العمودي، وتبقى الزاوية بين -90° و90°."
+  },
+  "de": {
+    "ui.extend_continue": "Fortsetzen",
+    "ui.extend_law": "Gesetz",
+    "ui.extend_type_tip": "Fortsetzen: Die Fläche läuft über die Kanten hinaus weiter, wie es die Zeile Stetigkeit festlegt (Natürlich, Tangential (G1) oder Krümmung (G2)). Gesetz: ein Streifen aus den gewählten Kanten (auch beschnittenen), der sie unter dem eingestellten Winkel verlässt: 0° ist tangential zur Fläche, ein positiver Winkel dreht zur Seite, in die die Flächennormale zeigt, und der Winkel bleibt zwischen -90° und 90°."
+  },
+  "he": {
+    "ui.extend_continue": "המשך",
+    "ui.extend_law": "חוק",
+    "ui.extend_type_tip": "המשך: המשטח ממשיך מעבר לקצוות כפי שקובעת שורת הרציפות (טבעי, משיק (G1) או עקמומיות (G2)). חוק: רצועה שנבנית מהקצוות שנבחרו (גם קצוות גזומים) ויוצאת מהם בזווית שקבעתם: 0° משיקה למשטח, זווית חיובית פונה לצד שאליו מצביע הנורמל של הפאה, והזווית נשארת בין -90° ל-90°."
+  },
+  "ja": {
+    "ui.extend_continue": "継続",
+    "ui.extend_law": "法則",
+    "ui.extend_type_tip": "継続: 連続性の行の設定 (自然、接線 (G1)、曲率 (G2)) に従って、サーフェスをエッジの先へ延長します。法則: 選択したエッジ (トリムされたエッジも可) から作る帯状の面で、設定した角度でエッジから離れます。0° はサーフェスに接し、正の角度は面の法線が向く側へ傾きます。角度は -90° から 90° の間です。"
+  },
+  "ko": {
+    "ui.extend_continue": "계속",
+    "ui.extend_law": "법칙",
+    "ui.extend_type_tip": "계속: 연속성 행에서 정한 대로(자연, 접선(G1), 곡률(G2)) 서피스가 모서리 너머로 이어집니다. 법칙: 선택한 모서리(잘린 모서리 포함)로 만든 띠 면이 설정한 각도로 모서리를 떠납니다. 0°는 서피스에 접하고, 양의 각도는 면의 법선이 가리키는 쪽으로 기울며, 각도는 -90°와 90° 사이입니다."
+  },
+  "vi": {
+    "ui.extend_continue": "Tiếp tục",
+    "ui.extend_law": "Quy luật",
+    "ui.extend_type_tip": "Tiếp tục: bề mặt được kéo dài qua các cạnh theo hàng Liên tục (Tự nhiên, Tiếp tuyến (G1) hoặc Độ cong (G2)). Quy luật: một dải dựng từ các cạnh đã chọn (kể cả cạnh đã cắt), rời cạnh theo Góc bạn đặt: 0° là tiếp tuyến với bề mặt, góc dương nghiêng về phía pháp tuyến của mặt, và góc nằm giữa -90° và 90°."
+  },
+  "zh": {
+    "ui.extend_continue": "延续",
+    "ui.extend_law": "法则",
+    "ui.extend_type_tip": "延续：曲面按连续性一行的设置（自然、相切 (G1) 或曲率 (G2)）越过边继续延伸。法则：由所选边（包括修剪过的边）生成的条带，按您设置的角度离开边：0° 与曲面相切，正角度朝面法向所指的一侧偏转，角度须在 -90° 到 90° 之间。"
+  }
+}

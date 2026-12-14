@@ -482,6 +482,28 @@ fn the_line_type_switches_on_and_off_and_stays_out_of_profiles() {
 }
 
 #[test]
+fn the_line_type_reply_counts_only_the_lines_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+    for cmd in ["sketch.centerline", "sketch.infinite"] {
+        let on = |sk: &Sketch, id: &str| if cmd == "sketch.centerline" { curve(sk, id).centerline } else { curve(sk, id).infinite };
+        let first = run(&mut s, cmd, json!({"curves": ["a"], "value": true}));
+        assert_eq!(first["changed"], 1, "{cmd}: {first}");
+        // `a` already is one: only `b` changes.
+        let second = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(second["changed"], 1, "{cmd}: {second}");
+        let again = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(again["changed"], 0, "{cmd}: nothing to change: {again}");
+        // A line listed twice switches once, and is counted once.
+        let twice = run(&mut s, cmd, json!({"curves": ["a", "a"]}));
+        let sk = sketch(&s);
+        assert!(!on(&sk, "a") && on(&sk, "b"), "{cmd}: `a` listed twice switches off once");
+        assert_eq!(twice["changed"], 1, "{cmd}: {twice}");
+    }
+}
+
+#[test]
 fn it_is_saved_and_a_line_without_it_reads_finite() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]], "ids": ["a"]}));

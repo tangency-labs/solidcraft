@@ -23,7 +23,7 @@ use solidcraft_doc::{
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
 
-use crate::{IoError, Result, export_mesh_noted, stl_binary, weld, weld_eps};
+use crate::{IoError, Result, export_mesh_noted, prepare_metres_stl, stl_binary, stl_binary_facet_count, weld_body_mesh};
 
 /// Mass (kg) and inertia (kg m²) of a link with no massive body: Gazebo drops massless links.
 const TOKEN_MASS: f64 = 1e-6;
@@ -565,6 +565,14 @@ pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 /// Use the same mass properties as the assembly report. Export tessellation only affects
 /// visual and collision geometry.
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
+    let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
+    weigh_body(state, b, at, doc.density(&b.name))
+}
+
+/// The mass, centre of mass and inertia of `b` moved by `at`, at `density` (g/cm³): exact where
+/// the body has exact geometry, less the perforation holes `state`'s sheet has and its body does
+/// not. `None` for a body that is not a closed solid.
+pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, at: &Mat, density: f64) -> Result<Option<BodyMass>> {
     if !b.is_closed() {
         return Ok(None);
     }
@@ -582,11 +590,10 @@ pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcr
             (measured.volume, measured.centroid)
         };
     let gyration = moments.gyration().ok_or_else(|| IoError::Invalid("invalid body gyration".into()))?;
-    let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
     let l = [0, 1, 2].map(|i| [0, 1, 2].map(|j| at[j][i]));
     let det = l[0][0] * (l[1][1] * l[2][2] - l[1][2] * l[2][1]) - l[0][1] * (l[1][0] * l[2][2] - l[1][2] * l[2][0])
         + l[0][2] * (l[1][0] * l[2][1] - l[1][1] * l[2][0]);
-    let mass = volume * det.abs() * doc.density(&b.name) * 1e-6;
+    let mass = volume * det.abs() * density * 1e-6;
     let center = apply_point(at, centroid);
     let tensor = solidcraft_geom::inertia::from_gyration(&solidcraft_geom::inertia::transformed(&gyration, &l), mass);
     if !(mass > 0.0 && mass.is_finite() && center.is_finite() && tensor.iter().flatten().all(|x| x.is_finite())) {
@@ -718,19 +725,25 @@ fn parts(
         let mut fitted = Vec::new();
         let imported = expanded.get(&c).map(|e| &e.imported);
         for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c && !imported.is_some_and(|i| i.contains(&b.feature))) {
-            let (mut m, notes) = export_mesh_noted(&b.body, options.quality)?;
+            let (mut m, notes) = export_mesh_noted(&b.body, options.quality).map_err(|e| match e {
+                IoError::Kernel(k) => IoError::Invalid(format!("{}: {k}", b.name)),
+                other => other,
+            })?;
             out.warnings.extend(notes.into_iter().map(|n| format!("body `{}`: {n}", b.name)));
             if let Some(o) = doc.model_body_offset(b) {
                 for p in &mut m.positions {
                     *p = apply_point(o, *p);
                 }
             }
-            let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(&b.body));
+            let (positions, triangles, _) = weld_body_mesh(&b.body, &m.positions, &m.triangles, false);
+            let (stl_mesh, has_facets, stl_closed) = prepare_metres_stl(&b.body, &positions, &triangles);
             let welded = Mesh { positions, triangles, ..Mesh::default() };
             let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
             color = color.or(b.body.color().map(|[r, g, b]| [r, g, b, opacity]));
-            append(&mut visual, &welded);
-            let closed = b.is_closed() && welded.mass_properties().is_some();
+            if has_facets {
+                append(&mut visual, &stl_mesh);
+            }
+            let closed = b.is_closed() && welded.mass_properties().is_some() && stl_closed;
             let massive = match measured_body_mass(doc, st, b) {
                 Ok(Some(mp)) => {
                     masses.push(mp);
@@ -746,8 +759,10 @@ fn parts(
                 CollisionShape::Auto => CollisionShape::Mesh,
                 shape => shape,
             };
-            shared &= shape == CollisionShape::Mesh && closed;
-            if !b.is_closed() {
+            shared &= !has_facets || (shape == CollisionShape::Mesh && closed);
+            if !has_facets {
+                out.warnings.push(format!("body `{}` has no triangles at 32-bit float precision: left out of mesh export", b.name));
+            } else if !b.is_closed() {
                 let adds = if shape == CollisionShape::Mesh { "adds no mass or collision" } else { "adds no mass" };
                 out.warnings.push(format!("body `{}` is not a closed solid: it is drawn but {adds}", b.name));
             } else if !closed && shape == CollisionShape::Mesh {
@@ -758,7 +773,7 @@ fn parts(
                 out.warnings.push(format!("body `{}` has no {what} to collide with: it has no collision", b.name))
             };
             match shape {
-                CollisionShape::Mesh if closed => append(&mut collision, &welded),
+                CollisionShape::Mesh if closed => append(&mut collision, &stl_mesh),
                 CollisionShape::Auto | CollisionShape::Mesh | CollisionShape::None => {}
                 CollisionShape::Box | CollisionShape::Cylinder | CollisionShape::Sphere => {
                     // The shape is set in the body's exact bounding box (the kernel's), in the
@@ -788,19 +803,27 @@ fn parts(
         }
         let mut part = Part { visual: None, collision: Vec::new(), color, masses, decals, physical_override };
         if !visual.triangles.is_empty() {
-            let file = names.file(&format!("{stem}-{label}"));
-            out.meshes.push((file.clone(), stl_binary(&[metres(&visual)], &label)));
-            part.visual = Some(file.clone());
-            if shared {
-                out.warnings.extend(large_collision(visual.triangles.len(), &label));
-                part.collision.push(CollisionGeom::Mesh { file, origin: IDENTITY });
+            let bytes = stl_binary(&[visual], &label);
+            let written = stl_binary_facet_count(&bytes);
+            if written > 0 {
+                let file = names.file(&format!("{stem}-{label}"));
+                out.meshes.push((file.clone(), bytes));
+                part.visual = Some(file.clone());
+                if shared {
+                    out.warnings.extend(large_collision(written as usize, &label));
+                    part.collision.push(CollisionGeom::Mesh { file, origin: IDENTITY });
+                }
             }
         }
         if !shared && !collision.triangles.is_empty() {
-            out.warnings.extend(large_collision(collision.triangles.len(), &label));
-            let file = names.file(&format!("{stem}-{label}-collision"));
-            out.meshes.push((file.clone(), stl_binary(&[metres(&collision)], &label)));
-            part.collision.push(CollisionGeom::Mesh { file, origin: IDENTITY });
+            let bytes = stl_binary(&[collision], &label);
+            let written = stl_binary_facet_count(&bytes);
+            if written > 0 {
+                out.warnings.extend(large_collision(written as usize, &label));
+                let file = names.file(&format!("{stem}-{label}-collision"));
+                out.meshes.push((file.clone(), bytes));
+                part.collision.push(CollisionGeom::Mesh { file, origin: IDENTITY });
+            }
         }
         part.collision.extend(fitted);
         parts.insert(c, part);
@@ -2492,10 +2515,6 @@ fn append(into: &mut Mesh, m: &Mesh) {
     into.triangles.extend(m.triangles.iter().map(|t| t.map(|i| i.saturating_add(base))));
 }
 
-pub(crate) fn metres(m: &Mesh) -> Mesh {
-    Mesh { positions: m.positions.iter().map(|p| *p * 1e-3).collect(), triangles: m.triangles.clone(), ..Mesh::default() }
-}
-
 /// A decal as a COLLADA 1.4.1 document in metres, Z up: its quad on both sides, each lifted
 /// [`DECAL_LIFT_MM`] off the face (the back one wound the other way, so one side faces out
 /// whichever way the face does), with texture coordinates that lay `image`, a file beside the
@@ -3152,5 +3171,37 @@ mod tests {
         }
         let pkg = urdf(&doc, &ModelState::default(), "robot", &UrdfOptions::default()).unwrap();
         assert_eq!(pkg.model.links.len(), 5_001);
+    }
+
+    #[test]
+    fn zero_facet_f32_mesh_is_omitted_from_urdf_visual_and_collision() {
+        let base = Vec3::new(1e6, 1e6, 1e6);
+        let tiny_pos = [base, base + Vec3::new(0.01, 0.0, 0.0), base + Vec3::new(0.0, 0.01, 0.0), base + Vec3::new(0.0, 0.0, 0.01)];
+        let mut obj_tet = String::new();
+        for p in tiny_pos {
+            obj_tet += &format!("v {} {} {}\n", p.x, p.y, p.z);
+        }
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            obj_tet += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        let imp = crate::mesh_import_feature(obj_tet.as_bytes(), "tiny.obj").unwrap();
+        let mut doc = Document::new("t");
+        let id = doc.add_feature(imp.kind, Some(&imp.name)).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(id).unwrap().error.is_none());
+        let world = model.state();
+        let body_name = world.bodies[0].name.clone();
+
+        let pkg = urdf(&doc, &world, "robot", &UrdfOptions::default()).unwrap();
+        assert!(pkg.meshes.is_empty(), "{:?}", pkg.meshes.iter().map(|(f, _)| f).collect::<Vec<_>>());
+        assert!(pkg.model.links.iter().all(|l| l.visual.is_none() && l.collision.is_empty()));
+        assert!(pkg.warnings.iter().any(|w| w.contains("32-bit float precision")), "{:?}", pkg.warnings);
+
+        // Fitted primitive collision and inertia remain independent of serialized STL collapse.
+        doc.collision_shapes.insert(body_name, CollisionShape::Box);
+        let pkg_box = urdf(&doc, &world, "robot", &UrdfOptions::default()).unwrap();
+        assert!(pkg_box.meshes.is_empty());
+        assert!(matches!(pkg_box.model.links[0].collision.as_slice(), [CollisionGeom::Box { .. }]));
     }
 }

@@ -1334,3 +1334,29 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     let removed = volume(&body, 1e-7).unwrap() - volume(&chamfered, 1e-7).unwrap();
     assert!(removed > 5.0 && removed < 9.0, "removed {removed}");
 }
+
+/// #3982: an open geometric bound must survive even when the blend's
+/// corners cannot be built below that bound. Do not advertise that bound as a
+/// successfully built radius, or discard it on the way to the caller.
+#[test]
+fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
+    let refused = super::blend::refused(
+        "fillet",
+        solidcore_ops::Error::TooLarge {
+            size: 0.0,
+            kind: crate::FitKind::Radius,
+            at: Some([16.034, 0.271, 3.0]),
+            face: Some([15.887935, 0.625, 1.5]),
+            why: Some(crate::RoomReason::BallDoesNotFit),
+            builds: false,
+            below: Some(0.5),
+        },
+        None,
+    );
+    let text = refused.to_string();
+    assert!(text.contains("edge at (16.034, 0.271, 3.000)"), "{text}");
+    assert!(text.contains("face containing (15.888, 0.625, 1.500)"), "{text}");
+    assert!(text.contains("geometry limits the radius to 0.5"), "{text}");
+    assert!(text.contains("a smaller size may still fail at corners"), "{text}");
+    assert!(!text.contains("it builds at"), "{text}");
+}

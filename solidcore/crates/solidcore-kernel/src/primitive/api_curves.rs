@@ -883,6 +883,28 @@ mod tests {
     }
 
     #[test]
+    fn a_long_helix_reaches_the_smallest_tolerance_over_its_documented_turns() {
+        // #30906: radius 5, pitch 1. The fit stopped at 994 spans, about 66 a turn at
+        // 15 turns, and the deviation (radius times the fourth power of the angle per
+        // span) passed 1e-6 from 15 turns on.
+        for tolerance in [1.0e-6, 1.0e-5, 1.0e-4] {
+            for num_turns in [1.0, 10.0, 15.0, 20.0, 30.0, 60.0, 124.0, 124.25] {
+                let helix = HelixParams {
+                    origin: p(0.0, 0.0, 0.0),
+                    height: num_turns,
+                    radius_start: 5.0,
+                    radius_end: 5.0,
+                    num_turns,
+                    right_handed: true,
+                    tolerance,
+                };
+                let r = create_helix(&helix);
+                assert!(r.is_ok(), "{tolerance:e}, {num_turns} turns: {:?}", r.err());
+            }
+        }
+    }
+
+    #[test]
     fn polygon_with_absurd_side_count_is_an_error() {
         // fuzz regression (primitive.api_curves fuzz00060): 2^32 sides exhausted
         // memory segment by segment

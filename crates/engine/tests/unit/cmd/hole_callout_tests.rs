@@ -1669,9 +1669,12 @@ fn a_copy_with_its_rim_on_two_faces_is_unlike_and_the_others_count() {
     assert_eq!(c["callout"]["unlike"], 1, "{c}");
 }
 
+/// The times are the thread's CPU time. Idle, the wall-clock ratio is 4.5 to 6; beside 60 busy
+/// processes, with the best of five readings taken in turn, it still reached 16.5 against the
+/// bound of 9, in 3 runs of 8.
 #[test]
 fn reading_blind_copies_takes_time_in_proportion_to_their_number() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     // A plate with `n` blind copies of one hole.
     let plate = |n: usize| {
         let mut s = crate::session();
@@ -1681,15 +1684,13 @@ fn reading_blind_copies_takes_time_in_proportion_to_their_number() {
         s
     };
     let read = |s: &mut Session, n: usize| {
-        let t = Instant::now();
+        let t = solidcraft_testkit::CpuClock::start();
         let c = callout(s, "H");
         let took = t.elapsed();
         assert_eq!(lines(&c), [format!("{n}× Ø6.00 ↧ 5.00")], "{c}");
         took
     };
-    // Each callout's best time over five rounds, the two read in turn in each round, so a busy
-    // spell of the machine (other tests running beside this one) slows both alike rather than
-    // only the one read during it.
+    // Each callout's best time over five rounds, the two read in turn in each round.
     let (mut s_few, mut s_many) = (plate(100), plate(400));
     let (mut few, mut many) = (Duration::MAX, Duration::MAX);
     for _ in 0..5 {
@@ -1829,6 +1830,14 @@ fn the_closed_case_survives_undo_redo_and_reopening() {
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
     assert_closed("reopened", &callout(&mut reopened, "H"));
+    // Opened with the model the file keeps, not evaluated again: the lump still says which body
+    // the join split it off.
+    let saved = s.model.saved(&s.doc).expect("the model is kept");
+    let bytes = crate::io::write_design_container_with_cache(&s.doc, crate::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = crate::io::read_design_with_model(&bytes).unwrap();
+    let mut reopened = Session::opened(doc, cache.as_ref());
+    assert_eq!(reopened.model.last_recomputed, 0, "the saved model is taken as it is");
+    assert_closed("reopened with its saved model", &callout(&mut reopened, "H"));
 }
 
 #[test]

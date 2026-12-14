@@ -103,9 +103,40 @@ pub fn persistent_cache_backend() -> Option<&'static str> {
     }
 }
 
+/// The kernel a persistent geometry cache records as the one that computed it, and is taken only
+/// under: [`persistent_cache_backend`], with the route when the route asks a registered kernel
+/// first for any operation (`route:*=other`), so a model computed while another kernel made the
+/// bodies is not taken for this one's, nor this one's for it (Preferences' Kernel switches the
+/// route while the program runs). On the all-solidcore route it is the backend's name alone, the
+/// name every cache has today. `None` as [`persistent_cache_backend`].
+pub fn persistent_cache_kernel() -> Option<String> {
+    let backend = persistent_cache_backend()?;
+    Some(cache_kernel_name(backend, &solidcraft_kernel_api::asked::route().spelling()))
+}
+
+/// [`persistent_cache_kernel`] of `backend` on the route `spelling` spells.
+fn cache_kernel_name(backend: &str, spelling: &std::collections::BTreeMap<String, String>) -> String {
+    if spelling.is_empty() {
+        return backend.to_owned();
+    }
+    let spelled: Vec<String> = spelling.iter().map(|(op, k)| format!("{op}={k}")).collect();
+    format!("{backend} route:{}", spelled.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache made on the all-solidcore route keeps the name every cache has; one made while a
+    /// registered kernel was asked first names that route, so neither is taken for the other.
+    #[test]
+    fn a_cache_names_the_route_that_made_it_when_another_kernel_is_asked() {
+        assert_eq!(cache_kernel_name("solidcore", &std::collections::BTreeMap::new()), "solidcore");
+        let other = std::collections::BTreeMap::from([("*".to_owned(), "other".to_owned())]);
+        assert_eq!(cache_kernel_name("solidcore", &other), "solidcore route:*=other");
+        let fillet = std::collections::BTreeMap::from([("fillet".to_owned(), "other".to_owned())]);
+        assert_eq!(cache_kernel_name("solidcore", &fillet), "solidcore route:fillet=other");
+    }
 
     /// A report names the route: "all solidcore" when nothing else makes bodies, with
     /// solidcore's version, and a registered kernel by name and version (or "unknown").
