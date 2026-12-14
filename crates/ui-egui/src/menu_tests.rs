@@ -280,6 +280,21 @@ fn edit_sketch_in_place_follows_edit_sketch_and_requires_one_built_sketch() {
         assert!(!find(&context_menu::items(&app, &target), "Edit Sketch in Place").enabled);
     }
     app.run("select.clear", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Guide","distance":10})).unwrap();
+    app.edit_sketch(sketches[1]);
+    assert_eq!(app.session.doc.marker, Some(2));
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        let items = context_menu::items(&app, &target);
+        assert!(!find(&items, "Edit Sketch in Place").enabled);
+        assert!(find(&items, "Edit Sketch").enabled);
+    }
+    // A stale menu action must not finish Guide and restore its marker either.
+    app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    assert_eq!(app.session.active_sketch, Some(sketches[1]));
+    assert_eq!(app.session.doc.marker, Some(2));
+    app.finish_sketch();
+    assert_eq!(app.session.doc.marker, None);
+    assert!(find(&context_menu::items(&app, &Target::Sketch { id }), "Edit Sketch in Place").enabled);
     app.run("timeline.roll_to", json!({"position":0})).unwrap();
     let items = context_menu::items(&app, &Target::Timeline { feature: id });
     assert!(!find(&items, "Edit Sketch in Place").enabled);

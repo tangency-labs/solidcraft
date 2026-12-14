@@ -4638,9 +4638,10 @@ impl SolveApp {
     }
 
     /// A sketch past the marker or suppressed has no geometry to edit without moving the marker.
-    /// A feature editor also owns a temporary marker until the editor closes.
+    /// Finishing a rolled-back sketch or feature edit would restore its temporary marker.
     pub(crate) fn can_edit_sketch_in_place(&self, id: u64) -> bool {
         self.session.active_sketch != Some(id)
+            && self.session.sketch_restore_marker().is_none()
             && self.pending_feature_edit.is_none()
             && self.dialog.as_ref().is_none_or(|dialog| dialog.editing.is_none())
             && self.session.model.state().sketch(id).is_some()

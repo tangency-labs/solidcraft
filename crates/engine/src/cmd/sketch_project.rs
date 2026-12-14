@@ -429,6 +429,24 @@ fn body_point(s: &Session, receiver: u64, found: &WorldBody, at: Vec3, cmd: &str
 /// An in-place edit can show a body or a new edge on it that the sketch cannot read.
 /// Refuse the pick before link resolution can substitute a nearby earlier body or edge.
 fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Option<&[u64]>, cmd: &str) -> Result<Option<WorldBody>> {
+    let later = || bad(cmd, "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.");
+    // Coordinate-only snaps must not silently bind to a nearby, different vertex on an
+    // earlier body. A coincident vertex that already existed remains a valid source.
+    if name.is_empty()
+        && let LinkSource::Vertex { at, .. } = src
+    {
+        if s.sketch_restore_marker().is_none() && s.doc.features.last().is_some_and(|f| f.id != id) {
+            let doc = placed_candidate(s, &s.doc);
+            let has_vertex = |state: &solidcraft_doc::ModelState| -> Result<bool> {
+                let framed = state_for_sketch(s, &doc, id, state, &[])?;
+                Ok(framed.bodies.iter().any(|b| solidcraft_doc::naming::vertex_index_at(b, *at).is_some()))
+            };
+            if !has_vertex(&s.model.state_before(id))? && has_vertex(&s.model.state())? {
+                return Err(later());
+            }
+        }
+        return Ok(None);
+    }
     let found = world_body(s, name, path);
     if s.doc.features.last().is_some_and(|feature| feature.id == id) {
         return Ok(found);
@@ -437,7 +455,6 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
     let shown = s.model.state();
     let Some(now) = shown.body(own) else { return Ok(found) };
     let before = s.model.state_before(id);
-    let later = || bad(cmd, "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.");
     let Some(then) = before.body(own) else { return Err(later()) };
     if !then.body.same_shape(&now.body) && !then.body.is_mesh() && !now.body.is_mesh() {
         let at = match src {
@@ -480,17 +497,29 @@ fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Resul
     Ok(())
 }
 
+/// Named picks go through `body_point`, which expects the owner's frame. A face sketch
+/// can remain attached to a different placement when the active occurrence changes.
+fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -> Result<()> {
+    if s.sketch_restore_marker().is_some() || s.doc.features.last().is_some_and(|f| f.id == id) {
+        return Ok(());
+    }
+    let frame = if !body.is_empty() && crate::frames::placed(s) {
+        solidcraft_doc::mat_inverse(&owner_frame(s, &s.placed_document(), s.doc.sketch_component(id)))
+    } else {
+        world_to_sketch(s, &s.doc, id)
+    };
+    let at = frame.map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
+    let src = LinkSource::Vertex { body: body.into(), at };
+    projection_body(s, id, &src, body, None, cmd)?;
+    Ok(())
+}
+
 impl Session {
     /// Whether snapping to a visible vertex can create a projection into the open sketch.
     /// Only an in-place edit can expose later bodies to the drawing tools.
     pub fn can_link_sketch_vertex(&self, body: &str, point: Vec3) -> bool {
         let Some(id) = self.active_sketch else { return true };
-        if body.is_empty() || self.sketch_restore_marker().is_some() || self.doc.features.last().is_some_and(|f| f.id == id) {
-            return true;
-        }
-        let at = world_to_sketch(self, &self.doc, id).map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
-        let src = LinkSource::Vertex { body: body.into(), at };
-        projection_body(self, id, &src, body, None, "sketch.project").is_ok()
+        check_vertex_snap(self, id, body, point, "sketch.project").is_ok()
     }
 }
 
@@ -1793,7 +1822,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
                 _ => None,
             }
         });
-        let (vertex, edge) = (vertex.map(in_sketch_frame), edge.map(in_sketch_frame));
+        let edge = edge.map(in_sketch_frame);
         let mid = v.as_str().and_then(|x| x.strip_prefix("mid:")).map(str::to_string);
         // "on:<curve>:x,y": a point on a curve of the sketch near x,y.
         let on = v.as_str().and_then(|x| x.strip_prefix("on:")).and_then(|t| {
@@ -1846,9 +1875,9 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             let pi = sk.add_point((a + b) * 0.5, None)?;
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
-        } else if let Some(at) = vertex {
-            let src = LinkSource::Vertex { body, at };
-            check_link_source(s, id, &src, cmd)?;
+        } else if let Some(point) = vertex {
+            check_vertex_snap(s, id, &body, point, cmd)?;
+            let src = LinkSource::Vertex { body, at: in_sketch_frame(point) };
             let l = add_link(s, d, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
             let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "vertex projects to nothing"))?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
