@@ -1209,7 +1209,8 @@ pub enum BlendFailure {
     },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
-    /// (#15256): the worst distance measured was `reached` (infinite where a span's section
+    /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
+    /// worst distance measured was `reached` (infinite where a span's section
     /// could not be placed on the skin to be measured), with `stations` stations after
     /// `rounds` rounds. Not within the tolerance ([`ErrorKind::NotWithinTolerance`]): no
     /// tolerance is loosened and the skin is not kept.
@@ -2823,6 +2824,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: a convex weld bead is not built where another face of the part stands over it beyond a toe (an undercut lip, a dovetail, a hem); this face crosses the toe's normal within the bead's reach",
                 self.class()
             ),
+            Self::WeldNotBuilt(WeldGap::HalvesDifferAtCorner) => write!(
+                f,
+                "{}: two beads of two halves meet at this sharp outside corner with different halves on a face they share (their faces are named in other orders, and each half is its own face's); the corner joins them only where each face has the same half on both",
+                self.class()
+            ),
             Self::WeldNotBuilt(WeldGap::ObtuseToe) => write!(
                 f,
                 "{}: a weld bead with an obtuse toe (one leg at most the other's cosine of the angle between the faces) is not built yet",
@@ -3232,6 +3238,10 @@ mod tests {
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::FaceBeyondToe),
+                ErrorKind::Unsupported,
+            ),
+            (
+                BlendFailure::WeldNotBuilt(WeldGap::HalvesDifferAtCorner),
                 ErrorKind::Unsupported,
             ),
             (

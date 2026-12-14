@@ -14,6 +14,7 @@
 //! Parameter names follow `gear.insert` (#13431) where they mean the same: `teeth`,
 //! `bore_diameter`, `bore_offset`, `name`.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use super::CommandSpec;
@@ -182,7 +183,7 @@ pub(crate) struct Arc {
 }
 
 fn polar(r: f64, a: f64) -> [f64; 2] {
-    [r * a.cos(), r * a.sin()]
+    [r * a.det_cos(), r * a.det_sin()]
 }
 
 /// The pulley's outline: the outside circle with a circular groove centred on each tooth gap,
@@ -199,7 +200,7 @@ pub(crate) fn outline(pulley: &Pulley) -> std::result::Result<Vec<Arc>, String> 
     if !(cos_b > -1.0 && cos_b < 1.0) {
         return Err("the groove does not cut the outside diameter".into());
     }
-    let beta = cos_b.acos();
+    let beta = cos_b.det_acos();
     let step = std::f64::consts::TAU / f64::from(z);
     if 2.0 * beta >= step {
         return Err(format!("{z} grooves are too few for this profile"));

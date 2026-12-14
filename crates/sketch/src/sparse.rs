@@ -334,6 +334,7 @@ pub(crate) struct Slots {
 mod tests {
     use super::*;
     use crate::linalg::{Mat, solve};
+    use cad_geom::det::DetMath;
 
     /// A chain of unknowns, each tied to the next: tridiagonal, no fill.
     #[test]
@@ -350,7 +351,7 @@ mod tests {
                 a.set(i + 1, i, -1.0);
             }
         }
-        let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
+        let b: Vec<f64> = (0..n).map(|i| (i as f64).det_sin()).collect();
         let shift = vec![1e-3; n];
         let x = p.solve(&|i, j| a.get(i, j), &shift, &b, &|| false).unwrap();
         let mut m = a.clone();

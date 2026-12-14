@@ -365,7 +365,7 @@ impl Form {
             return Err(error("aligned Match continuation changed the original evaluator topology or sharpness"));
         }
         for (&actual, &expected) in self.cage.points.iter().zip(&expected.points) {
-            if !crate::kernel::form_curves::continued_control_within_roundoff(actual, expected, levels) {
+            if !crate::kernel::form_maths::continued_control_within_roundoff(actual, expected, levels) {
                 return Err(error("aligned insertion needs a constrained correction that would move the original continued source"));
             }
         }

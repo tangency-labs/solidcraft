@@ -70,6 +70,21 @@ pub struct ConfigTable {
     pub rules: Vec<ConfigRule>,
 }
 
+/// The configuration of features about to be built again ([`Document::hold_feature_configuration`]):
+/// each suppression column naming one, with its place and each row's cell by row id, each rule
+/// naming one, and the timeline folder holding each (a folder's suppression column suppresses what
+/// the folder holds).
+#[derive(Clone, Debug, Default)]
+pub struct HeldFeatureConfiguration {
+    columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
+    rules: Vec<ConfigRule>,
+    /// (folder id, feature id) for each feature a timeline folder holds.
+    folders: Vec<(u64, u64)>,
+    /// The table's columns and rule ids as they were, for the order of what comes back.
+    column_order: Vec<Column>,
+    rule_order: Vec<String>,
+}
+
 /// The seed of a new row's creation identity: FNV-1a over the row's id and the name it is made
 /// with. The same design built again by the same steps gives its rows the same identities, so a
 /// link to one of them still finds it (#24267), while a row made under another name on a reused
@@ -307,7 +322,7 @@ impl Document {
     /// Freeze design-unit-sensitive configuration literals when changing display units.
     /// Explicit units and nonliteral expressions retain their source text.
     pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
-        let feature_lengths: Vec<String> = self
+        let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
             .flat_map(|feature| {
@@ -319,28 +334,30 @@ impl Document {
                     .map(|(name, _)| name.clone())
             })
             .collect();
-        let lengths: std::collections::BTreeSet<String> = feature_lengths.into_iter().chain(kept_parameters.iter().cloned()).collect();
+        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
+        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && cell.trim().parse::<f64>().is_ok() {
+                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
                 }
             }
         }
         for rule in &mut self.configs.rules {
-            rule.preserve_length_units(&lengths, previous_unit);
+            rule.preserve_length_units(&feature_lengths, &kept, previous_unit);
         }
     }
 
     /// A column's current value in the design.
     pub fn config_current(&self, c: &Column) -> Option<String> {
         match c {
-            Column::Param(n) if self.text_param(n).is_some() => self.text_param(n).map(|p| p.text.clone()),
+            // As a parameters export writes it, so that applying the cell gives back the same text.
+            Column::Param(n) if self.text_param(n).is_some() => self.text_param(n).map(|p| crate::text_params::exported(&p.text, p.built)),
             Column::Param(n) => self.all_param_exprs().into_iter().find(|(m, _, _)| m == n).map(|(_, e, kind)| {
                 // Feature literals are stored in base units, unlike newly typed bare
                 // row cells. Capture their unit explicitly before editing in an inch design.
-                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && e.trim().parse::<f64>().is_ok() {
+                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && crate::expr::is_bare_number(&e) {
                     format!("{} mm", e.trim())
                 } else {
                     e
@@ -364,7 +381,16 @@ impl Document {
     pub fn config_key(&self, c: &Column) -> String {
         match c {
             Column::Param(n) => format!("param:{n}"),
-            Column::Suppress(id) => format!("suppress:{}", self.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string())),
+            Column::Suppress(id) => {
+                // As for joints and folders: the name when it picks out this feature alone, else the id.
+                let key = self
+                    .feature(*id)
+                    .filter(|f| {
+                        !f.name.is_empty() && f.name.parse::<u64>().is_err() && self.features.iter().filter(|other| other.name == f.name).count() == 1
+                    })
+                    .map_or_else(|| id.to_string(), |f| f.name.clone());
+                format!("suppress:{key}")
+            }
             Column::SuppressJoint(id) => {
                 let key = self
                     .joint(*id)
@@ -527,6 +553,18 @@ impl Document {
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
         next.restore_active_configuration_body_names(None);
+        // A pattern's, mirror's or moved copy's body follows its seed's new appearance, as when
+        // the seed is given one by hand; a copy with an appearance of its own keeps it.
+        let seeds: Vec<(&str, Option<crate::appearance::Look>)> = self
+            .configs
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                Column::Appearance(body) => Some((body.as_str(), self.appearances.bodies.get(body).cloned())),
+                _ => None,
+            })
+            .collect();
+        next.propagate_copy_appearances(&seeds);
         *self = next;
         Ok(trace)
     }
@@ -558,7 +596,8 @@ impl Document {
     }
 
     /// Restore recorded `requested_body_names` onto active configuration-driven features whose
-    /// configured peer holding or requesting the same name is suppressed in the active state.
+    /// configured peer holding or requesting the same name is suppressed in the active state, and
+    /// `requested_kept_names` onto the names of the material a cut keeps (#29393) the same way.
     /// Features that still collide with an active body name keep their pinned fallback.
     /// When `scope` is `Some(ids)`, only pairs where the active candidate or its suppressed peer
     /// is in `ids` are restored (so an unrelated rule switch never renames untouched features).
@@ -568,59 +607,169 @@ impl Document {
             return;
         }
         let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
+        // Whether `other` holds or asks for `base`, as a body's name or a kept body's.
+        let names_of = |other: &crate::Feature, base: &str| other.body_names.iter().chain(&other.kept_names).any(|n| n == base);
+        let requests = |other: &crate::Feature, base: &str| other.requested_body_names.iter().chain(&other.requested_kept_names).any(|n| n == base);
         let mut claimed = BTreeSet::new();
-        let mut updates: Vec<(u64, Vec<String>)> = Vec::new();
+        // Per feature: whether the names are the kept bodies', and the names restored.
+        let mut updates: Vec<(u64, bool, Vec<String>)> = Vec::new();
         for feature in self.features.iter().take(limit) {
-            if feature.suppressed
-                || !driven.contains(&feature.id)
-                || feature.requested_body_names.is_empty()
-                || matches!(feature.kind, crate::FeatureKind::Import { .. })
-            {
+            if feature.suppressed || !driven.contains(&feature.id) || matches!(feature.kind, crate::FeatureKind::Import { .. }) {
                 continue;
             }
             let in_scope = scope.is_none_or(|ids| ids.contains(&feature.id));
-            let mut names = feature.body_names.clone();
-            if names.len() < feature.requested_body_names.len() {
-                names.resize(feature.requested_body_names.len(), String::new());
-            }
-            let mut changed = false;
-            for (index, base) in feature.requested_body_names.iter().enumerate() {
-                let base = base.trim();
-                if base.is_empty() || names.get(index).is_some_and(|current| current == base) || claimed.contains(base) {
+            for (kept, current, requested) in
+                [(false, &feature.body_names, &feature.requested_body_names), (true, &feature.kept_names, &feature.requested_kept_names)]
+            {
+                if requested.is_empty() {
                     continue;
                 }
-                let has_suppressed_peer = self.features.iter().any(|other| {
-                    other.id != feature.id
-                        && other.suppressed
-                        && driven.contains(&other.id)
-                        && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
-                        && (other.body_names.iter().any(|n| n == base) || other.requested_body_names.iter().any(|n| n == base))
-                });
-                if !has_suppressed_peer {
-                    continue;
+                let mut names = current.clone();
+                if names.len() < requested.len() {
+                    names.resize(requested.len(), String::new());
                 }
-                let taken_by_active = self
-                    .features
-                    .iter()
-                    .take(limit)
-                    .any(|other| other.id != feature.id && !other.suppressed && other.body_names.iter().any(|n| n == base));
-                if taken_by_active {
-                    continue;
+                let mut changed = false;
+                for (index, base) in requested.iter().enumerate() {
+                    let base = base.trim();
+                    if base.is_empty() || names.get(index).is_some_and(|current| current == base) || claimed.contains(base) {
+                        continue;
+                    }
+                    let has_suppressed_peer = self.features.iter().any(|other| {
+                        other.id != feature.id
+                            && other.suppressed
+                            && driven.contains(&other.id)
+                            && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
+                            && (names_of(other, base) || requests(other, base))
+                    });
+                    if !has_suppressed_peer {
+                        continue;
+                    }
+                    let taken_by_active =
+                        self.features.iter().take(limit).any(|other| other.id != feature.id && !other.suppressed && names_of(other, base));
+                    if taken_by_active {
+                        continue;
+                    }
+                    if let Some(slot) = names.get_mut(index) {
+                        *slot = base.to_string();
+                        claimed.insert(base.to_string());
+                        changed = true;
+                    }
                 }
-                if let Some(slot) = names.get_mut(index) {
-                    *slot = base.to_string();
-                    claimed.insert(base.to_string());
-                    changed = true;
+                if changed {
+                    updates.push((feature.id, kept, names));
                 }
-            }
-            if changed {
-                updates.push((feature.id, names));
             }
         }
-        for (id, names) in updates {
+        for (id, kept, names) in updates {
             if let Some(feature) = self.feature_mut(id) {
-                feature.body_names = names;
+                if kept {
+                    feature.kept_names = names;
+                } else {
+                    feature.body_names = names;
+                }
             }
+        }
+    }
+
+    /// The suppression columns and rules naming features `ids`, held before a command deletes those
+    /// features to build them again (a standard part's new size, a gear's new values), so that
+    /// [`Document::restore_feature_configuration`] can give them to the features made in their place.
+    pub fn hold_feature_configuration(&self, ids: &[u64]) -> HeldFeatureConfiguration {
+        let columns = self
+            .configs
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| match column {
+                Column::Suppress(id) if ids.contains(id) => {
+                    Some((index, *id, self.configs.rows.iter().map(|row| (row.id, row.cells.get(index).cloned().unwrap_or_default())).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let rules = self.configs.rules.iter().filter(|rule| rule.references_features(ids)).cloned().collect();
+        let folders =
+            self.timeline_groups.iter().flat_map(|group| group.features.iter().filter(|id| ids.contains(id)).map(|id| (group.id, *id))).collect();
+        HeldFeatureConfiguration {
+            columns,
+            rules,
+            folders,
+            column_order: self.configs.columns.clone(),
+            rule_order: self.configs.rules.iter().map(|rule| rule.id.clone()).collect(),
+        }
+    }
+
+    /// Put back what [`Document::hold_feature_configuration`] held, on the features `map` gives
+    /// in place of the deleted ones: each column with each row's cell, and each rule, in the order
+    /// the table had, and each feature in its old feature's folder. A column or rule naming a feature that is gone with no replacement in `map`,
+    /// or a parameter that is gone, stays deleted.
+    pub fn restore_feature_configuration(&mut self, held: HeldFeatureConfiguration, map: &BTreeMap<u64, u64>) {
+        let HeldFeatureConfiguration { columns, rules, folders, column_order, rule_order } = held;
+        // Each new feature goes into the folder its old feature was in, unless it is in one already.
+        for (folder, old) in folders {
+            let Some(&id) = map.get(&old) else { continue };
+            if self.feature(id).is_none() || self.timeline_groups.iter().any(|group| group.features.contains(&id)) {
+                continue;
+            }
+            if let Some(group) = self.timeline_groups.iter_mut().find(|group| group.id == folder) {
+                group.features.push(id);
+            }
+        }
+        let present = |id: &u64| self.feature(*id).is_some();
+        let parameters: BTreeSet<String> =
+            self.all_param_exprs().into_iter().map(|(name, _, _)| name).chain(self.text_params.iter().map(|p| p.name.clone())).collect();
+        let columns: Vec<_> = columns
+            .into_iter()
+            .filter_map(|(index, old, cells)| map.get(&old).copied().filter(|id| present(id)).map(|id| (index, id, cells)))
+            .collect();
+        let rules: Vec<_> = rules
+            .into_iter()
+            .filter_map(|mut rule| {
+                rule.map_features(map);
+                let whole = rule.feature_references().iter().all(present) && rule.parameter_references().iter().all(|name| parameters.contains(name));
+                whole.then_some(rule)
+            })
+            .collect();
+        let table = &mut self.configs;
+        // Each column's place in the table as it was: a restored column takes its old column's.
+        let mut place: Vec<(Column, usize)> = Vec::new();
+        for (index, id, cells) in columns {
+            let column = Column::Suppress(id);
+            if table.columns.contains(&column) || table.columns.len() >= MAX_COLUMNS {
+                continue;
+            }
+            table.columns.push(column.clone());
+            place.push((column, index));
+            for row in &mut table.rows {
+                let cell = cells.get(&row.id).cloned().unwrap_or_else(|| false.to_string());
+                std::sync::Arc::make_mut(row).cells.push(cell);
+            }
+        }
+        if !place.is_empty() {
+            let rank = |column: &Column| {
+                place
+                    .iter()
+                    .find(|(c, _)| c == column)
+                    .map(|(_, index)| *index)
+                    .or_else(|| column_order.iter().position(|c| c == column))
+                    .unwrap_or(usize::MAX)
+            };
+            let mut order: Vec<usize> = (0..table.columns.len()).collect();
+            order.sort_by_key(|&i| table.columns.get(i).map_or(usize::MAX, rank));
+            table.columns = order.iter().filter_map(|&i| table.columns.get(i).cloned()).collect();
+            for row in &mut table.rows {
+                let row = std::sync::Arc::make_mut(row);
+                row.cells = order.iter().filter_map(|&i| row.cells.get(i).cloned()).collect();
+            }
+        }
+        let restored = !rules.is_empty();
+        for rule in rules {
+            if table.rules.len() < MAX_RULES && !table.rules.iter().any(|kept| kept.id == rule.id) {
+                table.rules.push(rule);
+            }
+        }
+        if restored {
+            table.rules.sort_by_key(|rule| rule_order.iter().position(|id| *id == rule.id).unwrap_or(usize::MAX));
         }
     }
 
@@ -659,7 +808,11 @@ impl Document {
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
-            Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| p.text == crate::text_params::unquote(v)),
+            Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
+                // Read as applying the row reads it: a text built from parameters, or a text as typed.
+                let built = crate::text_params::is_built(v);
+                p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
+            }),
             Column::Param(name) => {
                 let kind = self
                     .features
@@ -881,6 +1034,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         }

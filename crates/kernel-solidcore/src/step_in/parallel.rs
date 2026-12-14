@@ -1,4 +1,5 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::p21::{Entity, Param};
@@ -373,47 +374,56 @@ pub(super) enum Healed {
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
 pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
-    let mut cur_body = None;
-    let mut notes = Vec::new();
-    let mut latest_check: Option<crate::CheckFailure> = None;
-    let mut face_source: Option<Vec<usize>> = None;
+    let mut current_body = part.body.clone();
+    let mut current_origin = part.face_origin.clone();
+    let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
+    let mut summaries = Vec::new();
+    let mut latest_check: Option<crate::CheckFailure> = own.cloned();
+    let mut any_kept = false;
 
-    match crate::tolerance_heal::heal_given_check(&part.body, own) {
-        Ok(Some((b, h))) => {
-            notes.push(h.summary());
-            latest_check = h.check;
-            face_source = Some(h.face_source);
-            cur_body = Some(b);
+    match crate::tolerance_heal::heal_given_check(&current_body, own) {
+        Ok(Some((body, heal))) => {
+            let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                    "the heal of item #{item} named a face the part does not have"
+                ))));
+            };
+            summaries.push(heal.summary());
+            current_body = body;
+            current_origin = origin;
+            current_source = heal.face_source;
+            latest_check = heal.check;
+            any_kept = true;
         }
         Ok(None) => {}
         Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
         Err(e) => return Healed::CouldNotRun(e),
     }
 
-    if cur_body.is_none() || latest_check.is_some() {
-        let target = cur_body.as_ref().unwrap_or(&part.body);
-        let target_own = if cur_body.is_some() { latest_check.as_ref() } else { own };
-        match crate::tolerance_heal::heal_curve_cusps_given_check(target, target_own) {
-            Ok(Some((b2, h2))) => {
-                notes.push(h2.summary());
-                latest_check = h2.check;
-                face_source = Some(match face_source {
-                    Some(prev) => {
-                        let Some(mapped) = h2.face_source.iter().map(|&f| prev.get(f).copied()).collect::<Option<Vec<usize>>>() else {
-                            return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
-                                "the curve cusp heal of item #{item} named a face the part does not have"
-                            ))));
-                        };
-                        mapped
-                    }
-                    None => h2.face_source,
-                });
-                cur_body = Some(b2);
+    if !any_kept || latest_check.is_some() {
+        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
+            Ok(Some((body, cusp))) => {
+                let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the curve cusp heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                let Some(mapped_source) = cusp.face_source.iter().map(|&f| current_source.get(f).copied()).collect::<Option<Vec<usize>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the curve cusp heal of item #{item} lost source face mapping"
+                    ))));
+                };
+                summaries.push(cusp.summary());
+                current_body = body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = cusp.check;
+                any_kept = true;
             }
             Ok(None) => {}
             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
             Err(e) => {
-                if cur_body.is_none() {
+                if !any_kept {
                     return Healed::CouldNotRun(e);
                 }
                 if matches!(e, KernelError::Internal(_)) {
@@ -425,17 +435,55 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
         }
     }
 
-    let (Some(body), Some(face_source)) = (cur_body, face_source) else {
+    if latest_check.is_some() {
+        match crate::tolerance_heal::heal_periodic_seams(&current_body, latest_check.as_ref()) {
+            Ok(crate::tolerance_heal::SeamHealOutcome::Healed(body, seam)) => {
+                let Some(origin) = seam.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the seam heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                let Some(mapped_source) = seam.face_source.iter().map(|&f| current_source.get(f).copied()).collect::<Option<Vec<usize>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the seam heal of item #{item} lost source face mapping"
+                    ))));
+                };
+                summaries.push(seam.summary());
+                current_body = *body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = seam.check;
+                any_kept = true;
+            }
+            Ok(crate::tolerance_heal::SeamHealOutcome::Unchanged) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e @ KernelError::Internal(_)) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::warn!(target: "step", "the periodic-seam heal of item #{item} failed after earlier heal: {e}");
+            }
+            Err(e) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::debug!(target: "step", "the periodic-seam heal of item #{item} could not run after earlier heal: {e}");
+            }
+        }
+    }
+
+    if !any_kept {
         return Healed::NotKept;
+    }
+    let healed = Part {
+        body: current_body,
+        closed: part.closed,
+        file_faces: part.file_faces,
+        face_origin: current_origin,
+        refused: part.refused.clone(),
+        split_edges: part.split_edges,
     };
-    let Some(face_origin) = face_source.iter().map(|&f| part.face_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
-        return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
-            "the heal of item #{item} named a face the part does not have"
-        ))));
-    };
-    let healed =
-        Part { body, closed: part.closed, file_faces: part.file_faces, face_origin, refused: part.refused.clone(), split_edges: part.split_edges };
-    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", notes.join("; ")), latest_check, face_source)
+    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", summaries.join("; ")), latest_check, current_source)
 }
 
 /// The part's body where its instance goes: the very same body at the identity (it keeps the
@@ -449,7 +497,9 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
-    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+    // Shell counts are invariant under placement. Inspect the source so this test does not
+    // materialize every single-shell instance's lazy record just to find it needs no form.
+    if proven && body.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
         if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());
@@ -610,7 +660,7 @@ fn faces_in_record_order(record: &solidcore_record::brep::Brep, body: &solidcore
         a.loops.iter().zip(&b.loops).all(|(x, y)| {
             let (Some(p), Some(q)) = (corners(record, x), corners(body, y)) else { return false };
             p.len() == q.len()
-                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
+                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).det_powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
         })
     })
 }
@@ -786,6 +836,9 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
     Ok(Part { body, closed, file_faces, face_origin, refused: Some(refused.to_string()), split_edges: 0 })
 }
 
+/// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.
+const PARTS_PER_WEIGHING_THREAD: usize = 64;
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct QueuedJob {
     weight: u64,
@@ -886,23 +939,43 @@ impl Queue {
         // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
         // away without exceeding the two-window memory bound (#25383).
         if !self.seeded {
-            let parent_stop = solidcraft_smlib::stop::current();
-            let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+            // The threads `map_on_threads` starts run under this thread's stop token and watch.
+            let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
+            if stopped() {
+                return;
+            }
             let mut seen = std::collections::HashSet::new();
-            for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
-                if crate::watch::cancelled() || parent_stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
-                    return;
-                }
-                if !seen.insert(p.item)
-                    || self.submitted.contains(&p.item)
-                    || reader.oriented.contains_key(&p.item)
-                    || reader.unreadable.contains_key(&p.item)
-                {
-                    continue;
-                }
-                let weight = item_weight(&reader.ex, p.item);
-                self.weights.insert(p.item, weight);
-                heavy.push((idx, p.item, weight));
+            let distinct: Vec<(usize, u64)> = reader
+                .plan
+                .iter()
+                .enumerate()
+                .skip(self.next)
+                .filter(|(_, p)| {
+                    seen.insert(p.item)
+                        && !self.submitted.contains(&p.item)
+                        && !reader.oriented.contains_key(&p.item)
+                        && !reader.unreadable.contains_key(&p.item)
+                })
+                .map(|(idx, p)| (idx, p.item))
+                .collect();
+            // The workers are idle until the first batch is queued: weigh the parts on up to as
+            // many threads as there are workers rather than one after another on the reader, with
+            // enough parts for each thread to be worth starting.
+            let ex: &Exchange = &reader.ex;
+            let threads = self.workers.min(distinct.len() / PARTS_PER_WEIGHING_THREAD).max(1);
+            let weighed = crate::par::map_on_threads(&distinct, threads, |&(_, item)| (!stopped()).then(|| item_weight(ex, item)));
+            let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+            for (&(idx, item), weight) in distinct.iter().zip(weighed) {
+                // `Some(None)`: the read was stopped before this part was weighed. `None`: its
+                // weighing panicked under the threads' guard, so it is weighed again here, where
+                // the panic reaches the reader as it did when every part was weighed here.
+                let weight = match weight {
+                    Some(Some(weight)) => weight,
+                    Some(None) => return,
+                    None => item_weight(ex, item),
+                };
+                self.weights.insert(item, weight);
+                heavy.push((idx, item, weight));
             }
             self.seeded = true;
             heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));

@@ -43,6 +43,8 @@ fn ask_of(r: &Request, saved: bool) -> Ask {
             screenshot: flag(p, "screenshot", true),
             design: flag(p, "design", saved),
             crash: flag(p, "crash", false),
+            // the person's to tick, never an agent's
+            kernel_case: false,
         },
         kind,
         app: p.get("app").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or(api::DEFAULT_APP).chars().take(60).collect(),
@@ -65,7 +67,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     mailbox::attach_host();
     app.tickets.agent_waiting.extend(mailbox::take_requests(app.session.uid));
     // One report at a time: the dialog's or an agent's.
-    if app.tickets.sending.is_none() && app.issue_report.draft.is_none() && !app.tickets.agent_waiting.is_empty() {
+    if app.tickets.sending.is_none() && !app.issue_report.is_open() && !app.tickets.agent_waiting.is_empty() {
         let r = app.tickets.agent_waiting.remove(0);
         start(app, ctx, &r);
     }
@@ -119,7 +121,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
     ticket.form.app.clone_from(&ask.app);
     // The design only on the person's saved choice, recorded as theirs.
     let design = ask.ticks.design && saved;
-    let ticks = payload::Ticks { design, crash: false, ..ask.ticks };
+    let ticks = payload::Ticks { design, crash: false, kernel_case: false, ..ask.ticks };
     if ticks.screenshot {
         ticket.evidence.screenshot = crate::control::view_png(app, 1280, 720).ok();
     }
@@ -174,7 +176,7 @@ fn report_progress(app: &mut SolveApp) {
             app.tickets.agent = None;
         }
         // The dialog an agent opened was closed without sending.
-        None if app.issue_report.draft.is_none()
+        None if !app.issue_report.is_open()
             && mailbox::status(&id).and_then(|s| s.get("status").and_then(Value::as_str).map(str::to_string)).as_deref() == Some("awaiting_user") =>
         {
             status(&id, "failed", "The person closed the report without sending it.", json!({}));
