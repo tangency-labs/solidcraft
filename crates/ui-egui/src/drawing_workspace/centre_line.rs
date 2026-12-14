@@ -119,7 +119,7 @@ fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
 fn click_hole(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), hole: Picked) {
     let mut holes = match &draft.picks {
         Some(picks) if picks.view != view => {
-            app.set_status(tr("ui.drawing_centre_line_tool.one_view").to_owned(), true);
+            app.set_status(tr!("ui.drawing_centre_line_tool.one_view").to_owned(), true);
             return;
         }
         Some(picks) => picks.holes.clone(),
@@ -189,7 +189,7 @@ fn groups<'a>(app: &SolveApp, view: u64, holes: &'a [Picked]) -> Result<Vec<Vec<
             let between = holes.iter().enumerate().filter(|(at, _)| !ends.contains(at)).map(|(_, hole)| vec![hole]);
             Ok(std::iter::once(ends_first).chain(between).collect())
         }
-        None => Err(tr("ui.drawing_centre_line_tool.on_neither").to_owned()),
+        None => Err(tr!("ui.drawing_centre_line_tool.on_neither").to_owned()),
     }
 }
 
@@ -288,7 +288,7 @@ fn result_line(draft: &Draft) -> String {
     if let Some(why) = &draft.refused {
         return why.clone();
     }
-    let Some(picks) = &draft.picks else { return tr("ui.drawing_centre_line_tool.none").to_owned() };
+    let Some(picks) = &draft.picks else { return tr!("ui.drawing_centre_line_tool.none").to_owned() };
     let circle = picks.removes.iter().any(|(remove, _)| *remove == REMOVE_CIRCLE);
     let key = match (circle, picks.holes.len()) {
         (true, _) => "ui.drawing_centre_line_tool.circle",
