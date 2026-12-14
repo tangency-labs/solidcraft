@@ -1516,6 +1516,14 @@ impl Body {
         }
     }
 
+    /// Edge `edge` (canonical index) as a datum ([`solidcraft_kernel_api::EdgeDatum`]), as the
+    /// kernel holding the body reads it ([`solidcraft_kernel_api::HeldBody::edge_datum`]).
+    /// `None` when no other kernel holds it or its kernel gives no answer (an error or a panic is
+    /// logged), or past the body's edges: the record answers then.
+    pub fn held_edge_datum(&self, edge: usize) -> Option<solidcraft_kernel_api::EdgeDatum> {
+        self.held_item_answer("edge datum", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_datum(id)).ok().flatten()
+    }
+
     /// The curve edge `edge` (canonical index) runs on, over the edge ([`EdgeCurve`]); `None`
     /// past the body's edges, or for a curve that does not evaluate. A body another kernel holds
     /// asks its kernel ([`solidcraft_kernel_api::HeldBody::edge_curve`]), finding the edge's id
@@ -5614,10 +5622,25 @@ impl Body {
 
     /// How the body's lumps meet (positions as in [`Body::lumps`]): each pair that shares a face,
     /// an edge or a vertex, with the most it shares, read from the record. Pairs not listed are
-    /// apart. Empty for a mesh body or a body in one piece.
+    /// apart. Empty for a mesh body or a body in one piece (told by its topology, no record
+    /// read). A body another kernel holds asks its kernel first
+    /// ([`solidcraft_kernel_api::HeldBody::region_contacts`]): an answer naming a pair that is
+    /// not two lumps, lower first, is logged and the record answers, as when the kernel gives
+    /// none; its refusal or panic is returned.
     pub fn region_contacts(&self) -> Result<Vec<brep::part::RegionContact>> {
         if self.is_mesh() {
             return Ok(Vec::new());
+        }
+        let lumps = self.material_region_count();
+        if lumps < 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(held) = self.held_body() {
+            match crate::guard("region contacts", || held.region_contacts().transpose().map_err(KernelError::from))? {
+                Some(given) if given.iter().all(|c| c.regions[0] < c.regions[1] && c.regions[1] < lumps) => return Ok(given),
+                Some(_) => log::warn!("the body {} holds names a pair of lumps it does not have; its record answers", held.backend()),
+                None => {}
+            }
         }
         // Cutting a body into its lumps is solidcore's operation, on its own form of the body.
         self.kernel_record().region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))

@@ -282,6 +282,15 @@ pub trait HeldQueries {
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
 }
 
+/// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
+/// constructions read it: its line (a point on it and its unit direction) when it is straight,
+/// its circle (centre, unit axis, radius) when it is one; `None` for what it is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDatum {
+    pub line: Option<crate::datum::Line>,
+    pub circle: Option<(crate::Vec3, crate::Vec3, f64)>,
+}
+
 /// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
 /// `Body::edge_exact` for any body).
 #[derive(Clone, Debug, PartialEq)]
@@ -633,6 +642,19 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
     /// every position is a lump before it asks. `None`: the router cuts the record.
     fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// Edge `edge`'s curve as a datum: its line, its circle ([`EdgeDatum`]). What a datum
+    /// axis or point on a model edge reads. `None`: the router reads the record's.
+    fn edge_datum(&self, _edge: u64) -> Option<Result<EdgeDatum, BackendError>> {
+        None
+    }
+
+    /// How the body's lumps meet (positions as in [`HeldBody::parts`], the lower first): each pair
+    /// that shares a face, an edge or a vertex, with the most it shares. Pairs not listed are
+    /// apart. `None`: the router reads the record's.
+    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
         None
     }
 
@@ -1262,6 +1284,39 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A tool grown for a cut's clearance: the faces of the closed solid `body` (every face, or
+    /// the faces nearest the points `faces`) moved `distance` along their outward normals
+    /// (negative: in), the faces around them extended or trimmed to meet them; with `round`,
+    /// each edge the move opens rounded with that radius. Held by this kernel, with its history
+    /// over `[body]`. `None`: the router runs solidcore's.
+    fn offset_tool(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: Option<&[crate::Vec3]>,
+        _distance: f64,
+        _round: Option<f64>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Face `face` of `body` (an id in its topology) untrimmed: the inner loops `holes` names
+    /// taken away and, with `outer`, its outer boundary restored to its surface's natural bounds
+    /// (an analytic surface's: the face's own span), the restored boundary along the surface's
+    /// parameter lines. A surface body: the untrimmed face on its own, or, with `in_place` and a
+    /// surface `body`, the body with that face untrimmed (a solid's face is always copied out).
+    /// Held by this kernel, with its history over `[body]` (the untrimmed face is the face it
+    /// came from, trimmed differently). `None`: the router runs solidcore's.
+    fn untrim(
+        &self,
+        _body: &dyn HeldBody,
+        _face: u64,
+        _holes: crate::UntrimHoles<'_>,
+        _outer: bool,
+        _in_place: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
     /// onto its surface's offset by `distance` along its outward normal and stitched where the
     /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
@@ -1561,6 +1616,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _face: u64,
         _faces: &[u64],
     ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The surface body `body` split by every face of the surface body `sheet` as it is (never
+    /// extended) into its regions, each its own body (both bodies this kernel holds): together
+    /// the whole of `body`, each part with its history over `[body]` (each face the face it is a
+    /// piece of). `Ok(None)` where the sheet separates no region. `None`: the router runs
+    /// solidcore's.
+    fn split_sheet_where_it_cuts(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+    ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
         None
     }
 

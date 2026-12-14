@@ -132,14 +132,8 @@ pub struct RepairOptions {
     /// before the heal.
     pub heal_first: bool,
 }
-/// The inner loops Untrim takes away.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum UntrimHoles<'a> {
-    /// Every inner loop of the face.
-    All,
-    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
-    At(&'a [Vec3]),
-}
+/// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
+pub use crate::modelling::UntrimHoles;
 
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
