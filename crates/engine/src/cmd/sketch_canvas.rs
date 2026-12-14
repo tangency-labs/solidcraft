@@ -136,7 +136,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         // Flip the whole reference so an offset still moves along the original normal.
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y: false };
     }
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     // A decal (or canvas on a picked face) sits where the face was picked; `plane.face` stays in
     // world coordinates for face capture, whereas `at` is already in the active component's frame.
@@ -1205,6 +1205,42 @@ mod tests {
         assert!(!nowhere.contains("no longer exists"), "{nowhere}");
         // The flat end of the same cylinder still takes a decal.
         assert!(s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [0, 0, 10], "width": 5})).is_ok());
+    }
+
+    /// #32416: a decal on a mesh body explains that the body is a mesh with no exact planar faces
+    /// and points to Convert Mesh (`mesh.convert`), rather than reporting a stale face.
+    #[test]
+    fn a_decal_on_a_mesh_body_says_to_convert_it_first() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-decal-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("box.stl");
+        let mut src = Session::default();
+        src.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "name": "Base", "body_name": "Base"})).unwrap();
+        src.execute("file.export_stl", &json!({"path": stl.to_string_lossy()})).unwrap();
+
+        let mut s = Session::default();
+        s.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy()})).unwrap();
+        let body = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        let img = png(10, 10);
+
+        for pick in [
+            json!({"body": body, "face": [50, 30, 10], "index": 0}),
+            json!({"body": body, "face": [50, 30, 10], "index": 0, "fixed": true}),
+            json!([50, 30, 10]),
+        ] {
+            let err = s.execute("canvas.decal", &json!({"path": img, "face": pick, "width": 10})).unwrap_err().to_string();
+            assert!(err.contains("mesh body") && err.contains("mesh.convert"), "{pick}: {err}");
+            assert!(!err.contains("no longer exists"), "{pick}: {err}");
+        }
+        // A point off every body still reports no face at that point.
+        let nowhere = s.execute("canvas.decal", &json!({"path": img, "face": [200, 200, 200], "width": 10})).unwrap_err().to_string();
+        assert!(nowhere.contains("no face of a body is at [200, 200, 200]"), "{nowhere}");
+
+        // Converting the mesh to a solid lets the decal attach cleanly.
+        s.execute("mesh.convert", &json!({"body": body})).unwrap();
+        assert!(s.execute("canvas.decal", &json!({"path": img, "face": [50, 30, 10], "width": 10})).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Where a point of the plane is on the image, as fractions (s, t) of its bottom and left

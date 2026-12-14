@@ -23,6 +23,8 @@ pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
 pub use clipboard::clone_expression;
+pub use clipboard::plane_expressions;
+pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
 pub mod component_color;
