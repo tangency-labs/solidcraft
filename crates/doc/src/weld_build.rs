@@ -788,8 +788,9 @@ fn pass_joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<PassJoint> {
 
 /// A fillet's beads laid in their passes ([`passes_of`]), each read along the joint it lies on
 /// ([`pass_joints`]): one bead or several (intermittent lengths, both sides, the far side all
-/// around), straight or a ring. True when every bead lies on one of the joints; a bead that lies
-/// on none (corners wrapped all around a foot, a bar's ends, a curved run) is drawn whole.
+/// around), straight or a ring; all around a foot with its corners wrapped, swept round the
+/// foot's loop ([`around_run`]). True when every bead lies on one of the joints; a bead that lies
+/// on none (a bar's ends, a curved run) is drawn whole.
 fn fillet_passes(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) -> Result<bool> {
     // no layout saved, no pass height and no standard's limit: one pass, nothing to read
     let asked = s.passes_shown && !s.passes.is_empty();
@@ -805,6 +806,8 @@ fn fillet_passes(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWel
         FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
         FilletSize::Legs([z1, z2]) => z1.max(z2),
     };
+    // all around a foot, its corners wrapped: the passes swept round the loop
+    let around = around_run(s, parts);
     let (mut bodies, mut every) = (Vec::new(), true);
     for body in std::mem::take(&mut built.bodies) {
         // each piece on its own: intermittent lengths come as one body of several pieces; a body
@@ -818,12 +821,17 @@ fn fillet_passes(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWel
         for bead in pieces {
             // the joint whose root lies on this piece's section
             let on = joints.iter().find(|j| j.section(&bead, &j.frame).is_ok_and(|sec| sec.near(Vec3::from(j.root), OFF_JOINT + 0.1)));
-            let Some(joint) = on else {
-                every = false;
-                laid.push(bead);
-                continue;
+            // (a bead all around whose section is refused is drawn whole, `passes_of` telling why)
+            let made = match (on, around.as_ref()) {
+                (Some(joint), _) => passes_of(s, &joint.frame, &|frame| joint.section(&bead, frame), Some(leg), &mut built.notices)?,
+                (None, Some(run)) => passes_of(s, &run.start.frame, &|frame| run.section(&bead, frame), Some(leg), &mut built.notices)?,
+                (None, None) => {
+                    every = false;
+                    laid.push(bead);
+                    continue;
+                }
             };
-            match passes_of(s, &joint.frame, &|frame| joint.section(&bead, frame), Some(leg), &mut built.notices)? {
+            match made {
                 Some(passes) if !passes.is_empty() => {
                     any = true;
                     laid.extend(passes);
@@ -1389,6 +1397,21 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
 /// standing part has no flat face lying on the other part's face next to the joint, or an edge
 /// of the loop has no joint there (the foot flush with the other part's end).
 fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
+    foot_loop(pick, parts).map(|l| l.picks)
+}
+
+/// The loop of a foot's edges all around ([`around_foot`]): the standing part, the other part's
+/// face normal `m` (up off it), each edge of the loop (the side face it meets, its points along
+/// it) and its joint.
+struct FootLoop {
+    part: usize,
+    m: [f64; 3],
+    edges: Vec<(usize, Vec<[f64; 3]>)>,
+    picks: Vec<FilletPick>,
+}
+
+/// [`around_foot`]'s loop, with its edges.
+fn foot_loop(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FootLoop> {
     let (_, on) = joint_faces(pick, parts)?;
     for wall in [0, 1] {
         let (part, side, _) = on[wall];
@@ -1405,8 +1428,8 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
         else {
             continue;
         };
-        // the foot's edges: the side face each meets, its two ends and its middle
-        let edges: Vec<(usize, [[f64; 3]; 2], [f64; 3])> = adjacency
+        // the foot's edges: the side face each meets, its two ends, its middle and its points
+        let edges: Vec<(usize, [[f64; 3]; 2], [f64; 3], Vec<[f64; 3]>)> = adjacency
             .iter()
             .filter(|(fs, pts)| fs.len() == 2 && pts.len() >= 2 && fs.contains(&(foot as u32)))
             .filter_map(|(fs, pts)| {
@@ -1414,7 +1437,7 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
                 let pts: Vec<[f64; 3]> = pts.iter().map(|v| [v.x, v.y, v.z]).collect();
                 let ends = [*pts.first()?, *pts.last()?];
                 let mid = if pts.len() == 2 { vscale(vadd(ends[0], ends[1]), 0.5) } else { *pts.get(pts.len() / 2)? };
-                Some((g, ends, mid))
+                Some((g, ends, mid, pts))
             })
             .collect();
         // the loop of the picked side's edge: the edges meeting end to end from it
@@ -1437,7 +1460,7 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
         let picks: Option<Vec<FilletPick>> = chain
             .iter()
             .map(|&k| {
-                let (g, _, mid) = edges[k];
+                let (g, _, mid, _) = edges[k];
                 let (_, ng) = on_face(body, g, mid, 0.05)?;
                 let up = vunit(vsub(m, vscale(ng, dot(m, ng))))?;
                 let (a, _) = on_face(body, g, vadd(mid, vscale(up, OFF_JOINT)), 0.05)?;
@@ -1447,10 +1470,168 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
             })
             .collect();
         if chain.len() >= 3 {
-            return picks;
+            let edges: Vec<(usize, Vec<[f64; 3]>)> = chain.iter().map(|&k| (edges[k].0, edges[k].3.clone())).collect();
+            return picks.map(|picks| FootLoop { part, m, edges, picks });
         }
     }
     None
+}
+
+/// A bead all around a foot ([`around_picks`], its corners wrapped), as its passes are swept
+/// ([`Section::swept`]): the first straight joint's frame and root, where the path starts; the
+/// path, the foot's loop moved `OFF_JOINT` out from the root (each straight edge along itself,
+/// each rounded corner about its centre, each sharp corner turned about the corner's line up the
+/// floor's normal, as the kernel wraps the bead); and every straight joint's frame and root, where
+/// the bead's section must be the start's.
+struct AroundRun {
+    start: PassJoint,
+    path: Vec<solidcraft_kernel::PathSeg>,
+    stations: Vec<PassJoint>,
+}
+
+/// The run all around weld `s`'s foot ([`AroundRun`]), when `s` is welded all around a foot whose
+/// loop is lines and arcs turning one way (outside corners only); `None` otherwise.
+fn around_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<AroundRun> {
+    use solidcraft_kernel::PathSeg;
+    if !s.all_around {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let pick = fillet_joints(&line, parts).0.into_iter().next()?;
+    let foot = foot_loop(&pick, parts)?;
+    let body = parts[foot.part].1;
+    let m = foot.m;
+    let flat = |v: [f64; 3]| vsub(v, vscale(m, dot(v, m)));
+    let close = |a: [f64; 3], b: [f64; 3]| dot(vsub(a, b), vsub(a, b)) < 1e-6;
+    // the edges end to end, each from its start to its end: (side face, points, joint)
+    let mut left: Vec<usize> = (1..foot.edges.len()).collect();
+    let mut walk = vec![(foot.edges[0].0, foot.edges[0].1.clone(), foot.picks[0])];
+    while !left.is_empty() {
+        let end = *walk.last()?.1.last()?;
+        let meets = |k: usize| foot.edges[k].1.first().is_some_and(|&p| close(p, end)) || foot.edges[k].1.last().is_some_and(|&p| close(p, end));
+        let k = left.iter().position(|&k| meets(k))?;
+        let k = left.remove(k);
+        let mut pts = foot.edges[k].1.clone();
+        if !close(*pts.first()?, end) {
+            pts.reverse();
+        }
+        walk.push((foot.edges[k].0, pts, foot.picks[k]));
+    }
+    if !close(*walk.last()?.1.last()?, *walk[0].1.first()?) {
+        return None;
+    }
+    // each edge: a line, or an arc about the centre of the circle through its ends and middle,
+    // with the way out from the standing part at its start and its end
+    enum Span {
+        Line([f64; 3], [f64; 3]),
+        Arc { a: [f64; 3], center: [f64; 3], angle: f64 },
+    }
+    let mut spans = Vec::new();
+    for (g, pts, _) in &walk {
+        let (a, b) = (*pts.first()?, *pts.last()?);
+        let mid = *pts.get(pts.len() / 2)?;
+        let out_at = |p: [f64; 3]| on_face(body, *g, p, 0.05).and_then(|(_, n)| vunit(flat(n)));
+        // the circle through a, mid and b in the floor's plane; none for a line
+        let (u, w) = (flat(vsub(mid, a)), flat(vsub(b, a)));
+        let uxw = cross(u, w);
+        let d = 2.0 * dot(uxw, uxw);
+        if pts.len() == 2 || d <= 1e-12 * dot(w, w) * dot(w, w) {
+            spans.push((Span::Line(a, b), out_at(a)?, out_at(b)?));
+            continue;
+        }
+        let center = vadd(a, vscale(vadd(vscale(cross(uxw, u), dot(w, w)), vscale(cross(w, uxw), dot(u, u))), 1.0 / d));
+        let turn = |from: [f64; 3], to: [f64; 3]| {
+            let (p, q) = (flat(vsub(from, center)), flat(vsub(to, center)));
+            dot(cross(p, q), m).atan2(dot(p, q))
+        };
+        let (half, rest) = (turn(a, mid), turn(mid, b));
+        if half * rest <= 0.0 {
+            return None;
+        }
+        let (oa, ob) = (out_at(a)?, out_at(b)?);
+        // an outside corner: out from the standing part is away from the centre
+        if dot(oa, flat(vsub(a, center))) <= 0.0 {
+            return None;
+        }
+        spans.push((Span::Arc { a, center, angle: half + rest }, oa, ob));
+    }
+    // the travel's turn about m along each arc and at each sharp corner: all one way, and the
+    // way out turning with it (an outside corner)
+    let c = OFF_JOINT;
+    let moved = |p: [f64; 3], o: [f64; 3]| Vec3::from(vadd(p, vscale(o, c)));
+    let mut path = Vec::new();
+    let mut sense: Option<bool> = None;
+    let mut one_way = |turn: f64| turn.abs() < 1e-9 || *sense.get_or_insert(turn > 0.0) == (turn > 0.0);
+    for (i, (span, oa, ob)) in spans.iter().enumerate() {
+        match *span {
+            Span::Line(a, b) => path.push(PathSeg::Line { a: moved(a, *oa), b: moved(b, *ob) }),
+            Span::Arc { a, center, angle } => {
+                if !one_way(angle) {
+                    return None;
+                }
+                path.push(PathSeg::Arc { a: moved(a, *oa), center: Vec3::from(center), axis: Vec3::from(m), angle });
+            }
+        }
+        // the sharp corner to the next edge, turned about the corner's line up m
+        let (next, on) = (&spans[(i + 1) % spans.len()], *ob);
+        let corner = match *span {
+            Span::Line(_, b) => b,
+            Span::Arc { a, center, angle } => vadd(center, rotate_about_m(vsub(a, center), m, angle)),
+        };
+        let angle = dot(cross(on, next.1), m).atan2(dot(on, next.1));
+        if angle.abs() > 1e-6 {
+            if !one_way(angle) {
+                return None;
+            }
+            path.push(PathSeg::Arc { a: moved(corner, on), center: Vec3::from(corner), axis: Vec3::from(m), angle });
+        }
+    }
+    // the path starts half way along the first straight edge, at its joint's root
+    let first = spans.iter().position(|(span, ..)| matches!(span, Span::Line(..)))?;
+    let joint = |pick: &FilletPick| joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)).filter(|j| j.ring.is_none());
+    let start = joint(&walk[first].2)?;
+    // (the path's first line is the first straight edge's: the spans in order, corners between)
+    let k = path.iter().position(|p| matches!(p, PathSeg::Line { .. }))?;
+    let PathSeg::Line { a, b } = path[k] else { return None };
+    let root = moved(start.root, spans[first].1);
+    // the line split where the root is: from there round the loop and back to it
+    let mut run: Vec<PathSeg> = vec![PathSeg::Line { a: root, b }];
+    run.extend(path[k + 1..].iter().copied());
+    run.extend(path[..k].iter().copied());
+    run.push(PathSeg::Line { a, b: root });
+    // leaving the section's plane along its normal
+    let n = start.frame.normal();
+    if dot(vsub([b.x, b.y, b.z], [a.x, a.y, a.z]), [n.x, n.y, n.z]) < 0.0 {
+        run = run.iter().rev().map(PathSeg::reversed).collect();
+    }
+    let stations =
+        walk.iter().zip(&spans).filter(|(_, (span, ..))| matches!(span, Span::Line(..))).filter_map(|((_, _, pick), _)| joint(pick)).collect();
+    Some(AroundRun { start, path: run, stations })
+}
+
+impl AroundRun {
+    /// Bead `bead`'s section read in `frame` (the start's, or it turned) at the start, swept
+    /// round the path; refused where the bead's section at a straight joint is not the start's
+    /// (to the weld's fit tolerance, area and size).
+    fn section(&self, bead: &Body, frame: &Plane) -> std::result::Result<Section, PassRefusal> {
+        let margin = OFF_JOINT + 0.1;
+        let at = |j: &PassJoint, frame: &Plane| Section::swept(bead, frame, Vec3::from(j.root), self.path.clone(), margin);
+        // (each station in its own frame, made as the start's: their heights and widths compare)
+        let (h, w, area) = at(&self.start, &self.start.frame)?.size()?;
+        for station in &self.stations {
+            let (sh, sw, sa) = at(station, &station.frame)?.size()?;
+            if (sa - area).abs() > 1e-4 * area.abs().max(1e-9) || (sh - h).abs() > 1e-4 || (sw - w).abs() > 1e-4 {
+                return Err(PassRefusal::Invalid("a bead all around whose section changes along it"));
+            }
+        }
+        at(&self.start, frame)
+    }
+}
+
+/// `v` turned by `angle` about the unit `m` (right hand).
+fn rotate_about_m(v: [f64; 3], m: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = angle.sin_cos();
+    vadd(vadd(vscale(v, c), vscale(cross(m, v), s)), vscale(m, dot(m, v) * (1.0 - c)))
 }
 
 /// A fillet's joints all around ([`around_foot`] for each joint picked, each joint once), where

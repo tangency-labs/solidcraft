@@ -22,8 +22,11 @@
 //!
 //! The passes are laid out in the weld's section, a plane square to the weld, with planar
 //! booleans, and each pass's section is made a body once: extruded along a straight weld, turned
-//! a whole turn for a ring round a tube or a stud ([`Section`]). Laid out as 3D bodies cut with
-//! 3D booleans, six passes took 2.9 s in a test build (pg2 group 5b, task 1).
+//! a whole turn for a ring round a tube or a stud, swept round a foot's loop for a weld all
+//! around with its corners wrapped ([`Section`]). Laid out as 3D bodies cut with 3D booleans, six
+//! passes took 2.9 s in a test build (pg2 group 5b, task 1). A straight weld with tapered ends
+//! is laid out in its middle's section, each pass then cut to the weld; with rounded ends that
+//! cut is refused by the kernel's boolean, and the weld is drawn whole.
 //!
 //! # Passes by themselves
 //!
@@ -35,9 +38,8 @@
 //!
 //! # Not covered
 //!
-//! Welds along a straight joint and rings only: a weld along any other curved joint, or one
-//! whose section changes along it (tapered ends, corners wrapped all around a foot), is drawn
-//! whole. Passes along such a path come later.
+//! A weld along any other curved joint (an open curved run), or one whose section changes along
+//! it other than at its ends, is drawn whole.
 
 use std::f64::consts::{SQRT_2, TAU};
 
@@ -45,7 +47,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve, transform_matrix,
+    Body, BoolOp, KernelError, PathSeg, SweepControl, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve,
+    sweep_with, transform_matrix,
 };
 
 /// The most layers a layout may have, and the most passes in one layer.
@@ -227,12 +230,15 @@ pub fn section_size(weld: &Body, frame: &Plane) -> Result<(f64, f64, f64)> {
 const TOL: f64 = 1e-7;
 
 /// How a weld's section runs along the weld, so each pass's section is made a body once.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Run {
-    /// Straight along the plane's normal, from `from` to `to` off the plane.
-    Straight { from: f64, to: f64 },
+    /// Straight along the plane's normal, from `from` to `to` off the plane; `trim`: the weld
+    /// each pass is cut to (its ends tapered or rounded).
+    Straight { from: f64, to: f64, trim: Option<Body> },
     /// A whole turn about the line through `origin` along `axis` (plane coordinates).
     Ring { origin: Vec2, axis: Vec2 },
+    /// Swept along `path`, which starts in the plane and leaves it along its normal.
+    Swept { path: Vec<PathSeg> },
 }
 
 /// A weld's section in the plane its passes are laid out in (x across the joint, y up out of it,
@@ -262,15 +268,62 @@ impl Section {
         let (n, mid) = (frame.normal(), (z0 + z1) / 2.0);
         let o = frame.origin;
         let plane = Plane { origin: Vec3::new(o.x + n.x * mid, o.y + n.y * mid, o.z + n.z * mid), x: frame.x, y: frame.y };
-        let section = Self { regions: plane_section_regions(weld, &plane, 1e-6)?, plane, run: Run::Straight { from: z0 - mid, to: z1 - mid } };
+        let mut section =
+            Self { regions: plane_section_regions(weld, &plane, 1e-6)?, plane, run: Run::Straight { from: z0 - mid, to: z1 - mid, trim: None } };
         let volume = w.volume_at(1e-9).ok_or(PassRefusal::Invalid("a weld whose volume the kernel cannot measure"))?;
         let (_, _, area) = section.size()?;
         // (a bead the kernel fits is held to the weld's fit tolerance: 2e-5 of it measured on a
         // ring round a stud; tapered or rounded ends take a far larger share)
-        if (area * (z1 - z0) - volume).abs() > 1e-4 * volume.abs().max(1e-9) {
-            return bad("a weld that does not run straight along its frame");
+        let fit = 1e-4 * volume.abs().max(1e-9);
+        if (area * (z1 - z0) - volume).abs() <= fit {
+            return Ok(section);
         }
-        Ok(section)
+        // tapered or rounded ends: less than the middle's section all along, and that section
+        // the same a quarter of the way in from each end; each pass is then cut to the weld
+        if volume < area * (z1 - z0) - fit && [0.25, 0.75].iter().all(|k| section.same_at(weld, n, (z0 + (z1 - z0) * k) - mid, area)) {
+            section.run = Run::Straight { from: z0 - mid, to: z1 - mid, trim: Some(weld.clone()) };
+            return Ok(section);
+        }
+        bad("a weld that does not run straight along its frame")
+    }
+
+    /// Whether `weld`'s section `off` along `n` from this section's plane has its area `area`
+    /// and its box, to the weld's fit tolerance.
+    fn same_at(&self, weld: &Body, n: Vec3, off: f64, area: f64) -> bool {
+        let o = self.plane.origin;
+        let plane = Plane { origin: Vec3::new(o.x + n.x * off, o.y + n.y * off, o.z + n.z * off), ..self.plane };
+        let Ok(regions) = plane_section_regions(weld, &plane, 1e-6) else { return false };
+        let boxes = |r: &[Region2]| Some([extent(r, Vec2::new(1.0, 0.0)).ok()?, extent(r, Vec2::new(0.0, 1.0)).ok()?]);
+        match (regions_area(&regions), boxes(&self.regions), boxes(&regions)) {
+            (Ok(a), Some(b0), Some(b1)) => {
+                (a - area).abs() <= 1e-4 * area.abs().max(1e-9) && b0.iter().flatten().zip(b1.iter().flatten()).all(|(p, q)| (p - q).abs() <= 1e-4)
+            }
+            _ => false,
+        }
+    }
+
+    /// The section of `weld`, a weld swept along `path` (lines and arcs, as the kernel's bead
+    /// runs round a foot's corners), cut by `frame`'s plane placed at `root`, the joint's root
+    /// where the path starts; only the region at the root (the plane may cut the weld again
+    /// further on). `path` leaves the plane along its normal.
+    ///
+    /// # Errors
+    /// [`PassRefusal::Invalid`] for no path or no section at the root; the kernel's errors
+    /// otherwise.
+    pub fn swept(weld: &Body, frame: &Plane, root: Vec3, path: Vec<PathSeg>, margin: f64) -> Result<Self> {
+        if path.is_empty() {
+            return bad("a swept weld with no path");
+        }
+        let plane = Plane { origin: root, x: frame.x, y: frame.y };
+        let at_root = |r: &Region2| {
+            let reach = |d: Vec2| affine::region_extent_along(r, d, 1e-9).is_some_and(|(lo, hi)| lo <= margin && hi >= -margin);
+            reach(Vec2::new(1.0, 0.0)) && reach(Vec2::new(0.0, 1.0))
+        };
+        let regions: Vec<Region2> = plane_section_regions(weld, &plane, 1e-6)?.into_iter().filter(at_root).collect();
+        if regions.is_empty() {
+            return bad("a swept weld with no section at its root");
+        }
+        Ok(Self { plane, regions, run: Run::Swept { path } })
     }
 
     /// The section of `weld`, a ring round the axis through `origin` along `axis` (coordinates
@@ -316,14 +369,7 @@ impl Section {
     /// [`PassRefusal::Invalid`] for a section of no regions or one the kernel cannot measure.
     pub fn size(&self) -> Result<(f64, f64, f64)> {
         let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
-        let mut area = 0.0;
-        for r in &self.regions {
-            for (k, lp) in std::iter::once(&r.outer).chain(&r.holes).enumerate() {
-                let a = affine::loop_signed_area(lp)?.value.abs();
-                area += if k == 0 { a } else { -a };
-            }
-        }
-        Ok((y1 - y0, x1 - x0, area))
+        Ok((y1 - y0, x1 - x0, regions_area(&self.regions)?))
     }
 
     /// The passes of this section laid out as `layout` (passes per layer, root first), kept
@@ -404,14 +450,23 @@ impl Section {
 
     /// The body a pass's section `regions` makes, run as the weld runs.
     fn body_of(&self, regions: &[Region2]) -> Result<Body> {
-        match self.run {
-            Run::Straight { from, to } => Ok(extrude_planar_regions(&self.plane, regions, from, to)?),
-            Run::Ring { origin, axis } => {
-                let mut made = revolve(&self.plane, regions, origin, axis, TAU)?.into_iter();
-                let first = made.next().ok_or(PassRefusal::Invalid("a ring pass the kernel did not turn"))?;
-                made.try_fold(first, |all, b| {
-                    solidcraft_kernel::boolean(&all, &b, BoolOp::Union)?.ok_or(PassRefusal::Invalid("a ring pass of no material"))
-                })
+        let joined = |made: Vec<Body>| {
+            let mut made = made.into_iter();
+            let first = made.next().ok_or(PassRefusal::Invalid("a pass the kernel did not make"))?;
+            made.try_fold(first, |all, b| solidcraft_kernel::boolean(&all, &b, BoolOp::Union)?.ok_or(PassRefusal::Invalid("a pass of no material")))
+        };
+        match &self.run {
+            Run::Straight { from, to, trim: None } => Ok(extrude_planar_regions(&self.plane, regions, *from, *to)?),
+            Run::Straight { from, to, trim: Some(weld) } => {
+                // (a rounded end's surface is one the boolean cannot classify the passes against:
+                // "a classification found 0 nearest points on the face's surface", pg2-5c probe 1;
+                // that bead is drawn whole, with the notice)
+                let long = extrude_planar_regions(&self.plane, regions, *from, *to)?;
+                solidcraft_kernel::boolean(&long, weld, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a pass cut away by the weld's ends"))
+            }
+            Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
+            Run::Swept { path } => {
+                joined(regions.iter().map(|r| sweep_with(&self.plane, r, path, &SweepControl::default())).collect::<std::result::Result<_, _>>()?)
             }
         }
     }
@@ -428,6 +483,18 @@ fn extent(regions: &[Region2], d: Vec2) -> Result<[f64; 2]> {
         return bad("a weld with no section in its frame");
     }
     Ok(reach)
+}
+
+/// The area of `regions`, their holes taken off.
+fn regions_area(regions: &[Region2]) -> Result<f64> {
+    let mut area = 0.0;
+    for r in regions {
+        for (k, lp) in std::iter::once(&r.outer).chain(&r.holes).enumerate() {
+            let a = affine::loop_signed_area(lp)?.value.abs();
+            area += if k == 0 { a } else { -a };
+        }
+    }
+    Ok(area)
 }
 
 /// The rectangle from corner `lo` to corner `hi`.
