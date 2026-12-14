@@ -130,7 +130,7 @@ pub(super) fn clearance_of(vals: &BTreeMap<String, Value>, clearance: Option<&st
 
 /// Refuses a clearance above 0 that `thread`, cut with `groove`, cannot take: a taper pipe
 /// thread's, or one as deep as the teeth.
-pub(super) fn check_clearance(thread: &crate::ScrewThread, groove: &kernel::threads::Groove, clearance: f64) -> Result<()> {
+pub(super) fn check_clearance(thread: &crate::ScrewThread, groove: &ThreadGroove, clearance: f64) -> Result<()> {
     if thread.taper.is_some() {
         return Err(DocError::Invalid(THREAD_CLEARANCE_TAPER.into()));
     }
