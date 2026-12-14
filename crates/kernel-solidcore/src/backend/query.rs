@@ -5,7 +5,7 @@ use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Surface};
-use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused, SurfacePoint};
+use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, Queries, QueryRefused, SurfacePoint};
 use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use super::Solidcore;
@@ -127,6 +127,14 @@ impl Queries for Solidcore {
 
     fn subdivide_flat_edges(&self, source: &solidcore_tess::Mesh, record: &Brep, max_edge: f64, max_verts: usize) -> Option<solidcore_tess::Mesh> {
         solidcore_tess::subdivide_flat_edges(source, record, max_edge, max_verts)
+    }
+
+    fn query_cylinder_angle_in_v(&self, query: &Query<'_>, f: usize) -> Option<bool> {
+        query.cylinder_angle_in_v(f)
+    }
+
+    fn query_cylinder_axial_extent(&self, query: &Query<'_>, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        query.cylinder_axial_extent(f, tolerance).map(|e| AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
     }
 
     fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused> {

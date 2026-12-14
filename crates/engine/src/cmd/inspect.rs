@@ -1277,10 +1277,19 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
+        let body = str_(p, "body");
+        let named = std::cell::OnceCell::new();
         for v in list {
             if let Some(name) = v.as_str() {
                 crate::cmd::face_ref_form(v).map_err(|why| bad(cmd, why))?;
-                let body = str_(p, "body");
+                let picks = named.get_or_init(|| {
+                    let names: Vec<_> = list.iter().filter_map(|v| v.as_str().filter(|_| crate::cmd::face_ref_form(v).is_ok())).collect();
+                    solidcraft_doc::naming::named_face_picks(&st, body, &names)
+                });
+                if let Some(pick) = picks.get(name) {
+                    faces.push(pick.clone());
+                    continue;
+                }
                 let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
                 let on = st.bodies.get(hit.body).ok_or_else(wrong)?.name.clone();
                 let pt = solidcraft_doc::naming::named_face_point(&st, Some(&on), name).map_err(|why| bad(cmd, why))?;

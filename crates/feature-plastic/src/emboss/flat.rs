@@ -4,7 +4,7 @@
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Loop2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::api::topology::TopoLoop;
@@ -33,7 +33,7 @@ impl Axes {
 }
 
 /// A plane face tangent to the wall along one of the wall's lines.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Flat {
     /// The plane face, and the record's edge it shares with the wall (the seam).
     pub face: usize,
@@ -49,6 +49,21 @@ pub(super) struct Flat {
     pub foot: Vec3,
     pub dir: Vec3,
     pub normal: Vec3,
+    /// The face's loop in wall coordinates with its seam replaced by a detour back across the
+    /// wall and the other plane, and the face's edges other than the seam: a cut can notch the
+    /// plane, so a profile is checked against these, not only its width.
+    pub outline: Loop2,
+    pub edges: Vec<Seg2>,
+}
+
+impl Flat {
+    /// Whether wall-coordinate segment `s` keeps clear of the plane's own edges (its seam aside)
+    /// by more than `tol` and lies on the plane or before its seam. Clear of those edges and
+    /// between the wall's heights, the segment is wholly inside [`Flat::outline`] or wholly
+    /// outside it, so its middle decides.
+    pub(super) fn holds(&self, s: Seg2, tol: f64, budget: &mut usize) -> bool {
+        !self.edges.iter().any(|e| super::segs_meet(s, *e, tol, budget)) && self.outline.contains(s.point_at(0.5))
+    }
 }
 
 /// The faces of `body` whose loops use edge `edge`, in face order.
@@ -85,9 +100,9 @@ fn line_ends(body: &Body, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
 
 /// The planes tangent to the outside wall face `face` (a rectangle in angle and height, angles
 /// `span` from `wall.radial`, heights `heights` along the axis from `wall.o`) across its two lines
-/// along the axis, each a rectangle of four lines (two along the axis, two square to it) between
-/// the same heights, with its material on the wall's side. Any other neighbour is left out: the
-/// wrap stops at its seam.
+/// along the axis, each one loop of straight edges (a rectangle, or one a cut has notched) between
+/// the same heights, wholly past the seam, with its material on the wall's side. Any other
+/// neighbour is left out: the wrap stops at its seam.
 pub(super) fn tangent_flats(
     body: &Body,
     surfaces: &[Option<Surf>],
@@ -98,6 +113,7 @@ pub(super) fn tangent_flats(
     tol: f64,
 ) -> Vec<Flat> {
     let mut out = Vec::new();
+    let mut found = Vec::new();
     let topology = body.topology();
     let Some(loops) = topology.face_loops(face) else { return out };
     let [TopoLoop::Edges(edges)] = loops.as_slice() else { return out };
@@ -132,19 +148,14 @@ pub(super) fn tangent_flats(
         if n.dot(normal) < 1.0 - 1e-9 {
             continue;
         }
-        // A rectangle: one loop of four lines, two along the axis and two square to it.
+        // One loop of straight edges: a rectangle, or one a cut has notched.
         let Some(side_loops) = topology.face_loops(*g) else { continue };
         let [TopoLoop::Edges(sides)] = side_loops.as_slice() else { continue };
-        if sides.len() != 4 {
+        if sides.len() < 4 || sides.len() > 1024 {
             continue;
         }
         let ends: Option<Vec<(Vec3, Vec3)>> = sides.iter().map(|(s, _)| line_ends(body, *s as usize, tol)).collect();
         let Some(ends) = ends else { continue };
-        let lengthwise = ends.iter().filter(|(a, b)| along(*a, *b)).count();
-        let across = ends.iter().filter(|(a, b)| (*b - *a).normalized().is_some_and(|d| d.dot(wall.axis).abs() < 1e-9)).count();
-        if lengthwise != 2 || across != 2 {
-            continue;
-        }
         let foot = wall.o + normal * wall.r;
         let reach: Vec<f64> = ends.iter().flat_map(|(a, b)| [*a, *b]).map(|v| (v - foot).dot(dir)).collect();
         let width = reach.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -163,7 +174,31 @@ pub(super) fn tangent_flats(
         if !same(lo, heights.0) || !same(hi, heights.1) {
             continue;
         }
-        out.push(Flat { face: *g, seam, x: end * wall.r, side, width, foot, dir, normal });
+        let flat = Flat { face: *g, seam, x: end * wall.r, side, width, foot, dir, normal, outline: Loop2 { segs: Vec::new() }, edges: Vec::new() };
+        found.push((flat, sides.to_vec(), ends));
+    }
+    // Each plane's loop in wall coordinates, each edge run the way the loop uses it, and its seam
+    // replaced by a detour back past the wall and every other plane: one loop round the plane and
+    // the whole strip before its seam, so one containment test says whether a point is on the
+    // plane or before it.
+    let back = std::f64::consts::TAU * wall.r + found.iter().map(|(f, _, _)| f.width).sum::<f64>() + 1.0;
+    let to_wall = |(x, side, foot, dir): (f64, f64, Vec3, Vec3), v: Vec3| Vec2::new(x + side * (v - foot).dot(dir), height(v));
+    for (mut f, sides, ends) in found {
+        let frame = (f.x, f.side, f.foot, f.dir);
+        let mut segs = Vec::with_capacity(sides.len() + 2);
+        for ((s, forward), (a, b)) in sides.iter().zip(&ends) {
+            let (a, b) = if *forward { (*a, *b) } else { (*b, *a) };
+            if *s as usize == f.seam {
+                let (ba, bb) = (a - f.dir * back, b - f.dir * back);
+                segs.extend([(a, ba), (ba, bb), (bb, b)].map(|(p, q)| Seg2::Line { a: to_wall(frame, p), b: to_wall(frame, q) }));
+            } else {
+                let line = Seg2::Line { a: to_wall(frame, a), b: to_wall(frame, b) };
+                f.edges.push(line);
+                segs.push(line);
+            }
+        }
+        f.outline = Loop2 { segs };
+        out.push(f);
     }
     out
 }

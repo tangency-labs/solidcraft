@@ -1525,6 +1525,46 @@ fn revolve_to_a_plane_or_a_construction_point_passes_the_strict_check() {
     }
 }
 
+/// The target `timeline.inspect` shows as `to_ref` (a reference as saved, `{type: plane, plane:
+/// {type: construction | face, ...}}`) is a `to` the input schema describes and the strict
+/// check takes: sent again it builds the same solid, and an edit that keeps it, or keeps the
+/// point `to` beside it, passes the strict check and leaves the solid as it was.
+#[test]
+fn revolve_to_the_saved_plane_inspect_shows_passes_the_strict_check() {
+    let schema = input_schema_for::<super::RevolveParams>();
+    let schema = schema.as_value();
+    let volume = |s: &mut Session, name: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_or_else(|e| panic!("{e}"));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    };
+    // z = 1, a plane away from the axis; the Block's z = 0 face, a plane through it.
+    for (to, kind) in [(json!({"plane": "Stop"}), "construction"), (json!({"face": [22, 2, 0]}), "face")] {
+        let mut s = revolve_rig(ParamCheck::Strict);
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 1, "name": "Stop"})).unwrap_or_else(|e| panic!("{e}"));
+        let first = json!({"sketch": "Profile", "axis": "y", "to": to, "body_name": "A"});
+        let id = s.execute("solid.revolve", &first).unwrap_or_else(|e| panic!("{first}: {e}"))["feature"].clone();
+        let want = volume(&mut s, "A");
+        assert!(want > 0.0, "{kind}: {want}");
+        let definition = s.execute("timeline.inspect", &json!({"feature": id})).unwrap_or_else(|e| panic!("{e}"))["definition"].clone();
+        let shown = definition["to_ref"].clone();
+        assert_eq!((&shown["type"], &shown["plane"]["type"]), (&json!("plane"), &json!(kind)), "{shown}");
+        let again = json!({"sketch": "Profile", "axis": "y", "to": shown, "body_name": "B"});
+        assert!(conforms(schema, schema, &again), "{kind}: {again}");
+        let r = s.execute("solid.revolve", &again).unwrap_or_else(|e| panic!("{again}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{kind}: {r}");
+        let got = volume(&mut s, "B");
+        assert!((got - want).abs() < want * 1e-9, "{kind}: replayed {got}, first {want}");
+        for kept in [shown.clone(), definition["to"].clone()] {
+            let params = json!({"sketch": "Profile", "axis": "y", "to": kept, "body_name": "A"});
+            assert!(conforms(schema, schema, &params), "{kind}: {params}");
+            s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.revolve", "params": params}))
+                .unwrap_or_else(|e| panic!("{kind}: redefine keeping {kept}: {e}"));
+            let got = volume(&mut s, "A");
+            assert!((got - want).abs() < want * 1e-9, "{kind}: redefined {got}, first {want}");
+        }
+    }
+}
+
 /// A box named `Post` away from the Z axis, and a component `Part` to place more of.
 fn ring_rig(level: ParamCheck) -> Session {
     let mut s = Session::default();
@@ -1751,6 +1791,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "skip",
             "skip_members",
             "spacing",
+            "spacing_measured",
             "start",
             "start_fraction",
         ],

@@ -22,6 +22,18 @@ pub struct OutlineStretch {
     pub whole: bool,
 }
 
+/// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
+/// origin ([`Queries::query_cylinder_axial_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxialExtent {
+    /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
+    /// (`[lo, hi]` with `lo < hi`).
+    pub range: [f64; 2],
+    /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
+    /// subdivision budget).
+    pub within_tolerance: bool,
+}
+
 /// The point of a face's surface nearest a given point ([`Queries::face_surface_closest`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfacePoint {
@@ -166,6 +178,17 @@ pub trait Queries: Backend {
     /// `record`'s exact face surfaces) for analysis sampling so planar faces gain interior vertices
     /// while keeping `0..source.positions.len()` untouched.
     fn subdivide_flat_edges(&self, source: &cad_mesh::Mesh, record: &Brep, max_edge: f64, max_verts: usize) -> Option<cad_mesh::Mesh>;
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
+    /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be
+    /// read.
+    fn query_cylinder_angle_in_v(&self, query: &Self::Query<'_>, f: usize) -> Option<bool>;
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm, together with whether every edge met
+    /// `tolerance`. `None` when `f` is out of range, not a cylinder, `tolerance` is not finite
+    /// and positive, an edge cannot be evaluated, or the boundary has no axial height.
+    fn query_cylinder_axial_extent(&self, query: &Self::Query<'_>, f: usize, tolerance: f64) -> Option<AxialExtent>;
 
     /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
     /// shell's `forward` is about the face's surface, so the side the form is used on is

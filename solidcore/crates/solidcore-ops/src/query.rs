@@ -5,6 +5,7 @@
 //! answer is the kernel's ([`solidcore::eval::query`]); nothing here computes.
 
 use solidcore::eval::query as k;
+pub use solidcore::eval::query::AxialExtent;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
@@ -279,6 +280,20 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
         self.inner.point_near_edges(edges, vec3(p), margin)
+    }
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the
+    /// height in `u` ([`k::Query::cylinder_angle_in_v`]).
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        self.inner.cylinder_angle_in_v(f)
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm ([`k::Query::cylinder_axial_extent`]).
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        self.inner.cylinder_axial_extent(f, tolerance)
     }
 }
 

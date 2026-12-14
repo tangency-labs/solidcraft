@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES, SvgShape};
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Profile, Sketch};
 
 use super::CommandSpec;
 use super::sketch::{Left, edit_solved, ids_of};
@@ -547,7 +547,87 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`group` must be true or false")),
     };
+    if !svg && want_3d(p, cmd)? {
+        if group {
+            return Err(bad(cmd, "`group` does not apply with `three_d`: the 3D lines come in ungrouped"));
+        }
+        if num(p, "simplify").is_some_and(|d| d != 0.0) {
+            return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
+        }
+        let text = source_text(p, cmd, false)?;
+        let (mut geom3, skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        if let Some(names) = layer_names(p, cmd)? {
+            let have = solidcraft_io::layers_3d(&geom3);
+            let mut keep = Vec::new();
+            for n in &names {
+                match have.iter().find(|h| h.eq_ignore_ascii_case(n)) {
+                    Some(h) => keep.push(h.clone()),
+                    None => return Err(bad(cmd, format!("the drawing has no layer {n:?}; its layers are: {}", have.join(", ")))),
+                }
+            }
+            geom3.retain(|g| keep.contains(&g.layer));
+        }
+        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+            return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
+        };
+        // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
+        let sized_by = |key: &str, from: f64, to: f64| -> Result<Option<f64>> {
+            match num(p, key).filter(|v| v.is_finite() && *v > 0.0) {
+                None => Ok(None),
+                Some(_) if !(to - from > 1e-9) => Err(bad(cmd, format!("the drawing has no {key} to size by"))),
+                Some(v) => Ok(Some(v / (to - from))),
+            }
+        };
+        let k = match (sized_by("width", lo[0], hi[0])?, sized_by("height", lo[1], hi[1])?) {
+            (Some(k), _) | (None, Some(k)) => k,
+            (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
+        };
+        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        let pivot = match str_(p, "align") {
+            None | Some("origin") => [0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
+        };
+        // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+        let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
+        let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
+        let mut notes: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
+            let list = match parts.split_last() {
+                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                _ => parts.join(""),
+            };
+            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+        }
+        if flattened + left > 0 {
+            notes.push(format!(
+                "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more or do not settle on a plane and stay as measured"
+            ));
+        }
+        // The reply has a `warnings` list only when it has something to say.
+        if let Some(map) = reply.as_object_mut()
+            && !notes.is_empty()
+        {
+            let list = map.entry("warnings").or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.extend(notes.into_iter().map(Value::from));
+            }
+        }
+        return Ok(reply);
+    }
+    if !svg && let Some(key) = ["layers", "by_layer", "flatten"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` needs `three_d: true`: a flat import reads every layer as one drawing")));
+    }
     let (geom, (lo, hi), text, mut warnings) = read_drawing(p, cmd, svg)?;
+    if !svg && solidcraft_io::read_dxf_3d(&text).is_ok_and(|g| solidcraft_io::spans_z(&g, 1e-6)) {
+        warnings
+            .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
+    }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
     let drawing_span = (hi.x - lo.x).max(hi.y - lo.y);
@@ -698,10 +778,34 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
             created: None,
+            layers: Vec::new(),
             warnings,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The `layers` of a DXF insert: `None` when not given.
+fn layer_names(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
+    match p.get("layers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`layers` must list layer names")))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(_) => Err(bad(cmd, "`layers` must list layer names")),
+    }
+}
+
+/// Whether a DXF insert reads the drawing in 3D: only when `three_d` is `true`, so an insert
+/// that does not ask for it behaves as before.
+fn want_3d(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("three_d") {
+        Some(Value::Bool(b)) => Ok(*b),
+        None | Some(Value::Null) => Ok(false),
+        Some(_) => Err(bad(cmd, "`three_d` must be true or false")),
+    }
 }
 
 fn insert_dxf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -895,6 +999,39 @@ fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
     v
 }
 
+/// Which profiles the joined DXF and the SVG draw, and whether each sits inside a hole. A profile
+/// that fills another's hole is that hole's inside, and the hole already draws its edge; one that
+/// fills a hole within that is a part again, with holes of its own. So every other level is drawn,
+/// which writes each edge of nested outlines once and leaves none out.
+fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
+    // Every hole by its curves, with its area and the profile it is cut in. The curves alone do
+    // not tell: two crossing circles in a rectangle name the hole round both, the lens and each
+    // crescent alike.
+    let mut holes: HashMap<Vec<&str>, Vec<(f64, usize)>> = HashMap::new();
+    for (i, prof) in profiles.iter().enumerate() {
+        for (ids, hole) in prof.hole_curves.iter().zip(&prof.region.holes) {
+            holes.entry(sorted_curve_ids(ids)).or_default().push((hole.signed_area().abs(), i));
+        }
+    }
+    let parents: Vec<Option<usize>> = profiles
+        .iter()
+        .map(|p| {
+            let area = p.region.outer.signed_area().abs();
+            holes.get(&sorted_curve_ids(&p.outer_curves))?.iter().find(|(a, _)| (a - area).abs() <= 1e-6 * area.max(1.0)).map(|(_, i)| *i)
+        })
+        .collect();
+    let parent = |i: usize| parents.get(i).copied().flatten();
+    let mut drawn = Vec::new();
+    for (i, prof) in profiles.iter().enumerate() {
+        // Bounded by the number of profiles, so that no parent chain can loop.
+        let depth = std::iter::successors(parent(i), |p| parent(*p)).take(profiles.len()).count();
+        if depth % 2 == 0 {
+            drawn.push((prof, depth > 0));
+        }
+    }
+    drawn
+}
+
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_dxf";
     let id = sketch_store::target(s, p, cmd)?;
@@ -1077,9 +1214,6 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         // join: true -> emit closed loops as LWPOLYLINE with bulges for arcs
-        let hole_keys: std::collections::HashSet<Vec<&str>> =
-            ss.profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| sorted_curve_ids(h))).collect();
-
         let mut outline_ids = std::collections::HashSet::new();
         let mut cut_ids = std::collections::HashSet::new();
         for prof in &ss.profiles {
@@ -1094,11 +1228,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let base_layer = custom_layer.unwrap_or("0");
         let mut entities = Vec::new();
-        for prof in &ss.profiles {
-            if hole_keys.contains(&sorted_curve_ids(&prof.outer_curves)) {
-                continue;
-            }
-            let outer_layer = if roles_layers { "OUTLINE" } else { base_layer };
+        for (prof, in_hole) in drawn_profiles(&ss.profiles) {
+            // A part standing in a hole is cut out, as the same curve is without `join`.
+            let outer_layer = match (roles_layers, in_hole) {
+                (false, _) => base_layer,
+                (true, false) => "OUTLINE",
+                (true, true) => "CUT",
+            };
             let hole_layer = if roles_layers { "CUT" } else { base_layer };
             for (lp, layer) in std::iter::once((&prof.region.outer, outer_layer)).chain(prof.region.holes.iter().map(|h| (h, hole_layer))) {
                 match style {
@@ -1238,20 +1374,17 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` must be a string"));
     }
 
-    // A profile is drawn as one closed contour with its holes. A profile that fills another's hole
-    // is that hole's inside, not a second outline, so it is left out as `sketch.export_dxf` leaves it.
-    let hole_keys: std::collections::HashSet<Vec<&str>> =
-        ss.profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| sorted_curve_ids(h))).collect();
+    // A profile is drawn as one closed contour with its holes, as `sketch.export_dxf` draws it.
     let mut in_profile = std::collections::HashSet::new();
-    let mut shapes = Vec::new();
     for prof in &ss.profiles {
         for id in prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()) {
             in_profile.insert(id.as_str());
         }
-        if !hole_keys.contains(&sorted_curve_ids(&prof.outer_curves)) {
-            shapes.push(SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() });
-        }
     }
+    let mut shapes: Vec<SvgShape> = drawn_profiles(&ss.profiles)
+        .into_iter()
+        .map(|(prof, _)| SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() })
+        .collect();
     // Whatever is not part of a profile is drawn on its own, so nothing visible is lost.
     for (i, c) in sk.curves.iter().enumerate() {
         if c.construction || in_profile.contains(c.id.as_str()) {
@@ -1286,6 +1419,55 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    #[test]
+    fn a_dxf_that_leaves_the_plane_comes_in_as_a_3d_sketch_when_asked() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n\
+                   0\nPOLYLINE\n70\n8\n0\nVERTEX\n10\n10\n20\n0\n30\n7\n70\n32\n0\nVERTEX\n10\n10\n20\n10\n30\n-3\n70\n32\n0\nSEQEND\n\
+                   0\nPOINT\n10\n5\n20\n5\n30\n5\n0\nENDSEC\n0\nEOF\n";
+        // `three_d: true`: two lines and a point, in a new sketch with 3D Sketch on.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        // What a 3D import leaves out is counted by type in the reply.
+        let with_extras = dxf.replace(
+            "0\nPOINT",
+            "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n0\nPOINT",
+        );
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": with_extras, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("1 ARC and 2 CIRCLE entities are not read in 3D")), "{words:?}");
+        // Without it the drawing is flattened onto the plane as before, and the reply says so.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// Options the 3D import cannot honour are refused, not ignored: a grouped or simplified 3D
+    /// import, and the layer options of a flat one.
+    #[test]
+    fn options_the_import_cannot_honour_are_refused() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n0\nENDSEC\n0\nEOF\n";
+        let refused = |extra: serde_json::Value| {
+            let mut p = json!({"text": dxf});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            Session::default().execute("sketch.insert_dxf", &p).unwrap_err().to_string()
+        };
+        assert!(refused(json!({"three_d": true, "group": true})).contains("group"));
+        assert!(refused(json!({"three_d": true, "simplify": 0.5})).contains("simplify"));
+        assert!(refused(json!({"layers": ["A"]})).contains("three_d"));
+        assert!(refused(json!({"flatten": 1})).contains("three_d"));
+        // Sized by width, the 3D import takes the same keys as the flat one.
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "width": 20, "align": "center"})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+    }
 
     #[test]
     fn dxf_and_svg_round_trip_into_sketches() {
@@ -2985,6 +3167,53 @@ EOF
         s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [30, 20]})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [10, 10], "radius": 4})).unwrap();
         s
+    }
+
+    /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
+    #[test]
+    fn export_keeps_every_outline_of_nested_and_crossing_profiles() {
+        let areas = |s: &Session, id: u64| {
+            let mut a: Vec<f64> = s.model.state().sketch(id).unwrap().profiles.iter().map(|p| p.area).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let circle = |x: f64, r: f64| ("sketch.circle.center", json!({"center": [x, 0], "radius": r}));
+        let pi = std::f64::consts::PI;
+        // Two circles of radius 10, 12 apart: the lens they share and the two crescents.
+        let lens = 200.0 * 0.6_f64.det_acos() - 6.0 * 256.0_f64.sqrt();
+        let crescent = 100.0 * pi - lens;
+        let cases = [
+            (vec![circle(0.0, 30.0), circle(0.0, 20.0), circle(0.0, 10.0)], vec![100.0 * pi, 300.0 * pi, 500.0 * pi]),
+            (vec![circle(0.0, 40.0), circle(0.0, 30.0), circle(0.0, 20.0), circle(0.0, 10.0)], vec![100.0 * pi, 300.0 * pi, 500.0 * pi, 700.0 * pi]),
+            (
+                vec![("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [35, 15]})), circle(0.0, 10.0), circle(12.0, 10.0)],
+                vec![lens, crescent, crescent, 55.0 * 30.0 - (lens + 2.0 * crescent)],
+            ),
+        ];
+        for (draw, expected) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            for (cmd, params) in &draw {
+                s.execute(cmd, params).unwrap();
+            }
+            let exports = [
+                ("dxf", json!({"join": true})),
+                ("dxf", json!({"join": true, "layers": "roles"})),
+                ("dxf", json!({"join": true, "curves": "exact"})),
+                ("svg", json!({})),
+            ];
+            for (format, params) in exports {
+                let out = s.execute(&format!("sketch.export_{format}"), &params).unwrap();
+                let mut read = Session::default();
+                let r = read.execute(&format!("sketch.insert_{format}"), &json!({"text": out[format]})).unwrap();
+                let got = areas(&read, r["sketch"].as_u64().unwrap());
+                assert_eq!(got.len(), expected.len(), "{format} {params}: {got:?} for {expected:?}");
+                for (g, e) in got.iter().zip(&expected) {
+                    // SVG coordinates are written to four decimals.
+                    assert!((g - e).abs() < 0.05, "{format} {params}: {got:?} for {expected:?}");
+                }
+            }
+        }
     }
 
     #[test]

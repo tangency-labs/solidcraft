@@ -814,8 +814,13 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // A side is a plane (`from_plane`/`to_plane`: XY|XZ|YZ, a construction or offset plane, or
     // {origin, normal}), kept as a plane so the bodies follow it when it moves; or a point and, for
     // a face, its normal.
+    // A plane given in the world goes into the first moved body's frame, as the points do.
     let plane = |s: &Session, key: &str| -> Result<Option<solidcraft_doc::PlaneRef>> {
-        p.get(key).map(|_| super::features::plane_param(s, p.get(key), cmd)).transpose()
+        let found = p.get(key).map(|_| super::features::plane_param(s, p.get(key), cmd)).transpose()?;
+        Ok(found.map(|mut plane| {
+            solidcraft_doc::map_plane_ref(&inverse, &mut plane);
+            plane
+        }))
     };
     let (from_plane, to_plane) = (plane(s, "from_plane")?, plane(s, "to_plane")?);
     // Or a frame (#6257), found again when the feature is evaluated.
@@ -1028,7 +1033,7 @@ pub(crate) fn repick_align(
         return Ok(());
     };
     let st = s.model.state_before(id);
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let held = |plane: &Option<solidcraft_doc::PlaneRef>, frame: &Option<AlignFrame>| held_way(&s.doc, &vals, &st, component, plane, frame);
     let way = |n: &Option<Dir>| n.as_ref().map(|d| d.0);
     let (mut from_way, mut to_way) = (way(from_normal), way(to_normal));
