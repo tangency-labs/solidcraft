@@ -167,7 +167,7 @@ fn kind_of(app: &SolveApp, pick: &Picked) -> Option<SetOf> {
 fn click_pick(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), kind: SetOf, pick: Picked) {
     let mut picked = match &draft.picks {
         Some(picks) if picks.view != view => {
-            app.set_status(tr("ui.drawing_centre_line_tool.one_view").to_owned(), true);
+            app.set_status(tr!("ui.drawing_centre_line_tool.one_view").to_owned(), true);
             return;
         }
         Some(picks) if picks.kind != kind => {
@@ -294,7 +294,7 @@ fn groups<'a>(app: &SolveApp, view: u64, kind: SetOf, picked: &'a [Picked]) -> R
             [a, b] => vec![Step::Between([a, b])],
             _ => Vec::new(),
         }),
-        None => Err(tr("ui.drawing_centre_line_tool.on_neither").to_owned()),
+        None => Err(tr!("ui.drawing_centre_line_tool.on_neither").to_owned()),
     }
 }
 
@@ -394,7 +394,7 @@ fn result_line(draft: &Draft) -> String {
     if let Some(why) = &draft.refused {
         return why.clone();
     }
-    let Some(picks) = &draft.picks else { return tr("ui.drawing_centre_line_tool.none").to_owned() };
+    let Some(picks) = &draft.picks else { return tr!("ui.drawing_centre_line_tool.none").to_owned() };
     let circle = picks.removes.iter().any(|(remove, _)| *remove == REMOVE_CIRCLE);
     // A set of edges waits with its one edge: the second places the line and ends the set.
     let key = match (picks.kind, circle, picks.picked.len()) {
