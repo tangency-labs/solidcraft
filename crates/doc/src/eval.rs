@@ -6776,41 +6776,24 @@ fn blend_candidates(st: &ModelState, edges: &[Vec3]) -> Option<Vec<usize>> {
     }
     // Each pick finds its body among all of them: the read set is every body near any pick, and
     // a pick with no edge near it may take one anywhere.
-    let near: Vec<Vec<usize>> = edges
-        .iter()
-        .map(|&p| st.bodies.iter().enumerate().filter(|(_, b)| b.outline_bounds().inflated(BLEND_REACH).contains(p)).map(|(i, _)| i).collect())
-        .collect();
-    if near.iter().flatten().any(|i| st.bodies.get(*i).is_some_and(|b| b.body.is_mesh())) {
-        return None;
-    }
-    // Each body's edges are sampled once for all the picks near it, not once a pick: a chamfer of
-    // n rims sampled every edge n times (#6478). `dist[i][pick]`: body i's nearest edge to the pick.
-    let mut dist: BTreeMap<usize, Vec<Option<f64>>> = BTreeMap::new();
-    for &i in near.iter().flatten() {
-        dist.entry(i).or_insert_with(|| vec![None; edges.len()]);
-    }
-    for (i, row) in &mut dist {
-        let Some(b) = st.bodies.get(*i) else { continue };
-        let picks: Vec<usize> = near.iter().enumerate().filter(|(_, bodies)| bodies.contains(i)).map(|(pick, _)| pick).collect();
-        let points: Vec<Vec3> = picks.iter().filter_map(|pick| edges.get(*pick).copied()).collect();
-        let tol = (b.body.size() * 2e-3).max(1e-3);
-        if let Ok(found) = b.body.nearest_edges(&points, tol) {
-            for (pick, f) in picks.into_iter().zip(found) {
-                if let Some(slot) = row.get_mut(pick) {
-                    *slot = f.map(|(_, d)| d);
-                }
-            }
-        }
-    }
     let mut all = Vec::new();
-    for (pick, bodies) in near.into_iter().enumerate() {
-        // A note names every body with an edge within twice this distance
-        // ([`body_on_edge_noted`]): those too are among the bodies near.
-        let hit = bodies.iter().any(|i| dist.get(i).and_then(|row| row.get(pick).copied().flatten()).is_some_and(|d| 2.0 * d + 1e-3 <= BLEND_REACH));
+    for &p in edges {
+        let near: Vec<usize> =
+            st.bodies.iter().enumerate().filter(|(_, b)| b.outline_bounds().inflated(BLEND_REACH).contains(p)).map(|(i, _)| i).collect();
+        let mut hit = false;
+        for b in near.iter().filter_map(|i| st.bodies.get(*i)) {
+            if b.body.is_mesh() {
+                return None;
+            }
+            let tol = (b.body.size() * 2e-3).max(1e-3);
+            // A note names every body with an edge within twice this distance
+            // ([`body_on_edge_noted`]): those too are among the bodies near.
+            hit |= matches!(b.body.nearest_edge(p, tol), Ok(Some((_, d))) if 2.0 * d + 1e-3 <= BLEND_REACH);
+        }
         if !hit {
             return None;
         }
-        all.extend(bodies);
+        all.extend(near);
     }
     all.sort_unstable();
     all.dedup();

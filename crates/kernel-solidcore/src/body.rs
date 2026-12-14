@@ -768,22 +768,6 @@ pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-/// The edge whose polyline comes closest to `p`, and how close: the first segment wins a tie.
-fn nearest_on_polylines(edges: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64)> = None;
-    for (index, points) in edges.iter().enumerate() {
-        for w in points.windows(2) {
-            if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                let d = p.dist_to_segment(*a, *b);
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((index, d));
-                }
-            }
-        }
-    }
-    best
-}
-
 pub(crate) fn polyline_mid(pts: &[Vec3]) -> (Vec3, f64) {
     let len: f64 = pts.windows(2).map(|w| w.first().zip(w.get(1)).map(|(a, b)| a.dist(*b)).unwrap_or(0.0)).sum();
     let mut acc = 0.0;
@@ -4406,15 +4390,19 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        Ok(nearest_on_polylines(&self.edge_polylines(tol)?, p))
-    }
-
-    /// [`Body::nearest_edge`] for each of `points`, the edges sampled once for all of them: a
-    /// caller asking for many points (a blend's picks, one per rim) would otherwise sample every
-    /// edge once a point, which grows as the points times the edges (#6478).
-    pub fn nearest_edges(&self, points: &[Vec3], tol: f64) -> Result<Vec<Option<(usize, f64)>>> {
         let edges = self.edge_polylines(tol)?;
-        Ok(points.iter().map(|p| nearest_on_polylines(&edges, *p)).collect())
+        let mut best: Option<(usize, f64)> = None;
+        for (index, points) in edges.iter().enumerate() {
+            for w in points.windows(2) {
+                if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                    let d = p.dist_to_segment(*a, *b);
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((index, d));
+                    }
+                }
+            }
+        }
+        Ok(best)
     }
 
     /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]

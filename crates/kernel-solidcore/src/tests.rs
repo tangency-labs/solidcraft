@@ -5530,29 +5530,3 @@ fn the_running_on_table_compares_each_pair_of_faces_once() {
         }
     }
 }
-
-/// #6478: `nearest_edges` samples the edges once for many points and answers each as
-/// `nearest_edge` does: the same edge and the same distance, on a rim, off every edge, far away,
-/// at a corner and on a straight edge of a plate with two holes.
-#[test]
-fn nearest_edges_answer_each_point_as_nearest_edge() {
-    let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 5.0)).unwrap();
-    let a = cylinder(Vec3::new(-12.0, 0.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
-    let b = cylinder(Vec3::new(12.0, 0.0, -1.0), Vec3::Z, 6.0, 7.0).unwrap();
-    let cut = boolean(&plate, &a, BoolOp::Cut).unwrap().unwrap();
-    let body = boolean(&cut, &b, BoolOp::Cut).unwrap().unwrap();
-    let points = [
-        Vec3::new(-8.0, 0.0, 5.0),
-        Vec3::new(12.0, 6.0, 5.0),
-        Vec3::new(0.0, 0.0, 2.5),
-        Vec3::new(500.0, -300.0, 40.0),
-        Vec3::new(30.0, 20.0, 5.0),
-        Vec3::new(0.0, -20.0, 0.0),
-    ];
-    let tol = 1e-2;
-    let batch = body.nearest_edges(&points, tol).unwrap();
-    assert_eq!(batch.len(), points.len());
-    for (p, got) in points.iter().zip(batch) {
-        assert_eq!(got, body.nearest_edge(*p, tol).unwrap(), "at {p}");
-    }
-}

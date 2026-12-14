@@ -361,14 +361,6 @@ impl Body {
         refused("the edge nearest a point")
     }
 
-    /// The edge nearest each point and how far it is.
-    ///
-    /// # Errors
-    /// The stub's refusal: no kernel meshes its edges.
-    pub fn nearest_edges(&self, _points: &[Vec3], _tol: f64) -> Result<Vec<Option<(usize, f64)>>> {
-        refused("the edges nearest points")
-    }
-
     /// The face `p` lies on.
     ///
     /// # Errors
