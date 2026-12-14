@@ -1,0 +1,21 @@
+[package]
+name = "solidcore-arrange"
+description = "solidcore's 2D layout: outlines packed on sheets, the footprints of bodies seen from above, and the flat sides they can be laid on"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+# cad-geom needs Rust 1.88.
+rust-version = "1.88"
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+# A footprint is walked from the body's curves projected along the view, with no hidden-line work.
+solidcore-hlr = { version = "1.0.1", path = "../solidcore-hlr" }
+# The plain profile values and their flattening: a projected curve's polyline within a chord.
+cad-values = { version = "0.1.0", path = "../cad-values" }
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

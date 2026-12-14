@@ -262,6 +262,14 @@ impl Body {
         }
     }
 
+    /// The exact box of the body moved by `m`: refused, as the stub build moves no body.
+    ///
+    /// # Errors
+    /// Always.
+    pub fn exact_bounds_moved(&self, _m: &[[f64; 4]; 4]) -> Result<cad_geom::Aabb3> {
+        refused("the exact box of the moved body")
+    }
+
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
     #[must_use]
     pub fn outline_bounds(&self) -> cad_geom::Aabb3 {
