@@ -1235,6 +1235,7 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
 
     use crate::control::ControlRequest;
 
+    crate::gpu::install_cpu_picture_renderer();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
@@ -1303,13 +1304,73 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
             if renderer() != drawn_by && attempt < 5 {
                 continue;
             }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
             assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
-            if here["ok"] == true {
-                let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
-                assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
-            }
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
             break;
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
 }
