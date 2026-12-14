@@ -8,8 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::envelope::{Cancel, Envelope, Note, Progress, Request};
-use crate::session::{CORE, Empty, Goodbye, Hello, SessionError, Welcome};
+use crate::session::{CORE, Decode, Empty, Message};
 
 /// Feature `frames`: the desktop's shared textures, frames, size, visibility and input. A desktop
 /// host requires it.
@@ -33,9 +32,9 @@ pub const SURFACES: (&str, u32) = ("surfaces", 1);
 /// to [`Surface::Popups`], and says where (`popups.shown`).
 pub const POPUPS: (&str, u32) = ("popups", 1);
 
-/// Feature `layer3d`: the host's camera (`layer3d.camera`) and the guest's scene drawn from it into
-/// the `Layer3d` part, which the host composites over its own view. No depth texture yet: the host
-/// lays the layer in front.
+/// Feature `layer3d`, version 1: the host's camera (`layer3d.camera`) and the guest's scene drawn
+/// from it into the `Layer3d` part, which the host composites over its own view, in front of it
+/// (the depth texture is version 2).
 pub const LAYER3D: (&str, u32) = ("layer3d", 1);
 
 /// Feature `commands`, version 1: the host runs one of the guest's own commands by name
@@ -52,8 +51,31 @@ pub const VIEW: (&str, u32) = ("view", 1);
 /// Feature `look`: the host's look as it resolved it, which the guest takes as its own (`look.set`).
 pub const LOOK: (&str, u32) = ("look", 1);
 
+/// Feature `clipboard`: what the user copies in the guest goes to the host's clipboard
+/// (`clipboard.copied`), and a paste into the guest brings the host's (`clipboard.paste`).
+pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
+
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
-pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK];
+pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK];
+
+/// What a desktop host requires of a guest: it shows it through shared textures only.
+pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
+
+/// The features' failure codes.
+pub mod codes {
+    /// `document.save`: the guest's save failed.
+    pub const WRITE_FAILED: &str = "document.write_failed";
+    /// `design.open`, `design.change`: the guest cannot read the design.
+    pub const DESIGN_UNREADABLE: &str = "design.unreadable";
+    /// `commands.run`: the command ran and failed.
+    pub const COMMAND_FAILED: &str = "commands.failed";
+    /// `commands.run`: the side has no such command.
+    pub const UNKNOWN_COMMAND: &str = "commands.unknown";
+    /// `look.set`: the guest cannot take the look.
+    pub const LOOK_REFUSED: &str = "look.refused";
+    /// `look.set`: a newer look arrived before the guest took this one; the newer one is taken.
+    pub const LOOK_REPLACED: &str = "look.replaced";
+}
 
 /// What a part of the guest's interface is, which says where a host puts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -287,6 +309,48 @@ pub struct Modifiers {
     pub meta: bool,
 }
 
+/// What the guest's features add to `session.hello`: its tool sets (feature `tool_sets`) and the
+/// parts it can draw on their own (feature `surfaces`), each present when it lists the feature.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_sets: Option<Vec<ToolSet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<Part>>,
+}
+
+/// What the presentation adds to the answer to `session.hello`: the panel as the guest first draws
+/// it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WelcomeFields {
+    pub display: Display,
+}
+
+/// The panel as the guest first draws it. `adapter` is the GPU the host draws on, on the desktop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Display {
+    pub size: Size,
+    pub scale: f32,
+    pub dark: bool,
+    pub shown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterId>,
+}
+
+/// A feature's handshake fields as the JSON object the session carries.
+pub fn fields_of<T: Serialize>(fields: &T) -> crate::Result<serde_json::Map<String, Value>> {
+    match serde_json::to_value(fields) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(other) => Err(crate::Error(format!("handshake fields must be an object, not {other}"))),
+        Err(e) => Err(crate::Error(format!("handshake fields did not write: {e}"))),
+    }
+}
+
+/// A feature's handshake fields read from the JSON object the session carries.
+pub fn read_fields<T: serde::de::DeserializeOwned>(fields: &serde_json::Map<String, Value>) -> Result<T, String> {
+    serde_json::from_value(Value::Object(fields.clone())).map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Params
 // ---------------------------------------------------------------------------------------------
@@ -445,6 +509,12 @@ pub struct TextInput {
     pub text: String,
 }
 
+/// `clipboard.copied` and `clipboard.paste`: the text copied, or pasted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clipboard {
+    pub text: String,
+}
+
 /// `input.focus`: whether the guest has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Focus {
@@ -455,111 +525,68 @@ pub struct Focus {
 // The messages each side sends
 // ---------------------------------------------------------------------------------------------
 
-/// Why a received method or note could not be read.
-#[derive(Debug, PartialEq)]
-pub enum Decode {
-    /// No method or note of that name.
-    Unknown,
-    /// Its params are not what the method or note takes.
-    BadParams(String),
-}
-
 fn params_of<T: Serialize>(params: &T) -> crate::Result<Value> {
     serde_json::to_value(params).map_err(|e| crate::Error(format!("a message did not write: {e}")))
 }
 
-/// The notes one side sends: each variant's name, its feature, and its params.
-macro_rules! notes {
-    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty),)* }) => {
+/// The methods or notes one side sends: each variant's name, the feature and version that has it,
+/// and its params; for a method, also its result's type (read in the document's test).
+macro_rules! messages {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty) $(-> $result:ty)?,)* }) => {
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq)]
         pub enum $name {
             $($(#[$vmeta])* $variant($params),)*
         }
 
-        impl $name {
-            /// The note's name on the wire.
-            pub fn name(&self) -> &'static str {
-                match self { $(Self::$variant(_) => $wire,)* }
-            }
-
-            /// The feature the note belongs to.
-            pub fn feature(&self) -> &'static str {
-                match self { $(Self::$variant(_) => $feature.0,)* }
-            }
-
-            /// Read note `name` with its params.
-            pub fn decode(name: &str, params: Value) -> Result<Self, Decode> {
+        impl Message for $name {
+            fn decode(name: &str, params: Value) -> Result<Self, Decode> {
                 match name {
                     $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| Decode::BadParams(e.to_string())),)*
-                    _ => Err(Decode::Unknown),
+                    // A list with no messages reads nothing of the params.
+                    _ => {
+                        drop(params);
+                        Err(Decode::Unknown)
+                    }
                 }
             }
 
-            /// The note as it travels.
-            pub fn envelope(&self) -> crate::Result<Envelope> {
-                let params = match self { $(Self::$variant(params) => params_of(params)?,)* };
-                Ok(Envelope::Note(Note { note: self.name().to_owned(), params }))
+            fn name(&self) -> &'static str {
+                match *self { $(Self::$variant(_) => $wire,)* }
+            }
+
+            fn requires(&self) -> (&'static str, u32) {
+                match *self { $(Self::$variant(_) => $feature,)* }
+            }
+
+            fn params(&self) -> crate::Result<Value> {
+                match *self { $(Self::$variant(ref params) => params_of(params),)* }
             }
         }
-    };
-}
 
-/// The requests one side sends: each variant's name, its feature, its params and its result.
-macro_rules! requests {
-    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty) -> $result:ty,)* }) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq)]
-        pub enum $name {
-            $($(#[$vmeta])* $variant($params),)*
-        }
-
+        #[cfg(test)]
         impl $name {
-            /// The method's name on the wire.
-            pub fn method(&self) -> &'static str {
-                match self { $(Self::$variant(_) => $wire,)* }
-            }
-
-            /// The feature the method belongs to.
-            pub fn feature(&self) -> &'static str {
-                match self { $(Self::$variant(_) => $feature.0,)* }
-            }
-
-            /// Read request `method` with its params.
-            pub fn decode(method: &str, params: Value) -> Result<Self, Decode> {
-                match method {
-                    $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| Decode::BadParams(e.to_string())),)*
-                    _ => Err(Decode::Unknown),
-                }
-            }
-
-            /// The params as they travel.
-            pub fn params(&self) -> crate::Result<Value> {
-                match self { $(Self::$variant(params) => params_of(params),)* }
-            }
-
-            /// The request as it travels, numbered `req`.
-            pub fn envelope(&self, req: u64, timeout_ms: Option<u32>) -> crate::Result<Envelope> {
-                Ok(Envelope::Request(Request { req, method: self.method().to_owned(), params: self.params()?, timeout_ms }))
-            }
-
             /// The result of `method` read as its type and written again: what a side that answers
             /// it sends. `None` for no such method.
-            pub fn result_again(method: &str, result: Value) -> Option<Result<Value, String>> {
+            #[allow(dead_code, reason = "a list of notes has no results")]
+            pub(crate) fn result_again(method: &str, result: Value) -> Option<Result<Value, String>> {
                 match method {
-                    $($wire => Some(
+                    $($($wire => Some(
                         serde_json::from_value::<$result>(result)
                             .map_err(|e| e.to_string())
                             .and_then(|typed| serde_json::to_value(typed).map_err(|e| e.to_string())),
-                    ),)*
-                    _ => None,
+                    ),)?)*
+                    _ => {
+                        drop(result);
+                        None
+                    }
                 }
             }
         }
     };
 }
 
-notes! {
+messages! {
     /// The notes a host sends.
     pub enum HostNote {
         "tool_sets.set" (TOOL_SETS) => ToolSetsSet(ToolSets),
@@ -576,13 +603,11 @@ notes! {
         "layer3d.camera" (LAYER3D) => Camera(Camera),
         "view.set" (VIEW) => ViewSet(ViewSet),
         "design.close" (DESIGN) => DesignClose(Empty),
-        "core.cancel" (CORE) => Cancel(Cancel),
-        "core.progress" (CORE) => Progress(Progress),
-        "session.error" (CORE) => Error(SessionError),
+        "clipboard.paste" (CLIPBOARD) => Paste(Clipboard),
     }
 }
 
-notes! {
+messages! {
     /// The notes a guest sends.
     pub enum GuestNote {
         "tool_sets.changed" (TOOL_SETS) => ToolSetsChanged(ToolSets),
@@ -593,18 +618,13 @@ notes! {
         "popups.shown" (POPUPS) => PopupsShown(PopupsShown),
         "view.changed" (VIEW) => ViewChanged(ViewSet),
         "document.modified" (DOCUMENT) => Modified(Modified),
-        "core.cancel" (CORE) => Cancel(Cancel),
-        "core.progress" (CORE) => Progress(Progress),
-        "session.goodbye" (CORE) => Goodbye(Goodbye),
-        "session.error" (CORE) => Error(SessionError),
+        "clipboard.copied" (CLIPBOARD) => Copied(Clipboard),
     }
 }
 
-requests! {
+messages! {
     /// The requests a host sends.
     pub enum HostRequest {
-        "session.close" (CORE) => Close(Empty) -> Empty,
-        "session.ping" (CORE) => Ping(Empty) -> Empty,
         "document.save" (DOCUMENT) => Save(Empty) -> SaveOutcome,
         "design.open" (DESIGN) => DesignOpen(DesignOpen) -> Empty,
         "design.change" (DESIGN) => DesignChange(DesignChange) -> Empty,
@@ -613,12 +633,9 @@ requests! {
     }
 }
 
-requests! {
-    /// The requests a guest sends.
-    pub enum GuestRequest {
-        "session.hello" (CORE) => Hello(Hello) -> Welcome,
-        "session.ping" (CORE) => Ping(Empty) -> Empty,
-    }
+messages! {
+    /// The requests a guest sends: none of a feature yet (the session's own are the session's).
+    pub enum GuestRequest {}
 }
 
 /// How the wire writes what the crate keeps in plain arrays.
@@ -663,11 +680,66 @@ mod wire {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{GuestNote, GuestRequest, HostNote, HostRequest};
-    use crate::envelope::{Envelope, Response};
+    use serde_json::Value;
+
+    use super::{GuestNote, GuestRequest, HelloFields, HostNote, HostRequest, WelcomeFields, fields_of, read_fields};
+    use crate::envelope::{self, Cancel, Envelope, Note, Progress, Request, Response};
+    use crate::session::{self, Empty, Goodbye, Hello, Message, SessionError, Welcome};
 
     /// The protocol's document, whose wire examples follow the `wire-examples` marker.
     const DOCUMENT: &str = include_str!("../../../docs/docking-protocol.md");
+
+    /// `value` read as `T` and written again.
+    fn again<T: serde::Serialize + serde::de::DeserializeOwned>(value: Value) -> Result<Value, String> {
+        let typed: T = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        serde_json::to_value(typed).map_err(|e| e.to_string())
+    }
+
+    /// A hello read with its features' fields typed, and written again.
+    fn hello_again(params: Value) -> Result<Value, String> {
+        let mut hello: Hello = serde_json::from_value(params).map_err(|e| e.to_string())?;
+        hello.fields = fields_of(&read_fields::<HelloFields>(&hello.fields)?).map_err(|e| e.0)?;
+        serde_json::to_value(hello).map_err(|e| e.to_string())
+    }
+
+    /// A welcome read with its features' fields typed, and written again.
+    fn welcome_again(result: Value) -> Result<Value, String> {
+        let mut welcome: Welcome = serde_json::from_value(result).map_err(|e| e.to_string())?;
+        welcome.fields = fields_of(&read_fields::<WelcomeFields>(&welcome.fields)?).map_err(|e| e.0)?;
+        serde_json::to_value(welcome).map_err(|e| e.to_string())
+    }
+
+    /// A request's params read as `sender`'s method and written again.
+    fn params_again(sender: &str, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            session::HELLO => hello_again(params),
+            session::CLOSE | session::PING => again::<Empty>(params),
+            _ if sender == "host" => HostRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ => GuestRequest::decode(method, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+        }
+    }
+
+    /// A note's params read as `sender`'s note and written again.
+    fn note_again(sender: &str, note: &str, params: Value) -> Result<Value, String> {
+        match note {
+            envelope::CANCEL => again::<Cancel>(params),
+            envelope::PROGRESS => again::<Progress>(params),
+            session::GOODBYE => again::<Goodbye>(params),
+            session::ERROR => again::<SessionError>(params),
+            _ if sender == "host" => HostNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+            _ => GuestNote::decode(note, params).map_err(|e| format!("{e:?}"))?.params().map_err(|e| e.0),
+        }
+    }
+
+    /// A result read as the result of `asker`'s `method` and written again.
+    fn result_again(asker: &str, method: &str, result: Value) -> Result<Value, String> {
+        match method {
+            session::HELLO => welcome_again(result),
+            session::CLOSE | session::PING => again::<Empty>(result),
+            _ if asker == "host" => HostRequest::result_again(method, result).ok_or("an unknown method")?,
+            _ => GuestRequest::result_again(method, result).ok_or("an unknown method")?,
+        }
+    }
 
     /// Every line of the document's version 2 session is a message its sender sends, exactly as it
     /// sends it: read as the method or note it names (a response as the result of the request it
@@ -681,39 +753,27 @@ mod tests {
         let mut count = 0;
         for line in block.lines() {
             let (sender, json) = line.split_once(' ').expect("a sender and a message");
+            assert!(sender == "host" || sender == "guest", "{line}: `{sender}` sends nothing");
             let json = json.trim_start();
-            let written: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let written: Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
             let envelope: Envelope = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
-            let again = match (sender, envelope) {
-                ("guest", Envelope::Request(request)) => {
-                    let typed = GuestRequest::decode(&request.method, request.params).unwrap_or_else(|e| panic!("{line}: {e:?}"));
-                    open.insert(("guest", request.req), request.method);
-                    typed.envelope(request.req, request.timeout_ms)
+            let again = match envelope {
+                Envelope::Request(Request { req, method, params, timeout_ms }) => {
+                    let params = params_again(sender, &method, params).unwrap_or_else(|e| panic!("{line}: {e}"));
+                    open.insert((sender, req), method.clone());
+                    Envelope::Request(Request { req, method, params, timeout_ms })
                 }
-                ("host", Envelope::Request(request)) => {
-                    let typed = HostRequest::decode(&request.method, request.params).unwrap_or_else(|e| panic!("{line}: {e:?}"));
-                    open.insert(("host", request.req), request.method);
-                    typed.envelope(request.req, request.timeout_ms)
+                Envelope::Note(Note { note, params }) => {
+                    let params = note_again(sender, &note, params).unwrap_or_else(|e| panic!("{line}: {e}"));
+                    Envelope::Note(Note { note, params })
                 }
-                ("guest", Envelope::Note(note)) => GuestNote::decode(&note.note, note.params).unwrap_or_else(|e| panic!("{line}: {e:?}")).envelope(),
-                ("host", Envelope::Note(note)) => HostNote::decode(&note.note, note.params).unwrap_or_else(|e| panic!("{line}: {e:?}")).envelope(),
-                (answering, Envelope::Response(Response { res, outcome })) => {
-                    let asker = if answering == "guest" { "host" } else { "guest" };
+                Envelope::Response(Response { res, outcome }) => {
+                    let asker = if sender == "guest" { "host" } else { "guest" };
                     let method = open.remove(&(asker, res)).unwrap_or_else(|| panic!("{line}: answers no open request"));
-                    let outcome = match outcome {
-                        Ok(result) => Ok(match asker {
-                            "host" => HostRequest::result_again(&method, result),
-                            _ => GuestRequest::result_again(&method, result),
-                        }
-                        .expect("a known method")
-                        .unwrap_or_else(|e| panic!("{line}: {e}"))),
-                        Err(failure) => Err(failure),
-                    };
-                    Ok(Envelope::response(res, outcome))
+                    let outcome = outcome.map(|result| result_again(asker, &method, result).unwrap_or_else(|e| panic!("{line}: {e}")));
+                    Envelope::response(res, outcome)
                 }
-                (other, _) => panic!("{line}: `{other}` sends nothing"),
-            }
-            .expect("a message writes");
+            };
             assert_eq!(serde_json::to_value(again).expect("an envelope writes"), written, "{line}");
             count += 1;
         }

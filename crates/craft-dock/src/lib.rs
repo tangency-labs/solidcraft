@@ -10,7 +10,9 @@
 //! - [`transport`]: whole messages between the two apps; [`transport::desktop`] is the inherited,
 //!   private channel and how a guest is started.
 //! - [`envelope`]: requests, their answers and notes; cancel, progress and failures.
-//! - [`session`]: the handshake that agrees the features, and how a session ends.
+//! - [`session`]: the handshake that agrees the features, how a session ends, and [`session::Peer`],
+//!   one side's dispatch: every feature's requests and notes pass through it, typed by
+//!   [`session::Message`].
 //! - [`protocol`]: the methods and notes of the presentation and the features.
 //! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
 //! - [`locate`]: finding another Craft app's program on this computer.

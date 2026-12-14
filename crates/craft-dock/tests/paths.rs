@@ -28,7 +28,9 @@
 //! - a guest that dies, a host that closes, and a guest of another protocol version
 //!   ([`guest_crash_is_reported`], [`host_close_ends_guest_cleanly`], [`protocol_mismatch_is_refused`]);
 //! - the envelope on a real host: a ping answered, an unknown method refused, and an unknown note
-//!   ending the session ([`the_host_answers_and_refuses_by_the_envelope`]).
+//!   ending the session ([`the_host_answers_and_refuses_by_the_envelope`]);
+//! - resizes while frames are on their way ([`resizing_while_frames_are_in_flight_keeps_the_session`]),
+//!   and a request left open when the guest goes ([`a_request_open_when_the_guest_goes_fails`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
 // backend) and which GPU ran it; the allowance for tests covers only the test functions.
@@ -41,7 +43,9 @@ use std::time::{Duration, Instant};
 
 use craft_dock::app::{AppEnv, DockableApp};
 use craft_dock::envelope::{Class, Envelope, Request, Response};
-use craft_dock::protocol::{DOCUMENT, Grid, GridPlane, Part, Role, SaveOutcome, Surface, UpAxis, ViewState, VisualStyle};
+use craft_dock::protocol::{
+    COMMANDS, DESIGN, DOCUMENT, Grid, GridPlane, LOOK, Part, Role, SURFACES, SaveOutcome, Surface, UpAxis, VIEW, ViewState, VisualStyle,
+};
 use craft_dock::session::AppInfo;
 use craft_dock::transport::{MessageReceiver, MessageSender, Received};
 use craft_dock::ui::GuestPanel;
@@ -173,8 +177,13 @@ fn spawn(gpu: &Gpu, test: &str, config: HostConfig) -> Host {
 }
 
 /// Poll `step` until it returns something, failing after [`TIMEOUT`] with `what`.
-fn until<T>(what: &str, mut step: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + TIMEOUT;
+fn until<T>(what: &str, step: impl FnMut() -> Option<T>) -> T {
+    until_within(TIMEOUT, what, step)
+}
+
+/// [`until`], failing after `timeout`.
+fn until_within<T>(timeout: Duration, what: &str, mut step: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(value) = step() {
             return value;
@@ -347,9 +356,9 @@ fn raw_frames_cycle_the_pool() {
 // Feature `document`: the host's save
 // ---------------------------------------------------------------------------------------------
 
-/// The path the saving guest says it wrote, for request `serial`.
-fn saved_path(serial: u64) -> String {
-    format!("simulation-{serial}.fcm")
+/// The path the saving guest says it wrote, for request `req`.
+fn saved_path(req: u64) -> String {
+    format!("simulation-{req}.fcm")
 }
 
 /// A guest that lists `document` in `session.hello` gets the host's `document.save`, and its answer
@@ -362,7 +371,7 @@ fn save_reaches_the_guest_and_its_answer_the_host() {
         loop {
             for event in guest.wait(Duration::from_secs(1)) {
                 match event {
-                    GuestEvent::Save { serial } => guest.saved(serial, Ok(SaveOutcome::Saved { path: saved_path(serial) })).expect("answer"),
+                    GuestEvent::Save { req } => guest.saved(req, Ok(SaveOutcome::Saved { path: saved_path(req) })).expect("answer"),
                     GuestEvent::Close => {
                         guest.closed();
                         return;
@@ -382,15 +391,15 @@ fn save_reaches_the_guest_and_its_answer_the_host() {
     });
     assert!(host.speaks(DOCUMENT));
     for _ in 0..2 {
-        let serial = host.save().expect("save");
+        let req = host.save().expect("save");
         let outcome = until("the guest's answer", || {
             poll(&mut host, &mut seen);
             seen.iter().find_map(|event| match event {
-                HostEvent::Saved { serial: answered, outcome } if *answered == serial => Some(outcome.clone()),
+                HostEvent::Saved { req: answered, outcome } if *answered == req => Some(outcome.clone()),
                 _ => None,
             })
         });
-        assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(serial) }));
+        assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(req) }));
     }
     close(&mut host);
 }
@@ -401,7 +410,7 @@ struct SavingApp;
 impl eframe::App for SavingApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         while let Some(request) = craft_dock::document::take_save_request(ui.ctx()) {
-            craft_dock::document::answer_save(ui.ctx(), request.serial, Ok(SaveOutcome::Saved { path: saved_path(request.serial) }));
+            craft_dock::document::answer_save(ui.ctx(), request.req, Ok(SaveOutcome::Saved { path: saved_path(request.req) }));
         }
     }
 }
@@ -434,15 +443,15 @@ fn eframe_app_saves_while_hidden() {
         host.is_connected().then_some(())
     });
     assert!(host.speaks(DOCUMENT));
-    let serial = host.save().expect("save");
+    let req = host.save().expect("save");
     let outcome = until("the app's answer", || {
         hidden(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
-            HostEvent::Saved { serial: answered, outcome } if *answered == serial => Some(outcome.clone()),
+            HostEvent::Saved { req: answered, outcome } if *answered == req => Some(outcome.clone()),
             _ => None,
         })
     });
-    assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(serial) }));
+    assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(req) }));
     close(&mut host);
 }
 
@@ -605,8 +614,8 @@ struct CommandApp;
 impl eframe::App for CommandApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         for run in craft_dock::commands::take_runs(ui.ctx()) {
-            let result = if run.command == "echo" { Ok(run.params) } else { Err(format!("unknown method `{}`", run.command)) };
-            craft_dock::commands::answer(ui.ctx(), run.serial, result);
+            let result = if run.command == "echo" { Ok(run.params) } else { Err(craft_dock::commands::unknown(&run.command)) };
+            craft_dock::commands::answer(ui.ctx(), run.req, result);
         }
     }
 }
@@ -636,11 +645,11 @@ fn eframe_app_runs_the_hosts_command() {
         hidden(&mut host, &mut seen);
         host.is_connected().then_some(())
     });
-    let echo = host.run("echo", serde_json::json!({"mesh": 3})).expect("run");
-    let unknown = host.run("nothing", serde_json::json!({})).expect("run");
-    let answer = |seen: &[HostEvent], serial: u64| {
+    let echo = host.run("echo", serde_json::json!({"mesh": 3}), None).expect("run");
+    let unknown = host.run("nothing", serde_json::json!({}), None).expect("run");
+    let answer = |seen: &[HostEvent], req: u64| {
         seen.iter().find_map(|event| match event {
-            HostEvent::Ran { serial: answered, result } if *answered == serial => Some(result.clone()),
+            HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
             _ => None,
         })
     };
@@ -650,7 +659,7 @@ fn eframe_app_runs_the_hosts_command() {
     });
     assert_eq!(echoed, Ok(serde_json::json!({"mesh": 3})));
     let refused = refused.expect_err("the unknown command's failure");
-    assert_eq!((refused.class, refused.message.as_str()), (Class::Refused, "unknown method `nothing`"));
+    assert_eq!((refused.class, refused.code.as_str()), (Class::Unavailable, "commands.unknown"));
     close(&mut host);
 }
 
@@ -761,13 +770,13 @@ struct LookApp {
 
 impl eframe::App for LookApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some((serial, look)) = craft_dock::look::take(ui.ctx()) {
+        if let Some((req, look)) = craft_dock::look::take(ui.ctx()) {
             let accent = look.colors.get("accent").and_then(|c| c.first()).and_then(|hex| {
                 let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
                 let [r, g, b, a] = v.to_be_bytes();
                 Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
             });
-            craft_dock::look::answer(ui.ctx(), serial, accent.map(|_| ()).ok_or_else(|| "no accent".to_owned()));
+            craft_dock::look::answer(ui.ctx(), req, accent.map(|_| ()).ok_or_else(|| craft_dock::look::refused("no accent")));
             self.accent = accent.or(self.accent);
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.accent.unwrap_or(BASE));
@@ -793,13 +802,13 @@ fn the_hosts_look_becomes_the_apps() {
     let [r, g, b, _] = BLUE_SET.to_array();
     let look =
         craft_dock::protocol::Look { dark: true, colors: [("accent".to_owned(), vec![format!("#{r:02x}{g:02x}{b:02x}ff")])].into_iter().collect() };
-    let serial = host.set_look(&look).expect("a look sent");
+    let req = host.set_look(&look).expect("a look sent");
     assert_eq!(host.set_look(&look), None, "the same look is not sent again");
     let mut seen = Vec::new();
     let taken = until("the look taken", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
-            HostEvent::LookTaken { serial: s, result } if *s == serial => Some(result.clone()),
+            HostEvent::LookTaken { req: s, result } if *s == req => Some(result.clone()),
             _ => None,
         })
     });
@@ -809,7 +818,7 @@ fn the_hosts_look_becomes_the_apps() {
     let reason = until("the look refused", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
-            HostEvent::LookTaken { serial: s, result } if *s == refused => Some(result.clone()),
+            HostEvent::LookTaken { req: s, result } if *s == refused => Some(result.clone()),
             _ => None,
         })
     });
@@ -1327,6 +1336,123 @@ fn guest_panel_shows_and_forwards() {
     close(&mut host);
 }
 
+/// The panel resized past and back under its textures many times while the animating guest's frames
+/// are on their way: every replaced pool's textures are removed after the frames drawn into them, so
+/// the session survives and the last size is drawn.
+#[test]
+fn resizing_while_frames_are_in_flight_keeps_the_session() {
+    if craft_dock::is_docked() {
+        return run_animated_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "resizing_while_frames_are_in_flight_keeps_the_session", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let mut seen = Vec::new();
+    // Each size is past the last one's textures, or well under them: a new pool every time.
+    let sizes = [(700, 500), (64, 64), (900, 260), (80, 600)];
+    for size in sizes.iter().cycle().take(40) {
+        host.resize(size.0, size.1, 1.0);
+        for _ in 0..3 {
+            poll(&mut host, &mut seen);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let last = sizes[(40 - 1) % sizes.len()];
+    until_frame(&gpu, &mut host, last, bgra(BASE), "a frame at the last size");
+    close(&mut host);
+}
+
+/// A save the guest never answers fails with `session.ended` when the guest goes: the host's user
+/// hears that the save was lost.
+#[test]
+fn a_request_open_when_the_guest_goes_fails() {
+    if craft_dock::is_docked() {
+        let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
+        let mut guest = Guest::connect_with(&app("leaver"), Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
+        loop {
+            if guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Save { .. })) {
+                std::process::exit(0);
+            }
+        }
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_request_open_when_the_guest_goes_fails", config(SIZE.0, SIZE.1, Vec::new()));
+    until("the guest's hello", || {
+        pump(&mut host);
+        host.is_connected().then_some(())
+    });
+    let req = host.save().expect("save");
+    let mut events = Vec::new();
+    until("Exited", || {
+        events.extend(pump(&mut host));
+        events.iter().any(|event| matches!(event, HostEvent::Exited(_))).then_some(())
+    });
+    let failure = events.iter().find_map(|event| match event {
+        HostEvent::Saved { req: answered, outcome: Err(failure) } if *answered == req => Some(failure.clone()),
+        _ => None,
+    });
+    let failure = failure.expect("the open save fails when the guest goes");
+    assert_eq!(failure.code, craft_dock::session::ENDED);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A real app as the guest
+// ---------------------------------------------------------------------------------------------
+
+/// How long a real app may take to start, open its GPU device and draw its first frame.
+const APP_START: Duration = Duration::from_secs(180);
+
+/// The real FieldCraft, named by `CRAFT_DOCK_FIELDCRAFT`, docks: it says hello as `fieldcraft` with
+/// its tool sets and features, draws its panel and its ribbon placed on its own, answers a command
+/// it does not have with a failure, and leaves on `session.close`. Skipped without the variable.
+#[test]
+fn fieldcraft_docks() {
+    if craft_dock::is_docked() {
+        return;
+    }
+    let Some(program) = std::env::var_os(craft_dock::locate::FIELDCRAFT.env) else {
+        eprintln!("skipped: {} names no FieldCraft program", craft_dock::locate::FIELDCRAFT.env);
+        return;
+    };
+    let Some(gpu) = host_gpu() else { return };
+    let mut host =
+        Host::spawn(Command::new(program), &gpu.device, &gpu.queue, &gpu.adapter, config(800, 600, Vec::new()), || {}).expect("spawn FieldCraft");
+    let mut seen = Vec::new();
+    let (app, tool_sets) = until_within(APP_START, "FieldCraft's hello", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Connected { app, tool_sets } => Some((app.clone(), tool_sets.len())),
+            _ => None,
+        })
+    });
+    assert_eq!(app.id, "fieldcraft");
+    assert!(tool_sets > 0, "FieldCraft offers its tool sets");
+    for feature in [DOCUMENT, COMMANDS, DESIGN, VIEW, LOOK, SURFACES] {
+        assert!(host.speaks(feature), "the session agreed {feature:?}");
+    }
+    until_within(APP_START, "FieldCraft's first frame", || {
+        poll(&mut host, &mut seen);
+        host.frame().map(|_| ())
+    });
+    host.place_part(Role::Ribbon, 1200, 80, 1.0);
+    until("FieldCraft's ribbon on its own", || {
+        poll(&mut host, &mut seen);
+        host.frame_of(Surface::Part(Role::Ribbon)).map(|_| ())
+    });
+    let asked = host.run("no.such.method", serde_json::json!({}), None).expect("run");
+    let answer = until("FieldCraft's answer", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Ran { req, result } if *req == asked => Some(result.clone()),
+            _ => None,
+        })
+    });
+    let failure = answer.expect_err("a command FieldCraft does not have fails");
+    assert_eq!(failure.class, Class::Unavailable, "{failure:?}");
+    eprintln!("FieldCraft {} docked; its answer to an unknown command: {failure}", app.version);
+    close(&mut host);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ending: crash, close, protocol mismatch
 // ---------------------------------------------------------------------------------------------
@@ -1356,7 +1482,8 @@ fn guest_crash_is_reported() {
 }
 
 /// Dropping the host asks the guest to close; the guest leaves through `session.close` by itself (it
-/// writes a marker on the way out) within the time the host gives it before killing it.
+/// writes a marker on the way out) within the time the host gives it before killing it, and the
+/// host's drop does not wait for it.
 #[test]
 fn host_close_ends_guest_cleanly() {
     if craft_dock::is_docked() {
@@ -1374,11 +1501,13 @@ fn host_close_ends_guest_cleanly() {
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
     let started = Instant::now();
     drop(host);
+    let dropped = started.elapsed();
+    assert!(dropped < craft_dock::host::CLOSE_GRACE, "the host's drop waited {dropped:?} for the guest");
+    let written = until_within(craft_dock::host::CLOSE_GRACE, "the guest's marker", || std::fs::read(&marker).ok());
     let took = started.elapsed();
-    let written = std::fs::read(&marker);
     let _ = std::fs::remove_file(&marker);
-    assert_eq!(written.expect("the guest wrote its marker, so it left through session.close"), b"left through session.close");
-    eprintln!("the guest left {took:?} after the host was dropped");
+    assert_eq!(written, b"left through session.close");
+    eprintln!("the host's drop took {dropped:?}; the guest left {took:?} after it");
 }
 
 /// The guest's end of the channel, read on a thread of its own: for tests that speak the protocol

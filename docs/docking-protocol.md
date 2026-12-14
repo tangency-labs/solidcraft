@@ -12,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-14 | | `clipboard` built (paste into the guest, its copies to the host); `session.presentation` and `session.ended`; `layer3d` version 1 has no depth texture, version 2 adds it; `look.refused`, `look.replaced` |
 | 2026-12-14 | | Version 2's transport, envelope and session built on the desktop; version 1's messages moved onto their version 2 methods and notes (`commands` at version 1: `commands.run` without the catalogue); the version 2 session is the one the test reads |
 | 2026-12-14 | | Version 2 in layers: transport (desktop IPC, web iframe), envelope (requests, notes, cancel, progress, failures), session (handshake, web token, liveness, undocking), presentation (desktop textures, web iframe), features; command catalogue, long commands, commands both ways, agents (`mcp`, tools `fieldcraft_*`) |
 | 2026-12-14 | `7ca9c9a13f` | Embedding is called docking: `craft-dock`, `CRAFT_DOCK_CHANNEL`, `app.dock.*` |
@@ -224,7 +225,7 @@ Failure { "class": Class, "code": String, "message": String, "remedy"?: String }
   `design.unreadable`), `message` is for a person, in the language the host set, and `remedy`
   says what the user can do, when there is something.
 - The protocol's own codes are `core.unknown_method`, `core.bad_params`, `core.timeout`,
-  `core.cancelled`, `core.not_agreed`.
+  `core.cancelled`, `core.not_agreed`, and the session's (`session.*`, [Session](#session)).
 
 ### JSON-RPC and MCP
 
@@ -265,8 +266,10 @@ host   error                   Failure            (the host refuses the guest)
 - `resume` names an earlier session this guest continues ([Undocking](#undocking)).
 - `display` is what the guest needs before its first frame: `{ size: Size, scale: f32, dark: bool,
   shown: bool, adapter?: Adapter }`. `adapter` is present on the desktop only ([Textures](#textures)).
-- The host refuses with `session.protocol` when `protocol` is not one it speaks, and with
-  `session.core` when `core` is missing on either side or its versions differ.
+- The host refuses with `session.protocol` when `protocol` is not one it speaks, with
+  `session.core` when `core` is missing on either side or its versions differ, and with
+  `session.presentation` when the guest lacks the presentation the host requires (`frames` on the
+  desktop, `iframe` on the web).
 
 Each feature that has an initial state sends it right after the handshake (the tool sets, the
 parts the host places, the look, the design), in that feature's own messages.
@@ -315,6 +318,9 @@ either note     session.error    { message: String }
   and offers to start it again.
 - `session.error` says what was wrong, for the log, and the sender closes the channel. Nothing
   unexpected is ignored silently.
+- A request still open when the session ends, either way, fails on the side that sent it with a
+  `Failure` of class `Unavailable` and code `session.ended`: a save the guest never answered is
+  reported as lost.
 
 ### Undocking
 
@@ -371,7 +377,7 @@ guest  note     undock.closed  {}
 | `ime` | 1 | no | presentation, desktop | `input.ime`, `input.caret` |
 | `fences` | 1 | no | presentation, desktop | `fence.*`, `ready_at`, `free_at` |
 | `surfaces` | 1 | no | presentation, desktop | `parts` in `session.hello`, `part.placed`, `part.removed` |
-| `layer3d` | 1 | no | presentation, desktop | `layer3d.camera`, depth textures |
+| `layer3d` | 2 | no | presentation, desktop | `layer3d.camera`, depth textures (version 1: none, the layer in front) |
 | `document` | 2 | no | features | `document.save`, `document.modified` |
 | `design` | 2 | no | features | `design.open`, `design.change`, `design.close` |
 | `commands` | 2 | no | features | `commands.list`, `commands.changed`, `commands.run` |
@@ -436,7 +442,8 @@ host  note  display.changed  { scale: f32, dark: bool }
   workspace's first frames), so the user never sees the stale frame or the view turn to the new
   one.
 - `display.changed` is sent when the panel moves to a monitor of another scale or the host's theme
-  turns dark or light. Wayland: `wl_output`.
+  turns dark or light. Wayland: `wl_output`. Not built yet: a desktop host gives the scale in each
+  `surface.resize` and the theme in the [look](#look).
 
 ### Desktop: textures and frames
 
@@ -689,7 +696,8 @@ edge.
 ### 3D layer
 
 Feature `layer3d`, with `surfaces`, desktop. Wayland has no equivalent: a compositor never mixes
-depth.
+depth. Version 1, built, has no depth texture: the host lays the layer in front of its view.
+Version 2 adds the depth texture and the composite below.
 
 ```
 host  note  layer3d.camera  { serial: u32, view: [f32; 16], projection: [f32; 16],
@@ -807,7 +815,8 @@ is what FieldCraft meshes and simulates). The file is named, never sent (rule 4)
 
 ## Commands
 
-Feature `commands`. No Wayland equivalent.
+Feature `commands`. No Wayland equivalent. Version 1, built, is `commands.run` alone, host to
+guest; version 2 adds the catalogue (`commands.list`, `commands.changed`) and both directions.
 
 ```
 either  request  commands.list     {}                                   → { commands: [CommandSpec], revision: u32 }
@@ -957,7 +966,8 @@ its own:
 
 - The host sends it once the guest has said hello and whenever its colours change, never the same
   look twice. The guest installs it as its own look the way it installs a theme file, and answers;
-  a `Failure` says why it could not.
+  a `Failure` says why it could not: `look.refused`, or `look.replaced` when a newer look arrived
+  before it took this one (it takes the newer).
 - Colours travel by name, so neither side needs the other's build of the token set: a guest takes
   the names it knows and keeps its own colour for a token it was not sent, and ignores a name it
   does not know. Sizes (spacing, radii, fonts) are not sent: both apps take them from the same
@@ -1213,8 +1223,8 @@ The agents' and undocking messages join it when they are built.
 
 <!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
 host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
 host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
@@ -1229,10 +1239,11 @@ host  {"note":"input.pointer","params":{"surface":{"Part":"Ribbon"},"event":{"Bu
 guest {"note":"popups.shown","params":{"role":"Ribbon","rect":{"x":212.0,"y":84.0,"width":236.0,"height":180.0}}}
 host  {"note":"texture.released","params":{"id":1}}
 host  {"req":2,"method":"commands.run","params":{"name":"engine.execute","params":{"command":"mesh.tet.generate","params":{"body":"Bracket","size":3}}}}
-guest {"note":"core.progress","params":{"req":2,"done":120.0,"total":400.0,"message":"Meshing"}}
 guest {"res":2,"result":{"elements":20154,"nodes":4630}}
 guest {"note":"view.changed","params":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.0,"pitch":0.0,"roll":0.0,"distance":154.25,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
 guest {"note":"document.modified","params":{"modified":true}}
+host  {"note":"clipboard.paste","params":{"text":"Bracket"}}
+guest {"note":"clipboard.copied","params":{"text":"20154 elements"}}
 host  {"note":"surface.shown","params":{"shown":false}}
 host  {"note":"layer3d.camera","params":{"serial":1,"view":[1.0,0.0,0.0,0.0,0.0,0.0,-1.0,0.0,0.0,1.0,0.0,0.0,-60.0,-5.0,-154.25,1.0],"projection":[2.25,0.0,0.0,0.0,0.0,4.0,0.0,0.0,0.0,0.0,-1.0,-1.0,0.0,0.0,-0.125,0.0],"reversed_z":false,"clear":{"x":8.0,"y":104.0,"width":1584.0,"height":808.0}}}
 host  {"req":3,"method":"look.set","params":{"look":{"dark":true,"colors":{"accent":["#3d7eeaff"],"panel":["#1e1f22ff"]}}}}

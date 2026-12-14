@@ -8,20 +8,26 @@
 //! later one; the runner sends each answer to the host after the pass it was given in. The app
 //! also says whether it has unsaved work ([`set_modified`]), which the host counts as its own.
 
+use crate::envelope::Failure;
 use crate::protocol::SaveOutcome;
 
-/// The host asked the app to save. Answer it with [`answer_save`] and its `serial`.
+/// The failure of a save that did not write, for `reason`.
+pub fn write_failed(reason: impl Into<String>) -> Failure {
+    Failure::refused(crate::protocol::codes::WRITE_FAILED, reason)
+}
+
+/// The host asked the app to save. Answer it with [`answer_save`] and its `req`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveRequest {
     /// The host's request, which the answer names.
-    pub serial: u64,
+    pub req: u64,
 }
 
 #[derive(Clone, Default)]
 struct Requests(Vec<SaveRequest>);
 
 #[derive(Clone, Default)]
-struct Answers(Vec<(u64, Result<SaveOutcome, String>)>);
+struct Answers(Vec<(u64, Result<SaveOutcome, Failure>)>);
 
 #[derive(Clone, Default)]
 struct Modified(Option<bool>);
@@ -46,9 +52,9 @@ pub fn take_save_request(ctx: &egui::Context) -> Option<SaveRequest> {
     })
 }
 
-/// How the app's save for request `serial` ended, or why it failed.
-pub fn answer_save(ctx: &egui::Context, serial: u64, outcome: Result<SaveOutcome, String>) {
-    ctx.data_mut(|data| data.get_temp_mut_or_default::<Answers>(answers_id()).0.push((serial, outcome)));
+/// How the app's save for request `req` ended, or why it failed ([`write_failed`]).
+pub fn answer_save(ctx: &egui::Context, req: u64, outcome: Result<SaveOutcome, Failure>) {
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<Answers>(answers_id()).0.push((req, outcome)));
 }
 
 /// Whether the app has work its file does not hold. Call it in any pass; the host hears when it
@@ -58,12 +64,12 @@ pub fn set_modified(ctx: &egui::Context, modified: bool) {
 }
 
 /// The runner: hand the host's requests to the app before a pass.
-pub(crate) fn give(ctx: &egui::Context, serials: impl IntoIterator<Item = u64>) {
-    ctx.data_mut(|data| data.get_temp_mut_or_default::<Requests>(requests_id()).0.extend(serials.into_iter().map(|serial| SaveRequest { serial })));
+pub(crate) fn give(ctx: &egui::Context, reqs: impl IntoIterator<Item = u64>) {
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<Requests>(requests_id()).0.extend(reqs.into_iter().map(|req| SaveRequest { req })));
 }
 
 /// The runner: the app's answers given since the last call.
-pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<SaveOutcome, String>)> {
+pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<SaveOutcome, Failure>)> {
     ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Answers>(answers_id()).0))
 }
 
@@ -81,9 +87,9 @@ mod tests {
         let ctx = egui::Context::default();
         assert_eq!(take_save_request(&ctx), None);
         give(&ctx, [1, 2]);
-        assert_eq!(take_save_request(&ctx), Some(SaveRequest { serial: 1 }));
+        assert_eq!(take_save_request(&ctx), Some(SaveRequest { req: 1 }));
         answer_save(&ctx, 1, Ok(SaveOutcome::Saved { path: "a.fcm".into() }));
-        assert_eq!(take_save_request(&ctx), Some(SaveRequest { serial: 2 }));
+        assert_eq!(take_save_request(&ctx), Some(SaveRequest { req: 2 }));
         assert_eq!(take_save_request(&ctx), None);
         assert_eq!(answers(&ctx), vec![(1, Ok(SaveOutcome::Saved { path: "a.fcm".into() }))]);
         assert!(answers(&ctx).is_empty());

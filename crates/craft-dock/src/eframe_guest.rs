@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
-use crate::protocol::ToolSet;
+use crate::protocol::{Surface, ToolSet};
 use crate::session::{AppInfo, Reason};
 use crate::ui::OffscreenUi;
 use crate::{Error, Result};
@@ -121,8 +121,8 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
                 app.ui(ui, &mut frame);
             })
         })?;
-        for (serial, outcome) in crate::document::answers(&offscreen.ctx) {
-            guest.saved(serial, outcome)?;
+        for (req, outcome) in crate::document::answers(&offscreen.ctx) {
+            guest.saved(req, outcome)?;
         }
         if let Some(now) = crate::document::modified(&offscreen.ctx)
             && now != modified
@@ -130,20 +130,20 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
             modified = now;
             guest.modified(now)?;
         }
-        for (serial, result) in crate::commands::answers(&offscreen.ctx) {
-            guest.ran(serial, result)?;
+        for (req, result) in crate::commands::answers(&offscreen.ctx) {
+            guest.ran(req, result)?;
         }
-        for (serial, result) in crate::design::answers(&offscreen.ctx) {
-            guest.design_answer(serial, result)?;
+        for (req, result) in crate::design::answers(&offscreen.ctx) {
+            guest.design_answer(req, result)?;
         }
         if let Some(view) = crate::view::reported(&offscreen.ctx) {
             guest.view_changed(view)?;
         }
-        for (serial, result) in crate::look::answers(&offscreen.ctx) {
-            guest.look_taken(serial, result)?;
+        for (req, result) in crate::look::answers(&offscreen.ctx) {
+            guest.look_taken(req, result)?;
         }
-        if let Some(text) = &output.copied {
-            log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
+        if let Some(text) = output.copied {
+            guest.copied(text)?;
         }
         Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close) })
     });
@@ -234,28 +234,34 @@ pub(crate) fn pace(
                     changed = true;
                 }
                 // A part now drawn on its own, or back inside the panel: both need a new frame.
-                GuestEvent::PartPlaced(_) | GuestEvent::PartRemoved(_) => changed = true,
+                GuestEvent::PartPlaced(_) => changed = true,
+                // Input the part had not taken yet is not for any surface now.
+                GuestEvent::PartRemoved(role) => {
+                    offscreen.forget_input(Surface::Part(role));
+                    offscreen.forget_input(Surface::Popups(role));
+                    changed = true;
+                }
                 GuestEvent::ToolSets(enabled) => {
                     tool_sets = Some(enabled);
                     changed = true;
                 }
-                GuestEvent::DrawNext => {
+                GuestEvent::FrameNext => {
                     may_draw = true;
                     requested = false;
                 }
-                GuestEvent::Save { serial } => {
-                    saves.push(serial);
+                GuestEvent::Save { req } => {
+                    saves.push(req);
                     changed = true;
                 }
-                GuestEvent::Run { serial, command, params } => {
-                    runs.push(crate::commands::RunRequest { serial, command, params });
+                GuestEvent::Run { req, command, params } => {
+                    runs.push(crate::commands::RunRequest { req, command, params });
                     changed = true;
                 }
                 GuestEvent::Design(request) => {
                     designs.push(request);
                     changed = true;
                 }
-                // A new camera grants a frame, as `DrawNext` does: the layer for it is drawn at once.
+                // A new camera grants a frame, as `frame.next` does: the layer for it is drawn at once.
                 GuestEvent::Camera(camera) => {
                     crate::surfaces::give_camera(&offscreen.ctx, camera);
                     changed = true;
@@ -267,22 +273,22 @@ pub(crate) fn pace(
                     crate::view::give(&offscreen.ctx, view);
                     changed = true;
                 }
-                GuestEvent::Look { serial, look } => {
+                GuestEvent::Look { req, look } => {
                     // A look the app had not taken yet is replaced: the newer one is installed.
-                    if let Some(replaced) = crate::look::give(&offscreen.ctx, serial, look) {
-                        guest.cancelled(replaced)?;
+                    if let Some(replaced) = crate::look::give(&offscreen.ctx, req, look) {
+                        guest.look_replaced(replaced)?;
                     }
                     changed = true;
                 }
                 // Withdrawn before the app took it: answered here. One the app has is its to answer.
-                GuestEvent::Cancel(serial) => {
+                GuestEvent::Cancel(req) => {
                     let before = saves.len() + runs.len() + designs.len();
-                    saves.retain(|save| *save != serial);
-                    runs.retain(|run: &crate::commands::RunRequest| run.serial != serial);
-                    designs.retain(|design: &crate::design::DesignRequest| design.serial() != Some(serial));
+                    saves.retain(|save| *save != req);
+                    runs.retain(|run: &crate::commands::RunRequest| run.req != req);
+                    designs.retain(|design: &crate::design::DesignRequest| design.req() != Some(req));
                     let queued = saves.len() + runs.len() + designs.len() != before;
-                    if queued || crate::look::withdraw(&offscreen.ctx, serial) {
-                        guest.cancelled(serial)?;
+                    if queued || crate::look::withdraw(&offscreen.ctx, req) {
+                        guest.cancelled(req)?;
                     }
                 }
             }
@@ -299,7 +305,7 @@ pub(crate) fn pace(
             guest.closed();
             return Ok(());
         }
-        // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
+        // A save or a command is due even while the panel is hidden, when no `frame.next` comes: a
         // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
         // panel waits until the panel shows.)
         if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && drawable(guest)) {

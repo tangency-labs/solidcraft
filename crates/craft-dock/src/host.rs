@@ -2,25 +2,27 @@
 //!
 //! The host starts the guest as a child process, answers its `session.hello`, opens the textures
 //! the guest adds on its own wgpu device, and keeps track of which one holds each surface's latest
-//! finished frame.
+//! finished frame. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::envelope::{Cancel, Envelope, Failure, Outgoing, Progress, Response};
+use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
-    ALL, AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, Decode, DesignChange, DesignOpen, FRAMES, FrameNext, FrameReady, GuestNote, GuestRequest,
-    HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced, PartRemoved, Resize, Role, Run, SURFACES, SaveOutcome, Shown,
-    Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet, ViewState,
+    ALL, AdapterId, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen, Display, FrameNext, FrameReady,
+    GuestNote, GuestRequest, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced, PartRemoved, Resize, Role,
+    Run, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet, ViewState, WelcomeFields,
+    fields_of, read_fields,
 };
-use crate::session::{self, AppInfo, Display, Empty, Features, Goodbye, Reason, SessionError, Welcome};
+use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
-use crate::transport::{MessageReceiver, MessageSender, Received};
+use crate::transport::{MessageReceiver, Received};
 use crate::{Error, Result};
 
 /// What the host tells a guest in its answer to `session.hello`, and after.
@@ -50,33 +52,35 @@ pub enum HostEvent {
     /// Something failed that the session survives (a texture that could not be opened).
     Warning(String),
     /// The guest is gone: it closed, crashed, or broke the protocol. The panel should say so
-    /// and offer a restart.
+    /// and offer a restart. The answers it left open came before this, each as its failure.
     Exited(String),
-    /// The guest's answer to [`Host::save`] request `serial`.
+    /// The guest's answer to [`Host::save`] request `req`.
     Saved {
-        serial: u64,
+        req: u64,
         outcome: std::result::Result<SaveOutcome, Failure>,
     },
-    /// The guest's answer to [`Host::set_design`] request `serial`: `Ok` when it opened the design.
+    /// The guest's answer to [`Host::set_design`] request `req`: `Ok` when it opened the design.
     Design {
-        serial: u64,
+        req: u64,
         result: std::result::Result<(), Failure>,
     },
-    /// The guest's answer to [`Host::run`] request `serial`.
+    /// The guest's answer to [`Host::run`] request `req`.
     Ran {
-        serial: u64,
+        req: u64,
         result: std::result::Result<Value, Failure>,
     },
     /// The user changed the view in the guest's viewport (feature `view`): the host takes it as its
     /// own. One that answered an older [`Host::set_view`] than the last is not reported.
     View(ViewState),
-    /// The guest's answer to [`Host::set_look`] request `serial` (feature `look`).
+    /// The guest's answer to [`Host::set_look`] request `req` (feature `look`).
     LookTaken {
-        serial: u64,
+        req: u64,
         result: std::result::Result<(), Failure>,
     },
     /// Whether the guest has work its file does not hold (feature `document`).
     Modified(bool),
+    /// The user copied `text` in the guest: the host puts it on its clipboard (feature `clipboard`).
+    Copied(String),
     /// How far the guest is with one of the host's requests.
     Progress(Progress),
 }
@@ -146,11 +150,12 @@ enum Asked {
 }
 
 /// How long a guest has to exit after `session.close` before it is killed.
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
+pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 pub struct Host {
-    child: Child,
-    tx: Sender,
+    /// The guest process; taken by the reaper when the host goes.
+    child: Option<Child>,
+    peer: Peer<Sender, Asked>,
     rx: mpsc::Receiver<Received<Envelope, Fd>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -161,10 +166,6 @@ pub struct Host {
     released_rx: mpsc::Receiver<(u32, u64)>,
     adapter: AdapterId,
     config: HostConfig,
-    /// The requests sent and not answered yet.
-    outgoing: Outgoing<Asked>,
-    /// The features both sides speak, once the guest said hello.
-    agreed: Features,
     /// The guest's textures, by its id.
     textures: HashMap<u32, Imported>,
     /// The ids of textures that could not be opened: their frames are skipped.
@@ -182,14 +183,15 @@ pub struct Host {
     /// The parts the guest offered in `session.hello`.
     offered: Vec<Part>,
     frame_rate: crate::stats::FrameRate,
-    connected: bool,
     /// The guest asked for a `frame.next` that has not been sent yet.
     frame_requested: bool,
     started: Instant,
-    exited: bool,
-    /// The design file last named to the guest (feature `design`), and the request that named it.
+    /// Why the session ended, once it has.
+    exited: Option<String>,
+    /// The design file last named to the guest (feature `design`), and the last `design.change`
+    /// request, which a newer one cancels.
     design: Option<String>,
-    design_request: Option<u64>,
+    design_change: Option<u64>,
     /// The camera last sent (feature `layer3d`), and its serial.
     camera: Option<Camera>,
     camera_serial: u32,
@@ -238,8 +240,8 @@ impl Host {
             })
             .map_err(|e| Error(format!("could not start the reader thread: {e}")))?;
         Ok(Host {
-            child,
-            tx,
+            child: Some(child),
+            peer: Peer::awaiting_hello(tx),
             rx,
             device: device.clone(),
             queue: queue.clone(),
@@ -247,8 +249,6 @@ impl Host {
             released_rx,
             adapter: AdapterId::of(adapter),
             config,
-            outgoing: Outgoing::default(),
-            agreed: Features::new(),
             textures: HashMap::new(),
             unopened: HashSet::new(),
             last_key: 0,
@@ -259,12 +259,11 @@ impl Host {
             part_serial: 0,
             offered: Vec::new(),
             frame_rate: crate::stats::FrameRate::new("host: guest frames received"),
-            connected: false,
             frame_requested: false,
             started: Instant::now(),
-            exited: false,
+            exited: None,
             design: None,
-            design_request: None,
+            design_change: None,
             camera: None,
             camera_serial: 0,
             view: None,
@@ -282,86 +281,89 @@ impl Host {
     pub fn poll(&mut self) -> Vec<HostEvent> {
         let mut events = Vec::new();
         self.send_releases(&mut events);
-        for expired in self.outgoing.expired(Instant::now()) {
-            self.note(&mut events, HostNote::Cancel(Cancel { req: expired.req }));
+        for expired in self.peer.expire(Instant::now()) {
             answered(&mut events, expired.req, expired.kind, Err(expired.failure));
         }
-        while !self.exited {
+        while self.exited.is_none() {
             let Ok(received) = self.rx.try_recv() else { break };
-            match received {
-                Received::Message(envelope, fds) => self.receive(&mut events, envelope, fds),
-                Received::Malformed(reason) => self.protocol_error(&mut events, &reason),
-                Received::Closed(_) => self.exit(&mut events, "the guest closed its end of the channel"),
+            if let Some(inbound) = self.peer.receive::<GuestRequest, GuestNote, Fd>(received) {
+                self.take(&mut events, inbound);
             }
         }
         events
     }
 
-    fn receive(&mut self, events: &mut Vec<HostEvent>, envelope: Envelope, fds: Vec<Fd>) {
-        match envelope {
-            Envelope::Request(request) => match GuestRequest::decode(&request.method, request.params) {
-                Ok(GuestRequest::Hello(hello)) if !self.connected => self.hello(events, request.req, hello),
-                Ok(GuestRequest::Hello(_)) => self.protocol_error(events, "the guest said session.hello twice"),
-                Ok(_) if !self.connected => self.protocol_error(events, "the guest spoke before session.hello"),
-                Ok(GuestRequest::Ping(Empty {})) => self.answer(events, request.req, Ok(serde_json::json!({}))),
-                Err(Decode::Unknown) => self.answer(events, request.req, Err(Failure::unknown_method(&request.method))),
-                Err(Decode::BadParams(e)) => self.answer(events, request.req, Err(Failure::bad_params(&request.method, e))),
-            },
-            _ if !self.connected => self.protocol_error(events, "the guest spoke before session.hello"),
-            Envelope::Response(Response { res, outcome }) => match self.outgoing.answered(res) {
-                Some((kind, _)) => answered(events, res, kind, outcome),
-                None => self.protocol_error(events, &format!("the guest answered request {res}, which is not open")),
-            },
-            Envelope::Note(note) => match GuestNote::decode(&note.note, note.params) {
-                Ok(note) if !session::speaks(&self.agreed, (note.feature(), 1)) => {
-                    let message = format!("the guest sent {} of feature `{}`, which was not agreed", note.name(), note.feature());
-                    self.protocol_error(events, &message);
+    fn take(&mut self, events: &mut Vec<HostEvent>, inbound: Inbound<GuestRequest, GuestNote, Asked, Fd>) {
+        match inbound {
+            Inbound::Hello { req, hello } => self.hello(events, req, hello),
+            Inbound::Request { request, .. } => match request {},
+            Inbound::Response { req, kind, cancelled, outcome } => {
+                // The answer to a request the host withdrew itself is nobody's news.
+                if cancelled && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
+                    return;
                 }
-                Ok(note) => self.take_note(events, note, fds),
-                Err(Decode::Unknown) => self.protocol_error(events, &format!("the guest sent note `{}`, which this host does not know", note.note)),
-                Err(Decode::BadParams(e)) => self.protocol_error(events, &format!("the guest's {}: {e}", note.note)),
-            },
+                match read_answer(kind, outcome) {
+                    Ok(outcome) => answered(events, req, kind, outcome),
+                    Err(e) => {
+                        let ended = self.peer.protocol_error(&e);
+                        self.take(events, ended);
+                    }
+                }
+            }
+            Inbound::Note(note, fds) => self.take_note(events, note, fds),
+            // The host answers the guest's requests at once: there is nothing left to stop.
+            Inbound::Cancel(req) => log::debug!("the guest cancelled request {req}, already answered"),
+            Inbound::Progress(progress) => events.push(HostEvent::Progress(progress)),
+            Inbound::Close { req } => {
+                if let Err(e) = self.peer.answer(req, Err(Failure::unknown_method(session::CLOSE))) {
+                    log::info!("the guest's session.close was not answered: {e}");
+                }
+            }
+            Inbound::Ended { reason, unanswered } => {
+                for (req, kind) in unanswered {
+                    answered(events, req, kind, Err(session::ended(&reason)));
+                }
+                self.exited = Some(reason.clone());
+                events.push(HostEvent::Exited(reason));
+            }
         }
     }
 
     /// Answer the guest's `session.hello`: agree the features, or refuse the guest.
-    fn hello(&mut self, events: &mut Vec<HostEvent>, req: u64, hello: session::Hello) {
+    fn hello(&mut self, events: &mut Vec<HostEvent>, req: u64, hello: Hello) {
         let ours: Features = ALL.iter().map(|(name, version)| ((*name).to_owned(), *version)).collect();
-        let agreed = session::accept(&hello, &ours).and_then(|agreed| {
-            // A desktop host shows the guest through shared textures only.
-            if session::speaks(&agreed, FRAMES) { Ok(agreed) } else { Err(Failure::not_agreed(session::HELLO, FRAMES.0)) }
-        });
-        let agreed = match agreed {
+        let agreed = match session::accept(&hello, &ours, DESKTOP_PRESENTATION) {
             Ok(agreed) => agreed,
             Err(failure) => {
-                let reason = format!("the host refused the guest: {failure}");
-                self.answer(events, req, Err(failure));
-                return self.exit(events, &reason);
+                let ended = self.peer.refuse(req, failure);
+                return self.take(events, ended);
             }
         };
-        let welcome = Welcome {
-            app: self.config.app.clone(),
-            features: agreed.clone(),
-            display: Display {
-                size: Size { width: self.config.width, height: self.config.height },
-                scale: self.config.pixels_per_point,
-                dark: self.config.dark_mode,
-                shown: self.shown,
-                adapter: Some(self.adapter.clone()),
-            },
+        let fields = match read_fields::<HelloFields>(&hello.fields) {
+            Ok(fields) => fields,
+            Err(e) => {
+                let ended = self.peer.refuse(req, Failure::bad_params(session::HELLO, e));
+                return self.take(events, ended);
+            }
         };
-        match serde_json::to_value(&welcome) {
-            Ok(welcome) => self.answer(events, req, Ok(welcome)),
-            Err(e) => return self.exit(events, &format!("the host's welcome did not write: {e}")),
+        let display = Display {
+            size: Size { width: self.config.width, height: self.config.height },
+            scale: self.config.pixels_per_point,
+            dark: self.config.dark_mode,
+            shown: self.shown,
+            adapter: Some(self.adapter.clone()),
+        };
+        let welcome = fields_of(&WelcomeFields { display })
+            .map(|fields| Welcome { app: self.config.app.clone(), features: agreed.clone(), fields })
+            .and_then(|welcome| self.peer.agree(req, agreed, &welcome));
+        if let Err(e) = welcome {
+            let ended = self.peer.end(&format!("the host's welcome was not sent: {e}"));
+            return self.take(events, ended);
         }
-        self.agreed = agreed;
-        self.connected = true;
-        self.offered = if self.speaks(SURFACES) { hello.parts.unwrap_or_default() } else { Vec::new() };
-        let tool_sets = if self.speaks(TOOL_SETS) { hello.tool_sets.unwrap_or_default() } else { Vec::new() };
+        self.offered = if self.speaks(SURFACES) { fields.parts.unwrap_or_default() } else { Vec::new() };
+        let tool_sets = if self.speaks(TOOL_SETS) { fields.tool_sets.unwrap_or_default() } else { Vec::new() };
         // Each feature's state from before the guest said hello.
-        if self.speaks(TOOL_SETS) {
-            self.note(events, HostNote::ToolSetsSet(ToolSets { enabled: self.config.tool_sets.clone() }));
-        }
+        self.note(events, HostNote::ToolSetsSet(ToolSets { enabled: self.config.tool_sets.clone() }));
         let offered = &self.offered;
         self.parts.retain(|placed| offered.iter().any(|part| part.role == placed.role));
         let popups = self.speaks(POPUPS);
@@ -402,21 +404,7 @@ impl Host {
                 }
             }
             GuestNote::Modified(modified) => events.push(HostEvent::Modified(modified.modified)),
-            // The host answers the guest's requests at once: there is nothing left to stop.
-            GuestNote::Cancel(Cancel { req }) => log::debug!("the guest cancelled request {req}, already answered"),
-            GuestNote::Progress(progress) => {
-                if self.outgoing.is_open(progress.req) {
-                    events.push(HostEvent::Progress(progress));
-                }
-            }
-            GuestNote::Goodbye(Goodbye { reason }) => {
-                let reason = match reason {
-                    Reason::Closed => "the guest closed",
-                    Reason::Crashed => "the guest stopped on an error",
-                };
-                self.exit(events, reason);
-            }
-            GuestNote::Error(SessionError { message }) => self.exit(events, &format!("the guest ended the session: {message}")),
+            GuestNote::Copied(Clipboard { text }) => events.push(HostEvent::Copied(text)),
         }
     }
 
@@ -425,7 +413,8 @@ impl Host {
         if self.textures.contains_key(&id) || self.unopened.contains(&id) {
             return self.protocol_error(events, &format!("the guest added texture {id} twice"));
         }
-        let source = ImportSource { guest: &self.child };
+        let Some(child) = &self.child else { return };
+        let source = ImportSource { guest: child };
         match surface::import_pool(&self.device, size.width, size.height, &[handle], fds, &source).map(|mut opened| opened.pop()) {
             Ok(Some(texture)) => {
                 self.last_key += 1;
@@ -483,67 +472,26 @@ impl Host {
         events.push(HostEvent::Frame);
     }
 
-    fn exit(&mut self, events: &mut Vec<HostEvent>, reason: &str) {
-        if !self.exited {
-            self.exited = true;
-            self.outgoing.drain();
-            events.push(HostEvent::Exited(reason.to_owned()));
-        }
-    }
-
-    /// The guest broke the protocol: say what was wrong and end the session.
+    /// The guest broke the protocol: the session says so and ends.
     fn protocol_error(&mut self, events: &mut Vec<HostEvent>, reason: &str) {
-        if let Ok(note) = HostNote::Error(SessionError { message: reason.to_owned() }).envelope() {
-            let _ = self.tx.send(&note, Vec::new());
-        }
-        self.exit(events, &format!("the guest broke the protocol: {reason}"));
+        let ended = self.peer.protocol_error(reason);
+        self.take(events, ended);
     }
 
-    fn send(&mut self, events: &mut Vec<HostEvent>, envelope: &Envelope) {
-        if self.exited {
-            return;
-        }
-        if let Err(e) = self.tx.send(envelope, Vec::new()) {
-            self.exit(events, &format!("the guest stopped listening ({e})"));
-        }
-    }
-
-    fn answer(&mut self, events: &mut Vec<HostEvent>, req: u64, outcome: std::result::Result<Value, Failure>) {
-        self.send(events, &Envelope::response(req, outcome));
-    }
-
-    /// Send `note` once the session is agreed, when its feature is: a note of a feature the two did
-    /// not agree is never sent.
+    /// Send `note` when its feature was agreed; a failed send ends the session.
     fn note(&mut self, events: &mut Vec<HostEvent>, note: HostNote) {
-        if !self.connected || !session::speaks(&self.agreed, (note.feature(), 1)) {
-            return;
-        }
-        match note.envelope() {
-            Ok(envelope) => self.send(events, &envelope),
-            Err(e) => events.push(HostEvent::Warning(e.to_string())),
+        if let Err(e) = self.peer.note(&note, Vec::new()) {
+            let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
+            self.take(events, ended);
         }
     }
 
     /// [`Host::note`] without anywhere to report a failure; the next `poll` reports the closed
     /// channel.
     fn note_quietly(&mut self, note: HostNote) {
-        let mut events = Vec::new();
-        self.note(&mut events, note);
-        for event in events {
-            log::debug!("{event:?}");
+        if let Err(e) = self.peer.note(&note, Vec::new()) {
+            log::info!("{} was not sent: {e}", session::Message::name(&note));
         }
-    }
-
-    /// Send `request` and remember it until its answer.
-    fn request(&mut self, kind: Asked, request: HostRequest) -> Result<u64> {
-        if !self.is_connected() {
-            return Err(Error("the guest is not running".into()));
-        }
-        let params = request.params()?;
-        let sent = self.outgoing.request(kind, request.method(), params, None);
-        let req = sent.req;
-        self.tx.send(&Envelope::Request(sent), Vec::new()).map_err(|e| Error(format!("the guest stopped listening ({e})")))?;
-        Ok(req)
     }
 
     /// Give a texture back to the guest once the host's GPU is done with it. The frames that drew
@@ -618,7 +566,7 @@ impl Host {
     /// [`Host::place_part`] with the room its popups may use (feature `popups`): `[x, y, width,
     /// height]` in the part's points from its top-left corner, around it (the host's window).
     pub fn place_part_in(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32, room: Option<[f32; 4]>) {
-        if self.connected && !self.offered.iter().any(|part| part.role == role) {
+        if self.peer.is_running() && !self.offered.iter().any(|part| part.role == role) {
             return;
         }
         let size = (width.max(1), height.max(1), pixels_per_point);
@@ -681,18 +629,18 @@ impl Host {
             self.focused.remove(&surface);
         }
         let any = !self.focused.is_empty();
-        if any != self.focus_sent && self.connected {
+        if any != self.focus_sent && self.peer.is_running() {
             self.focus_sent = any;
             self.note_quietly(HostNote::Focus(crate::protocol::Focus { focused: any }));
         }
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected && !self.exited
+        self.peer.is_running()
     }
 
     pub fn has_exited(&self) -> bool {
-        self.exited
+        self.exited.is_some()
     }
 
     /// Tell the guest its panel changed size (physical pixels). Cheap to call every frame: it
@@ -721,7 +669,7 @@ impl Host {
 
     /// Send `surface.resize` once connected; before, the answer to `session.hello` carries the size.
     fn send_resize(&mut self) {
-        if !self.connected {
+        if !self.peer.is_running() {
             return;
         }
         self.resize_serial = self.resize_serial.wrapping_add(1);
@@ -740,7 +688,7 @@ impl Host {
     /// now. A guest whose panel is hidden draws only its placed parts, or nothing, in that pass, so
     /// it keeps up with what the host sends it (a design, a view) without drawing its panel.
     pub fn begin_frame(&mut self) {
-        if self.frame_requested && self.is_connected() {
+        if self.frame_requested && self.peer.is_running() {
             self.frame_requested = false;
             let time_ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
             self.note_quietly(HostNote::FrameNext(FrameNext { time_ms }));
@@ -759,46 +707,50 @@ impl Host {
 
     /// Whether the session agreed `feature` (a name such as [`DOCUMENT`]'s) at `version` or later.
     pub fn speaks(&self, feature: (&str, u32)) -> bool {
-        session::speaks(&self.agreed, feature)
+        self.peer.speaks(feature)
     }
 
     /// Ask the guest to save its work, as the user just saved in the host. Returns the request's
-    /// id, which its [`HostEvent::Saved`] answer carries. Refused when the guest is not connected or
-    /// the session did not agree [`DOCUMENT`].
+    /// id, which its [`HostEvent::Saved`] answer carries. No timeout: a save that needs a file
+    /// chosen waits for the user. Refused when the guest is not connected or the session did not
+    /// agree [`DOCUMENT`].
     pub fn save(&mut self) -> Result<u64> {
         if self.is_connected() && !self.speaks(DOCUMENT) {
             return Err(Error("this version of the guest cannot save from the host".into()));
         }
-        self.request(Asked::Save, HostRequest::Save(Empty {}))
+        self.peer.request(Asked::Save, &HostRequest::Save(Empty {}), None)
     }
 
     /// Run the guest's command `command` with `params`, as its own control channel would. Returns
-    /// the request's id, which its [`HostEvent::Ran`] answer carries. Refused when the guest is not
-    /// connected or the session did not agree [`COMMANDS`].
-    pub fn run(&mut self, command: &str, params: Value) -> Result<u64> {
+    /// the request's id, which its [`HostEvent::Ran`] answer carries; past `timeout` it fails with
+    /// `Timeout` and the guest is told to stop. Refused when the guest is not connected or the
+    /// session did not agree [`COMMANDS`].
+    pub fn run(&mut self, command: &str, params: Value, timeout: Option<Duration>) -> Result<u64> {
         if self.is_connected() && !self.speaks(COMMANDS) {
             return Err(Error("this version of the guest cannot run commands from the host".into()));
         }
-        self.request(Asked::Run, HostRequest::Run(Run { name: command.to_owned(), params }))
+        self.peer.request(Asked::Run, &HostRequest::Run(Run { name: command.to_owned(), params }), timeout)
     }
 
     /// Name the host's design file as the guest's geometry (feature `design`): `design.open` the
-    /// first time or for another file, `design.change` after, for the same file changed; a request
-    /// for the design the guest is still taking is cancelled. `bodies`: the bodies the user works
-    /// on (empty: all). Returns the request's id, which its [`HostEvent::Design`] answer carries.
-    /// Refused when the guest is not connected or the session did not agree [`DESIGN`].
+    /// first time or for another file, `design.change` after, for the same file changed; a newer
+    /// `design.change` cancels the one the guest is still taking. `bodies`: the bodies the user
+    /// works on (empty: all). Returns the request's id, which its [`HostEvent::Design`] answer
+    /// carries. Refused when the guest is not connected or the session did not agree [`DESIGN`].
     pub fn set_design(&mut self, path: &str, name: &str, bodies: Vec<String>) -> Result<u64> {
         if self.is_connected() && !self.speaks(DESIGN) {
             return Err(Error("this version of the guest cannot take the host's design".into()));
         }
-        let request = if self.design.as_deref() == Some(path) {
+        let change = self.design.as_deref() == Some(path);
+        let request = if change {
             HostRequest::DesignChange(DesignChange { path: path.to_owned(), bodies })
         } else {
             HostRequest::DesignOpen(DesignOpen { path: path.to_owned(), name: name.to_owned(), bodies })
         };
-        let req = self.request(Asked::Design, request)?;
-        if let Some(older) = self.design_request.replace(req).filter(|older| self.outgoing.is_open(*older)) {
-            self.note_quietly(HostNote::Cancel(Cancel { req: older }));
+        let req = self.peer.request(Asked::Design, &request, None)?;
+        let older = std::mem::replace(&mut self.design_change, change.then_some(req));
+        if let Some(older) = older.filter(|_| change) {
+            self.peer.cancel(older)?;
         }
         self.design = Some(path.to_owned());
         Ok(req)
@@ -829,7 +781,7 @@ impl Host {
         if self.look.as_ref() == Some(look) || !self.speaks(LOOK) {
             return None;
         }
-        let req = self.request(Asked::Look, HostRequest::LookSet(LookSet { look: look.clone() })).ok()?;
+        let req = self.peer.request(Asked::Look, &HostRequest::LookSet(LookSet { look: look.clone() }), None).ok()?;
         self.look = Some(look.clone());
         Some(req)
     }
@@ -857,7 +809,7 @@ impl Host {
         loop {
             events.extend(self.poll());
             let drawn = self.frame_of(surface).is_some_and(|frame| frame.camera.wrapping_sub(serial) < u32::MAX / 2);
-            if drawn || self.exited || Instant::now() >= deadline {
+            if drawn || self.exited.is_some() || Instant::now() >= deadline {
                 return events;
             }
             std::thread::sleep(Duration::from_micros(250));
@@ -888,48 +840,76 @@ impl Host {
         }
     }
 
+    /// Paste `text` into the guest, which has the keyboard (feature `clipboard`).
+    pub fn paste(&mut self, text: String) {
+        self.note_quietly(HostNote::Paste(Clipboard { text }));
+    }
+
     /// Ask the guest to close (`session.close`). It answers and exits, which `poll` reports as
     /// `Exited`.
     pub fn close(&mut self) {
-        if let Err(e) = self.request(Asked::Close, HostRequest::Close(Empty {})) {
+        if let Err(e) = self.peer.session_request(Asked::Close, session::CLOSE, Some(CLOSE_GRACE)) {
             log::debug!("the guest was not asked to close: {e}");
         }
     }
 }
 
-/// Hand the answer to request `req` to whatever asked.
+/// The answer to a request of `kind` read as that request's result: a result that does not read is
+/// the guest breaking the protocol.
+fn read_answer(kind: Asked, outcome: std::result::Result<Value, Failure>) -> std::result::Result<std::result::Result<Value, Failure>, String> {
+    fn check<T: DeserializeOwned>(kind: Asked, result: &Value) -> std::result::Result<(), String> {
+        serde_json::from_value::<T>(result.clone()).map(|_| ()).map_err(|e| format!("its answer to {kind:?} does not read: {e}"))
+    }
+    if let Ok(result) = &outcome {
+        match kind {
+            Asked::Save => check::<SaveOutcome>(kind, result)?,
+            Asked::Design | Asked::Look | Asked::Close => check::<Empty>(kind, result)?,
+            Asked::Run => {}
+        }
+    }
+    Ok(outcome)
+}
+
+/// Hand the answer to request `req` to whatever asked; the answer has been read as its kind's.
 fn answered(events: &mut Vec<HostEvent>, req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>) {
-    let serial = req;
     match kind {
         Asked::Save => {
             let outcome = outcome.and_then(|result| {
-                serde_json::from_value(result).map_err(|e| Failure::new(crate::envelope::Class::Defect, crate::envelope::BAD_PARAMS, e.to_string()))
+                serde_json::from_value(result).map_err(|e| Failure::new(Class::Defect, crate::envelope::BAD_PARAMS, e.to_string()))
             });
-            events.push(HostEvent::Saved { serial, outcome });
+            events.push(HostEvent::Saved { req, outcome });
         }
-        Asked::Design => events.push(HostEvent::Design { serial, result: outcome.map(|_| ()) }),
-        Asked::Run => events.push(HostEvent::Ran { serial, result: outcome }),
-        Asked::Look => events.push(HostEvent::LookTaken { serial, result: outcome.map(|_| ()) }),
+        Asked::Design => events.push(HostEvent::Design { req, result: outcome.map(|_| ()) }),
+        Asked::Run => events.push(HostEvent::Ran { req, result: outcome }),
+        Asked::Look => events.push(HostEvent::LookTaken { req, result: outcome.map(|_| ()) }),
         Asked::Close => {}
     }
 }
 
 impl Drop for Host {
-    /// Never leave a guest running without its host: ask it to close, give it [`CLOSE_GRACE`] to
-    /// keep its work and exit, then end it.
+    /// Never leave a guest running without its host: ask it to close, and give it [`CLOSE_GRACE`]
+    /// to keep its work and exit before it is ended, on a thread of its own, so the host's window
+    /// goes on at once.
     fn drop(&mut self) {
-        if self.is_connected() {
+        let asked = self.peer.is_running();
+        if asked {
             self.close();
-            let deadline = Instant::now() + CLOSE_GRACE;
+        }
+        let Some(mut child) = self.child.take() else { return };
+        let reap = move || {
+            let deadline = Instant::now() + if asked { CLOSE_GRACE } else { Duration::ZERO };
             loop {
-                match self.child.try_wait() {
+                match child.try_wait() {
                     Ok(Some(_)) => return,
                     Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
                     _ => break,
                 }
             }
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        if let Err(e) = std::thread::Builder::new().name("craft-dock reaper".into()).spawn(reap) {
+            log::warn!("the guest could not be given time to close ({e})");
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

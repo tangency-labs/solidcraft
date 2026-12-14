@@ -158,7 +158,7 @@ fn required_backend() -> egui_wgpu::wgpu::Backends {
 struct Hosted {
     host: Host,
     panel: GuestPanel,
-    /// What the guest offered in `Hello`, once it has said hello.
+    /// What the guest offered in `session.hello`, once it has said hello.
     offered: Vec<ToolSet>,
     enabled: Vec<String>,
 }
@@ -204,7 +204,7 @@ impl<A: DockableApp> Shell<A> {
         }
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self, ctx: &egui::Context) {
         let Some(hosted) = &mut self.hosted else { return };
         for event in hosted.host.poll() {
             match event {
@@ -224,6 +224,7 @@ impl<A: DockableApp> Shell<A> {
                 | HostEvent::LookTaken { .. }
                 | HostEvent::Modified(_)
                 | HostEvent::Progress(_) => {}
+                HostEvent::Copied(text) => ctx.copy_text(text),
             }
         }
     }
@@ -294,7 +295,7 @@ impl<A: DockableApp> Shell<A> {
 
 impl<A: DockableApp> eframe::App for Shell<A> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.pump();
+        self.pump(ui.ctx());
         self.frame_rate.frame(&[]);
         let render_state = frame.wgpu_render_state().cloned();
         if let Some(render_state) = &render_state
