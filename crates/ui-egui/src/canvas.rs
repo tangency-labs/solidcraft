@@ -712,13 +712,6 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || weld_section_at(app, proj, p)
         || weld_corner_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
-        || app.dialog.as_ref().and_then(|dialog| chamfer_extent(app, dialog)).is_some_and(|(start, end, head, tail)| {
-            let Some(direction) = segment_direction(end - start) else { return false };
-            [start + direction * head, end - direction * tail]
-                .into_iter()
-                .filter_map(|point| proj.to_screen(point))
-                .any(|point| chamfer_handle_rect(point + CHAMFER_OFFSET_MARKER).contains(p))
-        })
         || app.dialog.as_ref().and_then(|dialog| chamfer_profile_span(app, dialog).map(|span| (dialog, span))).is_some_and(
             |(dialog, (start, delta))| {
                 let positions = dialog
@@ -736,13 +729,11 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         )
 }
 
-const CHAMFER_OFFSET_MARKER: egui::Vec2 = vec2(0.0, 16.0);
-
 fn chamfer_handle_rect(point: Pos2) -> egui::Rect {
     egui::Rect::from_center_size(point, vec2(20.0, 20.0))
 }
 
-fn chamfer_extent(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3, f64, f64)> {
+fn chamfer_profile_span(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3)> {
     if !matches!(dialog.kind, Kind::Fillet { chamfer: true, ctype: 3, .. }) {
         return None;
     }
@@ -751,30 +742,7 @@ fn chamfer_extent(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3, f64, f
     if dialog.extra.get("swap_ends").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         std::mem::swap(&mut start, &mut end);
     }
-    let offset = |key| {
-        crate::length_input::eval(&app.session.doc, dialog.extra.get(key).and_then(serde_json::Value::as_str).unwrap_or("0 mm"), ValueKind::Length)
-            .ok()
-    };
-    let (head, tail) = (offset("start_offset")?, offset("end_offset")?);
-    (head.is_finite() && tail.is_finite() && head >= 0.0 && tail >= 0.0 && head + tail < start.dist(end)).then_some((start, end, head, tail))
-}
-
-fn chamfer_profile_span(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3)> {
-    let (start, end, head, tail) = chamfer_extent(app, dialog)?;
-    let active = start.dist(end) - head - tail;
-    let transition = dialog
-        .extra
-        .get("transition_length")
-        .and_then(serde_json::Value::as_str)
-        .map(|value| crate::length_input::eval(&app.session.doc, value, ValueKind::Length))
-        .transpose()
-        .ok()?
-        .unwrap_or(active * 0.1);
-    let first = head + if head > 0.0 { transition } else { 0.0 };
-    let last = tail + if tail > 0.0 { transition } else { 0.0 };
-    let direction = segment_direction(end - start)?;
-    (transition.is_finite() && ((head == 0.0 && tail == 0.0) || transition > 0.0) && first + last < start.dist(end))
-        .then_some((start + direction * first, direction * (start.dist(end) - first - last)))
+    Some((start, end - start))
 }
 
 fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, dialog: &mut Dialog) {
@@ -846,50 +814,6 @@ fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
         response.backing_on_hover_text(format!("{}: {:.2} %", solidcraft_ui_text::tr_label("Position"), position * 100.0));
     }
     dialog.extra.insert("_chamfer_selected".into(), serde_json::json!(selected));
-}
-
-fn chamfer_extent_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, dialog: &mut Dialog) {
-    let Some((start, end, head, tail)) = chamfer_extent(app, dialog) else { return };
-    let length = start.dist(end);
-    let Some(direction) = segment_direction(end - start) else { return };
-    let tokens = Tokens::get();
-    if let (Some(first), Some(last)) = (proj.to_screen(start + direction * head), proj.to_screen(end - direction * tail)) {
-        painter.line_segment([first, last], Stroke::new(2.0, tokens.manipulator));
-    }
-    for (key, label, base, axis, value, other) in [
-        ("start_offset", "ui.chamfer_start_offset", start, direction, head, tail),
-        ("end_offset", "ui.chamfer_end_offset", end, -direction, tail, head),
-    ] {
-        let Some(point) = proj.to_screen(base + axis * value) else { continue };
-        let offset = CHAMFER_OFFSET_MARKER;
-        let marker = point + offset;
-        crate::scenario::publish_handle(key, marker);
-        let response = ui
-            .interact(chamfer_handle_rect(marker), egui::Id::unique(("chamfer_extent", key)), egui::Sense::click_and_drag())
-            .backing_on_hover_text(solidcraft_ui_text::tr_label(label));
-        let hot = response.hovered() || response.dragged();
-        painter.line_segment([point, marker], Stroke::new(1.0, tokens.manipulator));
-        painter.rect_filled(egui::Rect::from_center_size(marker, vec2(8.0, 8.0)), 0.0, tokens.overlay);
-        painter.rect_stroke(
-            egui::Rect::from_center_size(marker, vec2(8.0, 8.0)),
-            0.0,
-            Stroke::new(2.0, if hot { tokens.accent } else { tokens.manipulator }),
-            egui::StrokeKind::Outside,
-        );
-        if hot {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        if response.dragged()
-            && let Some(pointer) = response.interact_pointer_pos()
-            && let Some(distance) = along(proj, pointer - offset, base, axis)
-        {
-            crate::tool_modifiers::set_manipulator_dragging(true);
-            let step = snap_step(app.cam.half_height());
-            let distance = if crate::tool_modifiers::manipulator_free() { distance } else { (distance / step).round() * step };
-            let distance = distance.clamp(0.0, (length - other - 1e-4).max(0.0));
-            dialog.extra.insert(key.into(), serde_json::json!(format_len(&app.session.doc, distance)));
-        }
-    }
 }
 
 /// Quick measurement's open X, Y and Z distances (#24308): the measured line and its X, Y and Z

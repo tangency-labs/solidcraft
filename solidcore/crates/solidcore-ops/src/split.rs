@@ -49,7 +49,7 @@ use solidcore::SolidError;
 use solidcore_convert::brep::Order;
 use solidcore_record::brep::Surface as RecordSurface;
 
-use crate::body::Body;
+use crate::body::{finish, Body, Expect};
 use crate::error::status;
 use crate::session::{run_on, with_body};
 use crate::{Error, Result};
@@ -413,28 +413,25 @@ pub fn planar_variable_chamfer(
         let Some(edge) = edges.first().and_then(|i| b.edge_list().get(*i)).copied() else {
             return Ok(Err(Error::Argument));
         };
-        let planar = match *profile {
-            [(0.0, a, b0), (1.0, c, d)]
-                if solidcore::blend::band_room::proportional_setbacks([a, b0], [c, d]) =>
-            {
-                Some([[a, b0], [c, d]])
+        let linear = solidcore::blend::band_room::linear_chamfer_profile(profile);
+        let profile = linear.as_ref().map_or(profile, |ends| ends.as_slice());
+        let sheet = (|| {
+            if let &[(0.0, a, b0), (1.0, c, d)] = profile {
+                if solidcore::blend::band_room::proportional_setbacks([a, b0], [c, d]) {
+                    let mut cutter = solidcore::blend::band_room::planar_chamfer_cutter(
+                        k,
+                        &mut b,
+                        edge,
+                        start.into(),
+                        facing.into(),
+                        flip,
+                        [[a, b0], [c, d]],
+                    )?;
+                    // Like split_body's back half, turn the sheet over to keep what's behind it.
+                    cutter.swap_uv(k)?;
+                    return Ok(sheet_on(k, cutter, b.tolerance())?.0);
+                }
             }
-            _ => None,
-        };
-        let sheet = if let Some(setbacks) = planar {
-            let mut cutter = solidcore::blend::band_room::planar_chamfer_cutter(
-                k,
-                &mut b,
-                edge,
-                start.into(),
-                facing.into(),
-                flip,
-                setbacks,
-            )?;
-            // As in the back half of split_body, turn the surface over to keep what's behind it.
-            cutter.swap_uv(k)?;
-            sheet_on(k, cutter, b.tolerance())?.0
-        } else {
             solidcore::blend::band_room::variable_chamfer_sheet(
                 k,
                 &mut b,
@@ -443,15 +440,41 @@ pub fn planar_variable_chamfer(
                 facing.into(),
                 flip,
                 profile,
-                smooth,
-            )?
+                smooth && linear.is_none(),
+            )
+        })();
+        let sheet = match sheet {
+            Ok(sheet) => sheet,
+            Err(SolidError::FilletRefused { fit, entity, .. }) => {
+                let point = |v| b.vertex(v).map(|v| [v.point.x, v.point.y, v.point.z]);
+                let face = match entity {
+                    Some(EntityRef::Vertex(v)) => Some(point(v)?),
+                    Some(EntityRef::Edge(e)) => solidcore::topology::edge::vertices(&b, e, None)?
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .map(point)
+                        .transpose()?,
+                    _ => None,
+                };
+                return Ok(Err(Error::TooLarge {
+                    size: fit.size,
+                    kind: crate::FitKind::Scale,
+                    at: Some(at),
+                    face,
+                    why: None,
+                    builds: false,
+                    below: None,
+                }));
+            }
+            Err(e) => return Err(e),
         };
         let part = match slice(k, body, sheet)? {
-            Ok(Some(part)) if is_manifold_solid(&part)? => part,
+            Ok(Some(part)) => part,
             Ok(_) => return Ok(Err(Error::NotSolid)),
             Err(e) => return Ok(Err(e)),
         };
-        Ok(Ok(part))
+        finish(k, part, Expect::SOLID)
     })??;
     Ok(Body::new(result))
 }

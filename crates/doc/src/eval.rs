@@ -19257,6 +19257,40 @@ pub fn blend_picks(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]
     out
 }
 
+fn chamfer_edge_vertices(body: &Body, edge: Vec3) -> Result<[u32; 2]> {
+    let edges = kernel::blend_edges(body, &[edge])?;
+    let [index] = edges.as_slice() else { return Err(DocError::Invalid("select one chamfer edge".into())) };
+    body.topology().edge_vertices(*index).ok_or_else(|| DocError::Invalid("the chamfer edge needs two endpoints".into()))
+}
+
+/// Name the end that takes profile position zero, before its coordinates can move.
+pub fn chamfer_start_vertex(st: &ModelState, body: &Option<crate::BodyName>, edge: Vec3, start: Vec3) -> Result<String> {
+    let index = blend_target(st, body, &[edge])?;
+    let mb = st.bodies.get(index).ok_or_else(|| DocError::Invalid("chamfer body not found".into()))?;
+    let [a, b] = chamfer_edge_vertices(&mb.body, edge)?;
+    let point = |v: u32| mb.body.record().vertices.get(v as usize).map(|p| Vec3::from(p.point));
+    let (Some(first), Some(last)) = (point(a), point(b)) else {
+        return Err(DocError::Invalid("chamfer endpoint not found".into()));
+    };
+    let v = if last.dist(start) < first.dist(start) { b } else { a };
+    crate::naming::vertex_name_index(mb)
+        .names
+        .get(v as usize)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .ok_or_else(|| DocError::Invalid("chamfer endpoint has no persistent name".into()))
+}
+
+/// Locate the named start vertex, but only if it still belongs to this edge.
+pub fn named_chamfer_start(mb: &ModelBody, edge: usize, name: &str) -> Option<Vec3> {
+    let vertices = mb.body.topology().edge_vertices(edge)?;
+    let v = crate::naming::vertex_name_index(mb).find_exact(name)?;
+    if !vertices.iter().any(|id| *id as usize == v) {
+        return None;
+    }
+    mb.body.record().vertices.get(v).map(|p| Vec3::from(p.point))
+}
+
 /// The stored pick sits on the axis of a round, not on an edge. The nearest edge within a
 /// quarter of the body is that round's tangency seam, which is a different edge (#775).
 fn pick_lies_on_a_round_axis(body: &Body, p: Vec3) -> bool {
@@ -20702,7 +20736,16 @@ fn blend_raw(
                 end_offset: length(&profile.end_offset)?.unwrap_or(0.0),
                 transition_length: length(&profile.transition_length)?,
             };
-            (kernel::chamfer_variable_two_distances(&mb.body, *edge, profile.start.0, &points, &options)?, input)
+            let start = if let Some(name) = &profile.start_vertex {
+                let picked = kernel::blend_edges(&mb.body, &[*edge])?;
+                picked
+                    .first()
+                    .and_then(|e| named_chamfer_start(mb, *e, name))
+                    .ok_or_else(|| DocError::Invalid("the variable chamfer's start endpoint could not be re-found; pick the edge again".into()))?
+            } else {
+                profile.start.0
+            };
+            (kernel::chamfer_variable_two_distances(&mb.body, *edge, start, &points, &options)?, input)
         }
         FeatureKind::Chamfer { distance2, angle, flip, .. } => {
             // what an earlier chamfer on this thread noted is not this one's

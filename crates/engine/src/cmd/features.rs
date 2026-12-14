@@ -13,8 +13,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{
-    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, opt_vec3, pattern_skip, req_expr, req_vec3, str_, string_list, string_list_or_default,
-    vec2, vec3,
+    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, opt_vec3, pattern_skip, req_expr, req_vec3, str_, string_list,
+    string_list_or_default, vec2, vec3,
 };
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
@@ -271,7 +271,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "type?: constant|variable (variable: one straight edge between planar faces, no angle or tangent chain); ",
             "start?: [x,y,z] near the end taking distance; end_distance?: expr; end_distance2?: expr (paired with distance2); ",
             "mid?: [[position 0…1, distance], …] or [[position, distance1, distance2], …], up to 98 points; smooth?: bool; ",
-            "start_offset?, end_offset?: length expr (uncut lengths, default 0); transition_length?: length expr (ramp at offset ends, default 10% of active length)",
+            "start_offset?, end_offset?: length expr (must be 0); transition_length is reserved and must be omitted",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.combine", "Combine", crate::checked!("solid.combine", combine)).begins_edit()
@@ -1621,6 +1621,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     check_drawn_material(&kind, "profiles")?;
     stable_profiles(s, &mut kind, exact_regions(p))?;
     stable_patch_loops(s, &mut kind);
+    if let FeatureKind::Chamfer { edges, body, profile: Some(profile), .. } = &mut kind
+        && let [edge] = edges.as_slice()
+    {
+        profile.start_vertex = Some(solidcraft_doc::chamfer_start_vertex(&before, body, edge.0, profile.start.0)?);
+    }
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
@@ -4708,15 +4713,19 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             if distance2.is_none() && p.get("end_distance2").is_some() {
                 return Err(bad(cmd, "`end_distance2` requires `distance2`"));
             }
-            let (start_offset, end_offset, transition_length) = (expr(p, "start_offset"), expr(p, "end_offset"), expr(p, "transition_length"));
-            for (key, value) in [
-                ("end_distance2", &end_distance2),
-                ("start_offset", &start_offset),
-                ("end_offset", &end_offset),
-                ("transition_length", &transition_length),
-            ] {
+            if p.get("transition_length").is_some() {
+                return Err(bad(cmd, "`transition_length` is not supported for variable chamfers"));
+            }
+            let (start_offset, end_offset) = (expr(p, "start_offset"), expr(p, "end_offset"));
+            if let Some(value) = &end_distance2 {
+                check_expr(s, value, Kind::Length, cmd, "end_distance2")?;
+            }
+            for (key, value) in [("start_offset", &start_offset), ("end_offset", &end_offset)] {
                 if let Some(value) = value {
-                    check_expr(s, value, Kind::Length, cmd, key)?;
+                    let offset = s.doc.eval(value, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+                    if offset != 0.0 {
+                        return Err(bad(cmd, format!("`{key}` must be zero: variable chamfers use the full edge")));
+                    }
                 } else if p.get(key).is_some() {
                     return Err(bad(cmd, format!("`{key}` must be a length expression")));
                 }
@@ -4752,13 +4761,14 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(solidcraft_doc::ChamferProfile {
                 start: Position(start),
+                start_vertex: None,
                 end_distance,
                 mid,
                 end_distance2,
                 mid2,
                 start_offset,
                 end_offset,
-                transition_length,
+                transition_length: None,
                 smooth: bool_(p, "smooth").unwrap_or(false),
             })
         }

@@ -95,9 +95,6 @@ pub trait ToolBody {
     }
 
     fn separator(&mut self) {}
-    fn chamfer_profile(&mut self, _extra: &mut serde_json::Map<String, serde_json::Value>, _size: &mut String, _second: Option<&mut String>) -> bool {
-        false
-    }
 
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)

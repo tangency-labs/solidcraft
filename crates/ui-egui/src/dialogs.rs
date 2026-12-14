@@ -9919,6 +9919,8 @@ pub(crate) struct ModeDrafts {
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    chamfer_points: Vec<crate::tool_form::draft_id::DraftId>,
+    chamfer_positions: Vec<String>,
 }
 
 impl ModeDrafts {
@@ -10313,8 +10315,8 @@ fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
         .collect()
 }
 
-pub(crate) const CHAMFER_TYPES: [&str; 3] = ["Equal Distance", "Two Distances", "Distance and Angle"];
-const SOLID_CHAMFER_TYPES: [&str; 4] = [CHAMFER_TYPES[0], CHAMFER_TYPES[1], CHAMFER_TYPES[2], "ui.chamfer_variable_distance"];
+pub(crate) const CHAMFER_TYPES: [&str; 4] = ["Equal Distance", "Two Distances", "Distance and Angle", "Variable Distance"];
+pub(crate) const CONSTANT_CHAMFER_TYPES: [&str; 3] = [CHAMFER_TYPES[0], CHAMFER_TYPES[1], CHAMFER_TYPES[2]];
 
 /// Variable chamfer works on one edge without changing the remembered constant-mode checkbox.
 fn blend_chain(kind: &Kind) -> bool {
@@ -12287,11 +12289,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         } else {
                             p["mid"] = json!(points);
                         }
-                        for key in ["start_offset", "end_offset", "transition_length"] {
-                            if let Some(value) = d.extra.get(key) {
-                                p[key] = value.clone();
-                            }
-                        }
                         p["smooth"] = json!(d.extra.get("smooth").and_then(Value::as_bool).unwrap_or(false));
                     }
                     _ => {}
@@ -13789,8 +13786,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 continue;
             }
-            // Variable chamfer fields are assembled above; don't leak its editor state, or its
-            // profile parameters after switching back to a constant chamfer.
+            // Variable chamfer fields are assembled above. Don't leak editor state, profile
+            // fields in constant mode, or legacy extent fields: applying the dialog always
+            // creates a full-length chamfer, even when editing an older feature.
             if cmd == "solid.chamfer"
                 && (k.starts_with("_chamfer_")
                     || matches!(
@@ -15791,21 +15789,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 d.extra.insert("mid".into(), json!(profile.mid));
                 d.extra.insert("two_distances".into(), json!(profile.end_distance2.is_some()));
                 d.extra.insert("mid2".into(), json!(profile.mid2));
-                for (key, value) in [
-                    ("end_distance2", &profile.end_distance2),
-                    ("start_offset", &profile.start_offset),
-                    ("end_offset", &profile.end_offset),
-                    ("transition_length", &profile.transition_length),
-                ] {
-                    if let Some(value) = value {
-                        d.extra.insert(key.into(), json!(value));
-                    }
+                if let Some(value) = &profile.end_distance2 {
+                    d.extra.insert("end_distance2".into(), json!(value));
                 }
                 d.extra.insert("smooth".into(), json!(profile.smooth));
                 let swapped = edges.first().and_then(|point| edge_pick(0, point.0)).is_some_and(|selection| {
-                    let Sel::Edge { body, .. } = &selection else { return false };
+                    let Sel::Edge { body, index, .. } = &selection else { return false };
                     let Some((first, last)) = chamfer_edge_ends(s, &selection) else { return false };
-                    let start = solidcraft_engine::doc::apply_point(&chamfer_edge_frame(s, body), profile.start.0);
+                    let start = profile
+                        .start_vertex
+                        .as_deref()
+                        .and_then(|name| {
+                            let world = crate::open_meshing::session_world(s);
+                            solidcraft_engine::doc::named_chamfer_start(world.body(body)?, *index, name)
+                        })
+                        .unwrap_or_else(|| solidcraft_engine::doc::apply_point(&chamfer_edge_frame(s, body), profile.start.0));
                     last.dist(start) < first.dist(start)
                 });
                 d.extra.insert("swap_ends".into(), json!(swapped));

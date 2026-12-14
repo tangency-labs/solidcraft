@@ -1323,6 +1323,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
+        | FeatureKind::Chamfer { profile: Some(_), .. }
         | FeatureKind::MeshConvert { .. }
         | FeatureKind::MeshReduce { .. }
         | FeatureKind::Repair { .. } => false,

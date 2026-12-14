@@ -23,10 +23,6 @@ impl<'a> DesktopToolBody<'a> {
 }
 
 impl ToolBody for DesktopToolBody<'_> {
-    fn chamfer_profile(&mut self, extra: &mut serde_json::Map<String, serde_json::Value>, size: &mut String, second: Option<&mut String>) -> bool {
-        super::super::dense::chamfer_profile_rows(self.ui, extra, size, second)
-    }
-
     fn picks(&mut self, picks: Picks<'_>) {
         let range = picks.roles();
         let show = |ui: &mut egui::Ui| input_rows_range(picks.dialog, ui, picks.session, self.names, range);

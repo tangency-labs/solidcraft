@@ -30,11 +30,12 @@
 //! has lower end 0. An end of the edge is square, closes to a point, or leans as its side's
 //! far end lies within, before or past the plane square to the edge at the end vertex, by the
 //! edges' tolerance, proved ([`Bounded::at_most`]); where the bounds do not decide it the end
-//! is [`EndRoom::Undecided`]. Deviations from SolidCraft: a curved side at an end is not
+//! is [`EndRoom::Undecided`]. Deviations from SolidCraft: chamfer clearance subdivides a
+//! setback span at most eight times before refusing an unresolved intersection. A curved side at an end is not
 //! taken as closing to a point (its lean is not measured); the faces are the kernel's, not
 //! chorded polylines. No recursion.
 
-use crate::blend::fillet_executive::FilletLaw;
+use crate::blend::fillet_executive::{FilletLaw, FitKind, FitSize};
 use crate::blend::round_room::{refused, RoundRefusal};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::certified::{unit, unit_error, unit_error_of, Bounded, Verdict};
@@ -592,6 +593,22 @@ pub fn proportional_setbacks([a, b]: [f64; 2], [c, d]: [f64; 2]) -> bool {
     ad.is_finite() && bc.is_finite() && (ad - bc).abs() <= gamma(3) * ad.max(bc)
 }
 
+/// End stations of a valid profile whose two setbacks are affine in the station.
+pub fn linear_chamfer_profile(profile: &[(f64, f64, f64)]) -> Option<[(f64, f64, f64); 2]> {
+    let &[first @ (0.0, a, b), .., last @ (1.0, c, d)] = profile else {
+        return None;
+    };
+    let on_line = |t: f64, value: f64, from: f64, to: f64| {
+        value > 0.0 && (value - (from + t * (to - from))).abs() <= 1e-12 * from.max(to)
+    };
+    (profile.len() <= 100
+        && profile.windows(2).all(|p| matches!(p, [a, b] if a.0 < b.0))
+        && profile
+            .iter()
+            .all(|&(t, left, right)| on_line(t, left, a, c) && on_line(t, right, b, d)))
+    .then_some([first, last])
+}
+
 fn chamfer_frame(
     k: &Kernel,
     b: &mut Brep,
@@ -621,10 +638,10 @@ fn chamfer_frame(
     if !(n.dot(u) < 0.0 && m.dot(t) < 0.0) {
         return Err(unsupported("a variable chamfer needs a convex edge"));
     }
-    let (t, u) = if (n.dot(facing) >= m.dot(facing)) != flip {
-        (t, u)
-    } else {
+    let (t, u) = if (n.dot(facing) >= m.dot(facing)) == flip {
         (u, t)
+    } else {
+        (t, u)
     };
     for (i, v) in band.v.into_iter().enumerate() {
         if crate::topology::vertex::edges(b, v, None)?.len() != 3
@@ -669,6 +686,48 @@ fn chamfer_plane_bounds(
             "the setback rails do not define a resolved cut plane",
         ));
     }
+    let bbox = chamfer_polyhedral_bounds(b)?;
+    let run = q - p;
+    let mut limit = 1.0;
+    let mut limiting = None;
+    for v in brep::vertices(b, None)? {
+        let vertex = b.vertex(v)?;
+        if band.v.contains(&v) || signed(vertex.point).hi() < -tol.max(vertex.tolerance) {
+            continue;
+        }
+        let station = (vertex.point - p).dot(run) / run.dot(run);
+        let depth = signed(p + station * run).lo();
+        let scale = if depth > tol {
+            (1.0 - (signed(vertex.point).hi() + 2.0 * tol.max(vertex.tolerance)) / depth).max(0.0)
+        } else {
+            0.0
+        };
+        if scale < limit {
+            limit = scale;
+            limiting = Some(v);
+        }
+    }
+    if let Some(v) = limiting {
+        return Err(chamfer_clearance(band, crate::EntityRef::Vertex(v), limit));
+    }
+    Ok((bbox, p0, normal))
+}
+
+fn chamfer_clearance(band: &EdgeBand, entity: crate::EntityRef, scale: f64) -> SolidError {
+    SolidError::FilletRefused {
+        operation: OP,
+        code: crate::error::SM_ERR,
+        entity: Some(entity),
+        reason: None,
+        fit: FitSize {
+            size: scale,
+            edge: Some(band.edge),
+            kind: FitKind::Scale,
+        },
+    }
+}
+
+fn chamfer_polyhedral_bounds(b: &Brep) -> Result<Extent3d> {
     for &f in b.face_list() {
         if !matches!(
             b.face(f)?.surface.as_ref().map(Surface::kind),
@@ -687,18 +746,128 @@ fn chamfer_plane_bounds(
     }
     let mut bbox = Extent3d::new();
     for v in brep::vertices(b, None)? {
-        let point = b.vertex(v)?.point;
-        let kept = signed(point).hi() < -tol.max(b.vertex(v)?.tolerance);
-        if !band.v.contains(&v) && !kept {
-            return Err(unsupported("the chamfer's plane reaches another vertex"));
-        }
-        bbox.add_point(point);
+        bbox.add_point(b.vertex(v)?.point);
     }
-    Ok((bbox, p0, normal))
+    Ok(bbox)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sheet_bounds(
+    b: &Brep,
+    band: &EdgeBand,
+    p: Point3,
+    q: Point3,
+    t: Vec3,
+    u: Vec3,
+    controls: &[Vec3],
+    cubic: bool,
+) -> Result<Extent3d> {
+    let bounds = chamfer_polyhedral_bounds(b)?;
+    let run = q - p;
+    let angle = t.dot(u);
+    let gram = 1.0 - angle * angle;
+    if gram <= 1e-12 {
+        return Err(unsupported("the chamfer's cross section is unresolved"));
+    }
+    let coords = |point: Point3| {
+        let d = point - p;
+        let (x, y) = (d.dot(t), d.dot(u));
+        Vec3::new(
+            d.dot(run) / run.dot(run),
+            (x - angle * y) / gram,
+            (y - angle * x) / gram,
+        )
+    };
+    let spans = if cubic {
+        controls.windows(4).step_by(3)
+    } else {
+        controls.windows(2).step_by(1)
+    };
+    for &e in b.edge_list() {
+        let vertices = edge::vertices(b, e, None)?;
+        let [Some(a), Some(z)] = vertices.as_slice() else {
+            return Err(unsupported(
+                "a polyhedral chamfer needs edges with two vertices",
+            ));
+        };
+        // The selected edge and its four cap edges are the only edges the cut may trim.
+        if band.v.contains(a) || band.v.contains(z) {
+            continue;
+        }
+        let (va, vz) = (b.vertex(*a)?, b.vertex(*z)?);
+        let (mut from, mut to) = (coords(va.point), coords(vz.point));
+        if from.x > to.x {
+            std::mem::swap(&mut from, &mut to);
+        }
+        let tol = (b.tolerance().max(va.tolerance).max(vz.tolerance)
+            + gamma(24) * (max_abs(p) + max_abs(va.point) + max_abs(vz.point)))
+            / gram;
+        if spans
+            .clone()
+            .any(|span| !chamfer_span_clear(span, from, to, tol, 8))
+        {
+            return Err(chamfer_clearance(band, crate::EntityRef::Edge(e), 0.0));
+        }
+    }
+    Ok(bounds)
+}
+
+fn chamfer_span_clear(span: &[Vec3], from: Vec3, to: Vec3, tol: f64, depth: u8) -> bool {
+    let [first, .., last] = span else {
+        return false;
+    };
+    let lo = first.x.max(from.x);
+    let hi = last.x.min(to.x);
+    if lo > hi {
+        return true;
+    }
+    let range = |value: fn(&Vec3) -> f64| {
+        span.iter()
+            .map(value)
+            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            })
+    };
+    let (a, b) = (range(|c| c.y), range(|c| c.z));
+    let lower = |value: f64, (lo, hi): (f64, f64)| {
+        let value = value - tol;
+        value / if value >= 0.0 { hi } else { lo }
+    };
+    let kept = |r: Vec3| lower(r.y, a) + lower(r.z, b) > 1.0 + gamma(8);
+    let (left, right) = if to.x - from.x > 0.0 {
+        let at = |s| from + ((s - from.x) / (to.x - from.x)) * (to - from);
+        (at(lo), at(hi))
+    } else {
+        (from, to)
+    };
+    if kept(left) && kept(right) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    // The control hull encloses the setback on the whole interval. Halve it before
+    // refusing when a steep profile and the body edge leave room at different stations.
+    let mid = |a: Vec3, b: Vec3| 0.5 * (a + b);
+    let halves = match *span {
+        [a, b] => {
+            let m = mid(a, b);
+            return chamfer_span_clear(&[a, m], from, to, tol, depth - 1)
+                && chamfer_span_clear(&[m, b], from, to, tol, depth - 1);
+        }
+        [a, b, c, d] => {
+            let (ab, bc, cd) = (mid(a, b), mid(b, c), mid(c, d));
+            let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+            let m = mid(abc, bcd);
+            ([a, ab, abc, m], [m, bcd, cd, d])
+        }
+        _ => return false,
+    };
+    chamfer_span_clear(&halves.0, from, to, tol, depth - 1)
+        && chamfer_span_clear(&halves.1, from, to, tol, depth - 1)
 }
 
 /// Join exact ruled strips or build a cubic ruled sheet through the requested stations.
-/// A plane at the largest control setbacks bounds the whole removed wedge.
 ///
 /// # Errors
 /// Refuses unresolved spans, nonpositive setbacks, and bodies outside
@@ -728,7 +897,6 @@ pub fn variable_chamfer_sheet(
     {
         return Err(unsupported("invalid chamfer sheet stations"));
     }
-    let mut max: f64 = 0.0;
     for &(station, left, right) in profile {
         if !(station.is_finite()
             && left.is_finite()
@@ -738,7 +906,6 @@ pub fn variable_chamfer_sheet(
         {
             return Err(unsupported("the two setbacks must be finite and positive"));
         }
-        max = max.max(left);
     }
     let (band, p, q, t, u) = chamfer_frame(k, b, edge, start, facing, flip)?;
     let run = q - p;
@@ -760,35 +927,14 @@ pub fn variable_chamfer_sheet(
         return independent_chamfer_sheet(k, b, &band, p, q, t, u, profile, over, smooth);
     }
     let axis = (*b0 * u - *a * t).unitize()?;
-    let scale = b0 / a;
-    let extended = |at: f64, first: (f64, f64, f64), next: (f64, f64, f64)| {
-        first.1 + (at - first.0) * (next.1 - first.1) / (next.0 - first.0)
+    let (controls, knots) = chamfer_controls(profile, over, smooth)?;
+    let bounds = chamfer_sheet_bounds(b, &band, p, q, t, u, &controls, !knots.is_empty())?;
+    let outward = run.cross(axis);
+    let outward = if outward.dot(t) > 0.0 {
+        -outward
+    } else {
+        outward
     };
-    let ([first, second, ..], [.., previous, last]) = (profile, profile) else {
-        return Err(unsupported("a chamfer sheet needs two ends"));
-    };
-    let cubic = smooth.then(|| smooth_chamfer_controls(profile, over));
-    let (before, after) = (
-        extended(-over, *first, *second),
-        extended(1.0 + over, *last, *previous),
-    );
-    if !(before.is_finite() && after.is_finite() && before > 0.0 && after > 0.0) {
-        return Err(unsupported(
-            "a chamfer span is too short to cross its end face",
-        ));
-    }
-    max = max.max(before).max(after);
-    if let Some((controls, _)) = &cubic {
-        for control in controls {
-            if !(control.x.is_finite() && control.y.is_finite() && control.y > 0.0) {
-                return Err(unsupported(
-                    "the smooth chamfer's setback control polygon must stay positive",
-                ));
-            }
-            max = max.max(control.y);
-        }
-    }
-    let (bounds, _, outward) = chamfer_plane_bounds(b, &band, p, q, t, u, [[max, max * scale]; 2])?;
     let width = 2.0 * bounds.max_distance_to_point(p);
     // Centre each rectangle on its setback chord's perpendicular to share the same trim
     // line, including both endpoints of that line, with the adjacent rectangle.
@@ -801,7 +947,7 @@ pub fn variable_chamfer_sheet(
     } else {
         axis
     };
-    if let Some((controls, knots)) = cubic {
+    if !knots.is_empty() {
         let rows = controls
             .into_iter()
             .map(|control| {
@@ -818,19 +964,7 @@ pub fn variable_chamfer_sheet(
     }
 
     let mut sheet = crate::topology::brep::p3::new_brep(k, width, width / tol)?;
-    let centres: Vec<_> = profile
-        .iter()
-        .enumerate()
-        .map(|(i, &(at, depth, _))| {
-            if i == 0 {
-                centre(-over, before)
-            } else if i + 1 == profile.len() {
-                centre(1.0 + over, after)
-            } else {
-                centre(at, depth)
-            }
-        })
-        .collect();
+    let centres: Vec<_> = controls.iter().map(|c| centre(c.x, c.y)).collect();
     for pair in centres.windows(2) {
         k.check_cancelled(OP)?;
         let &[from, to] = pair else { continue };
@@ -843,7 +977,7 @@ pub fn variable_chamfer_sheet(
         let surface = Surface::new(SurfaceKind::Plane(plane));
         crate::topology::brep::sheet::face_on(k, &mut sheet, surface, &domain)?;
     }
-    stitch_chamfer_sheet(k, sheet, tol, profile.len())
+    stitch_chamfer_sheet(k, sheet, tol, controls.len())
 }
 
 fn stitch_chamfer_sheet(
@@ -860,6 +994,40 @@ fn stitch_chamfer_sheet(
     Ok(sheet)
 }
 
+fn chamfer_controls(
+    profile: &[(f64, f64, f64)],
+    over: f64,
+    smooth: bool,
+) -> Result<(Vec<Vec3>, Vec<f64>)> {
+    let (controls, knots) = if smooth && profile.len() > 2 {
+        smooth_chamfer_controls(profile, over)
+    } else {
+        let mut points: Vec<_> = profile
+            .iter()
+            .map(|&(s, a, b)| Vec3::new(s, a, b))
+            .collect();
+        let ([head, ..], [.., tail]) = (points.as_slice(), points.as_slice()) else {
+            return Err(unsupported("a chamfer sheet needs two stations"));
+        };
+        let (before, after) = (
+            Vec3::new(-over, head.y, head.z),
+            Vec3::new(1.0 + over, tail.y, tail.z),
+        );
+        points.insert(0, before);
+        points.push(after);
+        (points, Vec::new())
+    };
+    if controls
+        .iter()
+        .any(|c| !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.y > 0.0 && c.z > 0.0))
+    {
+        return Err(unsupported(
+            "the chamfer's setback control polygon must stay positive",
+        ));
+    }
+    Ok((controls, knots))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn independent_chamfer_sheet(
     k: &mut Kernel,
@@ -873,39 +1041,13 @@ fn independent_chamfer_sheet(
     over: f64,
     smooth: bool,
 ) -> Result<Brep> {
-    let (controls, knots) = if smooth && profile.len() > 2 {
-        smooth_chamfer_controls(profile, over)
-    } else {
-        let mut points: Vec<_> = profile
-            .iter()
-            .map(|&(s, a, b)| Vec3::new(s, a, b))
-            .collect();
-        let ([head, next, ..], [.., previous, tail]) = (points.as_slice(), points.as_slice())
-        else {
-            return Err(unsupported("a chamfer sheet needs two stations"));
-        };
-        let before = *head - (over / (next.x - head.x)) * (*next - *head);
-        let after = *tail + (over / (tail.x - previous.x)) * (*tail - *previous);
-        let [head, .., tail] = points.as_mut_slice() else {
-            return Err(unsupported("a chamfer sheet needs two stations"));
-        };
-        *head = before;
-        *tail = after;
-        (points, Vec::new())
-    };
+    let (controls, knots) = chamfer_controls(profile, over, smooth)?;
     let across = (u - t).unitize()?;
-    let mut max = [0.0_f64; 2];
     let mut min_chord = f64::INFINITY;
     for &c in &controls {
-        if !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.y > 0.0 && c.z > 0.0) {
-            return Err(unsupported(
-                "the chamfer's setback control polygon must stay positive",
-            ));
-        }
-        max = [max[0].max(c.y), max[1].max(c.z)];
         min_chord = min_chord.min((c.z * u - c.y * t).dot(across));
     }
-    let (bounds, _, outward) = chamfer_plane_bounds(b, band, p, q, t, u, [max; 2])?;
+    let bounds = chamfer_sheet_bounds(b, band, p, q, t, u, &controls, !knots.is_empty())?;
     let tol = b.tolerance();
     let width = 2.0 * bounds.max_distance_to_point(p);
     let extension = width / min_chord;
@@ -913,7 +1055,7 @@ fn independent_chamfer_sheet(
         return Err(unsupported("the chamfer's setback chord is unresolved"));
     }
     let run = q - p;
-    let reverse = run.cross(across).dot(outward) > 0.0;
+    let reverse = run.cross(across).dot(t) < 0.0;
     // Affine extension in the ruled direction preserves both rails and makes every
     // cross-section span the body, even when its chord rotates between stations.
     let row = |c: Vec3| {
@@ -956,11 +1098,11 @@ fn independent_chamfer_sheet(
 
 fn smooth_chamfer_controls(profile: &[(f64, f64, f64)], over: f64) -> (Vec<Vec3>, Vec<f64>) {
     use super::fillet_section::form::{hermite_knots, hermite_points_sided};
-    let mut points: Vec<_> = profile
+    let points: Vec<_> = profile
         .iter()
         .map(|&(s, left, right)| Vec3::new(s, left, right))
         .collect();
-    let mut slopes: Vec<_> = points
+    let slopes: Vec<_> = points
         .iter()
         .enumerate()
         .map(|(i, point)| {
@@ -988,17 +1130,26 @@ fn smooth_chamfer_controls(profile: &[(f64, f64, f64)], over: f64) -> (Vec<Vec3>
             )
         })
         .collect();
-    // Continue the endpoint tangents past the end faces without changing the user spans.
-    if let (Some(&head), Some(&tail), Some(&start), Some(&end)) =
-        (points.first(), points.last(), slopes.first(), slopes.last())
-    {
-        points.insert(0, head - over * start);
-        points.push(tail + over * end);
-        slopes.insert(0, start);
-        slopes.push(end);
+    let mut stations: Vec<_> = points.iter().map(|p| p.x).collect();
+    let mut controls = hermite_points_sided(&stations, &points, &slopes, &slopes);
+    // Extend the end polynomials themselves: a knot on a cap leaves a kink and tiny trims.
+    let extend = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+        let fraction = -over / (d.x - a.x).abs();
+        let mix = |p: Vec3, q: Vec3| p + fraction * (q - p);
+        let (ab, bc, cd) = (mix(a, b), mix(b, c), mix(c, d));
+        let (abc, bcd) = (mix(ab, bc), mix(bc, cd));
+        [mix(abc, bcd), bcd, cd]
+    };
+    if let [a, b, c, d, ..] = controls.as_mut_slice() {
+        [*a, *b, *c] = extend(*a, *b, *c, *d);
     }
-    let stations: Vec<_> = points.iter().map(|p| p.x).collect();
-    let controls = hermite_points_sided(&stations, &points, &slopes, &slopes);
+    if let [.., d, c, b, a] = controls.as_mut_slice() {
+        [*a, *b, *c] = extend(*a, *b, *c, *d);
+    }
+    if let [first, .., last] = stations.as_mut_slice() {
+        *first -= over;
+        *last += over;
+    }
     let (knots, counts) = hermite_knots(&stations);
     (
         controls,
