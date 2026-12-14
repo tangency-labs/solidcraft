@@ -45,7 +45,8 @@ pub mod profile;
 /// Planar projections and outlines: plain data in `cad-values`, under the record's path.
 pub use cad_values::projection;
 pub mod step;
-pub mod threads;
+/// Screw threads of the catalogue as data: plain data in `cad-values`, under the record's path.
+pub use cad_values::threads;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;

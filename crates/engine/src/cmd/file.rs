@@ -3311,7 +3311,9 @@ fn write(
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
     // An exploded view shown saves as before: its placements aren't the design's.
     if s.moved_uncaptured() {
-        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| s.pending_moves.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+        // Not the parts a shown view moves beside them.
+        let own = s.uncaptured_moves();
+        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
         return Err(EngineError::Other(format!(
             "{path}: {} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then save",
             moved.join(", ")
@@ -9038,8 +9040,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #30315: Undo puts a shown view's placements back without the view's own record of them
-    /// (`Session::exploded`); they are still display only, so the save keeps the cache.
+    /// #30315: Undo puts a shown view's placements back, with the view's own record of them
+    /// (`Session::exploded`); they are display only, so the save keeps the cache.
     #[test]
     fn a_view_shown_again_by_undo_saves_with_the_model_cache() {
         let mut s = Session::default();
@@ -9054,7 +9056,7 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("solid.box", &json!({"corner": [0, 40, 0], "length": 5, "width": 5, "height": 5, "body_name": "Extra"})).unwrap();
         s.execute("explode.show", &json!({})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
-        assert!(s.exploded.is_empty() && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
+        assert!(s.exploded == s.pending_moves && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
         assert!(s.model.state().bodies.iter().all(|b| b.name != "Extra"), "the edit is undone");
         assert_a_shown_view_saves_the_assembled_cache(&mut s, "undo");
     }
