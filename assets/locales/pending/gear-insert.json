@@ -59,7 +59,7 @@
     "gear.teeth": "Zähnezahl",
     "gear.tip_diameter": "Kopfkreisdurchmesser",
     "help.gear.edit": "Bearbeitet ein eingefügtes Zahnrad: Modul, Zähnezahl, Eingriffswinkel, Breite, Schrägung, Kopfspiel, Verrundung oder Bohrung ändern, und das Zahnrad wird an Ort und Stelle neu aufgebaut. Nutzen Sie es statt Löschen und erneut Einfügen, damit der Rest des Entwurfs seine Bezüge behält.",
-    "help.gear.insert": "Fügt ein Evolventen-Stirnrad (gerad- oder schrägverzahnt), außen- oder innenverzahnt, als neues Bauteil ein. Sie geben Modul, Zähnezahl, Eingriffswinkel und Zahnbreite an und können einen Schrägungswinkel, Doppelschrägverzahnung, eine Wellenbohrung oder einen Innenkranz hinzufügen; die Zähne werden wie jedes andere Feature skizziert und gesweept."
+    "help.gear.insert": "Fügt ein Evolventen-Stirnrad (gerad- oder schrägverzahnt), außen- oder innenverzahnt, als neues Bauteil ein. Sie geben Modul, Zähnezahl, Eingriffswinkel und Zahnbreite an und können einen Schrägungswinkel, Doppelschrägverzahnung, eine Wellenbohrung oder einen Innenkranz hinzufügen; die Zähne werden wie jedes andere Merkmal skizziert und gesweept."
   },
   "en": {
     "cmd.gear_edit": "Edit Gear",
