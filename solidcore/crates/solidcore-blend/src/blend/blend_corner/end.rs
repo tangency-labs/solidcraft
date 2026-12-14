@@ -60,7 +60,7 @@ use crate::blend::fillet_corner::topology::{
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletEdgeType, FilletSolverId, FilletVertexType,
 };
-use crate::blend::fillet_geom::p2::{SrfSrfOptions, srf_srf_intersection};
+use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_solver::p1::{FilletSolver, OffsetSurfaceSlot};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -69,22 +69,22 @@ use crate::error::blend::{
     BlendFailure, CornerInput, CornerShape, CornerStep, FilletSetUp, SolverFailure,
 };
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Result, SM_ERR_NULL_POINTER, SolidError};
+use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{BIG_DOUBLE, EFF_ZERO, PI, Point3, Vec3, rad_to_deg};
+use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
-use crate::query::face::p1::{Point3dClassifyOptions, point_3d_classify};
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId, edge, vertex};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::blend_corner::end";
 
@@ -812,7 +812,7 @@ fn run_on_leaves_the_part(
     leave: Vec3,
 ) -> Result<bool> {
     use crate::curve::curve::CurveKind;
-    use crate::topology::edgeuse::p3::{BinormalOptions, evaluate_binormal};
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
     k.check_cancelled(OP)?;
     let fil_radial = radial_of(target, fil_eu)?;
     let other_radial = radial_of(target, other_eu)?;
@@ -3491,7 +3491,7 @@ fn cap_edge_heading(
     face: FaceId,
     cap: &crate::surface::surface::Surface,
 ) -> Result<Option<Vec3>> {
-    use crate::topology::edgeuse::p3::{BinormalOptions, evaluate_binormal};
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
     let crate::surface::surface::p2::SurfaceKind::Plane(plane) = cap.kind() else {
         return Ok(None);
     };
@@ -5261,14 +5261,12 @@ mod tests {
     fn a_failed_roll_over_test_keeps_main_s_refusal_but_passes_cancellation_on() {
         let (pseudo, g_end) = pseudo_with_vertex(FilStatus::Processed);
         assert!(!rolls_over(&pseudo, Some(g_end), &FailingSolvers(lookup_failed)).unwrap());
-        assert!(
-            !rolls_over(
-                &pseudo,
-                Some(VertexId::from_index(7)),
-                &FailingSolvers(lookup_failed)
-            )
-            .unwrap()
-        );
+        assert!(!rolls_over(
+            &pseudo,
+            Some(VertexId::from_index(7)),
+            &FailingSolvers(lookup_failed)
+        )
+        .unwrap());
         assert!(matches!(
             rolls_over(&pseudo, Some(g_end), &FailingSolvers(cancelled)),
             Err(SolidError::Cancelled { .. })

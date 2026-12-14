@@ -6,7 +6,7 @@
 //! part's material within it is the ring the chamfer takes off the bore as it was before it
 //! was threaded and nothing else, and cuts it.
 
-use solidcore::blend::rim_cone::{RimCone, plan, threaded_rim};
+use solidcore::blend::rim_cone::{plan, threaded_rim, RimCone};
 use solidcore::math::{Point3, Vec3};
 use solidcore::topology::{Brep, EdgeId};
 
@@ -14,7 +14,7 @@ use super::done;
 use crate::body::{Body, Contract, Expect, Proof};
 use crate::boolean::boolean;
 use crate::session::{read_body, with_body};
-use crate::sweep::{Curve, revolve};
+use crate::sweep::{revolve, Curve};
 use crate::{BooleanOp, Error, FitKind, Result, RoomReason};
 
 /// The equal chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order),
@@ -294,7 +294,7 @@ fn tool(cone: &RimCone) -> Result<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::{Blend, Corners, blend};
+    use crate::blend::{blend, Blend, Corners};
     use crate::session;
 
     /// A rod of radius 6, 3.5 long, threaded M12 x 1.75 as in `stitch`'s
