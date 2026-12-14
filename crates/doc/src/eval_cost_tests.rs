@@ -4213,6 +4213,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4279,6 +4280,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4381,6 +4383,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     }
@@ -4600,7 +4603,8 @@ fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
         assert_eq!(state.bodies.len(), 1);
         let flanks = state.bodies[0]
             .body
-            .record()
+            .try_record()
+            .unwrap()
             .faces
             .iter()
             .filter(|f| {
@@ -5624,10 +5628,10 @@ fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
     // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
     // that comes from outside the kernel, not one the kernel builds itself (#23997).
-    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.try_record().unwrap().shells.len()));
     assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
-    let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
+    let shells: Vec<usize> = joined.iter().map(|t| t.body.try_record().unwrap().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);
     assert_eq!(joined.iter().map(|t| t.body.face_count()).sum::<usize>(), 6 * 1100);
 }
@@ -8071,6 +8075,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8317,6 +8322,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8449,6 +8455,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -11246,6 +11253,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -11796,6 +11804,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -11884,6 +11893,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -12955,6 +12965,7 @@ fn saved_named_body_pattern_without_marker_rebuilds() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: true,
                 body_name_template: None,
@@ -13613,6 +13624,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -13888,6 +13900,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -14304,6 +14317,76 @@ fn kept_results_are_bounded_by_bytes() {
     assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
     kept.put(2, &e, 1);
     assert_eq!((kept.len(), kept.bytes()), (2, 6));
+}
+
+/// The stores a batch's rebuilds keep their results in (`KeptResults::rebuilt`, one per
+/// `timeline.compute_all`) are charged against the one byte budget of the store they were rebuilt
+/// from: however many rebuilds, what they keep together stays within it. A result kept again is
+/// charged only what it grew by, and a store dropped gives its bytes back.
+#[test]
+fn rebuilt_kept_results_share_one_byte_budget() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(10);
+    let child = parent.rebuilt();
+    assert!(Arc::ptr_eq(&child, &parent.rebuilt()), "one store per rebuild");
+    let grandchild = child.rebuilt();
+    parent.put(1, &e, 4);
+    child.put(2, &e, 4);
+    grandchild.put(3, &e, 4);
+    assert_eq!((grandchild.len(), grandchild.held_bytes()), (0, 8), "past the shared budget, nothing more is kept");
+    grandchild.put(4, &e, 2);
+    assert_eq!((grandchild.len(), parent.held_bytes()), (1, 10), "what still fits is kept");
+    child.put(2, &e, 5);
+    assert_eq!((child.bytes(), child.held_bytes()), (4, 10), "kept again holding more than is left: the earlier one stays");
+    child.put(2, &e, 1);
+    assert_eq!((child.bytes(), child.held_bytes()), (1, 7), "kept again holding less: charged anew");
+    assert_eq!(parent.bytes() + child.bytes() + grandchild.bytes(), parent.held_bytes());
+    drop(parent);
+    assert_eq!(child.held_bytes(), 3, "a store dropped gives back what it held");
+}
+
+/// A rename forgets the kept results that quote the old name, and gives the bytes they held back
+/// to the budget the store shares with the stores rebuilt from it: a rename does not leave the
+/// rest of the batch less room to keep its results in.
+#[test]
+fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
+    use super::CachedEval;
+    let result = |warning: Option<&str>| CachedEval {
+        error: None,
+        error_code: None,
+        warning: warning.map(str::to_string),
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(100);
+    let child = parent.rebuilt();
+    parent.put(1, &result(Some("`Pad` suppressed and not copied")), 30);
+    parent.put(2, &result(None), 20);
+    child.put(3, &result(None), 10);
+    assert_eq!(parent.held_bytes(), 60);
+    parent.forget_renamed(7, "Pad");
+    assert_eq!((parent.len(), parent.bytes()), (1, 20), "the result quoting the old name is forgotten");
+    assert_eq!(child.held_bytes(), 30, "its bytes go back to the shared budget");
+    child.put(4, &result(None), 70);
+    assert_eq!((child.len(), child.held_bytes()), (2, 100), "and a rebuilt store can keep them again");
+    assert_eq!(parent.bytes() + child.bytes(), parent.held_bytes());
 }
 
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
@@ -15545,7 +15628,7 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
         return;
     }
     let mut imported = Document::new("refused round");
-    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = imported.add_feature(kind, Some("Block")).unwrap();
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];

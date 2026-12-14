@@ -137,6 +137,34 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// The keys whose values name bodies, wherever they are in a command's params: a body name given
+/// with spaces around it is looked up without them. Every `Body` key of `table` is here.
+pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "against",
+    "as_mesh",
+    "bodies",
+    "body",
+    "exclude_pairs",
+    "face_body",
+    "ignore",
+    "keep_body",
+    "part",
+    "participants",
+    "path_body",
+    "slot_plate",
+    "slot_plates",
+    "source_body",
+    "tab_plate",
+    "tab_plates",
+    "target",
+    "target_bodies",
+    "target_body",
+    "targets",
+    "tool",
+    "tool_bodies",
+    "tools",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -1752,15 +1780,10 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
-    // These edits choose their references before the feature they replace. Later cuts and
-    // removals must not hide an owner, or force its points into the active component's frame.
-    let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
-        && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
-    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
-        edit_target().map(|feature| s.model.state_before(feature.id))
-    } else {
-        None
-    };
+    // An edit chooses its references before the feature it replaces. That feature's own result
+    // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
+    // or force its points into the active component's frame.
+    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| s.model.state_before(feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
@@ -1881,7 +1904,7 @@ fn map_local(s: &Session, world: &solidcraft_doc::ModelState, id: &str, params: 
     map_local_with_input(s, world, id, params, None, None)
 }
 
-/// A grouped Thread edit or a Split Body name selector uses the bodies present at the feature's input.
+/// An edit (`timeline.redefine`) reads the bodies present at the feature's input.
 /// A copied Move keeps the source placements captured by the existing feature.
 fn map_local_with_input(
     s: &Session,

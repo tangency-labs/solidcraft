@@ -11159,6 +11159,47 @@ fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
     c
 }
 
+/// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about
+/// its centre, shelled inward open at its top. The ball's face at each upright edge is narrow
+/// half way up, and past a small wall the insets of the two sides meet there before the ball's
+/// inset does: its loop crosses itself, and the piece between the two crossings is none of the
+/// cavity's. The insets of the sides pass through each other along that piece, but both were
+/// carried on past it by a strip as wide as the wall, whose ends fell beside the corners they
+/// meet in, and the merge was refused. The closed shell, which makes no strips, built.
+///
+/// The body is convex, so the cavity is the block and the ball each moved in by the wall, up to
+/// the open top; the volumes are that difference by Simpson's rule over 200 000 slices. The body
+/// goes through its record, as SolidCraft hands it over.
+#[test]
+fn a_block_rounded_by_a_ball_shells_open_at_its_top_past_the_wall_its_sides_meet_at() {
+    all_fixes();
+    let cases = [
+        (35.95, 1.0, 7036.602915),
+        (36.0, 0.5, 3588.964138),
+        (36.0, 1.0, 7040.771951),
+        (36.0, 2.0, 13536.816912),
+    ];
+    for (radius, wall, volume) in cases {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let body = Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+        let o = order(&body);
+        let open = face(&body, &o, |bx| (bx.min().z - 25.0).abs() < 1e-9);
+        let what = format!("ball {radius}, wall {wall}");
+        shell_with(&body, &o, &[open], -wall, Contract::Closed)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let check = body.check(crate::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{what}: {check}");
+        let got = body.volume(1e-9).unwrap();
+        assert!(rel(got, volume) < 1e-8, "{what}: {got} for {volume}");
+    }
+}
+
 /// solidcraft#17882: the box 0 <= x <= 10, |y| <= 6, 0 <= z <= 14, its top edge at y = 6 rounded
 /// `r`, less the hole of radius 2.5 through it about x = 5, y = 0; with its top face (z = 14),
 /// by its record index.
