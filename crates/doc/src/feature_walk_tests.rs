@@ -177,6 +177,27 @@ fn references_match_the_golden_record() {
     check_golden("golden_refs.txt", GOLDEN_REFS, &ref_record());
 }
 
+/// #31340: a face pick that keeps the body it was picked on (a split body's cut face, whose
+/// name both halves hold) names that body as a reference, so a copy and a rename rewrite it
+/// with the body; a face pick without one has no body to rewrite.
+#[test]
+fn a_face_picks_body_is_remapped_with_the_body() {
+    use crate::construct::GeoRef;
+    let face = |body: Option<&str>| {
+        Box::new(GeoRef::Face {
+            at: cad_values::Vec3::new(10.0, 20.0, 5.0),
+            name: Some("F2:section".into()),
+            body: body.map(|b| crate::BodyName(b.into())),
+        })
+    };
+    let mut kind =
+        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
+    let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
+    assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");
+    assert!(matches!(&**b, GeoRef::Face { body: None, .. }), "{b:?}");
+}
+
 /// A whole-sheet cutter is a body reference, not a face pick. Copies and renames must
 /// rewrite that reference, and older face-tool designs must keep their saved shape.
 #[test]

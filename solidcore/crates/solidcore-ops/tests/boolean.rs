@@ -13608,3 +13608,192 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         failures.join("\n")
     );
 }
+
+/// #31839: a cone of base radius 30000 and height 40000 intersected with a sphere of radius
+/// 40000.00002 centred on its apex (dipping 0.00002 through the base plane, cutting a circle of
+/// radius ~1.26 at a ~3e-5 rad graze angle) must produce a valid single solid whose analytic
+/// circle curve passes `SmEllipse::Test #1` (STEP vs NURB agreement) and matches the exact
+/// spherical-sector-minus-cap volume across origin, rotated, and far placements.
+#[test]
+fn issue_31839_sphere_nearly_tangent_to_cone_base_circle_step_nurb() {
+    let r_cone = 30_000.0_f64;
+    let h_cone = 40_000.0_f64;
+    let dip = 0.00002_f64;
+    let r_sphere = h_cone + dip;
+    // Exact volume: spherical sector of half-angle atan(3/4) (cos = 4/5) minus the protruding cap
+    // of height `dip` below z = 0.
+    let cos_alpha = 4.0 / 5.0;
+    let v_sector = (2.0 * PI / 3.0) * r_sphere * r_sphere * r_sphere * (1.0 - cos_alpha);
+    let v_cap = (PI / 3.0) * dip * dip * (3.0 * r_sphere - dip);
+    let want_vol = v_sector - v_cap;
+
+    // Rigid transforms: identity, oblique rotation, and oblique rotation + far translation.
+    let rot: [[f64; 3]; 3] = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0],
+    ];
+    let make_xform = |r: [[f64; 3]; 3], t: [f64; 3]| -> [[f64; 4]; 4] {
+        [
+            [r[0][0], r[0][1], r[0][2], 0.0],
+            [r[1][0], r[1][1], r[1][2], 0.0],
+            [r[2][0], r[2][1], r[2][2], 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ]
+    };
+    let poses: &[(&str, Option<[[f64; 4]; 4]>)] = &[
+        ("origin", None),
+        ("turned", Some(make_xform(rot, [0.0, 0.0, 0.0]))),
+        (
+            "turned+far",
+            Some(make_xform(rot, [100_000.0, -200_000.0, 50_000.0])),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+                .unwrap();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for &(label, xform) in poses {
+            let cone = make_cone([0.0, 0.0, 0.0], r_cone, 0.0, h_cone).unwrap();
+            let apex = if let Some(m) = xform {
+                cone.transform(&m).unwrap();
+                [
+                    h_cone * m[2][0] + m[3][0],
+                    h_cone * m[2][1] + m[3][1],
+                    h_cone * m[2][2] + m[3][2],
+                ]
+            } else {
+                [0.0, 0.0, h_cone]
+            };
+            let sphere = make_sphere(apex, r_sphere).unwrap();
+            match boolean(cone, sphere, BooleanOp::Intersect) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
+                        continue;
+                    }
+                    let solids = res.solid_count().unwrap();
+                    if solids != 1 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: expected 1 solid, got {solids}"
+                        ));
+                        continue;
+                    }
+                    let vol = res.volume(1e-7).unwrap();
+                    if !vol.is_finite() || (vol - want_vol).abs() > want_vol * 1e-9 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                        ));
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: empty result")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#31839 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// #32157: intersecting a block holding a spherical void of radius `r` with a concentric ball
+/// of radius `r + 0.00002` produces a valid spherical shell 0.00002 thick. Its inner-shell
+/// containment check (`SmBrep::Test #12`, `is_inner_shell_of`) must keep the ray's crossings
+/// of the inner and outer spheres distinct instead of merging them under the sum of the two
+/// face tolerances (`2e-5`).
+#[test]
+fn issue_32157_thin_spherical_shell_passes_inner_shell_check() {
+    // Exact volume 4/3 * pi * ((r + dr)^3 - r^3) without catastrophic cancellation.
+    let shell_volume = |r: f64, dr: f64| -> f64 {
+        let ro = r + dr;
+        (4.0 / 3.0) * PI * dr * (ro * ro + ro * r + r * r)
+    };
+
+    let cases: &[(&str, f64, f64, f64, [f64; 3])] = &[
+        // Exact #32157 repro: 40000 cube, void R=10000, ball R=10000.00002 at [20000; 3].
+        ("scale 1000 origin", 40_000.0, 10_000.0, 0.00002, [0.0; 3]),
+        (
+            "scale 1000 far",
+            40_000.0,
+            10_000.0,
+            0.00002,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        ("scale 1 origin", 40.0, 10.0, 0.00002, [0.0; 3]),
+        ("scale 0.01 origin", 0.4, 0.1, 0.00002, [0.0; 3]),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for &(label, side, r, dr, shift) in cases {
+            let center = [
+                shift[0] + 0.5 * side,
+                shift[1] + 0.5 * side,
+                shift[2] + 0.5 * side,
+            ];
+            let block = make_box(shift, [side, side, side]).unwrap();
+            let void = make_sphere(center, r).unwrap();
+            let hollow = boolean(block, void, BooleanOp::Subtract).unwrap().unwrap();
+            let ball = make_sphere(center, r + dr).unwrap();
+            match boolean(hollow, ball, BooleanOp::Intersect) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
+                        continue;
+                    }
+                    if !res.is_manifold_solid().unwrap() {
+                        failures.push(format!("{label} all_on={all_on}: not manifold solid"));
+                        continue;
+                    }
+                    let want = shell_volume(r, dr);
+                    let got = res.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-3 * want.max(1e-6) {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: vol={got:.6} vs want={want:.6}"
+                        ));
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: empty result")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+        // Control: a ball 0.000005 larger than the void puts the two faces within one face's
+        // tolerance band (5e-6 < 1e-5), so it must still not be accepted as a valid thin shell.
+        let center = [20_000.0; 3];
+        let block = make_box([0.0; 3], [40_000.0; 3]).unwrap();
+        let void = make_sphere(center, 10_000.0).unwrap();
+        let hollow = boolean(block, void, BooleanOp::Subtract).unwrap().unwrap();
+        let too_close_ball = make_sphere(center, 10_000.0 + 0.000005).unwrap();
+        if let Ok(Some(res)) = boolean(hollow, too_close_ball, BooleanOp::Intersect) {
+            let chk = res.check(CheckLevel::All).unwrap();
+            if chk.is_valid() {
+                failures.push(format!(
+                    "dr=0.000005 all_on={all_on}: expected invalid/refused shell, got valid body"
+                ));
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32157 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

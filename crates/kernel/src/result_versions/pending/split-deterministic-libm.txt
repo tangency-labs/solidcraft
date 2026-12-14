@@ -1,1 +1,0 @@
-split: transcendental functions give the same bits on every platform (pure-Rust libm), which moves some results by rounding (#13866)

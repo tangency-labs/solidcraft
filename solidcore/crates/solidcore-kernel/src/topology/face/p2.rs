@@ -1735,6 +1735,53 @@ fn uv_line_collapses(
     })
 }
 
+/// Whether the UV line from `start` to `end` is proved one point of face `f`'s surface, within
+/// `tol` (not upstream, solidcraft#31827): the line runs along one parameter of a surface whose
+/// iso curves are exact, and every control point of the iso curve under it lies within `tol` of
+/// the first. With positive weights the curve lies in their hull, so none of it is farther.
+/// `false` for any other line, surface or failed step: not proved.
+#[must_use]
+pub fn uv_line_at_pole(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    // (the other kinds approximate their iso curves)
+    if !matches!(
+        surf.kind(),
+        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::BSpline(_)
+    ) {
+        return false;
+    }
+    let (param, at) = match (start.x == end.x, start.y == end.y) {
+        (true, false) => (SurfParamType::U, start.x),
+        (false, true) => (SurfParamType::V, start.y),
+        _ => return false,
+    };
+    let Ok(iso) = surf.create_iso_parametric_curve(k, param, at, 0.0, None, false) else {
+        return false;
+    };
+    let CurveKind::BSpline(curve) = iso.curve.kind() else {
+        return false;
+    };
+    let Ok((points, weights)) = curve.control_polygon() else {
+        return false;
+    };
+    let positive = !curve.is_rational().unwrap_or(true) || weights.iter().all(|w| *w > 0.0);
+    let near = |p: &Point3| {
+        points
+            .first()
+            .is_some_and(|first| p.distance(*first) <= tol)
+    };
+    positive && !points.is_empty() && points.iter().all(near)
+}
+
 /// The result of [`points_in_face`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PointsInFace {
@@ -3029,7 +3076,21 @@ pub fn create_curves_from_face(
             let curr_uv = normalized_evaluate_uv(k, b, eu, 0.0)?;
 
             // when saving just UVCurves
-            if want_uv && !want_3d && last_uv.distance(curr_uv) > hundredth_size {
+            // (not upstream, solidcraft#31827) The domain's diagonal mixes the units of its two
+            // directions: on a pointed cone u runs over 1 whatever its size and v over its
+            // height, so from a height of sqrt(9999) the gap at the apex, all of u, is below a
+            // hundredth of it. A gap above a hundredth of the domain in its own direction is
+            // filled too where its line is proved one point of the surface (a pole).
+            let gap = curr_uv - last_uv;
+            let wide = gap.x.abs() > uv_size.x / 100.0 || gap.y.abs() > uv_size.y / 100.0;
+            let at_pole = |b: &Brep| {
+                let at = |p: Point3| Point2::new(p.x, p.y);
+                uv_line_at_pole(k, b, f, at(last_uv), at(curr_uv), b.tolerance())
+            };
+            if want_uv
+                && !want_3d
+                && (last_uv.distance(curr_uv) > hundredth_size || (wide && at_pole(b)))
+            {
                 // fill the gap with a line segment - add segment to output
                 let line = BSplineCurve::create_line_segment(2, last_uv, curr_uv)?;
                 if let Some(list) = out.uv_curves.as_mut() {
@@ -4542,6 +4603,37 @@ mod tests {
         let xs: Vec<f64> = r.uv.iter().map(|p| p.x).collect();
         let columns = 1 + xs.windows(2).filter(|w| w[0] != w[1]).count();
         assert_eq!(columns, 16);
+    }
+
+    /// The row v = 0 of the patch, z = u (u - 1/3) (u - 2/3) (u - 1), is within 1e-6 of its start
+    /// at the four points [`uv_line_collapses`] samples and 1/144 off it at u = 1/2; the row v = 1
+    /// is one point (solidcraft#31827). Only the second is proved one.
+    #[test]
+    fn a_uv_line_is_at_a_pole_by_its_control_points_not_by_samples() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        let at = |x: f64, y: f64, z: f64| CPoint { x, y, z, w: NOW };
+        let wave = [0.0, -1.0 / 18.0, 5.0 / 54.0, -1.0 / 18.0, 0.0];
+        let net: Vec<Vec<CPoint>> = (0..5_u8)
+            .zip(wave)
+            .map(|(i, z)| vec![at(2.5e-7 * f64::from(i), 0.0, z), at(0.0, 1.0, 0.0)])
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let patch = BSplineSurface::from_data(4, 1, 4, 1, 9, 3, &net, &u, &v).unwrap();
+        let mut b = Brep::new();
+        let s = b.add_shell().unwrap();
+        let f = b.add_face(s).unwrap();
+        b.face_mut(f).unwrap().surface = Some(Surface::from(patch));
+        let k = Kernel::default();
+        let row = |v: f64| (Point2::new(0.0, v), Point2::new(1.0, v));
+        let (from, to) = row(0.0);
+        assert!(uv_line_collapses(&k, &b, f, from, to, 1e-5));
+        assert!(!uv_line_at_pole(&k, &b, f, from, to, 1e-5));
+        let (from, to) = row(1.0);
+        assert!(uv_line_at_pole(&k, &b, f, from, to, 1e-5));
+        // a line across the rows is not read
+        assert!(!uv_line_at_pole(&k, &b, f, Point2::new(0.0, 0.0), to, 1e-5));
     }
 
     #[test]
