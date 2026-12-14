@@ -1219,13 +1219,14 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
     let id = record.id;
     let sheet = drawing.sketch_sheet(record);
     let view = record.owner.view();
-    let line_group = match view {
-        Some(view) => drawing.resolve_view(view).ok().map(|resolved| resolved.line_group.value),
-        None => drawing.sheets.iter().find(|on| Some(on.id) == sheet).and_then(|on| on.line_group),
-    };
-    let width_mm = LineKind::Visible.width_mm(line_group.unwrap_or(drawing.line_group));
-    let result =
-        drawing.solve_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| sketch::paper_group(&solved, width_mm));
+    let paper = drawing.sheets.iter().find(|on| Some(on.id) == sheet);
+    let line_group = view
+        .and_then(|view| drawing.resolve_view(view).ok().map(|resolved| resolved.line_group.value))
+        .or_else(|| paper.and_then(|on| on.line_group))
+        .unwrap_or(drawing.line_group);
+    let result = drawing.solve_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
+        sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))
+    });
     match result {
         Ok(group) => DrawnSketch { group: Some(group), status: SketchStatus::Drawn, view },
         Err(e) => DrawnSketch {
@@ -3178,11 +3179,11 @@ fn assemble<D: Borrow<Drawn>>(
         first.items.extend(text.frame.iter().cloned().map(Item::Text));
     }
     let fonts = text.fonts.clone();
-    // The border's groups are one object, measured before the images painted with them join them:
-    // an image isn't one of the objects a sheet's commands pick.
+    // Keep the border's bounds separate from each image's placed rectangle.
     let bounds_mm = border.iter().map(|group| group_bounds(group, &[])).fold(Aabb2::EMPTY, |all, one| all.union(&one));
-    let objects: Vec<(u8, SheetObject)> =
-        SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None).map(banded(DrawnFor::Sheet)).into_iter().collect();
+    let border_object = SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None);
+    let image_objects = images.iter().filter_map(|group| SheetObject::on_paper(group.object, group.kind, group_bounds(group, &[]), None));
+    let objects = border_object.into_iter().chain(image_objects).map(banded(DrawnFor::Sheet)).collect();
     border.extend_from_slice(images);
     border.extend(block);
     let records = border.iter().map(Group::records).fold(0usize, usize::saturating_add);

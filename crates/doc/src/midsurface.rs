@@ -4874,7 +4874,7 @@ mod tests {
         // rounded to radius 4 (its 8 circles of radius 4) and 100 holes of radius 3 (its 200
         // circles of radius 3); the importer's test reads its volume as 71588.321 = 10 x this area.
         // The sheet: 10000 - 4 (16 - 4 pi) - 100 (9 pi) = 9936 - 884 pi mm², with 100 holes.
-        let read = solidcraft_kernel::step_import(solidcraft_kernel::STEP_PLATE_100_HOLES).unwrap();
+        let read = solidcraft_kernel::step_import(&std::fs::read_to_string(solidcraft_kernel::STEP_PLATE_100_HOLES_PATH).unwrap()).unwrap();
         let plate = &read.bodies[0].body;
         assert!(!plate.is_mesh());
         assert_eq!(plate.face_count(), 110);
@@ -5804,7 +5804,7 @@ mod tests {
         let a = analyze(&part, &opts(5.0)).unwrap();
         let ri = a.pairs.iter().position(Pair::is_round).unwrap();
         let fi = a.pairs.iter().position(|p| !p.is_round()).unwrap();
-        let (_, ends) = round_joints(&part, &Query::new(part.record()), &a.pairs);
+        let (_, ends) = round_joints(&part, &Query::new(part.try_record().unwrap()), &a.pairs);
         assert!(!ends.is_empty() && ends.iter().all(|x| x.round == ri && x.flat == fi && (x.distance - 2.0).abs() < 1e-9), "{ends:?}");
         let p = &a.pairs[ri];
         let sheet = || offset_surface(&part, &[p.round.as_ref().unwrap().sheet_face], -(p.thickness * 0.5), 1e-3).unwrap();
@@ -7039,7 +7039,7 @@ mod tests {
         // Each face also has a partner past the limit, whose `out_of_range` would mask a wrong
         // `too_thin`: the pair itself is asked.
         let o = Options { min_thickness: 1.0, ..opts(5.0) };
-        let q = Query::new(body.record());
+        let q = Query::new(body.try_record().unwrap());
         let tol = slack_of(&body, &o);
         let look = Look { body: &body, q: &q, opts: &o, tol, samples: &[] };
         let faces = [face_at(&body, [200.0, 0.0, 20.0]).unwrap(), face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap()];
@@ -7449,7 +7449,7 @@ mod tests {
     /// Runs the old code and the new on `pairs` of `body`, checks they agree bit for bit, and gives
     /// how many times each asked the kernel.
     fn agree(body: &Body, pairs: &[Pair]) -> (usize, usize) {
-        let q = Query::new(body.record());
+        let q = Query::new(body.try_record().unwrap());
         OLD_ASKS.set(0);
         let (old_joints, old_ends) = old_round_joints(body, &q, pairs);
         let before = OLD_ASKS.get();
@@ -7473,7 +7473,7 @@ mod tests {
         let (mut circles, mut tangents, mut rounds_meeting) = (0, 0, 0);
         for part in &parts {
             let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
-            let q = Query::new(part.record());
+            let q = Query::new(part.try_record().unwrap());
             for j in round_joints(part, &q, &pairs).0 {
                 match &j.kind {
                     JointKind::Circle { .. } => circles += 1,
@@ -7530,7 +7530,7 @@ mod tests {
         let mut times = Vec::new();
         for (name, part) in &scenarios {
             let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
-            let q = Query::new(part.record());
+            let q = Query::new(part.try_record().unwrap());
             let start = std::time::Instant::now();
             let _ = old_round_joints(part, &q, &pairs);
             let old_time = start.elapsed();
