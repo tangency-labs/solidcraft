@@ -719,26 +719,38 @@ impl Body {
     }
 }
 
+/// Equal shared values, as the solidcore build compares them: the same allocation (a clone of
+/// the body), else equal contents.
+fn same_shared<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The stub build's answers to the body queries the application asks by identity, topology and
 /// display, and its refusals of the ones that read geometry, under the solidcore build's names.
 impl Body {
-    /// Whether `other` is this very body: the same body its kernel holds.
+    /// Whether `other` is this very body, as the solidcore build's `same`: the same held body
+    /// with the same colour, paint and split lines.
     #[must_use]
     pub fn same(&self, other: &Body) -> bool {
-        Arc::ptr_eq(&self.held, &other.held)
+        self.same_shape(other) && self.color == other.color && same_shared(&self.paint, &other.paint) && same_shared(&self.splits, &other.splits)
     }
 
-    /// Whether `other` is the very same shape, whatever its colour: the same held body.
+    /// Whether `other` is the very same shape, whatever its colour, paint or split lines: the
+    /// same held body.
     #[must_use]
     pub fn same_shape(&self, other: &Body) -> bool {
-        self.same(other)
+        Arc::ptr_eq(&self.held, &other.held)
     }
 
     /// Whether `other` has the same content: in the stub build, the same held body (its kernel
     /// compares no geometry here).
     #[must_use]
     pub fn same_content(&self, other: &Body) -> bool {
-        self.same(other)
+        self.same_shape(other)
     }
 
     /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
@@ -1474,6 +1486,9 @@ mod tests {
         let one = vec![vec![o, Vec3::new(1.0, 0.0, 0.0)]];
         let split = body.clone().with_split_lines(Some(Arc::new(one.clone())));
         assert_eq!(split.split_lines().map(|l| l.as_ref().clone()), Some(one));
+        assert!(!body.same(&split) && !split.same(&body), "a split copy is another body");
+        assert!(body.same_shape(&split) && body.same_content(&split), "a split copy keeps the shape");
+        assert!(split.same(&split.clone()), "a clone of a split body is the same body");
 
         assert_eq!(body.shape_keys(), body.clone().shape_keys());
         let other = Body::held(Arc::new(Held));
