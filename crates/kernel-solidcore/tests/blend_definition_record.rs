@@ -69,3 +69,62 @@ fn a_ray_onto_the_round_meets_its_blend_face_with_its_normal() {
     assert!((hit.normal - normal).len() < 1e-6, "{hit:?}");
     assert!((hit.depth - 10.0).abs() < 1e-6, "{hit:?}");
 }
+
+/// Issue #32292: a small shelled cylinder (r = 0.2, h = 0.3, wall = 0.05) at
+/// (100000, -200000, 50000) rounded at r = 0.02 on its outer base edge must pass
+/// `CheckLevel::All` (specifically `SmSurfOfRevolution::Test #7 Parameterization`)
+/// with the exact analytical volume.
+#[test]
+fn issue_32292_fillet_small_shelled_cylinder_far_from_origin() {
+    let pi = std::f64::consts::PI;
+    let r = 0.2_f64;
+    let h = 0.3_f64;
+    let w = 0.05_f64;
+    let rf = 0.02_f64;
+    // Outer cylinder minus inner cavity minus outer-base fillet torus ring:
+    // fillet corner cross-section area A = rf^2 * (1 - pi/4), centroid distance from
+    // the outer wall c = rf * (1 - 2 / (3 * (4 - pi)))? Even simpler: exact Pappus
+    // integral of (r - rf + rf*cos t)^2 or direct formula:
+    // V_removed = 2*pi * int_0^rf (r - x) * (rf - sqrt(rf^2 - (rf - x)^2)) dx
+    //           = pi * rf^2 * ((2 - pi/2) * r - (2/3 - pi/6?)...)
+    // Exact formula: A = rf^2 * (1 - pi/4), centroid from outer corner:
+    //   int_0^rf x * (rf - sqrt(2*rf*x - x^2)) dx = rf^3 * (1/6 - (pi/4 - 2/3)) = rf^3 * (5/6 - pi/4)
+    //   => V_removed = 2*pi * (r * A - rf^3 * (5/6 - pi/4))
+    let area = rf * rf * (1.0 - pi / 4.0);
+    let moment = rf * rf * rf * (5.0 / 6.0 - pi / 4.0);
+    let removed = 2.0 * pi * (r * area - moment);
+    let want_vol = pi * r * r * h - pi * (r - w) * (r - w) * (h - w) - removed;
+    // Sanity-check the analytical formula against the issue's closed form (~0.01992219200254764).
+    assert!((want_vol - 0.019_922_192_002_547_64).abs() < 1e-14, "{want_vol}");
+
+    let bases = [
+        ("origin", Vec3::new(0.0, 0.0, 0.0)),
+        ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0)),
+        ("far_xy", Vec3::new(100_000.0, -200_000.0, 0.0)),
+    ];
+    let mut failures = Vec::new();
+    for (label, base) in bases {
+        let cyl = cylinder(base, Vec3::Z, r, h).unwrap();
+        let top = base + Vec3::new(0.0, 0.0, h);
+        let cup = shell(&cyl, &[top], w).unwrap();
+        let edge_pt = base + Vec3::new(0.12, 0.16, 0.0);
+        let rounded = match fillet(&cup, &[edge_pt], rf) {
+            Ok(b) => b,
+            Err(e) => {
+                failures.push(format!("{label}: fillet failed: {e}"));
+                continue;
+            }
+        };
+        let sb = smlib_body(&rounded).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: check failed: {}", report.text));
+            continue;
+        }
+        let got = sb.volume(1e-9).unwrap();
+        if !got.is_finite() || (got - want_vol).abs() > 1e-6 * removed {
+            failures.push(format!("{label}: vol={got:.15} vs want={want_vol:.15}"));
+        }
+    }
+    assert!(failures.is_empty(), "#32292 failures:\n{}", failures.join("\n"));
+}
