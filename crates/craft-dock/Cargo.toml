@@ -52,6 +52,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [dev-dependencies]
 eframe = { workspace = true, features = ["wgpu", "x11", "wayland"] }
 
+# Its guest runs on the main thread, as a window's event loop needs: a harness of its own.
+[[test]]
+name = "undock"
+harness = false
+
 # The workspace lints, except unsafe_code: denied, not forbidden, so that the modules that share
 # GPU memory between processes can allow it (src/channel.rs's Unix half, src/surface/metal.rs,
 # vulkan.rs and dx12.rs): passing a descriptor over a socket, exporting and importing native

@@ -3,14 +3,11 @@
 
 use craft_dock::app::AppEnv;
 
-/// "Open in own window" while docked, "Dock in `host`" while undocked; nothing when run alone. The
-/// host decides on the ask (docs/docking-protocol.md, Undocking).
-pub fn controls(ui: &mut egui::Ui, env: &AppEnv, host: &str) {
-    if env.docked {
-        if ui.button("Open in own window").clicked() {
-            craft_dock::undock::ask(ui.ctx(), false);
-        }
-    } else if craft_dock::undock::undocked(ui.ctx()) && ui.button(format!("Dock in {host}")).clicked() {
+/// "Dock in `host`" while the host has the app in a window of its own; nothing docked or run alone
+/// (the host's own control moves it out). The host decides on the ask (docs/docking-protocol.md,
+/// Undocking).
+pub fn controls(ui: &mut egui::Ui, host: &str) {
+    if craft_dock::undock::undocked(ui.ctx()) && ui.button(format!("Dock in {host}")).clicked() {
         craft_dock::undock::ask(ui.ctx(), true);
     }
 }

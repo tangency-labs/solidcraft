@@ -87,7 +87,7 @@ impl DockableApp for MockCae {
                     }
                 }
             });
-            undock::controls(ui, env, "MockCAD");
+            undock::controls(ui, "MockCAD");
         });
 
         ui.horizontal(|ui| {
