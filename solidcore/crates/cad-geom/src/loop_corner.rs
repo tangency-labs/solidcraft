@@ -9,22 +9,29 @@ use crate::det::DetMath;
 use crate::prelude::*;
 
 /// The carrier a segment is moved onto: the circle of its moved arc, or its line moved `d` to its
-/// right (a point on it and its unit direction).
+/// right (its moved end nearest the corner, and its unit direction).
 enum Carrier {
     Circle(Vec2, f64),
     Line(Vec2, Vec2),
 }
 
 /// `s`'s carrier once moved: `moved`'s circle where it is an arc, else `s`'s line moved `d` to
-/// its right; `None` for a free curve, or a line of no length.
-fn carrier(s: &Seg2, moved: Option<&Seg2>, d: f64) -> Option<Carrier> {
+/// its right; `None` for a free curve, or a line of no length. A line is held at its end nearest
+/// `corner`: the crossing is worked out from that point, and an end far away would lose it to
+/// cancellation (a line from (-1e9, -1e9) to a circle of radius 0.0011 was 1.7e-7 off).
+fn carrier(s: &Seg2, moved: Option<&Seg2>, d: f64, corner: Vec2) -> Option<Carrier> {
     match (s, moved) {
         (_, Some(Seg2::Arc { center, radius, .. })) => Some(Carrier::Circle(*center, *radius)),
         (Seg2::Line { a, b }, None) => {
             let len = a.dist(*b);
             (len > 0.0).then(|| {
                 let t = (*b - *a) * (1.0 / len);
-                Carrier::Line(*a + Vec2::new(t.y, -t.x) * d, t)
+                let end = if a.dist(corner) <= b.dist(corner) {
+                    *a
+                } else {
+                    *b
+                };
+                Carrier::Line(end + Vec2::new(t.y, -t.x) * d, t)
             })
         }
         _ => None,
@@ -51,7 +58,10 @@ pub fn moved_corner(
             q
         }
     };
-    match (carrier(prev, prev_moved, d)?, carrier(next, next_moved, d)?) {
+    match (
+        carrier(prev, prev_moved, d, corner)?,
+        carrier(next, next_moved, d, corner)?,
+    ) {
         (Carrier::Circle(c, r), Carrier::Line(p, t))
         | (Carrier::Line(p, t), Carrier::Circle(c, r)) => {
             // In the circle's own frame: `h` runs from the centre square to the line (t a unit
@@ -181,6 +191,19 @@ mod tests {
             (at.x - x).abs() < 1e-12 && (at.y + 0.0001).abs() < 1e-15,
             "{at:?}, expected ({x}, -0.0001)"
         );
+        // a diagonal line from far away (the second review): from (-1e9, -1e9) to (s, s) on y = x,
+        // moved 0.0001 to its right, meets the same circle at the foot of the origin on it plus
+        // sqrt(r^2 - d^2) along it; anchored at its far end it was 1.7e-7 off
+        let s = 0.000_707_106_781;
+        let diag = Seg2::Line {
+            a: Vec2::new(-1e9, -1e9),
+            b: Vec2::new(s, s),
+        };
+        let at = moved_corner(&diag, None, &small, Some(&small), Vec2::new(s, s), 0.0001).unwrap();
+        let u = std::f64::consts::FRAC_1_SQRT_2;
+        let along = (0.0011f64 * 0.0011 - 0.0001 * 0.0001).sqrt();
+        let want = Vec2::new(0.0001 * u + u * along, -0.0001 * u + u * along);
+        assert!(at.dist(want) < 1e-15, "{at:?}, expected {want:?}");
         // a line touching the circle (y = -0.0011) still meets it, at its foot
         let at = moved_corner(
             &far,
