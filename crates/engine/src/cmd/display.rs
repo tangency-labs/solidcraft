@@ -152,10 +152,10 @@ pub(crate) fn show_state(s: &mut Session, state: &NamedDisplayState) {
 
 /// The active configuration shows the state called `name` from now on.
 fn remember_choice(s: &mut Session, name: &str) {
-    if let Some(id) = s.doc.active_configuration_id() {
-        if s.doc.config_display_state_choice.get(&id).is_none_or(|c| c != name) {
-            s.doc_mut().config_display_state_choice.insert(id, name.to_string());
-        }
+    if let Some(id) = s.doc.active_configuration_id()
+        && s.doc.config_display_state_choice.get(&id).is_none_or(|c| c != name)
+    {
+        s.doc_mut().config_display_state_choice.insert(id, name.to_string());
     }
 }
 
@@ -242,10 +242,10 @@ fn scope(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, DisplayScoped { state: k.to_string(), scope: want, param_warnings: Vec::new() });
     }
     let state = s.doc_mut().display_states_mut(have).remove(i);
-    if let DisplayScope::Configuration(id) = have {
-        if s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty) {
-            s.doc_mut().config_display_states.remove(&id);
-        }
+    if let DisplayScope::Configuration(id) = have
+        && s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty)
+    {
+        s.doc_mut().config_display_states.remove(&id);
     }
     // Other configurations no longer offer it: they stop showing it.
     let active = s.doc.active_configuration_id();
@@ -284,10 +284,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let v = s.doc_mut().display_states_mut(scope).remove(i);
     s.doc_mut().config_display_state_choice.retain(|_, c| *c != v.name);
     // An empty list of a configuration is no list.
-    if let DisplayScope::Configuration(id) = scope {
-        if s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty) {
-            s.doc_mut().config_display_states.remove(&id);
-        }
+    if let DisplayScope::Configuration(id) = scope
+        && s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty)
+    {
+        s.doc_mut().config_display_states.remove(&id);
     }
     reply(cmd, DisplayDeleted { deleted: v.name, param_warnings: Vec::new() })
 }
