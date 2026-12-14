@@ -1704,6 +1704,9 @@ struct Drag {
     /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
     /// release.
     preview: bool,
+    /// Whether a drag shown where it goes moves there while the pointer rests: one that shows a
+    /// dimension laid out where it goes doesn't, and moves only on release.
+    rests: bool,
     applied: Vec2,
     /// Frames the pointer has stayed where it is.
     still: u8,
@@ -1727,8 +1730,9 @@ fn undo_top(app: &SolveApp) -> (usize, usize) {
     (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
 }
 
-/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
-/// sheet shows the real result, and while it moves the drag runs nothing.
+/// Frames a sheet drag's pointer rests before what the drag shows moves there, when the drag rests
+/// ([`begin_preview_drag`]): while it rests the sheet shows the real result, and while it moves the
+/// drag runs nothing.
 const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1753,24 +1757,25 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, false);
+    begin(app, items, press, false, false);
 }
 
 /// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
 /// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
-/// one command however long it is.
-pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, true);
+/// one command however long it is. With `rests`, what the sheet shows also moves there while the
+/// pointer rests ([`PAUSE`]), in the drag's one undo step.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, rests: bool) {
+    begin(app, items, press, true, rests);
 }
 
-fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool, rests: bool) {
     if items.is_empty() {
         return;
     }
     let depth = app.session.undo.len();
     let owned = undo_top(app);
     DRAG.with(|g| {
-        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, rests, applied: Vec2::ZERO, still: 0, owned, stepped: false })
     });
 }
 
@@ -1791,12 +1796,12 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let by = to - drag.press;
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
-        // moves, in the drag's one undo step.
+        // moves, in the drag's one undo step, unless the drag doesn't rest.
         let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
         // A provisional design (its tab still rebuilding) queues commands to run after the
         // rebuild, where Esc can't take them back: only the release moves it, once.
-        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
+        if drag.rests && still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
             drag.applied = by;
         }
         DRAG.with(|g| {

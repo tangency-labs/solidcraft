@@ -4073,6 +4073,54 @@ fn a_rested_drag_then_moved_on_and_let_go_is_one_undo_step_and_one_way() {
     assert!(same_places(&moved, &h.app.session.doc.to_json()), "the drag ends where one move by its way puts the table");
 }
 
+/// A drag that holds a dimension runs nothing while the pointer rests, nor as it moves on after: the
+/// sheet already shows the dimension laid out where it goes, and a move at each rest laid the whole
+/// sheet out again. On release one move by the whole way, one undo step, the same as one
+/// `drawing.object.move` by that way. The same for a chain's line. A table's drag still moves where
+/// it rests (the test above).
+#[test]
+fn a_resting_dimension_drag_runs_nothing_until_release() {
+    // Each half of each way is a place its first drag tests already take.
+    for (what, half) in [("dimension", egui::vec2(30.0, -20.0)), ("chain", egui::vec2(10.0, 15.0))] {
+        let (mut h, id) = if what == "chain" {
+            plate_chain_sheet()
+        } else {
+            let (h, id, _) = plate_dimension_selected();
+            (h, id)
+        };
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+        h.app.session.selection = vec![Sel::Drawing { drawing, object: id }];
+        let (text, _) = text_of(&mut h, id);
+        let [x, y] = on_screen(text.x, text.y);
+        let from = pos2(x, y);
+        let (original, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
+        let unchanged = |h: &Harness, when: &str| {
+            assert_eq!(h.app.session.doc.to_json(), original, "{what}: nothing has moved {when}");
+            assert_eq!((h.app.session.undo.len(), h.app.session.revision), (undo, revision), "{what}: no command has run {when}");
+        };
+        drag_in_frames(&mut h, from, half, 20);
+        assert!(crate::dim_view::preview().is_some(), "{what}: the drag shows where it goes");
+        h.frames(10);
+        unchanged(&h, "while the pointer rests");
+        for k in 1..=20 {
+            h.frame_with(vec![egui::Event::PointerMoved(from + half + half * (k as f32 / 20.0))]);
+        }
+        unchanged(&h, "as the pointer moves on");
+        let end = from + half + half;
+        release(&mut h, end);
+        assert!(crate::dim_view::dragged().is_none(), "{what}: the drag ended");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one command, one undo step");
+        let moved = h.app.session.doc.to_json();
+        assert_ne!(moved, original, "{what}: it moved on release");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), original, "{what}: one undo puts it back");
+        let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+        let way = at.paper(end) - at.paper(from);
+        h.app.run("drawing.object.move", json!({"objects": [solidcraft_engine::doc::ids::encode(id)], "by_mm": [way.x, way.y]})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), moved, "{what}: the drag gives what one move by its way gives");
+    }
+}
+
 /// Whether two JSON texts hold the same numbers to a micrometre: a way moved in two parts adds the
 /// same floating point numbers in another order.
 fn same_places(a: &str, b: &str) -> bool {
