@@ -32508,7 +32508,12 @@ fn eval_feature_kind(
                         kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| crate::apply_vector(&along, d.0)) }
                     }
                     (None, None) => {
-                        let mut plane = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
+                        let framed = if face_bodies.is_empty() {
+                            std::borrow::Cow::Borrowed(plane)
+                        } else {
+                            construction_planes_in_frame(doc, st, f.component, plane)?
+                        };
+                        let mut plane = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?;
                         if !face_bodies.is_empty() {
                             let relative = crate::mat_mul(&into_body()?, &doc.component_transform(f.component));
                             plane = placed_plane(&relative, &plane)?;

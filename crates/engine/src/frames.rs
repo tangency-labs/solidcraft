@@ -2104,6 +2104,21 @@ fn map_local_with_input(
         }
     }
     let split_face_bodies = (id == "solid.split_face").then(|| obj.get("face_bodies")?.as_array()).flatten().filter(|bodies| !bodies.is_empty());
+    if let Some(targets) = split_face_bodies {
+        let cutter = obj.get("tool").and_then(|tool| tool.get("body")).and_then(Value::as_str);
+        let bodies = m.f.bodies(s);
+        for name in targets.iter().filter_map(Value::as_str).chain(cutter) {
+            // The multi-body feature stores definition names and evaluates them in their first
+            // placement. A different occurrence cannot be collapsed to its definition safely.
+            if let Some((_, definition, _)) = bodies.iter().find(|(world, _, _)| world == name)
+                && let Some((first, _, _)) = bodies.iter().find(|(_, own, _)| own == definition)
+                && first != name
+            {
+                refuse(format!("Split Face on several bodies cannot use `{name}`: select `{first}` instead"));
+                return None;
+            }
+        }
+    }
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {

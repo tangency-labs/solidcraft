@@ -1100,6 +1100,8 @@ fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
     across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len())
 }
 
+pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
+
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
@@ -1566,6 +1568,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace => {
+            if extra.contains_key(SPLIT_MISSING_TARGET) {
+                return Err(tr!(app, "ui.split_face_missing_target").to_string());
+            }
             need(0, "the faces to split")?;
             let mut p = json!({});
             let tool_items = items(inputs, 1);
@@ -1598,32 +1603,22 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
     }
     if matches!(k, Surf::SplitFace) {
-        let mut targets: Vec<(&str, Vec<Value>)> = Vec::new();
-        for pick in items(inputs, 0) {
-            if let Sel::Face { body, point, .. } = pick {
-                if let Some((_, faces)) = targets.iter_mut().find(|(name, _)| *name == body.as_str()) {
-                    faces.push(pt(*point));
-                } else {
-                    targets.push((body.as_str(), vec![pt(*point)]));
-                }
-            }
-        }
-        if targets.is_empty() {
-            return Err("select the faces to split first".into());
-        }
-        // A non-planar tool face must still be intact when splitting the other bodies.
-        if let Some(tool_body) = p.pointer("/tool/body").and_then(Value::as_str) {
-            targets.sort_by_key(|(name, _)| *name == tool_body);
-        }
-        return Ok(targets
-            .into_iter()
-            .map(|(body, faces)| {
-                let mut params = p.clone();
-                params["body"] = json!(body);
-                params["faces"] = json!(faces);
-                (cmd.to_string(), params)
+        let picks = items(inputs, 0)
+            .iter()
+            .filter_map(|pick| match pick {
+                Sel::Face { body, point, .. } => Some((body.as_str(), pt(*point))),
+                _ => None,
             })
-            .collect());
+            .collect::<Vec<_>>();
+        let Some((first_body, _)) = picks.first() else {
+            return Err("select the faces to split first".into());
+        };
+        p["faces"] = json!(picks.iter().map(|(_, point)| point).collect::<Vec<_>>());
+        if picks.iter().all(|(body, _)| body == first_body) {
+            p["body"] = json!(first_body);
+        } else {
+            p["face_bodies"] = json!(picks.iter().map(|(body, _)| body).collect::<Vec<_>>());
+        }
     }
     Ok(vec![(cmd.to_string(), p)])
 }
@@ -1638,7 +1633,7 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
 
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
@@ -2109,7 +2104,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let tool_item = tool_pick.or_else(|| {
                 if !face_bodies.is_empty() {
                     if let Some(tool) = tool {
-                        return crate::dialogs::face_sel_on(s, Some(tool.body.as_ref()), tool.point.0);
+                        let body = tool.body.as_ref();
+                        return match face_names.get(faces.len()).filter(|name| !name.is_empty()) {
+                            Some(name) => crate::dialogs::named_refill_on_body(s, body, name, tool.point.0),
+                            None => crate::dialogs::saved_face_sel(s, Some(body), tool.point.0),
+                        };
                     }
                     if let PlaneRef::Custom { plane } = plane {
                         kept.insert(
@@ -2130,8 +2129,22 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 let on = body.as_ref().map(|b| b.as_ref());
                 faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()
             } else {
-                faces.iter().zip(face_bodies).filter_map(|(face, name)| crate::dialogs::face_sel_on(s, Some(name.as_ref()), face.0)).collect()
+                faces
+                    .iter()
+                    .zip(face_bodies)
+                    .enumerate()
+                    .filter_map(|(i, (face, body))| {
+                        let body = body.as_ref();
+                        match face_names.get(i).filter(|name| !name.is_empty()) {
+                            Some(name) => crate::dialogs::named_refill_on_body(s, body, name, face.0),
+                            None => crate::dialogs::face_sel_on(s, Some(body), face.0),
+                        }
+                    })
+                    .collect::<Vec<_>>()
             };
+            if !face_bodies.is_empty() && face_items.len() != faces.len() {
+                kept.insert(SPLIT_MISSING_TARGET.into(), json!(true));
+            }
             (Surf::SplitFace, vec![face_items, tool_items])
         }
         _ => return None,

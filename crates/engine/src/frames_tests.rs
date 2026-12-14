@@ -2559,6 +2559,54 @@ fn split_face_uses_the_same_shown_tool_for_bodies_in_different_frames() {
     }
 }
 
+#[test]
+fn multi_body_split_face_refuses_a_later_target_or_cutter_occurrence() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Repeated"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[20,0,0]}));
+    for (name, y) in [("A", 15), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"corner":[20,y,0],"length":10,"width":10,"height":10,"body_name":name}));
+    }
+    let before = s.doc.features.len();
+    let later = "Repeated (Part:2)";
+    for params in [
+        json!({"faces":[[24,5,10],[24,18,10]],"face_bodies":[later,"A"],"plane":{"origin":[25,0,0],"normal":[1,0,0]}}),
+        json!({"faces":[[24,18,10],[24,34,10]],"face_bodies":["A","B"],"tool":{"body":later,"point":[20,5,5]}}),
+    ] {
+        let error = s.execute("solid.split_face", &params).unwrap_err().to_string();
+        assert!(error.contains("select `Repeated` instead"), "{error}");
+        assert_eq!(s.doc.features.len(), before);
+        for body in ["A", "B"] {
+            assert_eq!(face_areas(&mut s, body).len(), 6);
+        }
+    }
+}
+
+#[test]
+fn multi_body_split_face_follows_a_foreign_construction_plane() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 15)] {
+        run(&mut s, "solid.box", json!({"corner":[0,y,0],"length":20,"width":10,"height":10,"body_name":name}));
+    }
+    run(&mut s, "component.create", json!({"name":"PlanePart","grounded":false}));
+    run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":5,"name":"CutPlane"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "solid.split_face", json!({"faces":[[4,5,10],[4,20,10]],"face_bodies":["A","B"],"plane":"CutPlane"}));
+    for body in ["A", "B"] {
+        let areas = face_areas(&mut s, body);
+        assert!(areas.iter().any(|area| (*area - 50.0).abs() < 1e-6), "{areas:?}");
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence":"PlanePart:1","translate":[2,0,0],"capture":true}));
+    for body in ["A", "B"] {
+        let areas = face_areas(&mut s, body);
+        assert_eq!(areas.len(), 7, "{areas:?}");
+        assert!(areas.iter().any(|area| (*area - 70.0).abs() < 1e-6), "{areas:?}");
+        assert!(areas.iter().any(|area| (*area - 130.0).abs() < 1e-6), "{areas:?}");
+    }
+}
+
 /// The areas of `body`'s faces.
 fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
     let faces = run(s, "model.faces", json!({"body": body}));
