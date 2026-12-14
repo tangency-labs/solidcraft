@@ -637,6 +637,11 @@ fn slots(kind: &DimensionKind) -> String {
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: EditParams = crate::schema::read(EDIT, p)?;
+    edited(s, &request)
+}
+
+/// `request` made on the open drawing of `s`, as `drawing.dimension.edit` makes it: what it changed.
+fn edited(s: &mut Session, request: &EditParams) -> Result<Value> {
     let id = request.dimension.0;
     let set = &request.set;
     let drag = drag_asked(set)?;
@@ -1220,13 +1225,30 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     let mut copy = s.scratch_for_preview();
     let reply = added(&mut copy, request)?;
     let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let d = copy.drawing(ADD)?.clone();
-    let dimension = d.dimension(id).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let resolved = crate::drawing_view::ViewSessions::new(&copy)
+    scene_alone(&copy, ADD, id)
+}
+
+/// The dimension `request` (as `drawing.dimension.edit` takes it) edits, alone on its sheet and drawn
+/// exactly as the sheet will draw it once the edit is made (#32090): the same edit, made on a copy
+/// of the session, so the design, its undo steps and the values read stay as they were, and a
+/// request the edit refuses is refused in its words. What an Edit Dimension window previews while
+/// its draft changes.
+pub fn edit_preview_scene(s: &Session, request: &EditParams) -> Result<Scene> {
+    let mut copy = s.scratch_for_preview();
+    edited(&mut copy, request)?;
+    scene_alone(&copy, EDIT, request.dimension.0)
+}
+
+/// Dimension `id` of the open drawing of `s`, read and laid out alone on its sheet ([`alone_on_sheet`]),
+/// in `cmd`'s words where it can't be.
+fn scene_alone(s: &Session, cmd: &str, id: u64) -> Result<Scene> {
+    let d = s.drawing(cmd)?.clone();
+    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
+    let resolved = crate::drawing_view::ViewSessions::new(s)
         .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
-        .map_err(|e| bad(ADD, e.to_string()))?;
-    let r = resolved.into_iter().next().ok_or_else(|| bad(ADD, "the dimension wasn't read"))?;
-    alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, "the dimension wasn't read"))?;
+    alone_on_sheet(s, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(cmd, why.unwrap_or_else(|| NO_PLACE.to_string())))
 }
 
 /// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the

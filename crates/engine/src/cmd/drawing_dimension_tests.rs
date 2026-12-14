@@ -4247,6 +4247,46 @@ fn a_dimensions_quantity_follows_its_holes_pattern() {
     assert_eq!(read["measured_text"], "Ø6.00", "its number is still measured: {read}");
 }
 
+/// An edit's preview (#32090), what an Edit Dimension window shows while its draft changes, is the
+/// dimension as the sheet draws it once the edit is made, and changes nothing: not the design, the
+/// drawing, its undo steps, whether it needs saving or the values read. A hole's diameter given a
+/// note above, a count's words, one decimal, a stacked tolerance and a new place for its text: the
+/// preview is the scene the edit then leaves, where the sheet draws it. An edit refused (a name the
+/// text can't show, `{qty}` on a cut that is no Hole feature) is refused in the edit's words.
+#[test]
+fn an_edit_preview_draws_what_the_edit_makes_and_changes_nothing() {
+    let (mut s, view) = holed_front_view();
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
+    let added = add(&mut s, view, json!({"radial": {"edge": hole}}));
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    let set = json!({"override_text": "TYP\n2× {value} THRU", "decimals": 1, "tolerance": {"plus": 0.2, "minus": 0.1}, "text_to_mm": [130, 190]});
+    let p = json!({"dimension": added["dimension"], "set": set.clone()});
+    let request: EditParams = crate::schema::read(EDIT, &p).unwrap();
+    let (doc, steps, dirty, values) = (s.doc.clone(), s.undo.len(), s.is_dirty(), s.dimension_values.clone());
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let preview = edit_preview_scene(&s, &request).unwrap_or_else(|e| panic!("edit_preview_scene: {e}"));
+    assert!(Arc::ptr_eq(&s.doc, &doc), "the same design");
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len(), s.is_dirty()), (before, steps, dirty));
+    assert_eq!(s.dimension_values, values, "no last good value kept");
+
+    edit(&mut s, &added["dimension"], set);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let left = scene_alone(&s, EDIT, id).unwrap();
+    assert!(near_json(&serde_json::to_value(&preview).unwrap(), &serde_json::to_value(&left).unwrap()), "the scene the edit leaves");
+    let drawn = drawn_box(&sheet_now(&s), &added);
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
+
+    for text in ["{count}× {value}", "{qty}× {value}"] {
+        let p = json!({"dimension": added["dimension"], "set": {"override_text": text}});
+        let request: EditParams = crate::schema::read(EDIT, &p).unwrap();
+        let previewed = edit_preview_scene(&s, &request).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("previewed: {p}"));
+        let edit_says = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert_eq!(previewed, edit_says, "{text}");
+    }
+}
+
 /// A dimension's line dragged through a point of its sheet (`line_through_mm`, in paper mm from the
 /// sheet's lower-left corner) passes through it, where inspect's layout and so the sheet draw it. The
 /// top front edge's length (the edge at y 165 from x 160 to 240, its line 10 above it at 175) through
