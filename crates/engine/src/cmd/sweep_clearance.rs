@@ -667,8 +667,8 @@ pub(super) fn seat(
     let mut depth = f64::INFINITY;
     for a in &moving {
         let Some(ba) = boxes.get(a.as_str()).filter(|ba| !ba.is_empty()) else { continue };
-        let size = ba.max - ba.min;
-        depth = depth.min(size.x * direction.x.abs() + size.y * direction.y.abs() + size.z * direction.z.abs());
+        let [low, high] = cad_geom::vec_geom::span_along(ba.min, ba.max, ba.min, direction);
+        depth = depth.min(high - low);
         let reach = ba.union(&shifted(ba, direction * travel)).inflated(clearance + BOX_SLACK);
         for b in &candidates {
             if boxes.get(b.as_str()).is_some_and(|bb| box_gap(&reach, bb) <= 0.0) {
