@@ -467,7 +467,8 @@ pub fn weld_among_within(
         let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
         let mut refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
         // each kernel joint's placed joint
-        let (placed, sizes, throats, origin) = match place(k, &copies, &refs, joints, face, stops)? {
+        let (placed, sizes, throats, origin) = match place(k, &copies, &refs, joints, face, stops)?
+        {
             Ok(placed) => placed,
             Err(e) => return Ok(Err(e)),
         };

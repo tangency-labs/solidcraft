@@ -2445,6 +2445,7 @@ impl FootBlend {
                 continue;
             }
             let onward = self.onward(k, target, face, legs)?;
+            let onward = with_holes(k, target, &onward)?;
             if !held_on_any(k, target, &onward, foot)? {
                 return Ok(false);
             }
