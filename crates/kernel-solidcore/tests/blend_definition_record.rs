@@ -89,11 +89,16 @@ fn issue_32211_fillet_large_block_near_origin_passes_surface_test_10() {
             Vec3::new(x + 60_000.0, y + 40_000.0, z + 12_500.0),
         ]
     };
-    let expected_volume = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+    let expected_removed = |a: f64, b: f64, c: f64, r: f64| -> f64 {
         let pi = std::f64::consts::PI;
         let straight = 4.0 * (a + b + c - 6.0 * r) * (1.0 - pi / 4.0) * r * r;
         let corners = (8.0 - (4.0 / 3.0) * pi) * r * r * r;
-        a * b * c - straight - corners
+        straight + corners
+    };
+    let box_vol = 60_000.0 * 40_000.0 * 25_000.0;
+    let matches_removed = |got_vol: f64, want_removed: f64| -> bool {
+        let got_removed = box_vol - got_vol;
+        got_vol.is_finite() && (got_removed - want_removed).abs() <= 1e-6 * want_removed
     };
     let cases = [
         ("corner 0 r=2", [0.0, 0.0, 0.0], 2.0),
@@ -115,10 +120,12 @@ fn issue_32211_fillet_large_block_near_origin_passes_surface_test_10() {
             failures.push(format!("{label}: {}", report.text));
             continue;
         }
-        let want = expected_volume(60_000.0, 40_000.0, 25_000.0, r);
+        let want_removed = expected_removed(60_000.0, 40_000.0, 25_000.0, r);
+        assert!(!matches_removed(box_vol, want_removed), "{label}: unchanged box must fail");
         let got = sb.volume(1e-7).unwrap();
-        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
-            failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+        if !matches_removed(got, want_removed) {
+            let got_removed = box_vol - got;
+            failures.push(format!("{label}: removed={got_removed:.6} vs want={want_removed:.6}"));
         }
     }
     assert!(failures.is_empty(), "#32211 failures:\n{}", failures.join("\n"));
