@@ -183,6 +183,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
                     "delta": delta_schema(opts.step_mode),
+                    "wait_s": {"type": "number", "minimum": 0, "description": "Only with render.status: wait up to this many seconds \
+                        (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty \
+                        queue) before replying, instead of asking again and again"},
                 }),
                 &["id"],
             ),
@@ -1273,6 +1276,15 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     if let Some(why) = crate::find::refusal(id, &params) {
         return text_result(&Value::String(why), true, opts);
     }
+    match a.get("wait_s").filter(|v| !v.is_null()).map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)) {
+        None => {}
+        Some(Some(wait)) if id == "render.status" => wait_for_render(b, &params, wait.min(RENDER_WAIT_MAX_S), ctx),
+        Some(Some(_)) => {
+            let id: String = id.chars().take(64).collect();
+            return text_result(&Value::String(format!("`wait_s` waits for a render: it goes with render.status, not {id}")), true, opts);
+        }
+        Some(None) => return text_result(&Value::String("`wait_s` must be a number of seconds, 0 or more".into()), true, opts),
+    }
     let mut call = Map::new();
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
@@ -1281,6 +1293,57 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
         call.insert("delta".into(), v.clone());
     }
     execute(b, &call, opts, ctx)
+}
+
+/// The longest `call_command {id: "render.status", wait_s}` waits, in seconds: well inside an MCP
+/// client's own time limit for a call.
+const RENDER_WAIT_MAX_S: f64 = 300.0;
+
+/// How often a waiting `render.status` asks again.
+const RENDER_WAIT_POLL: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(1) } else { std::time::Duration::from_millis(500) };
+
+/// A `render.status` reply shows nothing left to wait for: the job it names has ended (completed,
+/// cancelled or failed), or, asked with no job, the queue has nothing running or waiting.
+fn render_settled(status: &Value) -> bool {
+    match status.pointer("/progress/phase").and_then(Value::as_str) {
+        Some(phase) => matches!(phase, "completed" | "cancelled" | "failed"),
+        None => ["/queue/running", "/queue/waiting"].iter().all(|k| status.pointer(k).and_then(Value::as_u64) == Some(0)),
+    }
+}
+
+/// `call_command {id: "render.status", wait_s}`: `render.status` never waits (it runs in the app),
+/// so the server asks again every [`RENDER_WAIT_POLL`] until the render has ended, `wait_s` has
+/// passed, the client cancels or a status fails, reporting progress as it goes (seconds waited of
+/// `wait_s`, the phase and its count as the message). The caller then sends the status once more as
+/// a plain call does, so the reply, an error included, is the one `render.status` gives.
+fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallContext) {
+    let start = std::time::Instant::now();
+    let end = start + std::time::Duration::from_secs_f64(wait_s);
+    while !ctx.is_cancelled() {
+        let Ok(status) = exec(b, "render.status", params.clone()) else { return };
+        if render_settled(&status) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return;
+        }
+        let phase = match status.get("progress") {
+            Some(p) => format!(
+                "{} {}/{}",
+                p.get("phase").and_then(Value::as_str).unwrap_or("running"),
+                p.get("done").and_then(Value::as_u64).unwrap_or(0),
+                p.get("total").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            None => format!(
+                "queue: {} running, {} waiting",
+                status.pointer("/queue/running").and_then(Value::as_u64).unwrap_or(0),
+                status.pointer("/queue/waiting").and_then(Value::as_u64).unwrap_or(0)
+            ),
+        };
+        ctx.report_progress((now - start).as_secs_f64(), Some(wait_s), Some(&phase));
+        std::thread::sleep(RENDER_WAIT_POLL.min(end - now));
+    }
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
