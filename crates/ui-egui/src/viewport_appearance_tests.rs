@@ -1591,6 +1591,35 @@ fn appearance_dialog_silhouette_of_a_hovered_feature_follows_the_camera() {
     crate::dialogs::cancel(&mut h.app);
 }
 
+/// A silhouette built under a key without the camera (the first build after the hover reached
+/// the sphere) is not kept: after a build that drew none and kept no block, an orbit, and the
+/// same hover again, it is built for the new view instead of coming back from the cache.
+#[test]
+fn appearance_dialog_does_not_keep_a_silhouette_under_a_key_without_the_camera() {
+    let mut h = sphere_harness();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, 0], [30, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().map(|f| f.id).expect("the sketch");
+    h.app.start("appearance.assign");
+    h.frame();
+    let block = |h: &crate::scenario::Harness| super::build_highlight(&h.app).blocks.first().map(|b| b.bytes.clone());
+    // The hover reaches the sphere: its key does not hold the camera yet.
+    h.app.viewport.hover_bodies = vec!["Body1".into()];
+    let first = block(&h).expect("a feedback block");
+    // A hovered sketch: its feedback follows the projection, so that build draws no silhouette
+    // and keeps no block.
+    h.app.viewport.hover_bodies.clear();
+    h.app.viewport.hover_feature = Some(sketch);
+    let _ = super::build_highlight(&h.app);
+    h.app.viewport.hover_feature = None;
+    h.app.cam.yaw += 0.4;
+    h.app.viewport.hover_bodies = vec!["Body1".into()];
+    let again = block(&h).expect("a feedback block");
+    assert!(!std::sync::Arc::ptr_eq(&first, &again), "the silhouette of the old view came back from the cache");
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// With more edgeless meshes than the Appearance dialog keeps silhouettes for, the ones it holds
 /// are reused: a new mesh no longer clears them all.
 #[test]

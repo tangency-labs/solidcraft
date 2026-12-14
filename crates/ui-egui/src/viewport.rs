@@ -10256,6 +10256,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // colour (see `light_whole_body`); this scene's own colours follow.
     // The key first: it reads the arena (`scene_key`), which is held below.
     let key = highlight_geometry_key(app);
+    // Whether that key holds the camera: it does when the last highlight built drew a silhouette.
+    let key_follows_view = app.viewport.appearance_silhouette_drawn.load(std::sync::atomic::Ordering::Relaxed);
     let body_slots = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
     let mut sc = GpuScene::with_palette(
         crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions()),
@@ -11396,7 +11398,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let lit_edges = feedback.lit_edges;
         let (lit_instanced_edges, lit_instanced_hidden) = (feedback.lit_instanced_edges, feedback.lit_instanced_hidden);
         let planned = feedback.planned;
-        if let Ok(mut cache) = app.viewport.hover_block.lock() {
+        // A silhouette follows the view: kept under a key without the camera, it would come back
+        // as it was after the view moved. Built again with the camera in its key, it is kept.
+        let keeps = key_follows_view || !app.viewport.appearance_silhouette_drawn.load(std::sync::atomic::Ordering::Relaxed);
+        if keeps && let Ok(mut cache) = app.viewport.hover_block.lock() {
             *cache = Some(HoverBlock {
                 key,
                 state: st.clone(),
