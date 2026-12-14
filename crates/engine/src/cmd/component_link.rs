@@ -9352,6 +9352,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #32313: a slot cut across a linked plate's top splits the face a planar joint stands on into
+    /// two pieces that keep its name; after Update Links the joint stays on that face's plane
+    /// instead of failing with "the face … no longer exists", and the block on it stays put.
+    #[test]
+    fn a_joint_on_a_linked_face_that_a_cut_splits_stays_on_its_plane() {
+        use solidcraft_doc::joints::occurrence_world;
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-split-joint-face-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plate_path, block_path) = (dir.join("plate.sc"), dir.join("block.sc"));
+        let mut plate = Session::default();
+        run(&mut plate, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut plate, "file.save", json!({"path": plate_path}));
+        let mut block = Session::default();
+        run(&mut block, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut block, "file.save", json!({"path": block_path}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": plate_path, "name": "Plate"}));
+        run(&mut s, "component.insert_design", json!({"path": block_path, "name": "Block"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "planar",
+                "name": "OnTop",
+                "a": {"occurrence": "Plate:1", "face": [50, 50, 10]},
+                "b": {"occurrence": "Block:1", "face": [10, 10, 0]},
+                "flip": true,
+            }),
+        );
+        let before = run(&mut s, "joint.list", json!({}));
+        assert_eq!(before["errors"], json!([]), "before the cut: {before}");
+        let block_occ = s.doc.occurrences.iter().find(|o| o.name == "Block:1").unwrap().id;
+        let world_before = occurrence_world(&s.doc, block_occ);
+
+        // The slot runs across the whole top (y 45..55), under the joint's origin: two pieces.
+        run(&mut plate, "solid.box", json!({"length": 100, "width": 10, "height": 5, "corner": [0, 45, 5], "operation": "cut", "name": "Slot"}));
+        run(&mut plate, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+
+        let after = run(&mut s, "joint.list", json!({}));
+        assert_eq!(after["errors"], json!([]), "after the cut: {after}");
+        let joint = after["joints"].as_array().unwrap().iter().find(|j| j["name"] == "OnTop").unwrap();
+        let z = joint["frame_a"]["origin"][2].as_f64().unwrap();
+        assert!((z - 10.0).abs() < 1e-6, "OnTop left the plate's top plane: {joint}");
+        let world_after = occurrence_world(&s.doc, block_occ);
+        for (a, b) in world_before.iter().flatten().zip(world_after.iter().flatten()) {
+            assert!((a - b).abs() < 1e-6, "Block moved: before={world_before:?}, after={world_after:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The plate linked in, with a sketch on its top face (away from the hole) extruded 3 mm.
     /// Returns the sketch's and the extrude's feature ids.
     fn sketched_on_plate(s: &mut Session, path: &Path) -> (u64, u64) {
