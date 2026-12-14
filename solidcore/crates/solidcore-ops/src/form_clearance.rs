@@ -1,4 +1,5 @@
-//! Whether a Form keeps an offset from a body over its whole evaluated surface: the kernel's proof
+//! Whether a Form keeps an offset from a body over its whole evaluated surface, and the smallest
+//! raises that bring it there: the kernel's proof and search
 //! ([`solidcore::form_clearance`]) on a copy of the body, so a cancelled call changes nothing.
 
 use std::collections::BTreeMap;
@@ -13,12 +14,13 @@ use crate::contact::{copy_of, poisoned};
 use crate::session::{run_on, Answer as Outcome};
 use crate::Result;
 
-pub use kernel::{Answer, Want, Why, MAX_LOOKS};
+pub use kernel::{raise::Raises, Answer, Want, Why, MAX_LOOKS};
 
 /// The routine a cage is refused for before the kernel sees it.
 const OP: &str = "form_clearance::cage";
 
 impl Outcome for kernel::Clearance {}
+impl Outcome for Raises {}
 
 /// A Form's control cage: the surface is its Catmull–Clark limit.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +119,34 @@ impl Body {
             least: found.least.map(|(d, at)| (d, record_vec3(at))),
         })
     }
+
+    /// The smallest raises that bring the evaluated Form over `faces` to `want` from this body,
+    /// as far as a search finds ([`solidcore::form_clearance::raise`]). Each raise names the
+    /// control points it moves and how far each goes, in the body's space, a millimetre of it.
+    /// `looks` is as for [`Body::form_clearance`], and only that proves.
+    ///
+    /// # Errors
+    /// As [`Body::form_clearance`], and for a raise of points that are not there.
+    pub fn form_raises(
+        &self,
+        cage: &FormCage,
+        faces: &[usize],
+        want: Want,
+        raises: &[Vec<(usize, Vec3)>],
+        cap: f64,
+        looks: &mut usize,
+    ) -> Result<Raises> {
+        poisoned(&[self])?;
+        let raises: Vec<Vec<_>> = raises
+            .iter()
+            .map(|moves| moves.iter().map(|&(i, by)| (i, vec3(by))).collect())
+            .collect();
+        run_on("form_clearance::raises", &[("target", self)], |k| {
+            let cage = cage.kernel()?;
+            let mut b = copy_of(k, self)?;
+            kernel::raise::raise(k, &mut b, &cage, faces, want, (&raises, cap), looks)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -149,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_over_a_box_is_kept_broken_and_stopped() {
+    fn a_panel_over_a_box_is_kept_raised_and_stopped() {
         let body = make_box([-5.0, -5.0, -10.0], [20.0, 20.0, 10.0]).unwrap();
         let want = Want {
             offset: 1.0,
@@ -167,11 +197,19 @@ mod tests {
             let found = body.form_clearance(&beside, &all, want, looks).unwrap();
             assert_eq!(found.answer, answer, "{x}: {found:?}");
         }
-        // a quarter lower it misses the offset, by what the box's top says
+        // a quarter lower, every control point may be lifted: by 0.25 mm each, no more
         let low = panel(0.75);
         let found = body.form_clearance(&low, &all, want, looks).unwrap();
         assert_eq!(found.answer, Answer::Broken);
         assert!((found.least.unwrap().0 - 0.75).abs() < 1e-9);
+        let raises: Vec<_> = (0..25)
+            .map(|i| vec![(i, Vec3::new(0.0, 0.0, 1.0))])
+            .collect();
+        let found = body
+            .form_raises(&low, &all, want, &raises, 5.0, looks)
+            .unwrap();
+        assert!(found.enough, "{found:?}");
+        assert!(found.raises.iter().all(|&r| r < 0.4), "{found:?}");
         assert_eq!(low.moved_faces(&[0]).unwrap(), [0, 1, 4, 5]);
         let token = CancelToken::default();
         token.cancel();
@@ -192,11 +230,17 @@ mod tests {
             tolerance: 0.005,
         };
         let looks = &mut { MAX_LOOKS };
+        let raises = [vec![(12, Vec3::new(0.0, 0.0, 1.0))]];
         let refused = |cage: &FormCage, looks: &mut usize| {
             let clearance = body.form_clearance(cage, &[5], want, looks);
             assert!(
                 matches!(clearance, Err(crate::Error::Refused { .. })),
                 "{clearance:?}"
+            );
+            let raised = body.form_raises(cage, &[5], want, &raises, 5.0, looks);
+            assert!(
+                matches!(raised, Err(crate::Error::Refused { .. })),
+                "{raised:?}"
             );
             assert!(cage.moved_faces(&[12]).is_err());
         };

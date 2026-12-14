@@ -13,6 +13,7 @@ pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
 pub mod projection;
+pub mod pull;
 pub mod stable_extrusion;
 pub mod symmetry;
 pub mod topology_tools;

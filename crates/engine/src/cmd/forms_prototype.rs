@@ -10,12 +10,14 @@ use solidcraft_geom::prelude::*;
 
 mod blend;
 mod pipe;
+mod pull;
 mod refined_weld;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
 const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
+const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const EMPTY: TypedContract<params::Empty> = TypedContract::new();
@@ -102,6 +104,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.project", "Straighten or Flatten Form", crate::checked!("form.prototype.project", project)).icon("edit")
         .noundo().doc_only().contract(&PROJECT).output(output_schema_for::<params::Reply>)
         .params("tool: straighten|flatten; vertices: distinct indices; points?: surface|control; direction?: line direction or plane normal; origin?: mm. Omitted direction uses least-squares fitting; omitted origin uses the centroid. One undoable edit, no reference association."),
+    CommandSpec::new("form.prototype.pull", "Pull Form onto Body", crate::checked!("form.prototype.pull", pull::pull)).icon("edit")
+        .noundo().doc_only().contract(&PULL).output(output_schema_for::<params::Reply>)
+        .params("body: target body; faces?: its face indices (all); vertices?: Form point ids (all); points?: surface|control; offset?: mm off the target's material (0), negative puts the Form that deep into it; direction?: \"normal\" or [x,y,z], move along that line either way to the nearest crossing (default: the nearest target point); max_distance?: mm, points that would land farther from where they are stay; clearance?: bool (true), raise the points where the evaluated Form between them does not keep the offset. Of symmetry partners the one nearest the target is pulled, the others follow. With a direction a picked face behind another face of the body is not reached; without one each point goes to the nearest point of the picked faces, whatever lies between. The reply's pull gives the skipped points with reasons and clearance: reached is true only when the offset is proved for the whole part the pull moves, rest judges the other part. One undoable edit, no reference association."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -208,12 +213,13 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 8] = [
+    let operations: [Preview; 9] = [
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
         ("topology", args.topology.is_some(), topology),
         ("project", args.project.is_some(), project),
+        ("pull", args.pull.is_some(), pull::pull),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
@@ -225,7 +231,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     if chosen.next().is_some() {
         return Err(EngineError::Other("preview exactly one Form operation".into()));
     }
-    handler(&mut scratch, p.get(key).ok_or_else(|| EngineError::Other("missing Form tool parameters".into()))?)?;
+    let told = handler(&mut scratch, p.get(key).ok_or_else(|| EngineError::Other("missing Form tool parameters".into()))?)?;
     if source.repair.is_some() {
         qualify_repair(&mut scratch)?;
         let context = crate::forms_prototype::RepairContext { document: scratch.doc.clone(), moves: scratch.pending_moves.clone() };
@@ -234,7 +240,11 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = scratch.forms_prototype.take().ok_or_else(|| EngineError::Other("tool preview did not produce a Form".into()))?;
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
-    let reply = next.inspect();
+    let mut reply = next.inspect();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too.
+    if let Some(pull) = told.get("pull") {
+        reply["pull"] = pull.clone();
+    }
     s.forms_prototype = Some(next);
     Ok(reply)
 }
@@ -1428,6 +1438,41 @@ mod tests {
         let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
         assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
         assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
+
+    /// Pull's reply and its preview's carry `pull`: the points moved and left, and how the Form
+    /// stands against the target. The output schema names it and describes all of it, so a
+    /// reply matches the schema and one with a verdict of no kind does not (`pull` was in
+    /// neither schema).
+    #[test]
+    fn a_pull_reply_and_its_preview_match_their_output_schema() {
+        let schema = output_schema_for::<params::Reply>();
+        let schema = schema.as_value();
+        assert!(schema["properties"].get("pull").is_some(), "{schema}");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"corner":[-10,-10,-10],"operation":"new","body_name":"Target"})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"quadball","size":40,"levels":2})).unwrap();
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        // Points alone 1 mm off the box, those that go at most 3 mm: the ones over the corners
+        // (2.6 mm from them) go, the ones over the middles of the faces (10 mm) stay and are told.
+        let preview =
+            s.execute("form.prototype.tool.preview", &json!({"pull":{"body":"Target","offset":1.0,"max_distance":3.0,"clearance":false}})).unwrap();
+        assert!(preview["pull"]["pulled"].as_u64().unwrap() > 0 && preview["pull"]["skipped"].as_u64().unwrap() > 0, "{}", preview["pull"]);
+        assert_eq!(preview["pull"]["skipped_points"][0]["reason"], "out_of_reach", "{}", preview["pull"]);
+        s.execute("form.prototype.tool.cancel", &json!({})).unwrap();
+        // Raised to keep the offset, with the search's counts; and a Form with a mirror, which
+        // has more keys of its own.
+        let raised = s.execute("form.prototype.pull", &json!({"body":"Target","offset":1.0})).unwrap();
+        assert_eq!(raised["pull"]["clearance"]["verdict"], "kept", "{raised}");
+        for reply in [&preview, &raised] {
+            let described: Vec<&String> = schema["properties"].as_object().map(|p| p.keys().collect()).unwrap_or_default();
+            let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
+            assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
+            assert!(crate::schema::tests::conforms(schema, schema, reply), "{reply}");
+            let mut other = reply.clone();
+            other["pull"]["clearance"]["verdict"] = json!("maybe");
+            assert!(!crate::schema::tests::conforms(schema, schema, &other), "{}", other["pull"]);
+        }
     }
 
     #[test]

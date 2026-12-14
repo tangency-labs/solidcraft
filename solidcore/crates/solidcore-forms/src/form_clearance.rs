@@ -39,6 +39,7 @@
 //! looks, each at one cell or one point of the surface; the answers about one edit share
 //! [`MAX_LOOKS`] of them. It polls the kernel's cancel token. No recursion.
 
+pub mod raise;
 mod round;
 mod separate;
 mod target;
@@ -207,10 +208,23 @@ impl Goal {
     }
 }
 
+/// A place of the surface and how it stands, as [`Target::seen`] sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct Find {
+    /// The place.
+    pub(crate) place: Place,
+    /// Its distance on the side asked for.
+    pub(crate) value: f64,
+    /// The unit direction in which that distance grows fastest.
+    pub(crate) away: Vec3,
+}
+
 /// What looking at the surface's cells found.
 struct Exam {
     /// Every cell was proved far enough from every face.
     clear: bool,
+    /// A cell's middle could not be seen: the target's tree is full.
+    blind: bool,
     /// The cells whose middles stand lowest, lowest first.
     lowest: Vec<Low>,
 }
@@ -304,14 +318,16 @@ impl<'a> Work<'a> {
     }
 
     /// How the surface's `faces` stand against the target: every cell is proved at least the
-    /// goal's floor from every face, or looked at in its middle and cut. A coarse look takes
-    /// at most half of the work's looks, so one hard place does not end the work.
+    /// goal's floor from every face, or looked at in its middle and cut. Places below the aim go
+    /// to `finds`. A coarse look takes at most half of the work's looks, so one hard place does not
+    /// end the work.
     fn examine(
         &mut self,
         cage: &ControlCage,
         links: &Links,
         faces: &[usize],
         depth: Depth,
+        mut finds: Option<&mut Vec<Find>>,
     ) -> Result<Exam> {
         let Goal {
             side,
@@ -327,6 +343,7 @@ impl<'a> Work<'a> {
         }
         let mut exam = Exam {
             clear: true,
+            blind: false,
             lowest: Vec::new(),
         };
         let mut waiting = VecDeque::new();
@@ -374,7 +391,7 @@ impl<'a> Work<'a> {
             }
             let x = cell.centre()?;
             let Some(seen) = self.target.seen(self.k, self.b, x, fine)? else {
-                exam.clear = false;
+                (exam.clear, exam.blind) = (false, true);
                 break;
             };
             let mut value = side * seen.distance;
@@ -386,14 +403,22 @@ impl<'a> Work<'a> {
                 };
             }
             worst = worst.min(value);
+            let place = || Place {
+                face,
+                cuts: cuts.clone(),
+            };
             keep_low(&mut exam.lowest, value, || Low {
                 value,
-                place: Place {
-                    face,
-                    cuts: cuts.clone(),
-                },
+                place: place(),
                 cell: cell.clone(),
             });
+            if let Some(finds) = finds.as_mut().filter(|_| value < aim - 0.1 * tolerance) {
+                finds.push(Find {
+                    place: place(),
+                    value,
+                    away: seen.away * side,
+                });
+            }
             if value < floor {
                 exam.clear = false;
                 if depth == Depth::Full {
@@ -666,7 +691,7 @@ pub fn clearance(
     let mut answer = Answer::Unproven(Why::WorkLimit);
     for depth in [Depth::Coarse, Depth::Full] {
         let before = *work.looks;
-        let exam = work.examine(&proved, &links, &faces, depth)?;
+        let exam = work.examine(&proved, &links, &faces, depth, None)?;
         cells += before - *work.looks;
         // the lowest places, on the surface itself and measured on the body itself; after the
         // coarse look they leave the full look, which decides, the larger half of the looks

@@ -766,7 +766,7 @@ fn a_coarse_look_leaves_half_of_the_works_looks() {
     let mut looks = 40;
     let mut work = Work::new(&mut k, &mut b, target, goal, &mut looks);
     for (depth, left) in [(Depth::Coarse, 30), (Depth::Coarse, 25), (Depth::Full, 20)] {
-        let exam = work.examine(&cage, &links, &all, depth).unwrap();
+        let exam = work.examine(&cage, &links, &all, depth, None).unwrap();
         assert!(!exam.clear && *work.looks == left, "{left}: {}", work.looks);
     }
 }
