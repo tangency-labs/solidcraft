@@ -20,3 +20,6 @@ packaging/linux/policies/policy.json
 packaging/macos/policies/solidcraft.mobileconfig
 packaging/windows/policies/en-US/solidcraft.adml
 packaging/windows/policies/solidcraft.admx
+tests/step-regressions/block_edge_off_its_face.step
+tests/step-conformance/cylinder_seam.step
+tests/step-conformance/washer.step

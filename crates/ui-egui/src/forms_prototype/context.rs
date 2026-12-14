@@ -79,7 +79,9 @@ const BROWSER_LIMIT: &str = "forms.context.browser_limit";
 fn browser_simple_body(body: &doc::kernel::Body) -> bool {
     use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 
-    let record = body.record();
+    let Ok(record) = body.try_record() else {
+        return false;
+    };
     !body.is_mesh()
         && record.faces.len() <= 12
         && record.edges.len() <= 32

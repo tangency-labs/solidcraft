@@ -40,6 +40,19 @@ mod browser_defects;
 pub mod browser_links;
 pub mod browser_prompts;
 pub mod browser_search;
+/// STEP files the tests read: repository fixtures, staged into OUT_DIR by the build like every
+/// package input, so the tests name no kernel's copy of them.
+#[cfg(test)]
+pub(crate) mod step_fixtures {
+    /// `tests/step-regressions/block_edge_off_its_face.step`.
+    pub const BLOCK_EDGE_OFF_ITS_FACE: &str =
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
+    /// Path of the staged `tests/step-conformance/cylinder_seam.step`, for tests that open a file.
+    pub const CYLINDER_SEAM_PATH: &str = concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/cylinder_seam.step");
+    /// Path of the staged `tests/step-conformance/washer.step`, for tests that open a file.
+    pub const WASHER_PATH: &str = concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/washer.step");
+}
+
 #[cfg(test)]
 mod browser_search_tests;
 mod brush_3d;

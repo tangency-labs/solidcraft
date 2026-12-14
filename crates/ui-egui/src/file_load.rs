@@ -3861,7 +3861,7 @@ M30
         let body = solidcraft_engine::kernel::ExportBody { name: "Block".into(), body: &block, color: None };
         let iges = dir.join("block.igs");
         std::fs::write(&iges, solidcraft_engine::kernel::iges_export_bodies(&[body], &Default::default()).unwrap()).unwrap();
-        let washer = solidcraft_kernel::STEP_WASHER_PATH.to_string();
+        let washer = crate::step_fixtures::WASHER_PATH.to_string();
         for (path, want) in [(washer, None), (iges.to_string_lossy().to_string(), Some(6000.0))] {
             let file = &path;
             let mut volumes = Vec::new();
@@ -5127,7 +5127,7 @@ M30
     fn a_step_file_cadmpeg_reads_is_staged_by_its_reader() {
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-cadmpeg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = solidcraft_kernel::STEP_WASHER_PATH;
+        let path = crate::step_fixtures::WASHER_PATH;
         let request = |path: &str| {
             let mut r = Request::new(path, Kind::Insert);
             r.options.insert("reader".into(), serde_json::json!("cadmpeg"));
@@ -5187,7 +5187,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
-        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
+        let step = crate::step_fixtures::CYLINDER_SEAM_PATH;
         let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
@@ -5255,7 +5255,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-work-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
-        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
+        let step = crate::step_fixtures::CYLINDER_SEAM_PATH;
         let mut part = solidcraft_engine_app::session();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
