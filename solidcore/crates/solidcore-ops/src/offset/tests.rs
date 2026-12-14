@@ -4008,7 +4008,7 @@ fn transform_face_translates_a_bore_without_resizing_it() {
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
     all_fixes();
-    for g in [2.0, 0.01] {
+    for g in [2.0_f64, 0.01] {
         let d = 5.0 - g;
         let h = (25.0 - d * d).sqrt();
         let drill = make_cylinder([30.0, 20.0, 0.0], 5.0, 25.0).unwrap();
