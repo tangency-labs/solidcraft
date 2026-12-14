@@ -1674,33 +1674,41 @@ fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once
 /// A part deleted together with a component that holds a placement of its assembly, where that
 /// assembly stays for a placement outside it, goes as when they are deleted one at a time: the
 /// Import of the assembly left skips the part's body, though the component the Import sits in was
-/// inside the tree of the other one deleted.
+/// inside the tree of the other one deleted. So too when the part was moved out of the assembly
+/// first (CodeRabbit's sequence on #27117).
 #[test]
 fn a_part_deleted_with_a_component_its_assembly_outlives_loses_its_body() {
     let dir = temp_dir("delete-part-with-holder");
     let path = four_parts_file(&dir);
-    let made = || {
-        let mut s = Session::default();
-        run(&mut s, "component.create", json!({"name": "Holder"}));
-        let assembly = run(&mut s, "file.insert_step", json!({"path": path, "link": false}))["component"].as_u64().unwrap();
-        for (_, checks) in s.model.running_import_checks() {
-            checks.wait();
-        }
-        s.settle_import_checks();
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "occurrence.copy", json!({"component": assembly, "parent": "root", "translate": [0, 100, 0]}));
-        s
-    };
-    let mut together = made();
-    run(&mut together, "selection.delete", json!({"components": ["Holder", "Pin"]}));
-    let mut apart = made();
-    run(&mut apart, "component.delete", json!({"component": "Holder"}));
-    run(&mut apart, "component.delete", json!({"component": "Pin"}));
-    let pin_gone = |s: &mut Session| !bodies_by_component(s).iter().any(|(c, _)| c == "Pin");
-    assert!(pin_gone(&mut apart) && pin_gone(&mut together));
-    assert_eq!(apart.model.state().bodies.len(), 3, "{:?}", bodies_by_component(&mut apart));
-    assert_eq!(together.model.state().bodies.len(), 3, "the Pin's body goes: {:?}", bodies_by_component(&mut together));
-    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    for moved_out in [false, true] {
+        let made = || {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Holder"}));
+            let assembly = run(&mut s, "file.insert_step", json!({"path": path, "link": false}))["component"].as_u64().unwrap();
+            for (_, checks) in s.model.running_import_checks() {
+                checks.wait();
+            }
+            s.settle_import_checks();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if moved_out {
+                run(&mut s, "component.unlock", json!({"component": assembly}));
+                let pin = occurrence_named(&s, "Pin-1");
+                run(&mut s, "occurrence.reparent", json!({"occurrence": pin, "parent": "root"}));
+            }
+            run(&mut s, "occurrence.copy", json!({"component": assembly, "parent": "root", "translate": [0, 100, 0]}));
+            s
+        };
+        let mut together = made();
+        run(&mut together, "selection.delete", json!({"components": ["Holder", "Pin"]}));
+        let mut apart = made();
+        run(&mut apart, "component.delete", json!({"component": "Holder"}));
+        run(&mut apart, "component.delete", json!({"component": "Pin"}));
+        let pin_gone = |s: &mut Session| !bodies_by_component(s).iter().any(|(c, _)| c == "Pin");
+        assert!(pin_gone(&mut apart) && pin_gone(&mut together), "moved out: {moved_out}");
+        assert_eq!(apart.model.state().bodies.len(), 3, "moved out: {moved_out}: {:?}", bodies_by_component(&mut apart));
+        assert_eq!(together.model.state().bodies.len(), 3, "moved out: {moved_out}: the Pin's body goes: {:?}", bodies_by_component(&mut together));
+        assert!(*together.doc == *apart.doc, "moved out: {moved_out}: the same design as deleting them one at a time");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
