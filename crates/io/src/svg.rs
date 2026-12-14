@@ -396,6 +396,14 @@ impl Out {
         let (a, c, b) = (t.apply(a), t.apply(c), t.apply(b));
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
+    /// Counts `piece`, read in a `text` element whose text has already ended (`after` says so), as
+    /// a run that is not read: once for the element, and only when it has something to draw.
+    fn unread(&mut self, after: &mut Option<usize>, piece: &str) {
+        if after.is_some() && !piece.trim().is_empty() {
+            self.unread_runs = self.unread_runs.saturating_add(1);
+            *after = None;
+        }
+    }
     /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
     /// has none. A text marked as a field is recorded under the field's name.
     fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
@@ -946,27 +954,26 @@ impl SvgReader<'_> {
                 Event::Text(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
-                    } else if after_text.is_some() && skip_from.is_none() && !String::from_utf8_lossy(tx.as_ref()).trim().is_empty() {
-                        self.out.unread_runs = self.out.unread_runs.saturating_add(1);
-                        after_text = None;
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::CData(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
-                    } else if after_text.is_some() && skip_from.is_none() && !String::from_utf8_lossy(tx.as_ref()).trim().is_empty() {
-                        self.out.unread_runs = self.out.unread_runs.saturating_add(1);
-                        after_text = None;
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::GeneralRef(r) => {
-                    if pending_text.is_some()
-                        && skip_from.is_none()
+                    if skip_from.is_none()
                         && let Some(ch) = reference_char(r)
                     {
-                        text_run.add(ch.encode_utf8(&mut [0; 4]));
+                        let mut bytes = [0; 4];
+                        let piece = ch.encode_utf8(&mut bytes);
+                        if pending_text.is_some() { text_run.add(piece) } else { self.out.unread(&mut after_text, piece) }
                     }
                     (None, false)
                 }
@@ -1788,12 +1795,12 @@ mod tests {
     #[test]
     fn a_templates_fields_keep_blanks_and_count_unread_runs() {
         let doc = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:freecad="f">{body}</svg>"#);
-        let body = r#"<text x="0" y="0" data-field=" " freecad:editable="title">T</text><text x="0" y="5" data-field="project"/><text x="0" y="9" data-field="date"></text><text x="0" y="12">ACME <tspan>LTD</tspan></text><text x="0" y="15"><tspan>A</tspan><tspan>B</tspan></text><text x="0" y="18"><tspan display="none">x</tspan>one</text>"#;
+        let body = r#"<text x="0" y="0" data-field=" " freecad:editable="title">T</text><text x="0" y="5" data-field="project"/><text x="0" y="9" data-field="date"></text><text x="0" y="12">ACME <tspan>LTD</tspan></text><text x="0" y="15"><tspan>A</tspan><tspan>B</tspan></text><text x="0" y="18"><tspan display="none">x</tspan>one</text><text x="0" y="21">C<tspan>&amp;</tspan></text><text x="0" y="24">D<tspan>&#x20;</tspan></text>"#;
         let (g, fields, unread) = read_svg_with_fields(&doc(body)).unwrap();
         let texts: Vec<&str> = g.iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text.as_str()) } else { None }).collect();
-        assert_eq!(texts, ["T", "", "", "ACME", "A", "one"]);
+        assert_eq!(texts, ["T", "", "", "ACME", "A", "one", "C", "D"]);
         assert_eq!(fields.iter().map(|(at, name)| (*at, name.as_str())).collect::<Vec<_>>(), [(0, "title"), (1, "project"), (2, "date")]);
-        assert_eq!(unread, 2);
+        assert_eq!(unread, 3, "a reference counts as characters do, and one that stands for space does not");
         assert!(read_svg(&doc(r#"<text x="0" y="5" data-field="project"/><text data-field="date"></text>"#)).unwrap().is_empty());
     }
 

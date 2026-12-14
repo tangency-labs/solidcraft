@@ -170,6 +170,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         at: [20.0, 20.0],
         content: Content(vec![field]),
         cap_mm: Some(5.0),
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: None,
