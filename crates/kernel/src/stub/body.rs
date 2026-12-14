@@ -996,6 +996,12 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
+    #[must_use]
+    pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
+        unanswered("Body::faces_near", None)
+    }
+
     /// Whether blends made in one call on `before` kept to their copies: never in the stub
     /// build, so the copies are blended one by one.
     #[must_use]

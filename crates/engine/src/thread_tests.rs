@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel::api::record::brep::Surface;
 
 use crate::Session;
@@ -1076,6 +1077,7 @@ fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Keep the original 48-station reproduction of the shell error even though new fine
 /// threads now use more stations. The same cut polygons must rebuild as a closed solid.
 #[test]
@@ -3380,6 +3382,7 @@ fn a_runout_fades_the_groove_out_before_the_shoulder() {
     assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("`ease_in` is gone"));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
     // Captured from the segmented build before continuous_flanks existed, including the old
@@ -3445,6 +3448,7 @@ fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A modelled M10 thread keeps each flank as one B-spline face across all turns. Cylinder seams
 /// must not split either flank into separate faces for selection, meshing or STEP export.
 #[test]
@@ -3494,6 +3498,7 @@ fn a_modelled_thread_keeps_each_flank_as_one_face() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_moves_a_named_m10_flank_and_reopens() {
     let mut s = Session::default();
@@ -3538,16 +3543,19 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_thread_and_its_rounded_top_offset_and_reopen_as_one_solid() {
     check_rounded_thread_offset(-0.05);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn an_outward_thread_offset_crosses_the_round_seam_and_reopens() {
     check_rounded_thread_offset(0.05);
 }
 
+#[cfg(feature = "solidcore")]
 /// Move both flanks, the lands, the circular round and the flat top as one selection.
 fn check_rounded_thread_offset(distance: f64) {
     use solidcraft_kernel::api::record::brep::{Loop, Surface};
@@ -3624,6 +3632,7 @@ fn check_rounded_thread_offset(distance: f64) {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A rounded, threaded tool cuts through a sleeve flush with its top. The R2 tool
 /// round meets that plane on a circle of radius 5 - 2, also after both move.
 #[test]
@@ -3685,6 +3694,7 @@ fn the_rounded_thread_meets_the_offset_sleeve_cap_on_its_contact_circle() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
 /// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16
 /// rod along Z, and on an M10 rod turned off the world axes, whose volume is the Z rod's.

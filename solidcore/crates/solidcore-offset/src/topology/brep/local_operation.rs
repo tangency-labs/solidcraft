@@ -2192,6 +2192,56 @@ fn closing_band(
     Ok(first.map(|(_, face, beside, largest)| (face, beside, largest)))
 }
 
+/// The common axis of revolution `(origin, unit_axis)` for a band face and its two
+/// neighbours: the first cylinder or cone among the three, else a revolution face's own axis,
+/// else the axis of a coaxial plane-and-sphere or two-sphere pair.
+pub(crate) fn band_axis(b: &Brep, faces: [FaceId; 3]) -> Result<Option<(Point3, Vec3)>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut supports = [None, None, None];
+    for (slot, f) in supports.iter_mut().zip(faces) {
+        if let Some(s) = face_ops::surface(b, f)? {
+            let support = AnalyticSupport::of(s);
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. },
+            ) = support
+            {
+                return Ok(Some((placement.origin(), placement.z_axis())));
+            }
+            *slot = support;
+        }
+    }
+    if let Some(s) = face_ops::surface(b, faces[0])? {
+        if let SurfaceKind::SurfOfRevolution(rev) = s.kind() {
+            let p = rev.position();
+            if let Ok(z) = p.x_axis().cross(p.y_axis()).unitize() {
+                return Ok(Some((p.origin(), z)));
+            }
+        }
+    }
+    match (supports[1], supports[2]) {
+        (
+            Some(AnalyticSupport::Plane { placement: pl, .. }),
+            Some(AnalyticSupport::Sphere { placement: sp, .. }),
+        )
+        | (
+            Some(AnalyticSupport::Sphere { placement: sp, .. }),
+            Some(AnalyticSupport::Plane { placement: pl, .. }),
+        ) => Ok(Some((sp.origin(), pl.z_axis()))),
+        (
+            Some(AnalyticSupport::Sphere { placement: s1, .. }),
+            Some(AnalyticSupport::Sphere { placement: s2, .. }),
+        ) => {
+            let diff = s2.origin() - s1.origin();
+            if diff.length() <= b.tolerance() {
+                return Ok(None);
+            }
+            Ok(diff.unitize().ok().map(|z| (s1.origin(), z)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// (not upstream, #19904) The rails of band `face` between `p` and `q` ([`closing_band`]), in
 /// opposite pairs: its edges but its seams, each shared with `p` or with `q`, are arcs of
 /// circles about the axis of the three coaxial surfaces (each side the meeting of the band's
@@ -2231,21 +2281,7 @@ pub(crate) fn band_pairs(
     let Some(mut both) = sides(b)? else {
         return Ok(None);
     };
-    // the axis: the first cylinder's or cone's of the three
-    let mut axis = None;
-    for f in [face, p, q] {
-        if let Some(s) = face_ops::surface(b, f)? {
-            if let Some(
-                AnalyticSupport::Cylinder { placement, .. }
-                | AnalyticSupport::Cone { placement, .. },
-            ) = AnalyticSupport::of(s)
-            {
-                axis = Some((placement.origin(), placement.z_axis()));
-                break;
-            }
-        }
-    }
-    let Some((origin, axis)) = axis else {
+    let Some((origin, axis)) = band_axis(b, [face, p, q])? else {
         return Ok(None);
     };
     // a point's height along the axis, distance from it and unit direction away from it
