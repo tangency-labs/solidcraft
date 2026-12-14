@@ -2790,6 +2790,24 @@ mod tests {
         assert!((saved.line_angle - (-42_f64).to_radians()).abs() < 1e-12);
     }
 
+    /// #31816: Ctrl+W on a sheet closes its view, but a Ctrl+W chord bound to a tool the sheet has
+    /// (here Ctrl+Shift+W for Dimension) still opens that tool there and closes nothing.
+    #[test]
+    fn a_ctrl_w_chord_bound_to_a_sheet_tool_opens_it() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "sketch.dimension", "Ctrl+Shift+W", true).unwrap();
+        let views = h.app.docs.views.len();
+        h.step(&serde_json::json!({"key": "W", "cmd": true, "shift": true})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)), "the sheet's Dimension opened");
+        assert_eq!((h.app.docs.views.len(), h.app.docs.count()), (views, 1), "nothing closed");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
