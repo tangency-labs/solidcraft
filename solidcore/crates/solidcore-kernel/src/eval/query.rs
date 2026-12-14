@@ -20,17 +20,19 @@
 //! parameters on a surface are the evaluator's projection, and an edge's points
 //! ([`Query::edge_points`]) are sampled to a sag.
 //!
-//! Deviations: none (no upstream counterpart). No recursion: [`ray_crossings`] and [`near`] halve
-//! on explicit stacks, at most [`MAX_HALVINGS`] deep and [`MAX_PIECES`] in all.
+//! Deviations: none (no upstream counterpart). No recursion: [`ray_crossings`], [`near`] and
+//! [`bezier_axial_extent`] halve on explicit stacks, at most [`MAX_HALVINGS`] deep and
+//! [`MAX_PIECES`] in all.
 
 // A comparison that is not true takes the refusing branch, so a NaN is refused too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use crate::math::det;
 use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::vec::{v3, VecExt};
-use super::{form, Curve, Curve2, CurveEval, Surface, SurfaceEval};
+use super::{form, Curve, Curve2, CurveEval, Frame, Surface, SurfaceEval};
 use crate::math::{Vec2, Vec3};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
@@ -54,6 +56,20 @@ const MAX_KNOTS: usize = 1 << 18;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;
+/// Below this, in mm, an edge's ends share a place round a cylinder's axis (an axial side).
+const AXIAL_NEAR: f64 = 1e-6;
+
+/// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
+/// origin ([`Query::cylinder_axial_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxialExtent {
+    /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
+    /// (`[lo, hi]` with `lo < hi`).
+    pub range: [f64; 2],
+    /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
+    /// subdivision budget).
+    pub within_tolerance: bool,
+}
 
 /// A homogeneous control point `[x w, y w, z w, w]`.
 type Hom = [f64; 4];
@@ -507,6 +523,284 @@ impl Query {
         (out, untested)
     }
 
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
+    /// axial coordinate in `u` (as an extruded ring's bore does), rather than the standard angle
+    /// in `u` and height in `v`. Checked from the NURBS form's derivatives at the domain midpoint
+    /// when the face carries a spline form, and otherwise from the parameter spans of its axial
+    /// edges' pcurves (seam and axial sides). `None` when `f` is out of range, not a cylinder,
+    /// has a degenerate frame, or has unreadable axial pcurves.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        let face = self.record.faces.get(f)?;
+        let Some(Surface::Cylinder { frame, .. }) = face.surface.as_ref() else {
+            return None;
+        };
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        if matches!(
+            face.parameters,
+            Some(Surface::Spline { .. } | Surface::RationalSpline { .. })
+        ) {
+            if let Some(eval) = self.surfaces.get(f).and_then(|s| s.as_ref()) {
+                let [[u0, u1], [v0, v1]] = face.domain;
+                if let Some((_, su, sv)) = eval.derivs(0.5 * (u0 + u1), 0.5 * (v0 + v1)) {
+                    let su_along = su.dot(axis).abs();
+                    let su_perp = (su - axis * su.dot(axis)).len();
+                    let sv_along = sv.dot(axis).abs();
+                    let sv_perp = (sv - axis * sv.dot(axis)).len();
+                    if su_along.is_finite()
+                        && su_perp.is_finite()
+                        && sv_along.is_finite()
+                        && sv_perp.is_finite()
+                    {
+                        if su_along > su_perp && sv_perp > sv_along {
+                            return Some(true);
+                        }
+                        if sv_along > sv_perp && su_perp > su_along {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+        }
+        let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
+        for l in &face.loops {
+            let Loop::Edges(edges) = l else { continue };
+            for oe in edges {
+                *uses.entry(oe.edge).or_insert(0) += 1;
+            }
+        }
+        let mut axial = BTreeSet::new();
+        for (&e, &count) in &uses {
+            if count >= 2 {
+                axial.insert(e);
+                continue;
+            }
+            let Some(curve) = self.curves.get(e).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            let Some([t0, t1]) = self.edge_interval(e) else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (curve.point(t0), curve.point(t1)) else {
+                continue;
+            };
+            if !(a.is_finite() && b.is_finite()) {
+                continue;
+            }
+            let d = b - a;
+            let along = d.dot(axis);
+            let perp = d - axis * along;
+            if perp.len() <= AXIAL_NEAR && along.abs() > AXIAL_NEAR {
+                axial.insert(e);
+            }
+        }
+        let mut reach = [0.0_f64; 2];
+        let mut seen = false;
+        for l in &face.loops {
+            let Loop::Edges(edges) = l else { continue };
+            for oe in edges {
+                if !axial.contains(&oe.edge) {
+                    continue;
+                }
+                let span = pcurve_span(&oe.pcurve)?;
+                reach[0] = reach[0].max(span[0]);
+                reach[1] = reach[1].max(span[1]);
+                seen = true;
+            }
+        }
+        Some(seen && reach[0] > reach[1])
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm.
+    ///
+    /// Lines, polylines, circles and ellipses are evaluated in closed form. Splines and rational
+    /// splines are enclosed by their Bézier pieces' convex hulls and halved (de Casteljau) until
+    /// every unpruned piece lies within `tolerance` of the achieved `[lo, hi]`, or until the
+    /// halving budget ([`MAX_HALVINGS`], [`MAX_PIECES`]) is reached, in which case
+    /// [`AxialExtent::within_tolerance`] is `false`. Traced intersection edges are sampled with
+    /// tangent checks and also report `within_tolerance = false` if their subdivision budget is
+    /// reached. `None` when `f` is out of range, not a cylinder, `tolerance` is not finite and
+    /// positive, any boundary edge cannot be evaluated, or the boundary has no axial height.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return None;
+        }
+        let face = self.record.faces.get(f)?;
+        let Some(Surface::Cylinder { frame, .. }) = face.surface.as_ref() else {
+            return None;
+        };
+        let origin = v3(frame.origin);
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        if !origin.is_finite() {
+            return None;
+        }
+        let mut edges = BTreeSet::new();
+        for l in &face.loops {
+            let Loop::Edges(uses) = l else { continue };
+            for oe in uses {
+                edges.insert(oe.edge);
+            }
+        }
+        if edges.is_empty() {
+            return None;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut within_tolerance = true;
+        let mut spline_edges: Vec<Pieces> = Vec::new();
+        let mut intersection_edges: Vec<usize> = Vec::new();
+
+        // First pass: exact analytic edges and spline endpoints seed `[lo, hi]` so Bézier pieces
+        // whose hulls already sit inside `[lo - tolerance, hi + tolerance]` prune immediately.
+        for &e in &edges {
+            let edge = self.record.edges.get(e)?;
+            let [t0, t1] = edge.interval;
+            if !(t0.is_finite() && t1.is_finite()) {
+                return None;
+            }
+            match edge.curve.as_ref()? {
+                Curve::Line { start, end } => {
+                    let (a, d) = (v3(*start), v3(*end) - v3(*start));
+                    for t in [t0, t1] {
+                        let h = axial_height(a + d * t, origin, axis)?;
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                }
+                Curve::Polyline { points } => {
+                    let [a, b] = polyline_axial_extent(points, [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                Curve::Circle { frame, radius } => {
+                    let [a, b] =
+                        conic_axial_extent(frame, [*radius, *radius], [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                Curve::Ellipse { frame, radii } => {
+                    let [a, b] = conic_axial_extent(frame, *radii, [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                c @ (Curve::Spline { .. } | Curve::RationalSpline { .. }) => {
+                    if t0 == t1 {
+                        let p = self.curves.get(e)?.as_ref()?.point(t0)?;
+                        let h = axial_height(p, origin, axis)?;
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                        continue;
+                    }
+                    let pieces = if t0 < t1 {
+                        self.forms
+                            .get(e)?
+                            .get_or_init(|| self.edge_form(e))
+                            .as_ref()?
+                            .clone()
+                    } else {
+                        spline_pieces(c, [t1, t0])?
+                    };
+                    if pieces.is_empty() {
+                        return None;
+                    }
+                    for piece in &pieces {
+                        for h in [piece.first()?, piece.last()?] {
+                            if !(h[3] > 0.0) {
+                                return None;
+                            }
+                            let z = axial_height(point_of(*h)?, origin, axis)?;
+                            lo = lo.min(z);
+                            hi = hi.max(z);
+                        }
+                    }
+                    spline_edges.push(pieces);
+                }
+                Curve::SurfaceIntersection { .. } => {
+                    intersection_edges.push(e);
+                }
+            }
+        }
+
+        for pieces in spline_edges {
+            let met = bezier_axial_extent(pieces, origin, axis, tolerance, &mut lo, &mut hi)?;
+            within_tolerance &= met;
+        }
+        for e in intersection_edges {
+            let met =
+                self.sample_edge_axial_extent(e, origin, axis, tolerance, &mut lo, &mut hi)?;
+            within_tolerance &= met;
+        }
+
+        (lo.is_finite() && hi.is_finite() && lo < hi).then_some(AxialExtent {
+            range: [lo, hi],
+            within_tolerance,
+        })
+    }
+
+    /// Sample a traced intersection edge `e` to within `tolerance` mm of its chords, updating
+    /// `[lo, hi]` with every sample's height along `(origin, axis)`. Returns `Some(true)` when
+    /// every piece satisfied `tolerance` and tangent-turn bounds without hitting the subdivision
+    /// budget, `Some(false)` when the budget capped subdivision, and `None` when the curve fails
+    /// to evaluate.
+    fn sample_edge_axial_extent(
+        &self,
+        e: usize,
+        origin: Vec3,
+        axis: Vec3,
+        tolerance: f64,
+        lo: &mut f64,
+        hi: &mut f64,
+    ) -> Option<bool> {
+        let curve = self.curves.get(e)?.as_ref()?;
+        let [t0, t1] = self.edge_interval(e)?;
+        let (p0, p1) = (curve.point(t0)?, curve.point(t1)?);
+        let (h0, h1) = (
+            axial_height(p0, origin, axis)?,
+            axial_height(p1, origin, axis)?,
+        );
+        *lo = lo.min(h0).min(h1);
+        *hi = hi.max(h0).max(h1);
+        let turn = det::cos(std::f64::consts::TAU / 20.0);
+        let mut accepted = 1usize;
+        let mut todo = vec![(t0, p0, t1, p1, 0u32)];
+        let mut within_tolerance = true;
+        while let Some((a, pa, b, pb, depth)) = todo.pop() {
+            let m = 0.5 * (a + b);
+            let pm = curve.point(m)?;
+            let hm = axial_height(pm, origin, axis)?;
+            *lo = lo.min(hm);
+            *hi = hi.max(hm);
+            let chord = pb - pa;
+            let off = if chord.len() > 0.0 {
+                (pm - pa).cross(chord).len() / chord.len()
+            } else {
+                pm.dist(pa)
+            };
+            let bent = match (curve.parameter_derivs(a), curve.parameter_derivs(b)) {
+                (Some((_, da)), Some((_, db))) => da
+                    .normalized()
+                    .zip(db.normalized())
+                    .is_none_or(|(x, y)| x.dot(y) < turn),
+                _ => false,
+            };
+            let needs_split = off > tolerance || bent || (depth == 0 && pa.dist(pb) <= tolerance);
+            if needs_split {
+                if depth < MAX_DEPTH && accepted + todo.len() < MAX_EDGE_POINTS {
+                    todo.push((m, pm, b, pb, depth + 1));
+                    todo.push((a, pa, m, pm, depth + 1));
+                } else {
+                    within_tolerance = false;
+                    accepted += 1;
+                }
+            } else {
+                accepted += 1;
+            }
+        }
+        Some(within_tolerance)
+    }
+
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
     /// over all its edge loops. Each loop is the planar loop of its pcurves' Bézier pieces
     /// ([`planar`]), which the kernel says holds a point or not exactly, or refuses
@@ -795,6 +1089,243 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
 fn point_of(h: Hom) -> Option<Vec3> {
     let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
     (h[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
+}
+
+/// Height of `p` along unit `axis` from `origin`, when finite.
+fn axial_height(p: Vec3, origin: Vec3, axis: Vec3) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let h = (p - origin).dot(axis);
+    h.is_finite().then_some(h)
+}
+
+/// The `(u, v)` parameter spans of a pcurve's dehomogenised control points. `None` when a weight
+/// is not positive and finite, a control point is not finite, or the pcurve has no points.
+fn pcurve_span(pcurve: &Curve2) -> Option<[f64; 2]> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    match pcurve {
+        Curve2::Spline { points, .. } => {
+            if points.is_empty() {
+                return None;
+            }
+            for p in points {
+                if !(p[0].is_finite() && p[1].is_finite()) {
+                    return None;
+                }
+                lo[0] = lo[0].min(p[0]);
+                hi[0] = hi[0].max(p[0]);
+                lo[1] = lo[1].min(p[1]);
+                hi[1] = hi[1].max(p[1]);
+            }
+        }
+        Curve2::RationalSpline { homogeneous, .. } => {
+            if homogeneous.is_empty() {
+                return None;
+            }
+            for h in homogeneous {
+                if !(h[2].is_finite() && h[2] > 0.0) {
+                    return None;
+                }
+                let (u, v) = (h[0] / h[2], h[1] / h[2]);
+                if !(u.is_finite() && v.is_finite()) {
+                    return None;
+                }
+                lo[0] = lo[0].min(u);
+                hi[0] = hi[0].max(u);
+                lo[1] = lo[1].min(v);
+                hi[1] = hi[1].max(v);
+            }
+        }
+    }
+    let span = [hi[0] - lo[0], hi[1] - lo[1]];
+    (span[0].is_finite() && span[1].is_finite()).then_some(span)
+}
+
+/// Exact axial extent of a polyline over `interval` along `(origin, axis)`.
+fn polyline_axial_extent(
+    points: &[[f64; 3]],
+    interval: [f64; 2],
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<[f64; 2]> {
+    let n = points.len();
+    if n == 0 {
+        return None;
+    }
+    let [t0, t1] = interval;
+    let (a, b) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    if n == 1 {
+        let h = axial_height(v3(*points.first()?), origin, axis)?;
+        return Some([h, h]);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut seen = false;
+    for (i, pair) in points.windows(2).enumerate() {
+        let (Some(&p0), Some(&p1)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let seg_lo = (a - i as f64).max(0.0);
+        let seg_hi = (b - i as f64).min(1.0);
+        if seg_lo <= seg_hi {
+            let (v0, v1) = (v3(p0), v3(p1));
+            let d = v1 - v0;
+            let h0 = axial_height(v0 + d * seg_lo, origin, axis)?;
+            let h1 = axial_height(v0 + d * seg_hi, origin, axis)?;
+            lo = lo.min(h0).min(h1);
+            hi = hi.max(h0).max(h1);
+            seen = true;
+        }
+    }
+    // Include clamped ends if the interval falls outside `[0, n - 1]`.
+    if a < 0.0 {
+        let h = axial_height(v3(*points.first()?), origin, axis)?;
+        lo = lo.min(h);
+        hi = hi.max(h);
+        seen = true;
+    }
+    if b > (n - 1) as f64 {
+        let h = axial_height(v3(*points.last()?), origin, axis)?;
+        lo = lo.min(h);
+        hi = hi.max(h);
+        seen = true;
+    }
+    seen.then_some([lo, hi])
+}
+
+/// Exact axial extent of a circle or ellipse over `interval` along `(origin, axis)`, in closed
+/// form: `h(t) = h0 + ca cos(t) + cb sin(t)` has stationary points at `atan2(cb, ca) + k π`.
+fn conic_axial_extent(
+    frame: &Frame,
+    radii: [f64; 2],
+    interval: [f64; 2],
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<[f64; 2]> {
+    let [t0, t1] = interval;
+    if !(t0.is_finite() && t1.is_finite() && radii[0].is_finite() && radii[1].is_finite()) {
+        return None;
+    }
+    let (a, b) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let o = v3(frame.origin);
+    let x = v3(frame.x_axis);
+    let y = v3(frame.y_axis);
+    if !(o.is_finite() && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let h0 = (o - origin).dot(axis);
+    let ca = radii[0] * x.dot(axis);
+    let cb = radii[1] * y.dot(axis);
+    if !(h0.is_finite() && ca.is_finite() && cb.is_finite()) {
+        return None;
+    }
+    if b - a >= std::f64::consts::TAU {
+        let amp = det::hypot(ca, cb);
+        let (lo, hi) = (h0 - amp, h0 + amp);
+        return (lo.is_finite() && hi.is_finite()).then_some([lo, hi]);
+    }
+    let eval = |t: f64| -> Option<f64> {
+        let (s, c) = det::sin_cos(t);
+        let h = h0 + ca * c + cb * s;
+        h.is_finite().then_some(h)
+    };
+    let (ha, hb) = (eval(a)?, eval(b)?);
+    let mut lo = ha.min(hb);
+    let mut hi = ha.max(hb);
+    if ca != 0.0 || cb != 0.0 {
+        let theta = det::atan2(cb, ca);
+        for cand in [theta, theta + std::f64::consts::PI] {
+            let offset = (cand - a).rem_euclid(std::f64::consts::TAU);
+            if offset.is_finite() && offset < b - a {
+                let h = eval(a + offset)?;
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+    }
+    Some([lo, hi])
+}
+
+/// Height range `[min, max]` of a homogeneous Bézier piece's control points (weights strictly
+/// positive), which encloses the piece's axial height by the convex-hull property.
+fn piece_axial_bounds(c: &[Hom], origin: Vec3, axis: Vec3) -> Option<[f64; 2]> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for h in c {
+        if !(h[3] > 0.0) {
+            return None;
+        }
+        let z = axial_height(point_of(*h)?, origin, axis)?;
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    (lo.is_finite() && hi.is_finite()).then_some([lo, hi])
+}
+
+/// Tighten `[lo, hi]` with the axial extremes of rational Bézier `pieces` to within `tolerance`
+/// mm by convex-hull pruning and de Casteljau halving on an explicit stack. Returns `Some(true)`
+/// when every piece was certified within `tolerance`, `Some(false)` when [`MAX_HALVINGS`] or
+/// [`MAX_PIECES`] was reached on an unpruned piece, and `None` on non-positive weights or
+/// non-finite coordinates.
+fn bezier_axial_extent(
+    pieces: Pieces,
+    origin: Vec3,
+    axis: Vec3,
+    tolerance: f64,
+    lo: &mut f64,
+    hi: &mut f64,
+) -> Option<bool> {
+    let mut todo: Vec<(Vec<Hom>, u32)> = Vec::new();
+    for piece in pieces {
+        let [pmin, pmax] = piece_axial_bounds(&piece, origin, axis)?;
+        if pmin < *lo - tolerance || pmax > *hi + tolerance {
+            todo.push((piece, 0));
+        }
+    }
+    let mut halved = 0usize;
+    let mut within_tolerance = true;
+    while let Some((c, depth)) = todo.pop() {
+        let [pmin, pmax] = piece_axial_bounds(&c, origin, axis)?;
+        if pmin >= *lo - tolerance && pmax <= *hi + tolerance {
+            continue;
+        }
+        if depth >= MAX_HALVINGS || halved >= MAX_PIECES {
+            within_tolerance = false;
+            continue;
+        }
+        halved += 1;
+        let (left, right) = halves(&c);
+        if let Some(mid_h) = left.last() {
+            if !(mid_h[3] > 0.0) {
+                return None;
+            }
+            let mid_z = axial_height(point_of(*mid_h)?, origin, axis)?;
+            *lo = lo.min(mid_z);
+            *hi = hi.max(mid_z);
+        }
+        let [lmin, lmax] = piece_axial_bounds(&left, origin, axis)?;
+        let [rmin, rmax] = piece_axial_bounds(&right, origin, axis)?;
+        let need_l = lmin < *lo - tolerance || lmax > *hi + tolerance;
+        let need_r = rmin < *lo - tolerance || rmax > *hi + tolerance;
+        if need_l && need_r {
+            let l_excess = (*lo - lmin).max(lmax - *hi);
+            let r_excess = (*lo - rmin).max(rmax - *hi);
+            if l_excess >= r_excess {
+                todo.push((right, depth + 1));
+                todo.push((left, depth + 1));
+            } else {
+                todo.push((left, depth + 1));
+                todo.push((right, depth + 1));
+            }
+        } else if need_l {
+            todo.push((left, depth + 1));
+        } else if need_r {
+            todo.push((right, depth + 1));
+        }
+    }
+    Some(within_tolerance)
 }
 
 /// The distance from `p` to the segment from `a` to `b`.
@@ -1546,5 +2077,346 @@ mod tests {
             (Vec::new(), None)
         );
         assert_eq!(q.ray(Vec3::ZERO, -Vec3::Z, 1e-9, 5.0), Ok(Vec::new()));
+    }
+
+    /// A cylinder face whose parameterisation puts the angle in `v` (either via a NURBS form
+    /// whose `u` runs along the axis or via swapped pcurves on its axial edges) is distinguished
+    /// from the standard angle-in-`u` form; a non-cylinder face returns `None`.
+    #[test]
+    fn cylinder_angle_in_v_detects_swapped_form_and_pcurves() {
+        let frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let cyl = Surface::Cylinder { frame, radius: 2.5 };
+        let line_pcurve = |a: [f64; 2], b: [f64; 2]| crate::eval::Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![a, b],
+        };
+        let seam = super::Edge {
+            curve: Some(crate::eval::Curve::Line {
+                start: [2.5, 0., 0.],
+                end: [2.5, 0., 4.],
+            }),
+            interval: [0., 1.],
+            faces: vec![0, 0],
+        };
+        // Analytic face with seam pcurve running along v -> angle in u (`false`).
+        let standard = Query::new(Record {
+            edges: vec![seam.clone()],
+            faces: vec![Face {
+                parameters: Some(cyl.clone()),
+                surface: Some(cyl.clone()),
+                domain: [[0., std::f64::consts::TAU], [0., 4.]],
+                forward: Some(false),
+                loops: vec![super::Loop::Edges(vec![
+                    super::Use {
+                        edge: 0,
+                        forward: true,
+                        pcurve: line_pcurve([0., 0.], [0., 4.]),
+                    },
+                    super::Use {
+                        edge: 0,
+                        forward: false,
+                        pcurve: line_pcurve([0., 0.], [0., 4.]),
+                    },
+                ])],
+            }],
+        });
+        assert_eq!(standard.cylinder_angle_in_v(0), Some(false));
+        assert_eq!(standard.cylinder_angle_in_v(1), None);
+
+        // Analytic face with seam pcurve running along u -> angle in v (`true`).
+        let swapped = Query::new(Record {
+            edges: vec![seam.clone()],
+            faces: vec![Face {
+                parameters: Some(cyl.clone()),
+                surface: Some(cyl.clone()),
+                domain: [[0., 4.], [0., std::f64::consts::TAU]],
+                forward: Some(false),
+                loops: vec![super::Loop::Edges(vec![
+                    super::Use {
+                        edge: 0,
+                        forward: true,
+                        pcurve: line_pcurve([0., 0.], [4., 0.]),
+                    },
+                    super::Use {
+                        edge: 0,
+                        forward: false,
+                        pcurve: line_pcurve([0., 0.], [4., 0.]),
+                    },
+                ])],
+            }],
+        });
+        assert_eq!(swapped.cylinder_angle_in_v(0), Some(true));
+
+        // NURBS form whose u varies along z (height) and v varies around the cylinder (angle).
+        let nurbs_height_in_u = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[2.5, 0., 0.], [0., 2.5, 0.]],
+                vec![[2.5, 0., 4.], [0., 2.5, 4.]],
+            ],
+        };
+        let nurbs_q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(nurbs_height_in_u),
+                surface: Some(cyl.clone()),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(false),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(nurbs_q.cylinder_angle_in_v(0), Some(true));
+
+        // Non-cylinder face -> None.
+        let plane = Surface::Plane {
+            origin: [0.; 3],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let plane_q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(plane.clone()),
+                surface: Some(plane),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(plane_q.cylinder_angle_in_v(0), None);
+    }
+
+    /// A radius-100 cylinder with bottom z = 0 and an elliptical top rim
+    /// `p(t) = (100 cos t, 100 sin t, 200 - 20 sin t)` reaches z = 220 at `t = 3π/2`.
+    /// Both the closed-form conic path (`Curve::Ellipse`, over the full loop and over `[π, 2π]`
+    /// where both endpoints and the chord sit at z = 200) and the 3-arc rational NURBS path
+    /// (where `t = 3π/2` is strictly interior to the arc `[4π/3, 2π]`, neither an endpoint nor the
+    /// midpoint) recover `[0, 220]` within `1e-5` mm with `within_tolerance = true`.
+    #[test]
+    fn cylinder_axial_extent_finds_elliptical_rim_peak_for_conic_and_nurbs() {
+        let cyl_frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let cyl = Surface::Cylinder {
+            frame: cyl_frame.clone(),
+            radius: 100.,
+        };
+        let pcurve = crate::eval::Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[0., 0.], [1., 0.]],
+        };
+        let bottom = super::Edge {
+            curve: Some(crate::eval::Curve::Circle {
+                frame: cyl_frame.clone(),
+                radius: 100.,
+            }),
+            interval: [0., std::f64::consts::TAU],
+            faces: vec![0],
+        };
+        let r_y = crate::math::det::hypot(100., 20.);
+        let ellipse_frame = Frame {
+            origin: [0., 0., 200.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 100. / r_y, -20. / r_y],
+        };
+        for interval in [
+            [0., std::f64::consts::TAU],
+            [std::f64::consts::PI, std::f64::consts::TAU],
+        ] {
+            let top = super::Edge {
+                curve: Some(crate::eval::Curve::Ellipse {
+                    frame: ellipse_frame.clone(),
+                    radii: [100., r_y],
+                }),
+                interval,
+                faces: vec![0],
+            };
+            let q = Query::new(Record {
+                edges: vec![bottom.clone(), top],
+                faces: vec![Face {
+                    parameters: Some(cyl.clone()),
+                    surface: Some(cyl.clone()),
+                    domain: [[0., 220.], [0., std::f64::consts::TAU]],
+                    forward: Some(false),
+                    loops: vec![super::Loop::Edges(vec![
+                        super::Use {
+                            edge: 0,
+                            forward: true,
+                            pcurve: pcurve.clone(),
+                        },
+                        super::Use {
+                            edge: 1,
+                            forward: true,
+                            pcurve: pcurve.clone(),
+                        },
+                    ])],
+                }],
+            });
+            let ext = q.cylinder_axial_extent(0, 1e-5).unwrap();
+            assert!(ext.within_tolerance, "{ext:?}");
+            assert!(
+                ext.range[0].abs() < 1e-9 && (ext.range[1] - 220.0).abs() < 1e-9,
+                "interval={interval:?}: {ext:?}"
+            );
+        }
+
+        // Exact 3-arc (120 deg each) rational quadratic NURBS of the same ellipse.
+        // The peak z = 220 at t = 3π/2 lies strictly inside the third arc [4π/3, 2π].
+        let s3 = 3.0_f64.sqrt();
+        let w = 0.5_f64;
+        let pt = |x: f64, y: f64, wt: f64| [x * wt, y * wt, (200.0 - 0.2 * y) * wt, wt];
+        let nurbs_top = super::Edge {
+            curve: Some(crate::eval::Curve::RationalSpline {
+                knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 3.],
+                homogeneous: vec![
+                    pt(100., 0., 1.0),
+                    pt(100., 100. * s3, w),
+                    pt(-50., 50. * s3, 1.0),
+                    pt(-200., 0., w),
+                    pt(-50., -50. * s3, 1.0),
+                    pt(100., -100. * s3, w),
+                    pt(100., 0., 1.0),
+                ],
+            }),
+            interval: [0., 3.],
+            faces: vec![0],
+        };
+        let q_nurbs = Query::new(Record {
+            edges: vec![bottom, nurbs_top],
+            faces: vec![Face {
+                parameters: Some(cyl.clone()),
+                surface: Some(cyl),
+                domain: [[0., 220.], [0., std::f64::consts::TAU]],
+                forward: Some(false),
+                loops: vec![super::Loop::Edges(vec![
+                    super::Use {
+                        edge: 0,
+                        forward: true,
+                        pcurve: pcurve.clone(),
+                    },
+                    super::Use {
+                        edge: 1,
+                        forward: true,
+                        pcurve,
+                    },
+                ])],
+            }],
+        });
+        let ext = q_nurbs.cylinder_axial_extent(0, 1e-5).unwrap();
+        assert!(ext.within_tolerance, "{ext:?}");
+        assert!(
+            ext.range[0].abs() < 1e-9 && (ext.range[1] - 220.0).abs() <= 1e-5,
+            "{ext:?}"
+        );
+    }
+
+    /// When a spline edge hits the halving budget before meeting `tolerance`, the query reports
+    /// `within_tolerance = false` instead of claiming exactness; when an edge cannot be read, the
+    /// query returns `None`.
+    #[test]
+    fn cylinder_axial_extent_reports_capped_subdivision_and_unreadable_edges() {
+        let frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let cyl = Surface::Cylinder {
+            frame: frame.clone(),
+            radius: 10.,
+        };
+        let pcurve = crate::eval::Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[0., 0.], [1., 0.]],
+        };
+        let bottom = super::Edge {
+            curve: Some(crate::eval::Curve::Circle { frame, radius: 10. }),
+            interval: [0., std::f64::consts::TAU],
+            faces: vec![0],
+        };
+        // 4000 asymmetric quadratic Bézier arches alternating [10, 12, 10.5] and [10.5, 12, 10]:
+        // each arch's peak (~11.1429) lies off its midpoint (t = 4/7 or 3/7), so each arch needs
+        // multiple halvings to tighten its hull to 1e-5 mm, exceeding MAX_PIECES (16384).
+        let spans = 4000usize;
+        let mut knots = vec![0., 0., 0.];
+        for i in 1..spans {
+            knots.push(i as f64);
+            knots.push(i as f64);
+        }
+        knots.extend([spans as f64, spans as f64, spans as f64]);
+        let mut points = vec![[10., 0., 10.]];
+        for i in 0..spans {
+            let end_z = if i % 2 == 0 { 10.5 } else { 10.0 };
+            points.push([10., 0., 12.]);
+            points.push([10., 0., end_z]);
+        }
+        let capped_top = super::Edge {
+            curve: Some(crate::eval::Curve::Spline { knots, points }),
+            interval: [0., spans as f64],
+            faces: vec![0],
+        };
+        let q = Query::new(Record {
+            edges: vec![bottom.clone(), capped_top],
+            faces: vec![Face {
+                parameters: Some(cyl.clone()),
+                surface: Some(cyl.clone()),
+                domain: [[0., 12.], [0., std::f64::consts::TAU]],
+                forward: Some(false),
+                loops: vec![super::Loop::Edges(vec![
+                    super::Use {
+                        edge: 0,
+                        forward: true,
+                        pcurve: pcurve.clone(),
+                    },
+                    super::Use {
+                        edge: 1,
+                        forward: true,
+                        pcurve: pcurve.clone(),
+                    },
+                ])],
+            }],
+        });
+        let ext = q.cylinder_axial_extent(0, 1e-5).unwrap();
+        assert!(
+            !ext.within_tolerance,
+            "capped subdivision must report false: {ext:?}"
+        );
+
+        // Unreadable edge -> None (never falls back to ends and middle).
+        let bad = Query::new(Record {
+            edges: vec![
+                bottom,
+                super::Edge {
+                    curve: None,
+                    interval: [0., 1.],
+                    faces: vec![0],
+                },
+            ],
+            faces: vec![Face {
+                parameters: Some(cyl.clone()),
+                surface: Some(cyl),
+                domain: [[0., 10.], [0., std::f64::consts::TAU]],
+                forward: Some(false),
+                loops: vec![super::Loop::Edges(vec![
+                    super::Use {
+                        edge: 0,
+                        forward: true,
+                        pcurve: pcurve.clone(),
+                    },
+                    super::Use {
+                        edge: 1,
+                        forward: true,
+                        pcurve,
+                    },
+                ])],
+            }],
+        });
+        assert_eq!(bad.cylinder_axial_extent(0, 1e-5), None);
     }
 }
