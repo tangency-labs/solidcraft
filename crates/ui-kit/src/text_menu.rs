@@ -236,6 +236,7 @@ fn keep_selection(ui: &Ui, response: &Response, len: usize) -> Option<CCursorRan
 /// The right-click menu of the text field `response` draws, editing `text`: call it right after
 /// adding the field's `TextEdit`. A change made from the menu marks `response` changed.
 pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: Field) {
+    keep_clipped_mobile_ime(ui, response, text.is_mutable(), field.secret);
     let id = response.id;
     let len = text.as_str().chars().count();
     if response.has_focus() {
@@ -295,5 +296,181 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     ctx.memory_mut(|m| m.request_focus(id));
     if done.changed {
         response.mark_changed();
+    }
+}
+
+/// Keep the software keyboard active and scroll a focused editable field back into view
+/// when a docked mobile keyboard shrinks `content_rect` and temporarily clips it.
+pub(crate) fn keep_clipped_mobile_ime(ui: &Ui, response: &Response, mutable: bool, secret: bool) {
+    keep_clipped_mobile_ime_when(ui, response, mutable, secret, cfg!(target_os = "ios"));
+}
+
+fn keep_clipped_mobile_ime_when(ui: &Ui, response: &Response, mutable: bool, secret: bool, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let keep = ui.is_visible()
+        && ui.is_enabled()
+        && mutable
+        && response.has_focus()
+        && response.sense.interactive()
+        && ui.memory(|mem| mem.owns_ime_events(response.id));
+    let state_id = response.id.with("sc_ime_content_rect");
+    let prev_content_rect = ui.ctx().data(|d| d.get_temp::<egui::Rect>(state_id));
+    let current_content_rect = keep.then(|| ui.ctx().content_rect());
+    if prev_content_rect != current_content_rect {
+        ui.ctx().data_mut(|d| match current_content_rect {
+            Some(rect) => {
+                d.insert_temp(state_id, rect);
+            }
+            None => d.remove::<egui::Rect>(state_id),
+        });
+    }
+    if !keep {
+        return;
+    }
+    // Only snap-scroll when the viewport content rect itself changed (docked keyboard / rotation)
+    // and clipped the focused edit, never when the user manually scrolled an ancestor ScrollArea.
+    let content_changed = prev_content_rect.is_some() && prev_content_rect != current_content_rect;
+    if content_changed && !ui.clip_rect().contains_rect(response.rect) {
+        ui.scroll_to_rect(response.rect, None);
+    }
+    // Compute layer transform outside `output_mut` to avoid nested egui context locks (#21091).
+    let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+    let rect = to_global * response.rect;
+    ui.output_mut(|o| {
+        if o.ime.is_none() {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: if secret { egui::IMEPurpose::Password } else { egui::IMEPurpose::Normal },
+                rect,
+                cursor_rect: rect,
+                should_interrupt_composition: false,
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod mobile_ime_tests {
+    use super::keep_clipped_mobile_ime_when;
+    use egui::{Context, RawInput, Rect, TextBuffer, TextEdit, pos2, vec2};
+
+    #[test]
+    fn keyboard_insets_keep_focused_edit_alive_and_scroll_it_back_into_view() {
+        let ctx = Context::default();
+        let id = egui::Id::unique("keyboard_insets_field");
+        let mut value = "https://solidcraft-consent-ui.invalid/v1".to_owned();
+        let mut time = 0.0;
+        let mut frame = |height, events| {
+            time += 1.0 / 60.0;
+            let mut field = Rect::NOTHING;
+            let mut clip = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, height))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).animated(false).show(ui, |ui| {
+                        ui.add_space(300.0);
+                        let response = ui.add_sized(vec2(300.0, 40.0), TextEdit::singleline(&mut value).id(id));
+                        keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+                        field = response.rect;
+                        clip = ui.clip_rect();
+                        ui.add_space(100.0);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (output.platform_output.ime, field, clip)
+        };
+
+        let (_, field, _) = frame(600.0, vec![]);
+        let at = field.center();
+        frame(
+            600.0,
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let (ime, _, _) = frame(
+            600.0,
+            vec![
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(id)), "tap focuses the field");
+        assert!(ime.is_some(), "visible focused field requests the keyboard");
+
+        let (ime, field, clip) = frame(160.0, vec![]);
+        assert!(!clip.intersects(field), "keyboard initially clips the focused field");
+        assert!(ime.is_some(), "clipping after keyboard appears must not disable IME");
+
+        let (ime, _, clip) = frame(160.0, vec![]);
+        let ime = ime.expect("keyboard stays enabled during scroll reveal");
+        assert!(clip.intersects(ime.cursor_rect), "field is scrolled back into view");
+
+        frame(
+            160.0,
+            vec![
+                egui::Event::PointerMoved(pos2(20.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 600.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..3 {
+            let (ime, _, clip) = frame(160.0, vec![]);
+            let ime = ime.expect("manual scrolling does not dismiss the keyboard");
+            assert!(!clip.intersects(ime.cursor_rect), "manual scrolling must not snap back to the edit");
+        }
+
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+        assert!(frame(160.0, vec![]).0.is_none(), "blur still dismisses the keyboard");
+    }
+
+    #[test]
+    fn clipped_mobile_ime_respects_hidden_disabled_readonly_and_blurred_states() {
+        for case in ["clipped", "hidden", "disabled", "noninteractive", "readonly", "blurred"] {
+            let ctx = Context::default();
+            let id = egui::Id::unique(("clipped_ime_controls", case));
+            let mut value = "API endpoint".to_owned();
+            let raw = || RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))), ..Default::default() };
+            let mut output = ctx.run_ui(raw(), |ui| {
+                ui.memory_mut(|memory| memory.request_focus(id));
+                let response = ui.add(TextEdit::singleline(&mut value).id(id));
+                keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+            });
+            output.textures_delta.clear();
+            assert!(output.platform_output.ime.is_some(), "{case}: initially focused and editable");
+            let mut output = ctx.run_ui(raw(), |ui| {
+                ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 100.0)));
+                ui.add_space(300.0);
+                match case {
+                    "hidden" => ui.set_invisible(),
+                    "disabled" => ui.disable(),
+                    "blurred" => ui.memory_mut(|memory| memory.surrender_focus(id)),
+                    _ => {}
+                }
+                if case == "readonly" {
+                    let mut text = value.as_str();
+                    let response = ui.add(TextEdit::singleline(&mut text).id(id));
+                    keep_clipped_mobile_ime_when(ui, &response, text.is_mutable(), false, true);
+                } else {
+                    let response = ui.add(TextEdit::singleline(&mut value).id(id).interactive(case != "noninteractive"));
+                    keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+                }
+            });
+            output.textures_delta.clear();
+            assert_eq!(output.platform_output.ime.is_some(), case == "clipped", "{case}");
+        }
     }
 }
