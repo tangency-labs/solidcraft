@@ -351,6 +351,14 @@ object_target!(
 );
 
 object_target!(
+    /// Hole's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
+    HoleToObject,
+    "must be a point [x, y, z] on the face to drill to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+    "A plane the hole follows when it moves: XY, XZ, YZ or a construction plane's name. The hole is drilled to where its axis meets the plane; a plane the hole runs along is refused.",
+    "A construction point by name: the hole is drilled level with it, along its axis, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the hole is drilled level with it, along its axis, and follows it when it moves."
+);
+object_target!(
     /// Revolve's `to` other than a planar face: a point, a plane, a construction point or a sketch
     /// point, with the handler's message.
     RevolveToObject,
