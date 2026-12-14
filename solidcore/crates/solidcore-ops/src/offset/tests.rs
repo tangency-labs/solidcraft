@@ -1637,6 +1637,146 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// `body` through its record, each cylinder face as a file's reader gives it: its NURBS form only
+/// the quarters of the turn that the face covers, and the frame its angles are measured from
+/// turned to the first of them; a piece in all four quarters keeps its form, its seam turned into
+/// the gap the piece leaves. The same faces on the same surfaces (#27815).
+#[allow(clippy::disallowed_methods)] // the record's quarters, not ops geometry
+fn read_back_by_quarters(body: &Body) -> Body {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::seam_turn::{turn_seam, turned_by};
+    use solidcore_record::brep::Surface;
+    let (mut record, _) = body.to_record().unwrap();
+    let (mut pieces, mut whole) = (0, Vec::new());
+    for (i, face) in record.faces.iter_mut().enumerate() {
+        let u = face.domain[0];
+        let Surface::Cylinder { frame, .. } = &mut face.surface else {
+            continue;
+        };
+        let Some(Surface::RationalSpline {
+            u_knots,
+            homogeneous,
+            ..
+        }) = &mut face.nurbs
+        else {
+            panic!("a cylinder without its NURBS form");
+        };
+        // degree 2, each quarter's knot doubled: quarter `q` from knot `2 q + 2` to `2 q + 4`
+        assert_eq!((u_knots.len(), homogeneous.len()), (12, 9));
+        let near = 1e-6 * u_knots[11];
+        let first = (0..4).rfind(|q| u_knots[2 * q + 2] <= u[0] + near).unwrap();
+        let last = (1..5).find(|q| u_knots[2 * q + 2] >= u[1] - near).unwrap();
+        let (from, to) = (u_knots[2 * first + 2], u_knots[2 * last + 2]);
+        let mut knots = vec![from];
+        knots.extend_from_slice(&u_knots[2 * first + 1..=2 * last + 2]);
+        knots.push(to);
+        *u_knots = knots;
+        *homogeneous = homogeneous[2 * first..=2 * last].to_vec();
+        for _ in 0..first {
+            let x = frame.x_axis;
+            frame.x_axis = frame.y_axis;
+            frame.y_axis = x.map(|c| -c);
+        }
+        pieces += 1;
+        if last - first == 4 {
+            // the piece ends on the seam or starts there: 5 degrees into its gap
+            whole.push((i, if u[1] >= to - near { 5.0_f64 } else { -5.0 }));
+        }
+    }
+    assert_eq!(
+        (pieces, whole.len() < 2),
+        (2, true),
+        "the wall in two pieces"
+    );
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    session::with_body("turn_seam", &body, |k, b| {
+        for &(i, by) in &whole {
+            let surface = b.face(order.faces[i])?.surface.clone().unwrap();
+            let SurfaceKind::Cone(wall) = surface.kind() else {
+                panic!("a cylinder face on no cylinder");
+            };
+            let turned = turned_by(k, &surface, wall.rev().position(), by.to_radians())?;
+            turn_seam(k, b, order.faces[i], turned)?;
+        }
+        Ok(true)
+    })
+    .unwrap();
+    body
+}
+
+/// The area of the disc of radius `r` on the near side of a line `h` from its centre.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn disc_below(r: f64, h: f64) -> f64 {
+    if h >= r {
+        return PI * r * r;
+    }
+    PI * r * r - (r * r * det::acos(h / r) - h * (r * r - h * h).sqrt())
+}
+
+/// A cylinder wall its seam splits in two, a short face beside a flat and the rest, shells the
+/// same as modelled and read back with each face on the quarters it covers (#27815). The wall
+/// moves the corner of arc and flat along the arc; once it passed the split (a D plate R 25 cut
+/// at y = 15, its split at 35.13 degrees, from 1.45 in; a round groove r 5 along a block's top)
+/// the short face had nothing left, and read back the shell was refused (`EdgeVanishes`).
+///
+/// The shell is the body less the cavity: the D of radius 25 - t cut at 15 - t from z = t up;
+/// the block inset by t less the groove grown by t.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracles and the grooves' places, not ops geometry
+fn a_cylinder_wall_split_beside_a_flat_shells_alike_modelled_and_read_back() {
+    crate::test_corpus::rig_fixes();
+    let d_plate = || {
+        let cut = make_box([-30.0, 15.0, -5.0], [60.0, 20.0, 20.0]).unwrap();
+        crate::boolean::boolean(
+            turned_cylinder([0.0; 3], 25.0, 10.0),
+            cut,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    for wall in [1.0, 1.45, 2.0, 3.0] {
+        let want =
+            disc_below(25.0, 15.0) * 10.0 - disc_below(25.0 - wall, 15.0 - wall) * (10.0 - wall);
+        for (body, what) in [
+            (d_plate(), "D plate"),
+            (read_back_by_quarters(&d_plate()), "D plate read back"),
+        ] {
+            let open = [top(&body, &order(&body))];
+            shells_to(&body, &open, wall, want, what);
+        }
+    }
+    let (s, c) = det::sin_cos(0.6131_f64);
+    for arc in [252.0_f64, 272.0, 300.0, 340.0] {
+        let depth = 5.0 * det::cos((180.0 - arc / 2.0).to_radians());
+        let grooved = || {
+            let groove = make_cylinder([0.0; 3], 5.0, 60.0).unwrap();
+            groove
+                .transform(&[
+                    [c, 0.0, s, 0.0],
+                    [s, 0.0, -c, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, -30.0, 20.0 - depth, 1.0],
+                ])
+                .unwrap();
+            let block = make_box([-25.0, -25.0, 0.0], [50.0, 50.0, 20.0]).unwrap();
+            crate::boolean::boolean(block, groove, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        for wall in [0.5, 1.0, 2.0] {
+            let want = (1000.0 - disc_below(5.0, depth)) * 50.0
+                - ((50.0 - 2.0 * wall) * (20.0 - 2.0 * wall)
+                    - disc_below(5.0 + wall, depth - wall))
+                    * (50.0 - 2.0 * wall);
+            let what = format!("groove of {arc} degrees");
+            shells_to(&grooved(), &[], wall, want, &what);
+            let what = format!("{what} read back");
+            shells_to(&read_back_by_quarters(&grooved()), &[], wall, want, &what);
+        }
+    }
+}
+
 /// The volume a radial disc of radius `r`, its centre `off` from the axis's plane, takes out of
 /// the cylinder of radius `big` about +Z when it runs out from `x0` along +X: the integral over
 /// the disc of `sqrt(big² − y²) − x0`, with `y = off + r sin t` (the disc's width `2 r cos t`).
