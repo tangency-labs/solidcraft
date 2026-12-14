@@ -1,0 +1,1 @@
+offset: keep whole-turn polar curve and revolution sweep domain aligned far from the origin (#32292)

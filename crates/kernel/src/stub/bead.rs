@@ -4,7 +4,7 @@
 //! adapter's `angle_between` has no caller and no stub twin: the name is solidcore's vector maths
 //! (`cargo xtask maths-copies`).
 
-pub use solidcraft_kernel_api::bead_values::{BeadFace, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
+pub use solidcraft_kernel_api::bead_values::{BeadFace, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
 
 use super::body::{Body, refused};
 use crate::Result;
@@ -59,6 +59,24 @@ pub fn weld_among(_parts: &[&Body], _joints: &[Placed], _face: BeadFace, _spans:
     refused(WHAT)
 }
 
+/// The toes of `joints`' beads among `parts` that lie over a hole of their face.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn holes_under(_parts: &[&Body], _joints: &[Placed], _face: impl Into<BeadFace>, _spans: &[[f64; 2]]) -> Result<Vec<HoleUnder>> {
+    refused(WHAT)
+}
+
+/// How many stretches the joints `each` make, joints whose ends meet within `reach` one stretch,
+/// and their length in all: plain maths on values already read, the solidcore build's own
+/// (`cad_geom::chain::stretches`).
+#[must_use]
+pub fn stretches(each: &[JointRead], reach: f64) -> (usize, f64) {
+    let ends: Vec<[[f64; 3]; 2]> = each.iter().map(|j| j.ends).collect();
+    let lengths: Vec<f64> = each.iter().map(|j| j.length).collect();
+    cad_geom::chain::stretches(&ends, &lengths, reach)
+}
+
 /// The angle of a joint found between two parts' faces.
 ///
 /// # Errors
@@ -78,7 +96,7 @@ pub fn meet_read(_parts: &[&Body], _meet: &Meet) -> Result<Option<MeetRead>> {
 /// A bead's legs and its effective throat for `size` between faces at `angle`: `None` in the stub
 /// build, which has no bead for any angle or size.
 #[must_use]
-pub fn legs_and_throat(_size: Size, _angle: f64, _face: BeadFace) -> Option<([f64; 2], f64)> {
+pub fn legs_and_throat(_size: Size, _angle: f64, _face: impl Into<BeadFace>) -> Option<([f64; 2], f64)> {
     None
 }
 
