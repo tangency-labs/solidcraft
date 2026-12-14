@@ -3796,6 +3796,58 @@ fn render_only_revisions_preserve_model_source_bindings() {
 }
 
 #[test]
+fn creating_parameter_group_preserves_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+    let source = h.app.session.doc.clone();
+    let next_id = source.next_id;
+
+    let group = h.app.run("parameters.group.create", json!({"name":"Fasteners"})).unwrap()["group"]["id"].as_u64().unwrap();
+    assert!(h.app.session.doc.next_id > next_id, "creating a parameter group allocates an id");
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "group creation does not change model geometry or materials");
+    setups::sync_revision(&mut h.app);
+    let after_create = image_request(&h.app).expect("group creation must refresh existing CPU reflection bindings");
+    assert_eq!(after_create["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    h.app.run("parameters.group.assign", json!({"name":"width","group":group})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "group assignment keeps CPU reflection bindings current");
+
+    h.app.run("parameters.group.rename", json!({"group":group,"name":"Hardware"})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "group rename keeps CPU reflection bindings current");
+
+    // Undoing back across group creation also preserves bindings when the model is unchanged.
+    for _ in 0..3 {
+        h.app.run("edit.undo", json!({})).unwrap();
+        setups::sync_revision(&mut h.app);
+        assert!(image_request(&h.app).is_ok(), "undoing group-only edits keeps CPU reflection bindings current");
+    }
+
+    // An actual material change still invalidates bindings and reports cpu_binding_stale.
+    let before_material = h.app.session.doc.clone();
+    h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_material)));
+    setups::sync_revision(&mut h.app);
+    assert_eq!(image_request(&h.app).unwrap_err(), h.app.tr_by_id("render.cpu_binding_stale"));
+
+    // An unrelated next_id advance without a matching group id is still rejected.
+    let before_extra = h.app.session.doc.clone();
+    let mut bumped = (*before_extra).clone();
+    bumped.next_id += 1;
+    h.app.session.doc = Arc::new(bumped);
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
+}
+
+#[test]
 fn numeric_editor_save_refreshes_only_unchanged_runtime_binding_sources() {
     use solidcraft_engine::render::job::ReflectionMode;
     for (method, change_geometry) in

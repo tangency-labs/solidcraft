@@ -5366,4 +5366,59 @@ mod tests {
         assert!(h.app.session.doc.param("pitch").is_none());
         assert_eq!(h.app.session.doc.user_parameter_groups.membership("pitch"), None);
     }
+
+    #[test]
+    fn group_destination_menus_keep_user_group_names_literal_in_german() {
+        fn texts_in(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Vec<String> {
+            fn collect(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) => out.push(text.galley.text().to_owned()),
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            collect(child, rect, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                collect(&clipped.shape, rect, &mut out);
+            }
+            out
+        }
+
+        crate::i18n::install();
+        let german_delete = solidcraft_ui_text::Locale::for_language("de").label("Delete").to_owned();
+        assert_ne!(german_delete, "Delete", "the German catalog translates Delete");
+
+        for (width, expect_narrow) in [(1200, false), (520, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.language = "de".into();
+            h.call("ui.resize", json!({"width": width, "height": 900}));
+            h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+            let group = h.app.run("parameters.group.create", json!({"name": "Delete"})).unwrap()["group"]["id"].as_u64().unwrap();
+            h.app.start("parameters.change");
+            h.frames(6);
+            assert_eq!(h.app.params.as_ref().unwrap().redesign.narrow, expect_narrow, "width={width}");
+
+            h.step(&json!({"click": {"handle": "param:menu:width"}})).unwrap();
+            h.frames(3);
+            let delete_rect = crate::scenario::rect_of("menu:delete").expect("delete menu row");
+            let delete_texts = texts_in(&h.shapes, delete_rect);
+            assert_eq!(
+                delete_texts.last().map(String::as_str),
+                Some(german_delete.as_str()),
+                "width={width}: action row stays translated: {delete_texts:?}"
+            );
+
+            h.step(&json!({"click": {"handle": "menu:parameter-groups"}})).unwrap();
+            h.frames(3);
+            let group_rect = crate::scenario::rect_of(&format!("menu:assign-group:{group}")).expect("group destination row");
+            let group_texts = texts_in(&h.shapes, group_rect);
+            assert_eq!(group_texts.last().map(String::as_str), Some("Delete"), "width={width}: user group name must stay literal: {group_texts:?}");
+            assert!(!group_texts.contains(&german_delete), "width={width}: user group name must not be translated: {group_texts:?}");
+        }
+    }
 }

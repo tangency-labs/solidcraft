@@ -462,8 +462,30 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Compare the complete authoring source, excluding saved Render settings, drawings and review
-/// pictures.
+/// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
+/// model geometry or materials. Accept that counter delta only when every allocated id in the
+/// span belongs to a parameter group added between the two documents.
+fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
+    let (earlier, later) = match source.next_id.cmp(&current.next_id) {
+        std::cmp::Ordering::Equal => return true,
+        std::cmp::Ordering::Less => (source, current),
+        std::cmp::Ordering::Greater => (current, source),
+    };
+    let Ok(start) = earlier.next_item_id() else {
+        return false;
+    };
+    let Some(allocated) = later.next_id.checked_sub(start) else {
+        return false;
+    };
+    let group_count = u64::try_from(later.user_parameter_groups.groups().len()).unwrap_or(u64::MAX);
+    if allocated == 0 || allocated > group_count {
+        return false;
+    }
+    (start..later.next_id).all(|id| later.user_parameter_groups.group(id).is_ok() && earlier.user_parameter_groups.group(id).is_err())
+}
+
+/// Compare the complete authoring source, excluding saved Render settings, drawings, review
+/// pictures and user parameter groups.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -477,8 +499,21 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
     // deleted features only label error messages.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, drawings: _, markup_images: _, view_frame: _, load_warnings: _, container_generator: _, kernel: _, deleted_feature_names: _, user_parameter_groups: _, $($field),* } = source.as_ref();
-            true $(&& $field == &app.session.doc.$field)*
+            let solidcraft_engine::doc::Document {
+                render: _,
+                drawings: _,
+                markup_images: _,
+                view_frame: _,
+                load_warnings: _,
+                container_generator: _,
+                kernel: _,
+                deleted_feature_names: _,
+                user_parameter_groups: _,
+                next_id,
+                $($field),*
+            } = source.as_ref();
+            (*next_id == app.session.doc.next_id || group_only_next_id_change(source.as_ref(), app.session.doc.as_ref()))
+                $(&& $field == &app.session.doc.$field)*
         }};
     }
     compare_authoring_fields!(
@@ -493,7 +528,6 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         text_params,
         features,
         marker,
-        next_id,
         reserved_body_names,
         first_box_picks,
         components,

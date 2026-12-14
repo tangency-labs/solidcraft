@@ -8582,7 +8582,7 @@ impl Document {
         }
         let mut d = crate::format::read(s)?;
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
-        d.validate_user_parameter_groups()?;
+        d.validate_user_parameter_groups();
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }

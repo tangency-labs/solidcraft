@@ -1343,25 +1343,50 @@ impl Document {
         Ok(())
     }
 
-    pub(crate) fn validate_user_parameter_groups(&mut self) -> Result<()> {
-        let groups = &mut self.user_parameter_groups;
-        if groups.groups.len() > MAX_PARAMS || groups.members.len() > MAX_PARAMS.saturating_mul(2) {
-            return Err(DocError::Invalid("too many parameter groups or members".into()));
-        }
+    /// Repair saved user parameter groups on load so invalid or duplicate metadata never prevents
+    /// a design from opening. Groups breaking any rule are dropped, affected or non-eligible
+    /// assignments return to Ungrouped, and any repair is reported in `load_warnings`.
+    pub(crate) fn validate_user_parameter_groups(&mut self) {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
-        for group in &groups.groups {
-            check_group_label(&group.name)?;
-            if group.id == 0 || group.name.trim() != group.name || !ids.insert(group.id) || !names.insert(group.name.as_str()) {
-                return Err(DocError::Invalid("invalid or duplicate parameter group".into()));
+        let mut kept = Vec::with_capacity(self.user_parameter_groups.groups.len().min(MAX_PARAMS));
+        let mut dropped_groups = 0usize;
+        for group in std::mem::take(&mut self.user_parameter_groups.groups) {
+            let valid_id = group.id != 0 && group.id != u64::MAX && !ids.contains(&group.id);
+            let valid_name = check_group_label(&group.name).is_ok() && group.name.trim() == group.name && !names.contains(group.name.as_str());
+            if kept.len() < MAX_PARAMS && valid_id && valid_name {
+                ids.insert(group.id);
+                names.insert(group.name.clone());
+                kept.push(group);
+            } else {
+                dropped_groups += 1;
             }
         }
-        if !groups.members.is_empty() {
+        self.user_parameter_groups.groups = kept;
+        let mut dropped_members = 0usize;
+        if !self.user_parameter_groups.members.is_empty() {
             let eligible: HashSet<_> =
                 self.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).collect();
-            groups.members.retain(|name, id| ids.contains(id) && eligible.contains(name.as_str()));
+            let before = self.user_parameter_groups.members.len();
+            self.user_parameter_groups.members.retain(|name, id| ids.contains(id) && eligible.contains(name.as_str()));
+            dropped_members = before - self.user_parameter_groups.members.len();
         }
-        Ok(())
+        if let Some(floor) = self.user_parameter_groups.groups.iter().filter_map(|g| g.id.checked_add(1)).max() {
+            self.next_id = self.next_id.max(floor).max(1);
+        }
+        if dropped_groups > 0 || dropped_members > 0 {
+            let mut details = Vec::new();
+            if dropped_groups > 0 {
+                let noun =
+                    if dropped_groups == 1 { "invalid or duplicate parameter group was" } else { "invalid or duplicate parameter groups were" };
+                details.push(format!("{dropped_groups} {noun} dropped"));
+            }
+            if dropped_members > 0 {
+                let noun = if dropped_members == 1 { "parameter assignment was" } else { "parameter assignments were" };
+                details.push(format!("{dropped_members} {noun} returned to Ungrouped"));
+            }
+            self.load_warnings.push(format!("Parameters: {}", details.join("; ")));
+        }
     }
 
     /// Group edits leave the evaluated model and placements intact.
@@ -3220,21 +3245,76 @@ mod user_group_tests {
         let mut doc = Document::new("groups");
         let old = doc.to_json_checked().unwrap();
         assert!(!old.contains("user_parameter_groups"));
-        assert!(Document::from_json(&old).unwrap().user_parameter_groups.is_empty());
+        let empty = Document::from_json(&old).unwrap();
+        assert!(empty.user_parameter_groups.is_empty());
+        assert!(empty.load_warnings.is_empty());
+
         doc.add_user_param("span", "25 mm", None, None).unwrap();
+        doc.add_user_param("bolt", "4 mm", None, None).unwrap();
+        doc.add_user_param("gap", "1 mm", None, None).unwrap();
         let group = doc.create_user_parameter_group(" Mount ").unwrap();
         assert_eq!(group.name, "Mount");
+        // Live mutating commands keep strict validation errors.
         assert!(doc.create_user_parameter_group("Mount").is_err());
+        assert!(doc.create_user_parameter_group("   ").is_err());
+        assert!(doc.create_user_parameter_group(&"a".repeat(129)).is_err());
+        assert!(doc.create_user_parameter_group("Bad\nName").is_err());
+        assert!(doc.rename_user_parameter_group(group.id, "").is_err());
+        assert!(doc.rename_user_parameter_group(group.id, "Bad\tName").is_err());
         let model = doc.new_model_param("10 mm", "mm").unwrap();
         assert!(doc.assign_user_parameter_group(&model, Some(group.id)).is_err());
         doc.assign_user_parameter_group("span", Some(group.id)).unwrap();
+        let clean = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(clean.user_parameter_groups, doc.user_parameter_groups);
+        assert!(clean.load_warnings.is_empty());
+
+        // Non-eligible and missing members are dropped to Ungrouped with an open warning.
         let mut value = serde_json::to_value(&doc).unwrap();
         value["user_parameter_groups"]["members"][&model] = group.id.into();
         value["user_parameter_groups"]["members"]["missing"] = group.id.into();
         let opened = Document::from_json(&value.to_string()).unwrap();
         assert_eq!(opened.user_parameter_groups, doc.user_parameter_groups);
+        assert_eq!(opened.load_warnings.len(), 1);
+        assert!(opened.load_warnings[0].contains("Ungrouped"), "{:?}", opened.load_warnings);
+
+        // A duplicate group entry opens with one `Mount` group and records an open warning.
         let duplicate = value["user_parameter_groups"]["groups"][0].clone();
         value["user_parameter_groups"]["groups"].as_array_mut().unwrap().push(duplicate);
-        assert!(Document::from_json(&value.to_string()).is_err());
+        let opened_dup = Document::from_json(&value.to_string()).unwrap();
+        assert_eq!(opened_dup.user_parameter_groups.groups().len(), 1);
+        assert_eq!(opened_dup.user_parameter_groups.groups()[0].name, "Mount");
+        assert_eq!(opened_dup.user_parameter_groups.membership("span"), Some(group.id));
+        assert_eq!(opened_dup.load_warnings.len(), 1);
+        assert!(opened_dup.load_warnings[0].contains("dropped"), "{:?}", opened_dup.load_warnings);
+
+        // Malformed IDs, names, duplicate IDs/names, and members pointing to dropped groups are
+        // repaired on open while keeping `next_id` strictly above surviving group IDs.
+        let mut repaired_value = serde_json::to_value(&doc).unwrap();
+        repaired_value["next_id"] = 2u64.into();
+        let groups = repaired_value["user_parameter_groups"]["groups"].as_array_mut().unwrap();
+        groups.push(serde_json::json!({"id": 0, "name": "Zero"}));
+        groups.push(serde_json::json!({"id": 20, "name": " Untrimmed "}));
+        groups.push(serde_json::json!({"id": 21, "name": ""}));
+        groups.push(serde_json::json!({"id": 22, "name": "x".repeat(129)}));
+        groups.push(serde_json::json!({"id": 23, "name": "Bad\nControl"}));
+        groups.push(serde_json::json!({"id": group.id, "name": "DuplicateId"}));
+        groups.push(serde_json::json!({"id": 24, "name": "Mount"}));
+        groups.push(serde_json::json!({"id": 75, "name": "Hardware"}));
+        repaired_value["user_parameter_groups"]["members"]["bolt"] = 24u64.into();
+        repaired_value["user_parameter_groups"]["members"]["gap"] = 20u64.into();
+
+        let mut repaired = Document::from_json(&repaired_value.to_string()).unwrap();
+        let surviving: Vec<(u64, &str)> = repaired.user_parameter_groups.groups().iter().map(|g| (g.id, g.name.as_str())).collect();
+        assert_eq!(surviving, vec![(group.id, "Mount"), (75, "Hardware")]);
+        assert_eq!(repaired.user_parameter_groups.membership("span"), Some(group.id));
+        assert_eq!(repaired.user_parameter_groups.membership("bolt"), None);
+        assert_eq!(repaired.user_parameter_groups.membership("gap"), None);
+        assert!(repaired.next_id > 75, "next_id={} must stay above surviving group id 75", repaired.next_id);
+        let created = repaired.create_user_parameter_group("Fasteners").unwrap();
+        assert!(created.id > 75);
+        assert_eq!(repaired.load_warnings.len(), 1);
+        assert!(repaired.load_warnings[0].contains("7 invalid or duplicate parameter groups were dropped"), "{:?}", repaired.load_warnings);
+        assert!(repaired.load_warnings[0].contains("2 parameter assignments were returned to Ungrouped"), "{:?}", repaired.load_warnings);
+        assert!(Document::from_json(&repaired.to_json_checked().unwrap()).unwrap().load_warnings.is_empty());
     }
 }

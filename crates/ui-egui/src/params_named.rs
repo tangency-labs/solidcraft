@@ -635,7 +635,11 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     }
     let mut picked = None;
     if !d.redesign.narrow {
-        picked = ui_kit::Menu::button_items(&response, &items);
+        picked = {
+            // User group names and already resolved captions must remain literal.
+            let _names = solidcraft_ui_text::resolved_labels();
+            ui_kit::Menu::button_items(&response, &items)
+        };
     } else {
         // This host also contains real unit/comment editors; its action rows use the shared menu.
         let menu =
@@ -644,7 +648,11 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
             if r.source == "user" && !d.user_groups.is_empty() {
                 items.push(group_destinations(d, r));
             }
-            let output = ui_kit::Menu::items(ui, response.id.with("actions"), &items, response.clicked());
+            let output = {
+                // User group names and already resolved captions must remain literal.
+                let _names = solidcraft_ui_text::resolved_labels();
+                ui_kit::Menu::items(ui, response.id.with("actions"), &items, response.clicked())
+            };
             picked = output.picked;
             if output.close {
                 ui.close();
