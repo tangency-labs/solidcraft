@@ -14956,6 +14956,38 @@ fn a_round_of_a_rim_touching_another_edge_is_refused_on_every_side() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The session's note of the vertex no corner is made at keeps why (#32171): the rounds beside
+/// each other there leave along one tangent, the top face closing to a point between them.
+#[test]
+fn the_corner_refused_where_a_rim_touches_the_side_edge_names_its_cause() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::error::blend::{BlendFailure, CornerStep};
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+    all_fixes();
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let ball = make_sphere([0.0, 15.0, 20.0], 5.0).unwrap();
+    let body = boolean(plate, ball, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&body, [0.0, 10.0, 20.0]);
+    let chain = tangent_chain(&body, None, &[rim], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    let (mut k, mut brep) = kernel_copy(&body);
+    let chain: Vec<EdgeId> = chain.iter().map(|&i| brep.edge_list()[i]).collect();
+    let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &chain, 1.0, 1, 1, 1.0)
+        .unwrap();
+    let _ = session.create_corners(&k, None);
+    let cause = session.error_info().unsupported_corner_cause();
+    assert_eq!(
+        cause.and_then(|c| c.blend_failure()),
+        Some(&BlendFailure::CornerUnbuildable(
+            CornerStep::EndFaceMitreEdgesTurnBack
+        )),
+        "{cause:?}"
+    );
+}
+
 #[test]
 fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};

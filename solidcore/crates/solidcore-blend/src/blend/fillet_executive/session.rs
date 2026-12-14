@@ -2905,6 +2905,8 @@ impl<'target> FilletSession<'target> {
                         FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN
                     )
                 });
+                // why that vertex has no corner, for the callers that read the refusal's cause
+                let mut closed = None;
                 if every_edge_blended
                     || (narrowing_vertex.is_none()
                         && !made
@@ -2943,6 +2945,9 @@ impl<'target> FilletSession<'target> {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
                         if every_edge_blended {
                             made = None;
+                            let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
+                            let failure = crate::error::blend::BlendFailure::CornerUnbuildable(step);
+                            closed = Some(SolidError::blend(OP, failure));
                         }
                     }
                 }
@@ -2952,7 +2957,7 @@ impl<'target> FilletSession<'target> {
                     let location = crate::topology::vertex::point(target, vertex).ok();
                     return Ok(CornerCreation::Unsupported {
                         location,
-                        cause: None,
+                        cause: closed,
                     });
                 };
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
