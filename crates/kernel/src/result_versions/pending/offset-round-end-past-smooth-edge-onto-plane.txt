@@ -1,1 +1,0 @@
-offset: a round of one chain whose rail crosses a smooth edge onto a plane before its end, the end face clear of the ball sections at the smooth edges, is built on the plane it reaches, where it failed or was refused (#24318)
