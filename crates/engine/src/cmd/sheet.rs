@@ -1712,9 +1712,8 @@ pub(super) fn typed_rule_units<'a>(
     let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
     let mut written = Vec::new();
     for (k, e) in kept {
-        let new = expr::with_unit_on_added_numbers(e, unit, scale, &look).ok_or_else(|| {
-            format!("`{k}` is `{e}`, whose bare number reads in {unit}: give `{k}` again with that unit written after the number")
-        })?;
+        let new = expr::with_unit_on_added_numbers(e, unit, scale, &look)
+            .ok_or_else(|| format!("`{k}` is `{e}`, whose bare number reads in {unit}: give `{k}` again with that unit written after the number"))?;
         written.push((k, new));
     }
     Ok((design, written))
