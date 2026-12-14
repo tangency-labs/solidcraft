@@ -420,43 +420,46 @@ pub(super) fn validate_with_cancel(
         i = end;
     }
     check_cancel(cancel)?;
-    // A single collinear facet can seal a T-junction even when an unrelated
-    // stray facet makes the whole input open. Require a retained partner for
-    // all three edges: pairing only part of an existing boundary is not sealing it.
+    // Dropping a zero-area seal can create a crack in an already open
+    // surface, not just in a closed component. Ignore harmless flaps and
+    // detached slivers, but refuse when the dropped patch's whole perimeter
+    // was paired with retained faces.
     if !closed && !degenerate_faces.is_empty() {
-        for (i, &face) in degenerate_faces.iter().enumerate() {
-            check_stride(i, cancel)?;
+        let sealing_error = |face| -> Result<SolidError> {
+            let vertices = triangle(face).ok_or_else(|| invariant("invalid degenerate face"))?;
+            Ok(SolidError::MeshReductionBoundarySeal {
+                triangle: face,
+                vertices,
+            })
+        };
+        let mut dropped_edges = buffer(
+            degenerate_faces
+                .len()
+                .checked_mul(3)
+                .ok_or_else(|| invalid("mesh topology is too large"))?,
+        )?;
+        for (slot, &face) in degenerate_faces.iter().enumerate() {
+            check_stride(slot, cancel)?;
             let tri = triangle(face).ok_or_else(|| invariant("invalid degenerate face"))?;
-            if triangle_edge_records(face, tri)
-                .into_iter()
-                .all(|(key, dropped)| pairs_boundary_edge(&edges, key, dropped))
+            let records = triangle_edge_records(slot, tri);
+            // Preserve the earlier check even if a single seal shares an
+            // edge with additional degenerate facets.
+            if records
+                .iter()
+                .all(|&(key, dropped)| pairs_boundary_edge(&edges, key, dropped))
             {
-                return Err(invalid(
-                    "removing zero-area triangles would expose a boundary edge",
-                ));
+                return Err(sealing_error(face)?);
             }
+            dropped_edges.extend(records);
         }
-
-        // Several zero-area facets can seal a crack together. Check each
-        // edge-connected component so a separate open component cannot mask it.
-        edges
-            .try_reserve_exact(
-                degenerate_faces
-                    .len()
-                    .checked_mul(3)
-                    .ok_or_else(|| invalid("mesh topology is too large"))?,
-            )
-            .map_err(|_| invalid("mesh topology is too large"))?;
-        for (i, face) in degenerate_faces.into_iter().enumerate() {
-            check_stride(i, cancel)?;
-            let tri = triangle(face).ok_or_else(|| invariant("invalid degenerate face"))?;
-            edges.extend(triangle_edge_records(face, tri));
-        }
-        sort_records(&mut edges, cancel)?;
-        if would_open_closed_component(&edges, &retained, cancel)? {
-            return Err(invalid(
-                "removing zero-area triangles would expose a boundary edge",
-            ));
+        sort_records(&mut dropped_edges, cancel)?;
+        if let Some(slot) =
+            sealed_dropped_patch(&edges, &dropped_edges, degenerate_faces.len(), cancel)?
+        {
+            let face = *degenerate_faces
+                .get(slot)
+                .ok_or_else(|| invariant("invalid sealing facet"))?;
+            return Err(sealing_error(face)?);
         }
     }
     check_cancel(cancel)?;
@@ -503,7 +506,7 @@ struct Component {
     // Before cleanup: every edge has exactly two opposite uses.
     closed: bool,
     // After cleanup: at least one paired edge has only one remaining use.
-    exposes_edge: bool,
+    exposes_edge: Option<usize>,
 }
 
 fn component_root(components: &mut [Component], mut face: usize) -> Result<usize> {
@@ -554,81 +557,65 @@ fn join_components(components: &mut [Component], first: usize, second: usize) ->
     Ok(())
 }
 
-fn would_open_closed_component(
-    edges: &[(u64, usize)],
-    retained: &[bool],
+fn record_exposed_face(component: &mut Component, face: usize) {
+    component.exposes_edge = Some(component.exposes_edge.map_or(face, |prior| prior.min(face)));
+}
+
+fn sealed_dropped_patch(
+    retained_edges: &[(u64, usize)],
+    dropped_edges: &[(u64, usize)],
+    count: usize,
     cancel: &mut impl FnMut() -> bool,
-) -> Result<bool> {
-    let mut components = buffer(retained.len())?;
-    for parent in 0..retained.len() {
+) -> Result<Option<usize>> {
+    let mut components = buffer(count)?;
+    for parent in 0..count {
         check_stride(parent, cancel)?;
         components.push(Component {
             parent,
             rank: 0,
             closed: true,
-            exposes_edge: false,
+            exposes_edge: None,
         });
     }
-    // Use undirected adjacency here, including non-manifold edge groups.
-    // Such a group must disqualify the entire connected component, not just
-    // one arbitrarily chosen pair of its incident faces.
-    for (i, pair) in edges.windows(2).enumerate() {
+    for (i, pair) in dropped_edges.windows(2).enumerate() {
         check_stride(i, cancel)?;
         let &[(key, first), (other, second)] = pair else {
-            return Err(invariant("invalid edge window"));
+            return Err(invariant("invalid dropped edge window"));
         };
         if key == other {
             join_components(&mut components, first >> 1, second >> 1)?;
         }
     }
-    let mut remaining = edges;
-    let mut start = 0;
-    while let Some((&(key, first), rest)) = remaining.split_first() {
-        check_stride(start, cancel)?;
-        let mut len = 1;
-        for &(other, _) in rest {
-            if other != key {
-                break;
-            }
-            check_stride(start + len, cancel)?;
-            len += 1;
-        }
-        let group = remaining
-            .get(..len)
-            .ok_or_else(|| invariant("invalid component edge group"))?;
+    for (i, group) in dropped_edges.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        check_stride(i, cancel)?;
+        let &(key, first) = group
+            .first()
+            .ok_or_else(|| invariant("empty dropped edge group"))?;
         let root = component_root(&mut components, first >> 1)?;
         let component = components
             .get_mut(root)
-            .ok_or_else(|| invariant("invalid component root"))?;
-        if let &[(_, a), (_, b)] = group {
-            if a & 1 == b & 1 {
-                component.closed = false;
-            } else {
-                let kept = |record: usize| {
-                    retained
-                        .get(record >> 1)
-                        .copied()
-                        .ok_or_else(|| invariant("invalid component face"))
-                };
-                component.exposes_edge |= kept(a)? ^ kept(b)?;
+            .ok_or_else(|| invariant("invalid dropped component"))?;
+        match *group {
+            [(key, edge)] if pairs_boundary_edge(retained_edges, key, edge) => {
+                record_exposed_face(component, edge >> 1);
             }
-        } else {
-            component.closed = false;
+            [(_, a), (_, b)]
+                if a & 1 != b & 1
+                    && retained_edges
+                        .get(retained_edges.partition_point(|record| record.0 < key))
+                        .is_none_or(|record| record.0 != key) => {}
+            _ => component.closed = false,
         }
-        remaining = remaining
-            .get(len..)
-            .ok_or_else(|| invariant("invalid component edge group"))?;
-        start += len;
     }
+    let mut first = None;
     for (i, component) in components.into_iter().enumerate() {
         check_stride(i, cancel)?;
-        if component.closed && component.exposes_edge {
-            check_cancel(cancel)?;
-            return Ok(true);
+        if let Some(face) = component.exposes_edge.filter(|_| component.closed) {
+            first = Some(first.map_or(face, |prior: usize| prior.min(face)));
         }
     }
     check_cancel(cancel)?;
-    Ok(false)
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -642,6 +629,24 @@ mod tests {
         [0.0, 0.0, 1.0],
         [-1.0, 0.0, 0.0],
     ];
+
+    #[test]
+    fn dropped_edge_groups_poll_cancellation_after_a_singleton() {
+        let mut dropped_edges = vec![(0, 0)];
+        for key in 1..=8193 {
+            dropped_edges.extend([(key, 0), (key, 1)]);
+        }
+        let mut polls = 0;
+        let result = super::sealed_dropped_patch(&[], &dropped_edges, 1, &mut || {
+            polls += 1;
+            false
+        })
+        .expect("dropped-only flap is not a seal");
+        assert_eq!(result, None);
+        // One initialization poll, five adjacency polls, one final scan
+        // poll and one explicit check, plus three perimeter group polls.
+        assert_eq!(polls, 11);
+    }
 
     #[test]
     fn accepts_open_and_closed_manifolds_and_disconnected_vertex_links() {

@@ -133,9 +133,9 @@ pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usi
         None => run(),
     }
     .map_err(|e| match e {
-        e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::MeshReductionTriangleUncertain { .. }) => {
-            KernelError::Invalid(format!("mesh reduction failed: {e}"))
-        }
+        e @ (solidcore_ops::Error::Refused { .. }
+        | solidcore_ops::Error::MeshReductionTriangleUncertain { .. }
+        | solidcore_ops::Error::MeshReductionBoundarySeal { .. }) => KernelError::Invalid(format!("mesh reduction failed: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh reduction: {m}")),
         e => KernelError::Failed(format!("mesh reduction failed: {e}")),
     })?;

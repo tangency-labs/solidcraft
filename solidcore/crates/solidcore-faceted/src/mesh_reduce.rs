@@ -1212,7 +1212,9 @@ mod tests {
         let vertices = [extra, extra + 1, extra + 2];
         indices.extend(vertices);
         let error = reduce_mesh(&positions, &indices, None, 9).unwrap_err();
-        let expected = format!("numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}");
+        let expected = format!(
+            "numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}"
+        );
         assert!(
             error.to_string().contains(&expected),
             "expected original input location: {expected}; got {error}"
@@ -1261,7 +1263,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("removing zero-area triangles would expose a boundary edge"),
+                .contains("input index 5 (zero-based), vertices [0, 1, 4]"),
             "{error}"
         );
     }
@@ -1286,7 +1288,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("removing zero-area triangles would expose a boundary edge"),
+                .contains("input index 5 (zero-based), vertices [0, 1, 4]"),
             "{error}"
         );
     }
@@ -1313,7 +1315,50 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("removing zero-area triangles would expose a boundary edge"),
+                .contains("input index 6 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn chained_zero_area_flaps_on_an_open_grid_are_removed() {
+        let (mut positions, mut indices) = grid(4);
+        let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        let outside = positions.len() as u32;
+        positions.push([-1., 0., 0.]);
+        indices.extend([1, 0, 2, 2, 0, outside]);
+        let result = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        assert_eq!(result.indices, clean.indices);
+        assert_eq!(result.positions, clean.positions);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+    }
+
+    #[test]
+    fn chained_zero_area_seal_in_an_open_grid_is_refused_with_input_location() {
+        let positions = [
+            [0., 0., 0.],
+            [8., 0., 0.],
+            [0., 8., 0.],
+            [0., -8., 0.],
+            [2., 0., 0.],
+            [4., 0., 0.],
+            [8., 8., 0.],
+            [8., -8., 0.],
+        ];
+        // An open planar grid: one side uses a long edge (0, 1), while the
+        // other uses the three short edges through 4 and 5. The last two
+        // zero-area facets jointly seal that interior T-junction.
+        let indices = [
+            0, 2, 1, 2, 6, 1, 0, 4, 3, 4, 5, 3, 5, 1, 3, 3, 1, 7, 0, 1, 4, 4, 1, 5,
+        ];
+        let error = reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("removing zero-area triangles would expose a boundary edge"),
+            "{error}"
+        );
+        assert!(
+            diagnostic.contains("input index 6 (zero-based), vertices [0, 1, 4]"),
             "{error}"
         );
     }
