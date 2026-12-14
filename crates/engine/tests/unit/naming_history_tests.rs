@@ -1038,6 +1038,24 @@ fn split_pieces_keep_their_numbers_across_evaluations() {
     }
 }
 
+/// #32314: two sizes changed in one `parameters.change` left a slot arc's end within the sketch
+/// solver's tolerance of its circle (1e-9 mm), 1.2e-10 rad from where the profile's segment ends.
+/// The cut's walls on that arc were then not matched to it, got names from geometry, and the next
+/// sketch on the flange's face was refused: "this face's history is not exact".
+#[test]
+fn hole_walls_keep_their_curves_names_when_two_sizes_change_at_once() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/face_sketch_after_two_sizes_change.json")).unwrap();
+    let mut s = crate::session();
+    s.run_script(&script).unwrap();
+    let failed: Vec<(String, String)> = s.doc.features.iter().filter_map(|f| Some((f.name.clone(), s.model.result(f.id)?.error.clone()?))).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+    let names: Vec<String> = listed(&mut s, &body).into_iter().map(|(name, ..)| name).collect();
+    for wall in ["F5:side:a2#1", "F5:side:a2#2", "F7:side:c1#1", "F7:side:c2#2"] {
+        assert!(names.iter().any(|n| n == wall), "{wall} in {names:?}");
+    }
+}
+
 /// #3902: a design saved before the pieces of a face were numbered by place opens with its
 /// features marked `kernel_piece_order`, and evaluates: its pieces are named alike every time it
 /// is evaluated. (Which numbers they get is not promised to be the ones it was saved with.)
