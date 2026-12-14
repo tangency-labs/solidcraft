@@ -10166,3 +10166,19 @@ fn text_line_breaks_in_any_spelling_and_unprinted_characters_set_no_question_mar
     run(&mut p, "parameters.change", json!({"name": "lbl", "expression": "A\r\nB"}));
     assert_eq!(profiles(&p), lines);
 }
+
+/// `sketch-text-parameter-line-break-0.63.0.sc` was saved by a 0.63.0 development build from the
+/// text parameter `lbl` = "A\r\nB", sketched at 10 mm and extruded 2 mm as `Label`, when the CR was
+/// drawn as a ?. Opened now, the design is evaluated again beside the window, which says it came
+/// out differently and keeps the saved bodies.
+#[test]
+fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-text-parameter-line-break-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    let saved = volume(&opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
