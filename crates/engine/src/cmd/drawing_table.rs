@@ -303,7 +303,8 @@ fn apply_list(s: &Session, d: &Drawing, list: &mut PartsList, set: ListSet, cmd:
             _ => return Err(bad(cmd, "`component` must be a component id or name")),
         };
         let design = s.drawn(d, list.of.source).map_err(|why| bad(cmd, why.to_string()))?;
-        list.of.component = design.doc.find_component(&key).ok_or_else(|| bad(cmd, format!("no component `{key}`")))?;
+        let found = design.doc.resolve_component(&key).map_err(|why| bad(cmd, why.to_string()))?;
+        list.of.component = found.ok_or_else(|| bad(cmd, format!("no component `{key}`")))?;
     }
     *list = merged(
         list,

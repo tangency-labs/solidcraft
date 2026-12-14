@@ -545,6 +545,20 @@ mod mapped_tests {
         same_curve_on(&out, &want, [3.0, 5.0]);
     }
 
+    /// A knot repeated past degree + 1 inside a trim, which the record refuses as "knot
+    /// multiplicity": the control point with no support goes with it.
+    #[test]
+    fn a_trims_interior_knot_run_past_degree_plus_one_is_cut_to_it() {
+        let trim = b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [9.0, 9.0], [2.0, -1.0], [3.0, 0.0]],
+        };
+        let want = b::Curve2::Spline { knots: vec![3.0, 3.0, 4.0, 4.0, 5.0, 5.0], points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out, want);
+    }
+
     /// A 1.26 µm edge at the start of a straight Bézier whose knots span 1.02e-7 (Siemens NX
     /// writes both, solidcraft#15065) lies on [0, 6.4e-12], and the rest of the curve's edge
     /// starts there, its trim a rounding before it (SMLib's, as handed over). A floor of 1 on the
@@ -570,6 +584,63 @@ mod mapped_tests {
         for z in [1.0, 5e-10] {
             assert!(mapped(&line(0.0, z), true, [1.0, 0.0], [0.0, t], &|_, _| true, &|_| true).is_err(), "[0, {z}]");
         }
+    }
+
+    /// A 2e-5 edge at a parameter in the tens of thousands (the short side of a top face drafted
+    /// down to 0.00002 wide on a block 60000 long): 1e-9 of the
+    /// parameter, the remap's rounding, is 3e-5, wider than the edge's interval, and snapped both
+    /// ends of its trim onto its start, an empty domain the record refuses. The rounding is at
+    /// most a quarter of the interval: the trim maps onto its edge as a valid record, unchanged
+    /// on it, whether its ends are the edge's or a rounding off them.
+    #[test]
+    fn a_short_edges_trim_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let line = |a: f64, b: f64| b::Curve2::Spline { knots: vec![a, a, b, b], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        for trim in [line(t0, t1), line(t0 - 1e-11, t1 + 1e-11)] {
+            let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+            check_curve2(&out, &mut Budget::input()).unwrap();
+            assert_eq!(out.interval(), Some([t0, t1]));
+            for s in [t0, t1] {
+                let (got, want) = (eval(&out, s).unwrap(), eval(&trim, s).unwrap());
+                assert!((got[0] - want[0]).abs() <= 1e-6, "{out:?} at {s}");
+            }
+        }
+    }
+
+    /// The same short edge with a trim of two spans, its interior knot a fifth of the interval from
+    /// its start: that knot is a span of the trim, not a rounding of the end, so it stays, and the
+    /// trim maps onto the edge unchanged ([0, 0], [0, 1], [1, 0] at its start, knot and end).
+    /// Snapped onto the start, the first span and its control point went, and the trim began at
+    /// [0, 1].
+    #[test]
+    fn a_short_edges_interior_knot_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let m = t0 + 0.2 * (t1 - t0);
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([t0, t1]));
+        for (s, want) in [(t0, [0.0, 0.0]), (m, [0.0, 1.0]), (t1, [1.0, 0.0])] {
+            let got = eval(&out, s).unwrap();
+            assert!((got[0] - want[0]).abs() <= 1e-9 && (got[1] - want[1]).abs() <= 1e-9, "{out:?} at {s}: {got:?}");
+        }
+    }
+
+    /// A short edge whose interval, 2e-9 of its parameter, is still wider than the remap's rounding
+    /// (1e-9 of it): the trim maps as it did before the cap, which only binds where that rounding
+    /// leaves the trim no domain. An interior knot 0.5e-9 of the parameter from the start is that
+    /// start, its span dropped with its control point (the trim begins at [0, 1]), and a trim
+    /// starting 0.4 of the interval before the edge, within the rounding, still maps onto it.
+    #[test]
+    fn a_short_edge_wider_than_the_rounding_maps_its_trim_as_before() {
+        let (t0, t1) = (10000.0, 10000.00002);
+        let m = t0 + 0.000005;
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 1.0], [1.0, 0.0]] });
+        let line = b::Curve2::Spline { knots: vec![t0 - 0.000008, t0 - 0.000008, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        let out = mapped(&line, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] });
     }
 
     /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
@@ -1127,5 +1198,64 @@ mod long_spline_tests {
         // 0.008 off the plane is past half of 0.01, within half of 0.02
         assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.0)], 0.01).is_err());
         assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.01)], 0.01).is_ok());
+    }
+
+    #[test]
+    fn closed_all_void_sheet_union_exports_round_trips_and_stitches_to_solid() {
+        use crate::sweeps::Curve;
+        use crate::{CheckLevel, MEASURE_ACCURACY};
+        let open_half_box = |x0: f64, x1: f64, open_min_x: bool| -> Brep {
+            let quad = |pts: [[f64; 3]; 4]| -> Brep {
+                let curves: Vec<Curve> = (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect();
+                Brep::planar_faces(&curves).unwrap()
+            };
+            let (y0, y1, z0, z1) = (-5.0, 5.0, -5.0, 5.0);
+            let mut faces = vec![
+                quad([[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+                quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+                quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
+                quad([[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+            ];
+            if open_min_x {
+                faces.push(quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]));
+            } else {
+                faces.push(quad([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]));
+            }
+            let refs: Vec<&Brep> = faces.iter().collect();
+            Brep::union_all(&refs).unwrap()
+        };
+
+        let right = open_half_box(0.0, 5.0, true);
+        let left = open_half_box(-5.0, 0.0, false);
+        let joined = right.boolean(&left, crate::BooleanOp::Union).unwrap().unwrap();
+        let record = joined.to_native().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        assert_eq!(record.faces.len(), 6);
+        assert_eq!(record.edges.len(), 12);
+        assert_eq!(record.vertices.len(), 8);
+        assert_eq!(record.regions.len(), 2);
+        assert!(!record.regions[0].void && record.regions[1].void);
+        assert!(record.material_regions().is_empty());
+
+        let back = Brep::from_record(&record, true).unwrap();
+        let back_rec = back.to_native().unwrap();
+        assert_eq!(back_rec.regions, record.regions);
+        assert_eq!(back_rec.shells, record.shells);
+        assert_eq!(back_rec.faces.len(), 6);
+        assert_eq!(back_rec.edges.len(), 12);
+        assert_eq!(back_rec.vertices.len(), 8);
+        assert!(back.check(CheckLevel::All).unwrap().is_valid());
+        let sheet_mass = back.mass_properties(MEASURE_ACCURACY).unwrap();
+        assert!((sheet_mass.area - 600.0).abs() < 1e-4, "area={}", sheet_mass.area);
+        assert!(sheet_mass.volume.abs() < 1e-9, "volume={}", sheet_mass.volume);
+
+        let (stitched, closed) = back.stitch(1e-6).unwrap();
+        assert!(closed);
+        let stitched_rec = stitched.to_native().unwrap();
+        assert_eq!(stitched_rec.regions.len(), 2);
+        assert!(!stitched_rec.regions[0].void && !stitched_rec.regions[1].void);
+        let solid_mass = stitched.mass_properties(MEASURE_ACCURACY).unwrap();
+        assert!((solid_mass.volume - 1000.0).abs() < 1e-4, "volume={}", solid_mass.volume);
+        assert!((solid_mass.area - 600.0).abs() < 1e-4, "area={}", solid_mass.area);
     }
 }

@@ -433,6 +433,27 @@ impl Sketch {
         self.freeform_chain_offsets.retain(|offset| {
             !offset.outputs.iter().any(|id| removed.contains(id)) && !offset.sources.iter().any(|(source, _)| removed.contains(source))
         });
+        self.release_offset_outputs(&released);
+    }
+
+    /// A user deletes curves that offsets follow: each such offset is released, and its curves
+    /// stay as ordinary geometry, as when one of its own curves is deleted. Call it before the
+    /// curves go; a rebuild of a link, which is not a deletion, must not.
+    pub fn release_offsets_following(&mut self, removed: &std::collections::BTreeSet<String>) {
+        let follows = |offset: &OffsetChain| offset.sources.iter().any(|(source, _)| removed.contains(source));
+        let released = self
+            .offsets
+            .iter()
+            .filter(|offset| follows(offset))
+            .flat_map(|offset| offset.outputs.iter().cloned().chain(offset.topology.iter().flat_map(|t| t.roles.iter().map(|r| r.output.clone()))))
+            .collect::<std::collections::BTreeSet<_>>();
+        self.offsets.retain(|offset| !follows(offset));
+        self.release_offset_outputs(&released);
+    }
+
+    /// Curves that no offset drives any more: their distance dimension goes and the points only
+    /// they use are free to move.
+    fn release_offset_outputs(&mut self, released: &std::collections::BTreeSet<String>) {
         self.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if released.contains(output)));
         let points = self
             .curves

@@ -225,6 +225,95 @@ fn mesh_conversion_is_parametric_undoable_and_editable_after_cold_reopen() {
     assert!(cold.model.results.iter().all(|r| r.error.is_none()));
 }
 
+fn body_names(s: &Session) -> Vec<String> {
+    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+fn assert_no_errors(s: &Session) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Features before the conversion keep the mesh's name, features after it take the solid's (#31973).
+#[test]
+fn a_converted_solid_takes_its_new_name_and_every_feature_still_builds() {
+    let mut s = imported_box();
+    run(&mut s, "solid.scale", json!({"bodies":["Mesh"],"factor":2}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,20,60]],"radius":2}));
+    let before = volume(&mut s);
+    let renamed = run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+    assert_eq!(renamed["name"], "block");
+    let check = |s: &mut Session, name: &str| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), [name]);
+        assert!((volume(s) - before).abs() < 1e-6);
+    };
+    check(&mut s, "block");
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, "block");
+    run(&mut reopened, "solid.fillet", json!({"body":"block","edges":[[20,20,60]],"radius":2}));
+    assert_no_errors(&reopened);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "Mesh");
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, "block");
+    run(&mut s, "body.rename", json!({"body":"block","name":"lid"}));
+    check(&mut s, "lid");
+    run(&mut s, "body.rename", json!({"body":"lid","name":"Mesh"}));
+    check(&mut s, "Mesh");
+}
+
+/// With the history rolled back to the mesh, a new mesh name reaches a solid still named after
+/// it, and leaves a solid with a name of its own alone (#31973).
+#[test]
+fn a_converted_solid_follows_its_meshs_new_name_until_it_has_its_own() {
+    for own in [false, true] {
+        let mut s = imported_box();
+        run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+        run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+        if own {
+            run(&mut s, "body.rename", json!({"body":"Mesh","name":"lid"}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), [if own { "lid" } else { "block" }]);
+    }
+}
+
+#[test]
+fn a_solid_converted_in_a_component_takes_its_new_name_there() {
+    let mut s = Session::default();
+    let (body, owner) = insert_box_mesh(&mut s, "rename");
+    run(&mut s, "mesh.convert", json!({"body":body}));
+    run(&mut s, "body.rename", json!({"body":body,"name":"block"}));
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert_no_errors(s);
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body("block").expect("the new name")), owner);
+    }
+}
+
+/// Up to 0.64.0 the solid always had its mesh's name and a stored one was ignored: such a design
+/// opens as it was, with the features that use the shown name (#31973).
+#[test]
+fn an_older_design_keeps_its_converted_solids_shown_name() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+    let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["features"][1]["body_names"] = json!(["block"]);
+    let open = |file: &serde_json::Value| Session::new(Document::from_json(&file.to_string()).unwrap());
+    assert_eq!(body_names(&open(&file)), ["block"], "a design of this format uses the stored name");
+    crate::format_test_util::saved_without(&mut file, "mesh-convert-body-name");
+    let older = open(&file);
+    assert_no_errors(&older);
+    assert_eq!(body_names(&older), ["Mesh"]);
+}
+
 #[test]
 fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     let mut doc = Document::default();
@@ -1264,6 +1353,7 @@ fn a_second_placements_mesh_body_converts_by_the_name_the_world_shows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// Preserve perpendicular analytic bores and attached sketches through moves, undo and cache-free reopen.
 #[test]
 fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
@@ -1722,4 +1812,13 @@ fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
         let drilled = std::f64::consts::PI * 0.25 * 2.;
         assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
     }
+}
+
+/// #31200: a Hole placed on a mesh body names it and Convert Mesh, rather than ask for a
+/// `direction` that does not help.
+#[test]
+fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
+    assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }

@@ -1104,6 +1104,23 @@ pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64>
     .map_err(crate::error::status)
 }
 
+/// A point on each half of `plane` either side of the axis through `origin` along `axis`
+/// ([`extrude::half_planes_about`]): where a revolve To the plane can end.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for an axis or a plane with no direction, or a plane that does not hold
+/// the axis.
+pub fn half_planes_about(origin: Vec3, axis: Vec3, plane: &Plane) -> Result<[Vec3; 2]> {
+    extrude::half_planes_about(
+        convert::vec3(origin),
+        convert::vec3(axis),
+        &convert::plane(plane),
+    )
+    .map(|halves| halves.map(convert::record_vec3))
+    .map_err(crate::error::status)
+}
+
 /// The least and the most level of `plane` above `sketch` over the outer loops of `regions`
 /// ([`extrude::plane_rise`]): how far a flat face at a slant to an extrude rises across its
 /// profiles.

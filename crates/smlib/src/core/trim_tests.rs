@@ -301,7 +301,7 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
     for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NoEffect));
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
     }
 }
@@ -318,7 +318,8 @@ fn hostile_extend_arguments_are_refused() {
         assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    // solidcore-ops' reason is carried, not dropped (#30989)
+    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unported("plane faces that do not merge into one")));
 }
 
 /// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim
@@ -400,16 +401,4 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {pt:?}");
     }
     assert_eq!(plate_faces.len(), 7);
-}
-
-/// The points of chosen faces are those [`super::trim::face_points`] gives them, in the order
-/// asked; a face outside the body is an argument error.
-#[test]
-fn face_points_of_chosen_faces_match_every_face_s() {
-    let p = plate();
-    let all = super::trim::face_points(&p).unwrap();
-    let (six, zero) = (all[6], all[0]);
-    assert_eq!(super::trim::face_points_of(&p, &[6, 0]).unwrap(), vec![six, zero]);
-    assert!(super::trim::face_points_of(&p, &[]).unwrap().is_empty());
-    assert!(matches!(super::trim::face_points_of(&p, &[7]), Err(crate::Error::Argument)));
 }

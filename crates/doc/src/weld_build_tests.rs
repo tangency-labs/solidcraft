@@ -216,6 +216,59 @@ fn a_fillet_round_a_stud_away_from_the_origin_builds_from_its_record() {
     assert!((there - here).abs() <= 1e-4 * here, "convex: at the origin {here}, at (650, -550) {there}");
 }
 
+/// #24180 W19 item 2: a fillet built over a hole under its toe names the part the hole is in, by
+/// the name the weld knows it by: a hole through the base under the leg (x from -9 to -5, y from
+/// -5 to 5), legs 5, the parts named "Web" and "Base".
+#[test]
+fn a_fillet_over_a_hole_under_its_toe_names_the_part() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-9.0, -5.0, -1.0], [-5.0, 5.0, 9.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [hole] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(hole.code, "hole_under_toe");
+    assert_eq!(hole.words, [("part", "Base".to_owned())]);
+    assert_eq!(hole.values, [("joint", 1.0)]);
+}
+
+/// #24180 W21: a concave fillet given by its legs that takes the throat below their own is told
+/// for the panel, with the throat built, the size and the band's source: legs 4.5 at 90°, concave
+/// 0.5, build the throat 4.5 / sqrt 2 - 0.5 = 2.68 under 3.18; the weld's own Concavity band
+/// (Q135) silences it.
+#[test]
+fn a_concave_fillet_short_of_its_throat_is_told_for_the_panel() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.5), ("h", 0.5)], vec![("line", line)], |s| {
+        s.face = "concave".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [short] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(short.code, "concavity_past_standard");
+    let value = |name: &str| short.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+    assert_eq!(value("joint"), Some(1.0));
+    assert!(value("throat").is_some_and(|t| (t - (4.5 / 2.0_f64.sqrt() - 0.5)).abs() < 1e-6), "{short:?}");
+    assert!(value("size").is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{short:?}");
+    assert!(short.words.iter().any(|(n, w)| *n == "source" && w.contains("ISO 5817")), "{short:?}");
+    // the weld's own Concavity band (Q135) of 0.6 takes in the 0.5 the dip costs: not told
+    let mut own = s.clone();
+    own.tolerances.insert("concavity".into(), 0.6);
+    let got = build_weld(&own, &[("Web", &web), ("Base", &base)]).unwrap();
+    assert!(!got.notices.iter().filter_map(WeldNotice::told).any(|t| t.code == "concavity_past_standard"), "{:?}", got.notices);
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
@@ -1146,4 +1199,141 @@ fn a_resistance_seam_is_marked_on_both_outer_faces() {
         let hit = bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
         assert!(hit, "no seam mark {what} at {p:?}");
     }
+}
+
+/// W23: the web standing on the base of [`web_on_base`], a convex fillet (legs `z`, height 1 by
+/// default) along both sides of its foot, saved with `edit` applied: its volume and count of faces,
+/// or why it is refused.
+fn fillet_on_web(z: f64, edit: impl FnOnce(&mut WeldSettings)) -> Result<(f64, usize), String> {
+    let [web, base] = web_on_base(false);
+    let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
+    let top = face_at(&base, UP, b1);
+    let side = |w: [f64; 3]| face("web", face_at(&web, [1.0, 0.0, 0.0], w), w);
+    let line = vec![side(w1), face("base", top, b1), side(w2), face("base", top, b2)];
+    let s = saved("fillet", &[("z", z)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg) = ("convex".into(), true);
+        edit(s);
+    });
+    let built = build_weld(&s, &[("web", &web), ("base", &base)]).map_err(|e| e.to_string())?;
+    Ok((built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum(), built.bodies.iter().map(Body::face_count).sum()))
+}
+
+/// W23: the halves of [`a_saved_weld_with_halves_builds`]: the first convex at 1 mm, the second
+/// concave 0.5 deep.
+fn concave_second(s: &mut WeldSettings) {
+    (s.different_halves, s.face2) = (true, Some("concave".into()));
+    s.size.insert("h".into(), 1.0);
+    s.size.insert("h2".into(), 0.5);
+}
+
+/// W23: a saved fillet whose second half is concave (0.5 deep) builds, less than the same weld
+/// convex as one arc (legs 8: a half-chord of 5.66 takes the first half's 1 mm). At legs 5 the
+/// first half's 1 mm is past what its half-chord of 3.54 takes: refused, naming the half.
+#[test]
+fn a_saved_weld_with_halves_builds() {
+    let (one_arc, _) = fillet_on_web(8.0, |_| {}).unwrap();
+    let (halves, _) = fillet_on_web(8.0, concave_second).unwrap();
+    assert!(halves > 0.0 && halves < one_arc, "halves {halves}, one arc {one_arc}");
+    let why = fillet_on_web(5.0, concave_second).unwrap_err();
+    assert!(why.contains("first half's sagitta"), "{why}");
+}
+
+/// W23: with `different_halves` off, a saved second face and height are not read: the weld builds
+/// exactly as without them.
+#[test]
+fn halves_off_ignores_face2_and_h2() {
+    let plain = fillet_on_web(5.0, |_| {}).unwrap();
+    let kept = fillet_on_web(5.0, |s| {
+        s.face2 = Some("concave".into());
+        s.size.insert("h2".into(), 0.5);
+    })
+    .unwrap();
+    assert!((plain.0 - kept.0).abs() < 1e-12 && plain.1 == kept.1, "{plain:?} against {kept:?}");
+}
+
+/// W23 (#29353): a half with no height saved is 0.5 mm: halves with neither `h` nor `h2` build as
+/// with both 0.5. At legs 4.2 (the panel's default throat 3 at 90 degrees) two convex halves
+/// build at that default, where 1 mm each is past what a half-chord of 2.97 takes.
+#[test]
+fn halves_with_no_height_saved_are_half_a_millimetre() {
+    let convex_halves = |s: &mut WeldSettings| (s.different_halves, s.face2) = (true, Some("convex".into()));
+    let defaults = fillet_on_web(8.0, convex_halves).unwrap();
+    let explicit = fillet_on_web(8.0, |s| {
+        convex_halves(s);
+        s.size.extend([("h".into(), 0.5), ("h2".into(), 0.5)]);
+    })
+    .unwrap();
+    assert!((defaults.0 - explicit.0).abs() < 1e-12 && defaults.1 == explicit.1, "{defaults:?} against {explicit:?}");
+    fillet_on_web(4.2, convex_halves).unwrap();
+    let why = fillet_on_web(4.2, |s| {
+        convex_halves(s);
+        s.size.extend([("h".into(), 1.0), ("h2".into(), 1.0)]);
+    })
+    .unwrap_err();
+    assert!(why.contains("half's sagitta"), "{why}");
+}
+
+/// W23: an older record with only `different_halves` on (no second face or height saved) builds
+/// the one arc, exactly as with it off.
+#[test]
+fn different_halves_alone_builds_as_one_arc() {
+    let one_arc = fillet_on_web(8.0, |_| {}).unwrap();
+    let alone = fillet_on_web(8.0, |s| s.different_halves = true).unwrap();
+    assert!((one_arc.0 - alone.0).abs() < 1e-12 && one_arc.1 == alone.1, "{one_arc:?} against {alone:?}");
+}
+
+/// W23: a face set on each half is not built across a gap between two parts yet: the tab through
+/// its slot of [`a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record`] says so.
+#[test]
+fn halves_across_a_gap_are_not_built_yet() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let (side, p) = ([10.0, 0.0, 1.5], [15.0, 0.0, 0.0]);
+    let line = vec![face("tab", face_at(&tab, [1.0, 0.0, 0.0], side), side), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg, s.different_halves, s.face2) = ("flat".into(), true, true, Some("convex".into()));
+    });
+    let parts = [("tab", &tab), ("plate", &plate)];
+    let got = build_weld(&s, &parts);
+    assert!(matches!(got, Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"))), "{:?}", got.err());
+}
+
+/// CodeRabbit on #29090: a spot picked on its lower sheet alone finds the tilted upper sheet
+/// itself, and tells its tilt by that sheet's name. Renamed, the sheet is no part the weld picks,
+/// so its beads are kept; its notices name the sheet by its new name, not the old.
+#[test]
+fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
+    use crate::eval::{ModelBody, ModelState};
+    use std::sync::Arc;
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])])], |s| s.spot_look = "marks_pin".into());
+    let doc = crate::Document {
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        ..crate::Document::default()
+    };
+    let state = |upper: &str| {
+        let mut st = ModelState::default();
+        st.bodies = vec![ModelBody::new("lower".into(), lower.clone(), 1), ModelBody::new(upper.into(), tilted.clone(), 2)];
+        Arc::new(st)
+    };
+    let named = |beads: &crate::weld_beads::Beads, base: &Arc<ModelState>| -> Vec<String> {
+        let notices = beads.notices_on(base, 7).unwrap_or_default();
+        notices.iter().filter_map(|n| if let WeldNotice::FitUp { part, .. } = n { Some(part.clone()) } else { None }).collect()
+    };
+    let mut beads = crate::weld_beads::Beads::default();
+    let first = state("upper");
+    beads.lay(&doc, &first);
+    assert_eq!(named(&beads, &first), ["upper", "upper"]);
+    let renamed = state("top");
+    beads.lay(&doc, &renamed);
+    assert_eq!(named(&beads, &renamed), ["top", "top"]);
 }

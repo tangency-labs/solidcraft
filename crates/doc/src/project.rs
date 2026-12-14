@@ -166,7 +166,7 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
 /// link, from their current relative placement to the one captured with the link. Their solved
 /// curves and points remain live. Each link starts from `st`, so separately picked contexts do
 /// not change one another.
-fn state_for_link<'a>(
+pub fn state_for_link<'a>(
     doc: &Document,
     st: &'a ModelState,
     link: &Link,
@@ -192,10 +192,10 @@ fn state_for_link<'a>(
         if let Some(source) = result.to_mut().sketches.iter_mut().find(|sketch| sketch.feature == pin.sketch) {
             let source = std::sync::Arc::make_mut(source);
             source.plane = crate::eval::placed_plane(&correction, &source.plane)?;
+            // The whole 3D curve: its points, and the fit or control points and exact curves an
+            // offset or include reads (a control point spline is its controls, with no exact).
             for wire in source.sketch.wires.iter_mut().filter(|wire| wire.space == solidcraft_sketch::WireSpace::Component) {
-                for p in &mut wire.pts {
-                    *p = crate::apply_point(&correction, *p);
-                }
+                wire.map(|p| crate::apply_point(&correction, p), |v| crate::apply_vector(&correction, v));
             }
         }
     }
@@ -883,10 +883,11 @@ fn cache_lookup<'a>(
             (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b })
         }
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
-        // own body changes only with that body.
-        LinkSource::FaceOffset { body, at, from, distance, tolerance } => {
+        // own body changes only with that body. Flip is refused from an edge: never cached, so the
+        // refusal is not hidden by an unflipped offset's cached curves.
+        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip } => {
             let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
-            if !of.is_empty() && of != body {
+            if *flip || (!of.is_empty() && of != body) {
                 return None;
             }
             let query = CacheQueryRef::FaceOffset {
@@ -1068,13 +1069,15 @@ fn resolve_uncached(
         }
         LinkSource::Body { body } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let mesh = b.mesh();
             match kind {
-                LinkKind::Intersect => section(plane, &mesh, None, shaded_flat(b)),
-                _ => match exact_silhouette(b, plane) {
-                    Some(g) if !g.is_empty() => g,
-                    _ => silhouette(plane, &mesh, Some(&b.body)),
-                },
+                LinkKind::Intersect => body_section(b, plane, || b.mesh())?,
+                _ => {
+                    let mesh = b.mesh();
+                    match exact_silhouette(b, plane) {
+                        Some(g) if !g.is_empty() => g,
+                        _ => silhouette(plane, &mesh, Some(&b.body)),
+                    }
+                }
             }
         }
         LinkSource::Vertex { body, at } => {
@@ -1305,6 +1308,16 @@ fn resolve_uncached(
         return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)))));
     }
     let edge_names = names_kept(edge_names, geom.len(), &geom);
+    let edge_names = if kind == LinkKind::Intersect && edge_names.is_empty() {
+        match &source {
+            LinkSource::Body { body } | LinkSource::Face { body, .. } => {
+                st.body(body).map(|b| intersect_face_names(b, plane, &geom)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        edge_names
+    };
     Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
 }
 
@@ -1609,14 +1622,12 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
     Some(WireCurve { curve, interval })
 }
 
-/// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline
-/// runs; none where a piece has no record curve.
-/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face`]): the
-/// source as found again (the face's point moved onto it, the body named), the size of the face's
-/// body, and the kernel's result: its curves, how far they may be from the true offset, whether
-/// they are exact and whether the face's boundary cut them.
+/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_to`]):
+/// the source as found again (the face's point moved onto it, the body named), the size of the
+/// face's body, and the kernel's result: its curves, how far they may be from the true offset,
+/// whether they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance } = src else {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
@@ -1638,7 +1649,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             if !of.is_empty() && *of != target.name {
                 return Err(DocError::Invalid(format!("the edge must be an edge of the face, on {}, not of {of}", target.name)));
             }
-            let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol)?;
+            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol, *flip)?;
             // The edge's point moved onto it, as an edge link's is: the link follows the edge.
             let at = r.edge_at.unwrap_or(*e);
             (LinkSource::Edge { body: target.name.clone(), at }, r)
@@ -1658,15 +1669,18 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
             let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
-            let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol)?;
+            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol, *flip)?;
             (from.as_ref().clone(), r)
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
     };
-    let found = LinkSource::FaceOffset { body: target.name.clone(), at: q, from: Box::new(from), distance: *distance, tolerance: *tolerance };
+    let found =
+        LinkSource::FaceOffset { body: target.name.clone(), at: q, from: Box::new(from), distance: *distance, tolerance: *tolerance, flip: *flip };
     Ok((found, size, offset))
 }
 
+/// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline
+/// runs; none where a piece has no record curve.
 pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<WireCurve> {
     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
     segs.iter()
@@ -1871,6 +1885,45 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
         return (a.dist(b) > tol && (turn(pick) <= turn(b) || a.dist(pick) <= tol)).then_some(LinkGeom::Arc { c, a, b });
     }
     None
+}
+
+/// A numbered revolve rim may have moved normal to the projection plane since it was
+/// picked. Recover only the unique whole edge with the same verified face names, and only
+/// when its exact projection still carries the saved arc. Distance in 3D is deliberately
+/// not evidence here: projection discards that coordinate.
+fn recover_projected_numbered_arc(doc: &Document, st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link) -> Option<(Resolved, LinkGeom)> {
+    let LinkSource::Edge { body, at } = &link.source else { return None };
+    if !at.is_finite() {
+        return None;
+    }
+    use crate::persistent_name::{Base, EdgeName, Role, Suffix};
+    let read = EdgeName::parse(link.edge_name.as_deref()?).ok()?;
+    let [left, right] = read.faces.as_slice() else { return None };
+    let feature = left.made_by()?;
+    if read.tie.is_some()
+        || right.made_by() != Some(feature)
+        || ![left, right]
+            .iter()
+            .all(|face| matches!(face.base, Base::Made { role: Role::Side { .. }, .. }) && matches!(face.suffixes.as_slice(), [Suffix::Numbered(_)]))
+        || !matches!(doc.feature(feature.0)?.kind, crate::FeatureKind::Revolve { operation: crate::Operation::NewBody, .. })
+    {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh())?;
+    let whole = crate::name_lookup::numbered_edge_whole_faces(link.edge_name.as_deref()?)?.join("|");
+    let names = crate::naming::edge_name_index(target);
+    let mut candidates = names.names.iter().enumerate().filter(|(_, name)| crate::persistent_name::same_edge(name, &whole));
+    let (edge, _) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let hit = crate::naming::locate_edge(target, &whole, *at).ok()?;
+    if !hit.verified || hit.edge != edge {
+        return None;
+    }
+    let fresh = resolve_named_edge(st, plane, LinkKind::Project, body, edge, *at, false).ok()?;
+    let arc = saved_numbered_arc(st, plane, sk, link, *at, &fresh)?;
+    Some((fresh, arc))
 }
 
 /// Old extrusions could give pieces of a round wall the wrong profile curve's name. Recover
@@ -2117,6 +2170,30 @@ fn projected_edges_named(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// where it was unless it joins pieces together: kept while the pass gave as many pieces back.
 fn names_kept(names: Vec<String>, before: usize, geom: &[LinkGeom]) -> Vec<String> {
     if names.len() == before && geom.len() == before { names } else { Vec::new() }
+}
+
+/// The persistent name of the model face each piece of an Intersect section `geom` lies on, in
+/// the order of `geom` (empty where a piece lies on no one face, or the body is a mesh, which has
+/// no named faces). The piece's midpoint is placed on the exact trimmed faces of `body`
+/// ([`solidcraft_kernel::Body::face_at`]), no mesh, and only a name that follows exact history
+/// is kept, as a projected edge's is. A face holding two pieces gives both the same
+/// name, which a link then does not match by (see `Sketch::update_link_named_pieces`). All empty
+/// when no piece is named, so a link with nothing to match by is read as before.
+fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom]) -> Vec<String> {
+    if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
+        return Vec::new();
+    }
+    let middle = |g: &LinkGeom| -> Option<Vec2> {
+        match *g {
+            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
+            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
+            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
+            _ => None,
+        }
+    };
+    let names: Vec<String> =
+        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
 /// Where curve ends lie within `gap` of each other, moves them onto the first of them. A fitted
@@ -2912,6 +2989,9 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
     for (id, source) in texts {
         match sk.saved_text_source_geometry(&source) {
             Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
+            Ok((_, Some(note))) if !sk.link_curves(&id).is_empty() => {
+                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
+            }
             // (A missing font was told when the links were set, before the solve.)
             Ok((geom, _)) => {
                 if let Err(e) = sk.update_link(&id, &geom) {
@@ -2971,9 +3051,13 @@ fn placement_frame(doc: &Document, component: u64, path: &[u64], what: &str) -> 
     Ok(frame)
 }
 
-/// Is `m` a rotation (or a reflection) and a translation, as a placement is?
-fn is_rigid(m: &Mat) -> bool {
-    solidcraft_kernel::affine::is_rigid(m, 1e-6, 1e-12)
+/// Is `m`, the product of `placements` placements, a rotation (or a reflection) and a
+/// translation? The document takes each placement within [`crate::ROTATION_TOLERANCE`] of a
+/// rotation (a design file's rotation written to a few decimals), so their product is taken
+/// within that much for each of them.
+fn is_rigid(m: &Mat, placements: usize) -> bool {
+    let tolerance = crate::ROTATION_TOLERANCE * placements.saturating_add(1) as f64;
+    solidcraft_kernel::affine::is_rigid(m, tolerance, 1e-12)
 }
 
 /// The transform from the source's own frame (its body's frame, or its sketch's component
@@ -2991,7 +3075,7 @@ pub fn placement_relative(doc: &Document, author: u64, placement: &LinkPlacement
     }
     let inverse = crate::mat_inverse(&author_frame).ok_or_else(|| DocError::Invalid("the sketch's placement is singular".into()))?;
     let relative = crate::mat_mul(&inverse, &source);
-    if !is_rigid(&relative) {
+    if !is_rigid(&relative, placement.author.len() + placement.source.len()) {
         return Err(DocError::Invalid("the placements between the source and the sketch are not rigid".into()));
     }
     Ok(relative)
@@ -3326,10 +3410,22 @@ pub(crate) fn refresh_sketch_links_with(
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
-                recovered_rim = recover_old_extruded_rim(doc, st, plane, sk, l, &source);
+                recovered_rim =
+                    recover_projected_numbered_arc(doc, st, plane, sk, l).or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source));
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {
+                    // An edge between two pieces of a face its feature now builds whole (#25084)
+                    // lies inside that face: no edge is taken for it, the projection keeps the
+                    // curve it had, and the sketch builds.
+                    if l.kind == LinkKind::Project
+                        && relative.is_none()
+                        && let Some(face) = st.body(body).and_then(|b| crate::name_lookup::edge_inside_whole_face(b, name, *at))
+                    {
+                        sk.set_link_lost(&l.id, true);
+                        warn.push(format!("projected edge `{name}` now lies inside face `{face}`; last geometry retained"));
+                        continue;
+                    }
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
@@ -3460,7 +3556,8 @@ pub(crate) fn refresh_sketch_links_with(
                 // A source that turned or moved within the sketch plane since the link was read
                 // is matched where it was, then moved: its curves keep their ids.
                 let motion = relative.as_ref().and_then(|now| {
-                    let seen = l.placement.as_ref()?.seen.filter(is_rigid)?;
+                    let placement = l.placement.as_ref()?;
+                    let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
@@ -3482,7 +3579,7 @@ pub(crate) fn refresh_sketch_links_with(
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
-                    } else if l.kind == LinkKind::Project {
+                    } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
@@ -3788,7 +3885,9 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 pub(crate) fn nearest_edge(m: &Mesh, p: Vec3) -> Option<(usize, Vec3, f64)> {
     let mut best: Option<(usize, Vec3, f64)> = None;
     for (i, e) in m.edges.iter().enumerate() {
-        if m.seams.get(i).copied().unwrap_or(false) {
+        // A hidden seam is not picked; an authored split on one smooth surface (a Split Face
+        // edge across a cylinder) is a seam too, but drawn and picked, so it projects (#31921).
+        if m.seams.get(i).copied().unwrap_or(false) && !m.sharp_edges.get(i).copied().unwrap_or(false) {
             continue;
         }
         for w in e.windows(2) {
@@ -5142,26 +5241,93 @@ fn face_facing(body: &solidcraft_kernel::Body, face: u32, n: Vec3, sum: f64) -> 
     }
 }
 
+/// Convert exact axial section pieces from the kernel into sketch-plane [`LinkGeom`] curves.
+fn axial_pieces_to_link_geom(pieces: Vec<solidcraft_kernel::AxialPiece>, plane: &Plane) -> Vec<LinkGeom> {
+    use solidcraft_kernel::AxialPiece;
+    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
+            AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
+            AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
+        })
+        .collect()
+}
+
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
 /// one of revolution (a cylinder, cone, sphere or torus) and the plane holds its axis: lines
 /// and circles from the kernel, trimmed at the face's edges ([`solidcraft_kernel::axial_face_section`],
 /// #17496, #17498, #17499, #17500). `None` for any other face or plane, which [`section`] cuts.
 fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
-    use solidcraft_kernel::AxialPiece;
     let Some(pieces) = solidcraft_kernel::axial_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))? else {
         return Ok(None);
     };
-    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
-    Ok(Some(
-        pieces
-            .into_iter()
-            .map(|piece| match piece {
-                AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
-                AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
-                AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
-            })
-            .collect(),
-    ))
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
+/// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
+/// ([`solidcraft_kernel::revolved_face_section`]), in the model's space. `None` for any other
+/// face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
+    solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
+}
+
+/// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
+/// ([`revolved_section`]: cylinders, cones, spheres and tori whose axis lies in `plane`, and flat
+/// faces square to `plane`) is sectioned from its exact B-rep geometry; any remaining faces fall
+/// back to [`section_excluding`] on the display mesh.
+fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
+    if body.body.is_mesh() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    let face_count = body.body.face_count();
+    let mut exact = Vec::new();
+    let mut exact_faces = std::collections::BTreeSet::new();
+    for index in 0..face_count {
+        let Ok(face) = u32::try_from(index) else { break };
+        if let Some(pieces) = revolved_section(body, plane, face)? {
+            exact.extend(pieces);
+            exact_faces.insert(face);
+        }
+    }
+    if exact_faces.is_empty() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    // The ends two faces' pieces share, found from each face's own edge, as one point.
+    solidcraft_kernel::weld_section_ends(&body.body, &mut exact);
+    let size = body.body.size().max(1e-9);
+    let exact: Vec<_> = axial_pieces_to_link_geom(exact, plane).into_iter().map(outline_piece).collect();
+    let mut out: Vec<LinkGeom> =
+        solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
+    if exact_faces.len() < face_count {
+        let mesh = mesh();
+        if mesh.tri_face.iter().any(|f| !exact_faces.contains(f)) {
+            out.extend(section_excluding(plane, &mesh, &exact_faces, shaded_flat(body)));
+        }
+    }
+    Ok(out)
+}
+
+/// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.
+#[derive(Clone, Copy)]
+enum SectionFaces<'a> {
+    All,
+    Only(u32),
+    Exclude(&'a std::collections::BTreeSet<u32>),
+}
+
+impl SectionFaces<'_> {
+    fn includes(self, face: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(wanted) => face == wanted,
+            Self::Exclude(excluded) => !excluded.contains(&face),
+        }
+    }
 }
 
 /// Section of a mesh (or one of its faces) with the sketch plane.
@@ -5183,8 +5349,21 @@ const STL_CHORD: f64 = 2e-4;
 /// `shaded_flat`: `m` is the display mesh of a mesh body without shading normals of its own
 /// ([`shaded_flat`]), whose section takes the surface's normals from its facets.
 pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    let faces = match face {
+        Some(f) => SectionFaces::Only(f),
+        None => SectionFaces::All,
+    };
+    section_with_faces(plane, m, faces, shaded_flat)
+}
+
+/// Section of a mesh excluding faces already sectioned from exact geometry.
+fn section_excluding(plane: &Plane, m: &Mesh, excluded: &std::collections::BTreeSet<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    section_with_faces(plane, m, SectionFaces::Exclude(excluded), shaded_flat)
+}
+
+fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> Vec<LinkGeom> {
     let size = m.bounds().diagonal().max(1e-9);
-    let (segs, exact, sag) = section_segments(plane, m, face, shaded_flat);
+    let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
     let refine = |v: Vec<LinkGeom>| -> Vec<LinkGeom> { refine_rounds(v, &exact, size) };
     let lossy = refine(fit_segments_within(&segs, size, false, size * 2e-3, shaded_flat));
@@ -5398,7 +5577,7 @@ fn plain_distance(g: &LinkGeom, p: Vec2) -> Option<f64> {
 /// its B-rep face), the crossings that lie exactly on the surface (on a ruling), and the
 /// facets' sag there: the furthest the surface strays from a crossed edge, at its middle.
 /// `shaded_flat`: the mesh is a mesh body's shaded flat ([`shaded_flat`]).
-fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
+fn section_segments(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
     let size = m.bounds().diagonal().max(1e-9);
     let q = size * 1e-7;
     let key = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
@@ -5570,7 +5749,7 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
     };
     let mut segs: Vec<(Vec2, Vec2, u32)> = Vec::new();
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if face.is_some_and(|x| x != *f) {
+        if !faces.includes(*f) {
             continue;
         }
         let Some(tri) = m.tri(t) else { continue };

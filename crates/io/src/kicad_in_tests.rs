@@ -1029,6 +1029,26 @@ fn locked_footprint_text_past_a_quarter_turn_reads_upright() {
     assert!(upside_down[2] < 0.5 && upside_down[0] < -5.0, "{upside_down:?}");
 }
 
+/// Bold and italic text, as KiCad 6 writes them (`bold`, `italic`) and as KiCad 7 and later do (`(bold yes)`,
+/// `(italic yes)`): bold text is drawn (the built-in font has no bold face, so in its regular one), and italic text
+/// leans, so its top reaches further right than upright text's.
+#[test]
+fn bold_and_italic_text_is_drawn_in_both_ways_kicad_writes_them() {
+    let text = |flags: &str| {
+        front_silk_bounds(&format!(r#"(gr_text "ABCDEFGH" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15) {flags})))"#))
+    };
+    let upright = text("");
+    for bold in ["bold", "(bold yes)"] {
+        assert!(same_bounds(text(bold), upright), "{bold}: {:?} {upright:?}", text(bold));
+    }
+    for italic in ["italic", "(italic yes)", "bold italic", "(bold yes) (italic yes)"] {
+        let leaning = text(italic);
+        assert!(leaning[2] - leaning[0] > upright[2] - upright[0] + 0.1, "{italic}: {leaning:?} {upright:?}");
+    }
+    // `no` is not set.
+    assert!(same_bounds(text("(italic no)"), upright));
+}
+
 /// An unlocked footprint text is drawn at its own rotation, upside down if that is what it says.
 #[test]
 fn unlocked_footprint_text_keeps_its_upside_down_angle() {

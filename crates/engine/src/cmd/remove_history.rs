@@ -62,7 +62,9 @@ fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     if body.body.smlib_refusal().is_some() {
         return None;
     }
-    if !matches!(solidcraft_kernel::failing_check(&body.body), Ok(None)) {
+    // Kept native only on a check that ran and passed (a mesh as always): `gate` takes a check
+    // that did not run as not verified.
+    if !matches!(solidcraft_kernel::failing_check(&body.body).and_then(solidcraft_kernel::Checked::gate), Ok(None)) {
         return None;
     }
     let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
@@ -250,7 +252,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.feature(id).is_none_or(|f| {
             s.doc.links.values().any(|l| l.feature == id)
                 || matches!(f.kind, FeatureKind::MeshImport { .. })
-                || ((f.inserted || s.doc.feature_owns_component(f)) && !can_replace_in_place(id))
+                || ((f.made_component.is_some() || s.doc.feature_owns_component(f)) && !can_replace_in_place(id))
         })
     };
     if let [only] = built.as_slice()
@@ -266,7 +268,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let in_place_import = removable
         .first()
         .copied()
-        .filter(|&id| can_replace_in_place(id) && s.doc.feature(id).is_some_and(|f| f.inserted || s.doc.feature_owns_component(f)));
+        .filter(|&id| can_replace_in_place(id) && s.doc.feature(id).is_some_and(|f| f.made_component.is_some() || s.doc.feature_owns_component(f)));
     let feature_name = |id: &u64| s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_default();
     let kept_builders: Vec<u64> = built.iter().copied().filter(|id| !removable.contains(id)).collect();
     if removable.is_empty() {

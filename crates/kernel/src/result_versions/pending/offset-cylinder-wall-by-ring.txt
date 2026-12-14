@@ -1,1 +1,0 @@
-offset: a whole cylinder wall between planes square to its axis moves by one Boolean with the ring between its radii, which adds a seam on the moved wall (#27064)

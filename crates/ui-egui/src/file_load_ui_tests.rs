@@ -1201,6 +1201,119 @@ fn an_opened_design_comes_up_at_the_home_view() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design saved with a Home view of its own (Set Current View as Home) opens at that view, as
+/// its designer set it for whoever opens it next: not at the iso view, and not framed again
+/// (#28968). Both the window's open and a synchronous one (the control channel's).
+#[test]
+fn an_opened_design_comes_up_at_its_own_home_view() {
+    let dir = scratch("own-home-view");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let fov = solidcraft_viewport::Camera::default().fov;
+    let camera = json!({"target": [12.0, -7.0, 4.0], "yaw": 2.2, "pitch": -0.45, "distance": 333.0, "fov": fov, "roll": 0.0});
+    s.execute("view.set_home", &json!({"camera": camera})).unwrap();
+    let home = solidcraft_engine::view::home_view(&s).unwrap();
+    let path = dir.join("own-home.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    // A second file for the synchronous open: the first is still open in its tab then, and an open
+    // of it would only show that tab.
+    let second = dir.join("own-home-2.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": second})).unwrap();
+    let third = dir.join("own-home-3.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": third})).unwrap();
+    let at_home = |cam: &solidcraft_viewport::Camera| {
+        (cam.yaw - home.yaw).abs() < 1e-9
+            && (cam.pitch - home.pitch).abs() < 1e-9
+            && (cam.roll - home.roll).abs() < 1e-9
+            && (cam.distance - home.distance).abs() < 1e-6
+            && (cam.target - home.target).len() < 1e-6
+    };
+
+    let mut w = Win::new();
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    w.app.open_path_async(&path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while w.app.file_load.busy() || crate::open_meshing::active(&w.app) {
+        w.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::yield_now();
+    }
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(at_home(&w.app.cam), "opened at its Home view: {:?} vs {home:?}", w.app.cam);
+
+    crate::documents::new_design(&mut w.app);
+    w.frame(vec![]);
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    w.app.open_path(&second);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &second)), "the second file is shown");
+    assert!(at_home(&w.app.cam), "a synchronous open too: {:?} vs {home:?}", w.app.cam);
+
+    // Opened while the person is in a dialog: in a tab behind, at its Home view once it is shown.
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    let (started, release) = hold_next(&mut w);
+    crate::file_load::begin(&mut w.app, &third, false);
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude opened while the file opens");
+    let (tabs, active) = (w.app.docs.count(), w.app.docs.active);
+    release.send(()).unwrap();
+    frames_until(&mut w, "the open lands", |app| app.file_load.idle());
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (tabs + 1, active), "in a new tab, behind");
+    crate::dialogs::cancel(&mut w.app);
+    crate::documents::switch(&mut w.app, active + 1);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &third)), "the third file is shown");
+    assert!(at_home(&w.app.cam), "a design opened behind too: {:?} vs {home:?}", w.app.cam);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Home view set where Y is up, opened where Z is up, shows the picture it was set with: the
+/// same screen right, up and back, target and distance, in the opener's own up axis, which stays
+/// theirs. It is not turned to the iso view by the change of up axis (#28968).
+#[test]
+fn a_home_view_set_with_another_up_axis_opens_as_it_was_seen() {
+    use solidcraft_viewport::UpAxis;
+    let dir = scratch("home-other-up");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let fov = solidcraft_viewport::Camera::default().fov;
+    let camera = json!({"target": [3.0, 4.0, 5.0], "yaw": 0.7, "pitch": 0.25, "distance": 250.0, "fov": fov, "roll": 0.0, "up": "y"});
+    s.execute("view.set_home", &json!({"camera": camera})).unwrap();
+    let home = solidcraft_engine::view::home_view(&s).unwrap();
+    assert_eq!(home.up, UpAxis::Y);
+    let path = dir.join("y-up-home.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+
+    let mut w = Win::new();
+    assert_eq!(w.app.ui.up_axis, UpAxis::Z, "opened where Z is up");
+    w.app.open_path(&path);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    let cam = w.app.cam;
+    assert_eq!((cam.up, w.app.ui.up_axis), (UpAxis::Z, UpAxis::Z), "the opener's up axis stays theirs");
+    let ((right, up, back), (home_right, home_up, home_back)) = (cam.basis(), home.basis());
+    assert!(
+        (right - home_right).len() < 1e-9 && (up - home_up).len() < 1e-9 && (back - home_back).len() < 1e-9,
+        "seen as it was set: {cam:?} vs {home:?}"
+    );
+    assert!((cam.target - home.target).len() < 1e-9 && (cam.distance - home.distance).abs() < 1e-9, "{cam:?} vs {home:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design a newer SolidCraft saved opens in the window: the status line says so without a
 /// dialog, Messages names what wasn't read, and editing that feature says why it can't be edited.
 #[test]
@@ -2936,4 +3049,62 @@ fn measure_the_frame_watcher() {
     println!("MEASURE bookkeeping_ns_per_frame without={book_off:.0} with={book_on:.0}");
     println!("MEASURE window_frame_us without={frame_off:.0} with={frame_on:.0}");
     println!("MEASURE lines_written_by_ending_frames={written}");
+}
+
+/// Each file kind opens at its own starting point (owner, 2026-12-10), the extension alone
+/// deciding: a `.scasm` in Assemble mode, a `.scprt` in modelling on the MODEL tab, a `.scdwg` on
+/// its drawing's sheet, and a `.sc` as before. Nothing is locked by kind: Finish Assemble leaves
+/// the mode and the assembly takes geometry commands like any design.
+#[test]
+fn each_file_kind_opens_at_its_own_starting_point() {
+    let dir = scratch("file-kind-start");
+    let save = |name: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        if name.ends_with(".scprt") {
+            s.execute("drawing.create", &json!({})).unwrap();
+            s.execute("drawing.save_file", &json!({"path": dir.join("plate.scdwg").to_string_lossy()})).unwrap();
+            s.execute("file.save", &json!({})).unwrap();
+        }
+        path
+    };
+    let (plain, part, assembly) = (save("plain.sc"), save("plate.scprt"), save("frame.SCASM"));
+    let drawing = dir.join("plate.scdwg").to_string_lossy().into_owned();
+    let open = |path: &str| {
+        let mut w = Win::new();
+        w.app.home.open = false;
+        // Left on another tab, as the design before it may leave the ribbon.
+        w.app.ui.tab = "INSPECT".into();
+        w.app.open_path_async(path);
+        frames_until(&mut w, "the open finishes", |app| !app.file_load.busy());
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        w
+    };
+
+    let w = open(&plain);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app), "a .sc starts as before");
+    assert_eq!(w.app.ui.tab, "INSPECT", "a .sc keeps the tab it found");
+
+    let w = open(&part);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app));
+    assert_eq!(w.app.ui.tab, "MODEL", "a part starts modelling");
+
+    let mut w = open(&assembly);
+    assert!(w.app.session.assembling(), "an assembly starts in Assemble mode, whatever the extension's case");
+    assert_eq!(w.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+    w.app.run("assemble.finish", json!({})).unwrap();
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert_eq!(w.app.ui.tab, "ASSEMBLE", "Finish goes back to the ASSEMBLE tab");
+    w.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).expect("nothing is locked by kind");
+
+    let w = open(&drawing);
+    assert!(crate::drawing_workspace::active(&w.app) && w.app.session.open_drawing.is_some(), "a drawing file starts on its sheet");
+    assert!(!w.app.session.assembling());
+    let _ = std::fs::remove_dir_all(&dir);
 }

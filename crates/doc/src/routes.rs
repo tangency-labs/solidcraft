@@ -104,7 +104,7 @@ pub struct CableRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<f64>>,
     /// The installation the user accepted (`route.accept`): the cable's solved shape where the
-    /// parts were placed when it was accepted (`format/pending/route-accepted-shape.rs`), kept
+    /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
     /// so a later solve follows the cable the user installed instead of starting cold — a fold
     /// with two mirror shapes comes up on whichever side the solver lands. `None`: none was
     /// accepted, or the route was edited past it (its anchors or lengths changed).
@@ -178,7 +178,9 @@ impl Document {
             // directly linked STEP file, which the Import feature keeps as its text — the
             // source file itself, which the fingerprint already pins.
             let (records_sha256, payload_is_file) = self.feature(source.feature).map_or((None, false), |feature| match &feature.kind {
-                crate::FeatureKind::Import { records: Some(records), .. } => (records.digest().ok().map(|digest| digest.sha256.clone()), false),
+                crate::FeatureKind::Import { records: Some(records), .. } => {
+                    (solidcraft_kernel::records_digest(records).ok().map(|digest| digest.sha256.clone()), false)
+                }
                 crate::FeatureKind::Import { records: None, step, .. } if !step.is_empty() && source.step_names.is_some() => (None, true),
                 _ => (None, false),
             });

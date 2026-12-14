@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
@@ -187,6 +187,8 @@ pub struct Palette {
     pub isocurve: Rgb,
     /// The surface analysis colours.
     pub analysis: AnalysisColors,
+    /// The Surface Types view's colour of each kind of face.
+    pub kernel_kinds: KernelKindColors,
 }
 
 impl Palette {
@@ -213,6 +215,7 @@ impl Palette {
         hatch: solidcraft_viewport::SECTION_HATCH,
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
+        kernel_kinds: KernelKindColors::DEFAULT,
     };
 
     /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
@@ -234,6 +237,23 @@ impl Default for Palette {
     fn default() -> Self {
         Palette::DEFAULT
     }
+}
+
+/// Each face of `body` the Surface Types view colours, with its kind's colour: every face but the
+/// kinds drawn in the body's own colour (a plane).
+pub fn surface_types_face_colors(
+    body: &solidcraft_kernel::Body,
+    colors: &KernelKindColors,
+) -> Vec<(u32, Rgb, Option<solidcraft_viewport::surface::OpaqueSurface>)> {
+    solidcraft_kernel::face_kinds(body)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, kind)| {
+            let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
+            let [r, g, b] = colors.of(at)?;
+            Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))
+        })
+        .collect()
 }
 
 /// Pre-warms the display meshes of unmeshed visible bodies in parallel so framing a large assembly
@@ -282,7 +302,7 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// joints and moves place them (not one at 0% display opacity, which is not drawn), the sketches the view draws (not ones used by a feature,
 /// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
 /// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
@@ -291,7 +311,8 @@ pub fn bounds(s: &Session) -> Result<Aabb3> {
 
 /// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
 /// this and scales its controls by it, and Render draws no routes, so a route reaching past
-/// the bodies must not move the lights' aim.
+/// the bodies must not move the lights' aim. Render draws a body at 0% display opacity as its
+/// appearance says, so it counts here.
 pub fn product_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
@@ -312,9 +333,12 @@ pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
+/// `modelling`: the bounds of the modelling view's picture, which draws saved routes and leaves
+/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> =
+        st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
     if warm {
         warm_mesh_in_place(&visible);
     }
@@ -332,7 +356,7 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
     // broken anchor is not drawn, and stays out.
-    if routes {
+    if modelling {
         for (_, points) in s.shown_routes() {
             for p in points {
                 b.add(p);
@@ -1270,6 +1294,14 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
+/// The design's shown bodies in the order they become meshes in a model render.
+pub(crate) fn visible_body_meshes<'a>(
+    s: &'a Session,
+    state: &'a solidcraft_doc::ModelState,
+) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1380,8 +1412,7 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<(usize, &solidcraft_doc::ModelBody)> =
-        st.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
@@ -1419,6 +1450,9 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
+        } else if s.surface_types {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has.
+            p.body
         } else if let Some([r, g, b]) = component_color(s, body.component) {
             Rgb(r, g, b)
         } else {
@@ -1427,6 +1461,10 @@ fn build_scene(
         let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
+        } else if s.surface_types {
+            // Surface Types: each face in its kind's colour, whatever look the design gives it.
+            all_faces_opaque = Some(true);
+            surface_types_face_colors(&body.body, &p.kernel_kinds)
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1447,7 +1485,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;

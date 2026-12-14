@@ -8,7 +8,7 @@
 use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
-use cadmpeg_ir::declared_measures::{DeclaredMeasureProvenance, DeclaredQuantity, DeclaredTarget};
+use cadmpeg_ir::declared_measures::{DeclaredQuantity, DeclaredTarget, MeasureBasis};
 use cadmpeg_ir::document::CadIr;
 use solidcraft_kernel::{ImportRecords, StepImport};
 
@@ -40,7 +40,7 @@ struct Measured {
 /// `records`, whose bodies came from `origins`) do not match, and one for those that cannot be
 /// checked because a body they cover was not imported.
 pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp: &StepImport) -> Vec<String> {
-    let stated: Vec<_> = ir.model.declared_measures.iter().filter(|m| m.provenance == DeclaredMeasureProvenance::ValidationProperty).collect();
+    let stated: Vec<_> = ir.model.declared_measures.iter().filter(|m| m.basis == Some(MeasureBasis::Validation)).collect();
     if stated.is_empty() {
         return Vec::new();
     }
@@ -59,8 +59,9 @@ pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp
     }
     let definitions: HashMap<&str, &cadmpeg_ir::products::ProductDefinition> =
         ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d)).collect();
-    let hidden: HashSet<&str> = ir.model.bodies.iter().filter(|b| b.visible == Some(false)).map(|b| b.id.as_str()).collect();
-    let solids: HashSet<&str> = ir.model.bodies.iter().filter(|b| b.kind == cadmpeg_ir::topology::BodyKind::Solid).map(|b| b.id.as_str()).collect();
+    let hidden: HashSet<&str> = ir.geometry.bodies.iter().filter(|b| b.visible == Some(false)).map(|b| b.id.as_str()).collect();
+    let solids: HashSet<&str> =
+        ir.geometry.bodies.iter().filter(|b| b.kind == cadmpeg_ir::topology::BodyKind::Solid).map(|b| b.id.as_str()).collect();
     // Definitions that place parts of their own (assemblies): the file means their figures as
     // totals over those parts where they are placed, which the neutral model does not compose, so
     // they are not compared (as cadmpeg's own measuring leaves them), rather than compared with
@@ -79,7 +80,7 @@ pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp
                 None => continue,
             },
             DeclaredTarget::Bodies { bodies } => (bodies.iter().map(|b| b.as_str()).collect(), String::new()),
-            DeclaredTarget::Unresolved {} => continue,
+            DeclaredTarget::State(_) | DeclaredTarget::Unresolved => continue,
         };
         let label = if name.is_empty() { "a part".to_string() } else { format!("part '{name}'") };
         let sheets = matches!(m.quantity, DeclaredQuantity::SheetArea { .. } | DeclaredQuantity::SheetCentroid { .. });
@@ -117,7 +118,7 @@ pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp
             continue;
         }
         let ps: Vec<&Measured> = parts.iter().filter_map(|k| cache.get(k).and_then(Option::as_ref)).collect();
-        let error = m.source_error.map_or(0.0, |e| e.get());
+        let error = m.precision.map_or(0.0, |e| e.get());
         let total = |f: &dyn Fn(&Measured) -> f64| ps.iter().map(|p| f(p)).sum::<f64>();
         let scalar = |stated: f64, measured: f64, unit: &str| {
             let off = (measured - stated).abs();
@@ -165,22 +166,10 @@ pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp
     warnings
 }
 
-/// The definitions whose occurrences place child occurrences.
+/// The definitions that place occurrences of their own, other than the file's root (whose
+/// occurrences are the top of the tree, not parts of an assembly part).
 fn assemblies(ir: &CadIr) -> HashSet<&str> {
-    use cadmpeg_ir::products::{OccurrenceParent, PrototypeReference};
-    let by_id: HashMap<&str, &cadmpeg_ir::products::Occurrence> = ir.model.occurrences.iter().map(|o| (o.id.as_str(), o)).collect();
-    ir.model
-        .occurrences
-        .iter()
-        .filter_map(|o| match &o.parent {
-            OccurrenceParent::Occurrence { occurrence } => by_id.get(occurrence.as_str()),
-            OccurrenceParent::Root {} => None,
-        })
-        .filter_map(|parent| match &parent.prototype {
-            PrototypeReference::Local { definition } => Some(definition.as_str()),
-            _ => None,
-        })
-        .collect()
+    ir.model.product_definitions.iter().filter(|d| !d.is_root() && !d.occurrences.is_empty()).map(|d| d.id.as_str()).collect()
 }
 
 fn quantity_name(q: &DeclaredQuantity) -> &'static str {

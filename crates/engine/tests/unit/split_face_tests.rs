@@ -476,7 +476,8 @@ fn split_face_by_3d_curves_refuses_a_tangent_sweep_and_a_miss() {
 
 /// A body placed 100 mm along +X (its own offset): a 3D line drawn where the body is shown, on its
 /// top at world x = 110 (x = 10 in the body's own frame), cuts the 40 × 30 top into 10 · 30 = 300
-/// and 30 · 30 = 900 mm². The curve is read in the body's stored frame, not at its world x = 110.
+/// and 30 · 30 = 900 mm². The curve is read in the body's stored frame, not at its world x = 110,
+/// and the top is picked where it is shown, at world x = 120, as every face pick is (#30845).
 #[test]
 fn split_face_by_a_3d_line_on_a_placed_body() {
     use solidcraft_kernel::api::record::Vec3;
@@ -487,13 +488,70 @@ fn split_face_by_a_3d_line_on_a_placed_body() {
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     run(&mut s, "sketch.line3d", json!({"points": [[110, 5, 20], [110, 25, 20]]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Marks"}));
+    run(&mut s, "solid.split_face", json!({"faces": [[120, 15, 20]], "body": "B", "sketch": "Marks"}));
     assert_eq!(faces_volume(&mut s, "B").0, 7);
     let f = run(&mut s, "model.faces", json!({"body": "B"}));
     let mut a: Vec<f64> = f["faces"].as_array().cloned().unwrap_or_default().iter().map(|x| x["area"].as_f64().unwrap_or(f64::NAN)).collect();
     a.sort_by(f64::total_cmp);
     // Sides 600, 600, 800, 800, bottom 1200, and the top's two pieces.
     assert!(close(a[0], 300.0) && close(a[5], 900.0), "{a:?}");
+}
+
+/// A 60 × 60 × 20 `Plate` in a part moved and turned in the assembly, and at the top level a
+/// sketch on its top where it is shown, with a line across it 20 from the part's y = 0 edge. Split
+/// Face by that sketch cuts the top where the line is drawn, into 60 · 20 = 1200 and
+/// 60 · 40 = 2400 mm². The sketch's plane used to be read in the plate's own frame, so the split
+/// fell elsewhere (1258 and 2342 mm²).
+#[test]
+fn split_face_by_a_top_level_sketch_on_a_moved_and_turned_part() {
+    use solidcraft_kernel::api::record::Vec3;
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 5, 2], "axis": [1, 2, 0], "angle": "35 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    let placed = s.doc.component_transform(part["component"].as_u64().unwrap());
+    let at = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&placed, Vec3::new(x, y, z));
+    let (o, x, y) = (at(20.0, 20.0, 20.0), solidcraft_doc::apply_vector(&placed, Vec3::X), solidcraft_doc::apply_vector(&placed, Vec3::Y));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [o.x, o.y, o.z], "x_dir": [x.x, x.y, x.z], "y_dir": [y.x, y.y, y.z]}, "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let top = at(30.0, 50.0, 20.0);
+    run(&mut s, "solid.split_face", json!({"faces": [[top.x, top.y, top.z]], "body": "Plate", "sketch": "Cuts"}));
+    let a = body_faces(&mut s, "Plate");
+    // Four sides of 1200, the bottom of 3600, and the top's two pieces.
+    assert_eq!(a.len(), 7, "{a:?}");
+    assert!(a.iter().filter(|x| close(**x, 1200.0)).count() == 5 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
+    // Moving the part afterwards, 10 mm along its own y, slides the top under the drawn line,
+    // which now crosses it 10 mm from its edge: 600 and 3000 mm², split again where the line is
+    // drawn rather than the old split moving away with the part.
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [10. * y.x, 10. * y.y, 10. * y.z], "space": "world"}));
+    let a = body_faces(&mut s, "Plate");
+    assert_eq!(a.len(), 7, "{a:?}");
+    assert!(close(a[0], 600.0) && a.iter().filter(|x| close(**x, 1200.0)).count() == 4 && close(a[5], 3000.0) && close(a[6], 3600.0), "{a:?}");
+}
+
+/// `split-face-root-sketch-moved-part-0.62.0.sc` was saved by SolidCraft 0.62.0 from the design
+/// above, when the top was split away from the drawn line (1258 and 2342 mm²). Opened now, the
+/// rebuild beside the window says the plate came out differently and keeps it as saved; Undo
+/// shows it rebuilt, split where the line is drawn.
+#[test]
+fn a_split_face_on_a_moved_part_saved_by_0_62_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-root-sketch-moved-part-0.62.0.sc");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let a = body_faces(&mut opened, "Plate");
+    assert!(!a.iter().any(|x| close(*x, 2400.0)), "shown as 0.62.0 saved it at first: {a:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    let a = body_faces(&mut opened, "Plate");
+    assert!(!a.iter().any(|x| close(*x, 2400.0)), "kept as saved: {a:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let a = body_faces(&mut opened, "Plate");
+    assert!(a.len() == 7 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
 }
 
 /// The areas of body `b`'s faces, smallest first.
@@ -539,6 +597,7 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
     assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
 /// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
 /// meets the face through a copy of the face's cache tree, and each copy used to compute again the
@@ -590,4 +649,51 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     assert_eq!(a.len(), 2, "{a:?}");
     assert!((a[0] - 234_388.724).abs() < 1e-2 && (a[1] - 1_807_848.896).abs() < 1e-2, "{a:?}");
     assert!(boxes <= 173, "the split computed {boxes} polar boxes, 173 are distinct");
+}
+
+/// Refs #12881: the five-point wavy spline surface from the triage reproduction.
+/// Splitting changes only topology: the 60 × 10 × 40 block keeps its volume.
+#[test]
+fn split_a_face_by_an_extruded_wavy_spline_surface() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-5,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points":[[-5,15],[12,25],[30,15],[48,25],[65,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"distance":"20 mm","direction":"negative","curves":["s1"]}));
+    run(&mut s, "solid.split_face", json!({"body":"Body1","faces":[[30,0,20]],"tool":{"body":"Body2","point":[30,5,15]}}));
+    let measurement = run(&mut s, "inspect.measure", json!({"bodies": ["Body1"]}));
+    let body = &measurement["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["faces"], 7);
+    // No material is removed by Split Face.
+    let expected = 60.0 * 10.0 * 40.0;
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
+}
+
+/// Refs #12881: a line sketched on the face itself splits it, as the report asked.
+/// The line crosses the 60 × 40 face at mid-height, so the face becomes two; Split Face
+/// removes nothing, so the block keeps 60 × 10 × 40 mm³.
+#[test]
+fn split_a_face_by_a_line_sketched_on_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[30,0,20]}}))["sketch"].clone();
+    run(&mut s, "sketch.line", json!({"points":[[-100,20],[100,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"body":"Body1","faces":[[30,0,20]],"sketch":sketch}));
+    let measurement = run(&mut s, "inspect.measure", json!({"bodies": ["Body1"]}));
+    let body = &measurement["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["faces"], 7);
+    let expected = 60.0 * 10.0 * 40.0;
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
 }

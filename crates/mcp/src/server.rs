@@ -21,9 +21,9 @@ use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::tools::call_tool_with;
 use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tools::{call_tool_with, text_result};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -240,8 +240,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -252,14 +261,22 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
-back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
+back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
@@ -277,8 +294,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -289,12 +315,20 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
@@ -335,7 +369,8 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    // Any other id takes its turn and is refused there, as when nothing is in flight.
+    let id = msg.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?.clone();
     if msg["method"] != "tools/call" {
         return None;
     }
@@ -375,15 +410,28 @@ fn side_probe(side: &Mutex<Option<Side>>) -> Option<Side> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_CANCELS: usize = 256;
 
-/// JSON-RPC request `id`s carried by one incoming line (one for a single request object, or every
-/// request's id in a JSON-RPC batch array). Notifications and invalid JSON yield none.
+/// Cap the requests a headless `running` lists, for the same reason: requests read behind the
+/// first 256 still waiting are answered as ever but not listed.
 #[cfg(not(target_arch = "wasm32"))]
-fn request_ids(line: &str) -> Vec<Value> {
+const MAX_LISTED: usize = 256;
+
+/// The JSON-RPC requests carried by one incoming line (one for a single request object, or every
+/// request in a JSON-RPC batch array), each as `{id, method, tool?}`: how a headless `running`
+/// lists it, never with its arguments. Notifications and invalid JSON yield none.
+#[cfg(not(target_arch = "wasm32"))]
+fn requests(line: &str) -> Vec<Value> {
     let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
     let one = |v: &Value| {
         let o = v.as_object()?;
-        o.get("method").and_then(Value::as_str)?;
-        o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64())).cloned()
+        let method = o.get("method").and_then(Value::as_str)?;
+        let id = o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?;
+        let mut row = json!({"id": id, "method": method.chars().take(64).collect::<String>()});
+        if method == "tools/call"
+            && let Some(tool) = o.get("params").and_then(|p| p.get("name")).and_then(Value::as_str)
+        {
+            row["tool"] = json!(tool.chars().take(64).collect::<String>());
+        }
+        Some(row)
     };
     match &msg {
         Value::Object(_) => one(&msg).into_iter().collect(),
@@ -400,19 +448,36 @@ struct FlightState {
     current_cancel: Arc<AtomicBool>,
     queued_ids: Vec<Value>,
     cancelled_queued: Vec<Value>,
+    /// Requests read and not yet answered, as [`requests`] lists them, with when each was read
+    /// (at most [`MAX_LISTED`]).
+    unanswered: Vec<(Value, Instant)>,
+    /// The options tools run with now, for a reply sent from the stdin reader: kept up to date
+    /// as each message is taken and answered.
+    options: Options,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FlightState {
-    fn new() -> Self {
-        Self { current_ids: Vec::new(), current_cancel: Arc::new(AtomicBool::new(false)), queued_ids: Vec::new(), cancelled_queued: Vec::new() }
+    fn new(options: Options) -> Self {
+        Self {
+            current_ids: Vec::new(),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            queued_ids: Vec::new(),
+            cancelled_queued: Vec::new(),
+            unanswered: Vec::new(),
+            options,
+        }
     }
 
-    fn enqueue(&mut self, ids: &[Value]) {
-        self.queued_ids.extend(ids.iter().cloned());
+    fn enqueue(&mut self, requests: &[Value]) {
+        let now = Instant::now();
+        self.queued_ids.extend(requests.iter().map(|r| r["id"].clone()));
+        let room = MAX_LISTED.saturating_sub(self.unanswered.len());
+        self.unanswered.extend(requests.iter().take(room).map(|r| (r.clone(), now)));
     }
 
-    fn start(&mut self, ids: Vec<Value>) -> Arc<AtomicBool> {
+    fn start(&mut self, ids: Vec<Value>, options: Options) -> Arc<AtomicBool> {
+        self.options = options;
         let mut already_cancelled = false;
         for id in &ids {
             if let Some(pos) = self.queued_ids.iter().position(|q| q == id) {
@@ -429,9 +494,31 @@ impl FlightState {
         flag
     }
 
-    fn finish(&mut self) {
-        self.current_ids.clear();
+    fn finish(&mut self, options: Options) {
+        self.options = options;
+        let answered = std::mem::take(&mut self.current_ids);
+        // By id: a client that reuses the id of a request still waiting (against JSON-RPC) loses
+        // that one from the listing too, nothing worse.
+        self.unanswered.retain(|(r, _)| !answered.contains(&r["id"]));
         self.current_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    /// What `running` answers in a headless session while a call is being handled: this client's
+    /// requests, that one and those behind it, with `running_s`, `queued` and `self` as the app
+    /// gives them; each names its JSON-RPC `method` (and `tool`) where the app names a command.
+    fn running(&self) -> Value {
+        let rows: Vec<Value> = self
+            .unanswered
+            .iter()
+            .map(|(request, since)| {
+                let mut row = request.clone();
+                row["running_s"] = json!((since.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                row["queued"] = json!(!self.current_ids.contains(&request["id"]));
+                row["self"] = json!(true);
+                row
+            })
+            .collect();
+        json!({"running": rows})
     }
 
     /// Record a `notifications/cancelled` for `request_id`. Returns `true` when `request_id`
@@ -513,6 +600,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    step_log: Option<crate::StepLog>,
     /// True while [`Server::serve`] manages remote change subscriptions, avoiding a redundant
     /// synchronous `document.revision` baseline probe inside `on_initialized` / `subscribe_resource`.
     defer_remote_baseline: bool,
@@ -714,7 +803,7 @@ impl Tools for Agent {
             self.ensure_design_baseline();
         }
         let options = self.listed;
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
+        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
         let backend = self.backend.as_mut();
@@ -924,6 +1013,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            step_log: None,
             defer_remote_baseline: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_call_succeeded: false,
@@ -953,7 +1043,20 @@ impl Server {
     /// `SOLIDCRAFT_MCP_COMPACT=1` turn on compact output, docs/mcp.md). The app's Preferences can
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
-        self.inner.tools().options = options;
+        let agent = self.inner.tools();
+        agent.options = options;
+        // Until something is listed, a call shapes its reply by these: one answered on the side
+        // channel never asks for a definition first (#30774).
+        agent.listed = options;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn listed_options(&mut self) -> Options {
+        self.inner.tools().listed
+    }
+    /// Log each step that gets a `delta` to `log` (`--step-log`, `crate::step_log`).
+    pub fn with_step_log(mut self, log: Option<crate::StepLog>) -> Self {
+        self.inner.tools().step_log = log;
         self
     }
     /// Attach a sink that receives every server-to-client JSON-RPC notification as it is emitted.
@@ -1010,7 +1113,7 @@ impl Server {
         // picked up yet is not queued behind it. A `running` answered apart is never queued, so it
         // never counts.
         let in_flight = AtomicUsize::new(0);
-        let flight = Mutex::new(FlightState::new());
+        let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
@@ -1078,7 +1181,7 @@ impl Server {
                             if in_flight.load(Ordering::SeqCst) > 0
                                 && let Some((id, tool_name, args)) = side_call(line)
                                 && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
-                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
+                                && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
                             {
                                 let side_out = reader_out.clone();
                                 let own_args = with_own_document(&tool_name, &args, own.as_deref());
@@ -1098,14 +1201,36 @@ impl Server {
                                     continue;
                                 }
                             }
+                            // No side to ask means a headless session. (`Auto` gets one once it
+                            // bridges to an app, but `side` is refreshed only around calls: if it
+                            // bridges during the call in flight, this lists this client's requests
+                            // only.) The session answers nothing until its call returns, but this
+                            // server has read that call: `running` lists it at once instead of
+                            // waiting behind it.
+                            if in_flight.load(Ordering::SeqCst) > 0
+                                && side.lock().is_ok_and(|s| s.is_none())
+                                && let Some((id, tool_name, _)) = side_call(line)
+                                && tool_name == "running"
+                            {
+                                let (listing, options) =
+                                    flight.lock().map(|f| (f.running(), f.options)).unwrap_or_else(|_| (json!({"running": []}), Options::default()));
+                                let mut result = text_result(&listing, false, options);
+                                if options.structured {
+                                    structure(&mut result);
+                                }
+                                // The client may be gone; the main loop sees that on its own write.
+                                let _ = reader_out.send(response(id, result).to_string());
+                                continue;
+                            }
                         }
-                        let ids = match &incoming {
-                            Incoming::Line(line) => request_ids(line),
+                        let requests = match &incoming {
+                            Incoming::Line(line) => requests(line),
                             Incoming::Refused(_) => Vec::new(),
                         };
                         if let Ok(mut f) = flight.lock() {
-                            f.enqueue(&ids);
+                            f.enqueue(&requests);
                         }
+                        let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
                         in_flight.fetch_add(1, Ordering::SeqCst);
                         if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
                             break;
@@ -1116,7 +1241,8 @@ impl Server {
                 let mut watch = WatchMode::Idle;
                 let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
-                    let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids));
+                    let listed = self.inner.tools().listed;
+                    let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
                     self.inner.tools().cancel = cancel_flag;
                     self.inner.tools().remote_call_succeeded = false;
                     if let Ok(mut s) = side.lock() {
@@ -1133,7 +1259,7 @@ impl Server {
                     }
                     self.inner.tools().cancel = None;
                     if let Ok(mut f) = flight.lock() {
-                        f.finish();
+                        f.finish(self.inner.tools().listed);
                     }
                     let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
                     if remote_ok {

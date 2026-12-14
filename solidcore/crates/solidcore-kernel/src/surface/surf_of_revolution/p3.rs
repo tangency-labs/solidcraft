@@ -2033,4 +2033,270 @@ mod tests {
         let a = s.step_uv_domain();
         assert!((a.max().x - 360.0).abs() < 1e-9 && (a.max().y - 1.0).abs() < 1e-12);
     }
+
+    /// The degree-1 V profile `(1, 0, -1) -> (2, 0, 0) -> (1, 0, 1)` revolved a full turn
+    /// about z: a crease circle of radius 2 at `z = 0`, on the profile's knot. The profile
+    /// runs in v, or in u with `swap_uv`.
+    fn v_profile_revolution(k: &Kernel, swap_uv: bool) -> Surface {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let pw: Vec<CPoint> = [(1.0, 0.0, -1.0), (2.0, 0.0, 0.0), (1.0, 0.0, 1.0)]
+            .iter()
+            .map(|&(x, y, z)| CPoint::new(x, y, z, NOW))
+            .collect();
+        let profile = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 2.0, 2.0]).unwrap();
+        Surface::from(
+            SurfOfRevolution::create_canonical(
+                k,
+                Curve::from(BSplineCurve::from_nurb(profile, 3, false)),
+                Vec3::ZERO,
+                Vec3::Z,
+                swap_uv,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The plane `x = x0 + 0.1 z` over `|y| <= 3`, `|z| <= 2`, as a bilinear B-spline, so
+    /// the general intersection runs.
+    fn tilted_plane(x0: f64) -> Surface {
+        let on_plane = |y: f64, z: f64| Vec3::new(x0 + 0.1 * z, y, z);
+        Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                on_plane(-3.0, -2.0),
+                on_plane(3.0, -2.0),
+                on_plane(-3.0, 2.0),
+                on_plane(3.0, 2.0),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// tangency-labs/solidcraft#18488: the V profile's revolution
+    /// ([`v_profile_revolution`], the profile in v and in u) cut by the plane
+    /// `x = 1.5 + 0.1 z` is one closed loop: `sqrt(x^2 + y^2) = 2 - |z|` from `z = 5/11`
+    /// down to `z = -5/9`, through the crease at `(1.5, +-sqrt(7)/2, 0)`. The sweep's seam
+    /// (`y = 0`, `x > 0`) parts it at its top and bottom, so it is two curves, mirror images
+    /// in `y`, each from one seam point across the crease to the other: the trace turns its
+    /// corner on the profile's knot line as on an extrusion's. Before, each half stopped at
+    /// the crease from both sides: four curves.
+    #[test]
+    fn a_crease_of_a_revolved_degree_1_profile_is_crossed() {
+        let k = k();
+        for swap_uv in [false, true] {
+            let rev = v_profile_revolution(&k, swap_uv);
+            let on_plane = |y: f64, z: f64| Vec3::new(1.5 + 0.1 * z, y, z);
+            let cut = tilted_plane(1.5);
+            let d = rev.natural_uv_domain_with_nurb(&k).unwrap();
+            let od = cut.natural_uv_domain_with_nurb(&k).unwrap();
+            let (top, bottom) = (on_plane(0.0, 5.0 / 11.0), on_plane(0.0, -5.0 / 9.0));
+            for tol in [1e-3, 1e-6] {
+                for swap in [false, true] {
+                    let r = if swap {
+                        cut.global_surface_intersect(
+                            &k,
+                            &od,
+                            &rev,
+                            &d,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    } else {
+                        rev.global_surface_intersect(
+                            &k,
+                            &d,
+                            &cut,
+                            &od,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    }
+                    .unwrap();
+                    let at = format!("swap_uv {swap_uv} tol {tol} swap {swap}");
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "{at}: one curve each side of the seam"
+                    );
+                    let mut sides = Vec::new();
+                    for c in &r.curves_3d {
+                        let ivl = c.natural_interval();
+                        let n = 2000;
+                        let ends = [
+                            c.evaluate_point(&k, ivl.min()).unwrap(),
+                            c.evaluate_point(&k, ivl.max()).unwrap(),
+                        ];
+                        let ends_ok = |p: Vec3, q: Vec3| {
+                            ends[0].distance(p) < tol && ends[1].distance(q) < tol
+                        };
+                        assert!(
+                            ends_ok(top, bottom) || ends_ok(bottom, top),
+                            "{at}: {ends:?}"
+                        );
+                        let (mut y_min, mut y_max) = (f64::MAX, f64::MIN);
+                        for i in 0..=n {
+                            let t =
+                                ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / f64::from(n);
+                            let p = c.evaluate_point(&k, t).unwrap();
+                            let radius = (p.x * p.x + p.y * p.y).sqrt();
+                            let off = (radius - (2.0 - p.z.abs()))
+                                .abs()
+                                .max((p.x - 1.5 - 0.1 * p.z).abs());
+                            assert!(off < tol, "{at}: {p:?} is {off:e} off the loop");
+                            y_min = y_min.min(p.y);
+                            y_max = y_max.max(p.y);
+                        }
+                        // the whole half, across the crease at |y| = sqrt(7)/2
+                        let crease = 7.0_f64.sqrt() / 2.0;
+                        if y_min > -tol {
+                            assert!((y_max - crease).abs() < 1e-2, "{at}: {y_max}");
+                            sides.push(1.0);
+                        } else {
+                            assert!(
+                                y_max < tol && (y_min + crease).abs() < 1e-2,
+                                "{at}: {y_min}"
+                            );
+                            sides.push(-1.0);
+                        }
+                    }
+                    sides.sort_by(f64::total_cmp);
+                    assert_eq!(sides, [-1.0, 1.0], "{at}: one curve on each side of y = 0");
+                }
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#18488: the plane `x = 0.1 z` cuts the V profile's
+    /// revolution ([`v_profile_revolution`], the profile in v and in u) in two curves,
+    /// mirror images in `y`:
+    /// `sqrt(x^2 + y^2) = 2 - |z|` with `x = 0.1 z`, each from the top rim
+    /// `(0.1, +-sqrt(0.99), 1)` to the bottom rim `(-0.1, +-sqrt(0.99), -1)`, through the
+    /// crease at `(0, +-2, 0)`, never on the seam `y = 0`. There the crease circle meets a
+    /// double knot of the base's sweep circle (checked first), across which the base is
+    /// smooth: the trace turns its corner on the profile's line, and the sweep's line
+    /// through the same point does not hide it.
+    #[test]
+    fn a_crease_on_a_sweep_circle_knot_is_crossed() {
+        use crate::surface::surface::p2::SurfaceKind;
+        let k = k();
+        for swap_uv in [false, true] {
+            let rev = v_profile_revolution(&k, swap_uv);
+            let SurfaceKind::SurfOfRevolution(r) = rev.kind_with_nurb(&k).unwrap() else {
+                panic!("a surface of revolution");
+            };
+            let (_, gen) = r.gen_dir_param_extent();
+            assert_eq!(gen == SurfParamType::U, swap_uv, "the profile's direction");
+            let sweep = if gen == SurfParamType::U {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            let interior = |direction, least: usize| {
+                let (knots, mults) = r.base().knots(direction, None).unwrap();
+                let (first, last) = (knots[0], knots[knots.len() - 1]);
+                knots
+                    .iter()
+                    .zip(&mults)
+                    .filter(|&(&t, &m)| m >= least && t > first && t < last)
+                    .map(|(&t, _)| t)
+                    .collect::<Vec<_>>()
+            };
+            let [crease] = interior(gen, 1)[..] else {
+                panic!("one profile knot");
+            };
+            let on_sweep_knots: Vec<Vec3> = interior(sweep, 2)
+                .into_iter()
+                .map(|t| {
+                    let uv = if gen == SurfParamType::U {
+                        Point2::new(crease, t)
+                    } else {
+                        Point2::new(t, crease)
+                    };
+                    rev.evaluate_point(&k, uv).unwrap()
+                })
+                .collect();
+            for y in [2.0, -2.0] {
+                let p = Vec3::new(0.0, y, 0.0);
+                assert!(
+                    on_sweep_knots.iter().any(|q| q.distance(p) < 1e-12),
+                    "{p:?} is not on a sweep double knot: {on_sweep_knots:?}"
+                );
+            }
+            let cut = tilted_plane(0.0);
+            let d = rev.natural_uv_domain_with_nurb(&k).unwrap();
+            let od = cut.natural_uv_domain_with_nurb(&k).unwrap();
+            let rim = 0.99_f64.sqrt();
+            for tol in [1e-3, 1e-6] {
+                for swap in [false, true] {
+                    let r = if swap {
+                        cut.global_surface_intersect(
+                            &k,
+                            &od,
+                            &rev,
+                            &d,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    } else {
+                        rev.global_surface_intersect(
+                            &k,
+                            &d,
+                            &cut,
+                            &od,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    }
+                    .unwrap();
+                    let at = format!("swap_uv {swap_uv} tol {tol} swap {swap}");
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "{at}: one curve each side of y = 0"
+                    );
+                    let mut sides = Vec::new();
+                    for c in &r.curves_3d {
+                        let ivl = c.natural_interval();
+                        let ends = [
+                            c.evaluate_point(&k, ivl.min()).unwrap(),
+                            c.evaluate_point(&k, ivl.max()).unwrap(),
+                        ];
+                        let side = ends[0].y.signum();
+                        let top = Vec3::new(0.1, side * rim, 1.0);
+                        let bottom = Vec3::new(-0.1, side * rim, -1.0);
+                        let ends_ok = |p: Vec3, q: Vec3| {
+                            ends[0].distance(p) < tol && ends[1].distance(q) < tol
+                        };
+                        assert!(
+                            ends_ok(top, bottom) || ends_ok(bottom, top),
+                            "{at}: {ends:?}"
+                        );
+                        let n = 2000;
+                        let mut widest = 0.0_f64;
+                        for i in 0..=n {
+                            let t =
+                                ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / f64::from(n);
+                            let p = c.evaluate_point(&k, t).unwrap();
+                            let radius = (p.x * p.x + p.y * p.y).sqrt();
+                            let off = (radius - (2.0 - p.z.abs()))
+                                .abs()
+                                .max((p.x - 0.1 * p.z).abs());
+                            assert!(off < tol, "{at}: {p:?} is {off:e} off the curve");
+                            assert!(p.y * side > 0.0, "{at}: {p:?} crosses y = 0");
+                            widest = widest.max(p.y.abs());
+                        }
+                        // across the crease, where |y| is largest: 2
+                        assert!((widest - 2.0).abs() < 1e-2, "{at}: {widest}");
+                        sides.push(side);
+                    }
+                    sides.sort_by(f64::total_cmp);
+                    assert_eq!(sides, [-1.0, 1.0], "{at}: one curve on each side of y = 0");
+                }
+            }
+        }
+    }
 }

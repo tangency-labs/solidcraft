@@ -132,6 +132,27 @@ fn bold_in_a_variable_font_sets_its_weight_axis() {
     assert!(e.to_string().contains("no bold face"), "{e}");
 }
 
+/// A line with a right-to-left character is shaped; in a variable font set Bold it is shaped at the weight its outlines
+/// are drawn at, so its letters keep the bold advances and stand where they stand in a line without that character.
+#[test]
+fn bold_in_a_variable_font_keeps_its_advances_in_a_shaped_line() {
+    let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../look/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+    let font = file.to_string_lossy().into_owned();
+    for bold in [false, true] {
+        let style = TextStyle { bold, ..TextStyle::default() };
+        let set = |text: &str| points(&text_geometry_styled(Some(&font), text, Vec2::ZERO, 10.0, 0.0, &style, None).unwrap());
+        // The Hebrew alef (which the font lacks: its missing-glyph box) makes the line a shaped one.
+        let (plain, shaped) = (set("HOH"), set("HOH\u{5d0}"));
+        assert!(shaped.len() > plain.len(), "the alef is drawn too");
+        let moved = plain.iter().zip(&shaped).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+        assert!(moved < 1e-9, "bold {bold}: the letters before the alef moved by {moved} mm");
+        let (data, _) = crate::font_data_styled(Some(&font), bold, false).unwrap();
+        let m = TextMetrics::new(&data, &style).unwrap();
+        let alef = m.line_width("\u{5d0}", 10.0).unwrap();
+        assert!((m.line_width("HOH\u{5d0}", 10.0).unwrap() - m.line_width("HOH", 10.0).unwrap() - alef).abs() < 1e-9, "bold {bold}");
+    }
+}
+
 #[test]
 fn text_on_a_straight_path_stands_on_it_reading_left_to_right_whichever_way_it_was_drawn() {
     let plain = styled("Hi", &TextStyle::default(), None);
