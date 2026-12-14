@@ -2032,8 +2032,9 @@ fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Val
     let center = o.remove("center").or_else(|| o.remove("centre"));
     let has_corner = o.contains_key("corner");
     let explicit_centred = match o.get("centred") {
+        None => None,
         Some(Value::Bool(b)) => Some(*b),
-        _ => None,
+        Some(_) => return Err(bad(cmd, "BoxFeature: `centred` must be true or false")),
     };
     if let Some(center) = center {
         if has_corner {
@@ -2042,6 +2043,12 @@ fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Val
         if explicit_centred == Some(false) {
             return Err(bad(cmd, "BoxFeature: `center` cannot be used with `centred: false`; pass `corner` instead"));
         }
+        let center = match center {
+            Value::Object(map) if map.len() == 3 && map.contains_key("x") && map.contains_key("y") && map.contains_key("z") => {
+                json!([map["x"], map["y"], map["z"]])
+            }
+            other => other,
+        };
         o.insert("corner".into(), center);
         o.insert("centred".into(), json!(true));
     } else if has_corner && explicit_centred.unwrap_or(stored_centred) {

@@ -5794,8 +5794,12 @@ fn timeline_edit_box_accepts_center_and_guards_centred_corner() {
     assert!(near(m2.min.z, 30.0) && near(m2.max.z, 30.4), "{m2:?}");
 
     // Passing `centre` on a corner-anchored box switches cleanly back to a centred box.
-    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"centre": [0, 0, 0]}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"centre": {"x": 0, "y": 0, "z": 0}}}));
     let m3 = s.world_state().unwrap().bodies[0].mesh_bounds();
     assert!(near(m3.min.x, -1.0) && near(m3.max.x, 1.0), "{m3:?}");
     assert!(near(m3.min.z, -0.2) && near(m3.max.z, 0.2), "{m3:?}");
+
+    // Non-boolean `centred` alongside `center` is rejected instead of being overwritten.
+    let bad_flag = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"center": [0, 0, 0], "centred": "false"}})).unwrap_err().to_string();
+    assert!(bad_flag.contains("true or false"), "{bad_flag}");
 }
