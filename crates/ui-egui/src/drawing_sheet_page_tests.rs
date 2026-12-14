@@ -2503,6 +2503,34 @@ fn dimension_tool_picks_a_centre_lines_own_end() {
     assert_eq!(added["status"], "ok", "{added}");
 }
 
+/// With automatic centre marks on, the Dimension tool picks a mark's arm as the hole centre it marks,
+/// over the hole's own rim, and the distance between two such centres is placed between the holes'
+/// own centres, saved as model points (#32487): automatic marks have no records to name.
+#[test]
+fn dimension_tool_measures_between_two_automatic_centre_marks() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": solidcraft_engine::doc::ids::encode(top), "enabled": true})).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The middle hole's arm and the right one's, 1 mm off each rim: each circle is 1.5 mm round on
+    // paper and its arms run 2 mm past it.
+    click_paper(&mut h, (c.x + 2.5) as f32, c.y as f32);
+    click_paper(&mut h, (c.x + 12.5) as f32, c.y as f32);
+    let picked = picked_centres(&h.app);
+    assert!(matches!(picked.as_slice(), [Some(CentreObject::Automatic(..)), Some(CentreObject::Automatic(..))]), "{picked:?}");
+    assert_ne!(picked.first(), picked.get(1), "two marks");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, (c.x + 5.0) as f32, (c.y + 8.0) as f32);
+    let added = added_dimension(&mut h, &before);
+    let ends = &added["record"]["kind"]["centres"];
+    assert_eq!((ends["a"]["point"]["centre"].clone(), ends["b"]["point"]["centre"].clone()), (json!(true), json!(true)), "{added}");
+    assert_eq!(added["text"], "20.00", "the holes 20 mm apart: {added}");
+    assert_eq!(added["status"], "ok", "{added}");
+}
+
 /// The Dimension tool picks a pitch circle's radial line through a hole as that hole's radius, over
 /// the hole's rim and the plate's edge, and two radii give the angle at the circle's centre (#32487).
 #[test]

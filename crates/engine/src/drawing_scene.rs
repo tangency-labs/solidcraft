@@ -171,22 +171,10 @@ pub struct AutoMarkHit {
 /// date or failed. A bolt circle, which goes when its holes' marks are hidden, is never one.
 /// Reads the view's marks again from the model, as the sheet draws them; one click's work.
 pub fn automatic_mark_at(s: &mut Session, view: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<AutoMarkHit>> {
-    let d = s.drawing(CMD)?.clone();
-    let Some(record) = d.view(view) else { return Ok(None) };
-    if record.centre_marks.is_none() || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
+    if !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
         return Ok(None);
     }
-    let answer = extract(s, record.sheet)?;
-    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
-        return Ok(None);
-    }
-    let centre = views_on(s, &d, record.sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let frame = s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.frame);
-    let (Some(centre), Some(frame)) = (centre, frame) else { return Ok(None) };
-    // The bodies as placed, as the scan for candidates reads them.
-    let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
-    let shown = crate::drawing_view::shown(copy.as_ref().unwrap_or(s));
-    let drawn = marks::view_automatic_drawn(s, &d, view, &frame, &shown)?;
+    let Some((centre, drawn)) = automatic_drawn(s, view)? else { return Ok(None) };
     let mut nearest: Option<(f64, marks::AutoDrawn)> = None;
     for one in drawn.into_iter().filter(|one| !one.sources.is_empty()) {
         let Some(group) = &one.mark.group else { continue };
@@ -201,6 +189,28 @@ pub fn automatic_mark_at(s: &mut Session, view: u64, point_mm: Vec2, band_mm: f6
         let strokes = moved(one.mark.group.as_ref()?, centre).items;
         Some(AutoMarkHit { view, sources: one.sources, strokes })
     }))
+}
+
+/// View `view`'s automatic marks, lines and bolt circles as its sheet last drew them, centred on the
+/// view, and where the view's centre is on the sheet: none while the view is out of date, failed or
+/// has its automatic marks off. Read again from the model, as the sheet draws them: one click's work.
+fn automatic_drawn(s: &mut Session, view: u64) -> Result<Option<(Vec2, Vec<marks::AutoDrawn>)>> {
+    let d = s.drawing(CMD)?.clone();
+    let Some(record) = d.view(view) else { return Ok(None) };
+    if record.centre_marks.is_none() {
+        return Ok(None);
+    }
+    let answer = extract(s, record.sheet)?;
+    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+        return Ok(None);
+    }
+    let centre = views_on(s, &d, record.sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
+    let frame = s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.frame);
+    let (Some(centre), Some(frame)) = (centre, frame) else { return Ok(None) };
+    // The bodies as placed, as the scan for candidates reads them.
+    let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
+    let shown = crate::drawing_view::shown(copy.as_ref().unwrap_or(s));
+    Ok(Some((centre, marks::view_automatic_drawn(s, &d, view, &frame, &shown)?)))
 }
 
 /// The command the sheet scene answers for, in its errors.
@@ -733,7 +743,8 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
 
-/// A manual centre annotation, by what it is and its record's id ([`CentreHit`]).
+/// A centre annotation, by what it is and its record's id ([`CentreHit`]), or the hole centre an
+/// automatic one marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CentreObject {
     Mark(u64),
@@ -745,9 +756,14 @@ pub enum CentreObject {
     /// One of a centre line's own ends, its point and not where its overshoot ends: the line, and
     /// the end's index in [`ENDS`](solidcraft_doc::drawing::centre_line::ENDS).
     LineEnd(u64, u8),
+    /// The centre of a hole an automatic mark or hole grid line marks, which has no record: the
+    /// mark's number among its view's as drawn now, and the point's among the mark's (a grid line's
+    /// end). A dimension ends on the hole's own centre ([`CentreHit::rim`]).
+    Automatic(u32, u8),
 }
 
-/// A manual centre annotation of a view on a sheet ([`centre_at`]).
+/// A centre annotation of a view on a sheet, or the hole centre an automatic one marks
+/// ([`centre_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CentreHit {
     pub view: u64,
@@ -762,6 +778,9 @@ pub struct CentreHit {
     pub centre: Option<Vec2>,
     /// How far its view is turned on its sheet, as `path` and `centre` are drawn ([`LineHit::turn`]).
     pub turn: crate::drawing_dimension_paper::Turn,
+    /// For an automatic mark's hole centre, the rim whose centre it is, by its persistent name, as
+    /// the hole's mark names it: what a dimension ending there names. None for a manual annotation.
+    pub rim: Option<solidcraft_doc::drawing::dimension::ModelEdge>,
 }
 
 /// The manual centre annotation under `point_mm` on sheet `sheet` of the drawing open, within
@@ -769,15 +788,24 @@ pub struct CentreHit {
 /// the nearest ([`nearest_stroke`]), as the sheet shows them now, drawing nothing
 /// ([`line_shown_at`]). A pitch circle's radial line through a hole is that hole's radius, not the
 /// circle; within the band of a centre line's own end (its point, its overshoot taken off) the line
-/// is that end; and an automatic mark has no record to name. What the Dimension tool weighs against the
-/// model line there to dimension to one.
+/// is that end; and an automatic mark or hole grid line drawn nearer than any of them is the hole
+/// centre it marks ([`CentreObject::Automatic`]). What the Dimension tool weighs against the model
+/// line there to dimension to one.
 pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
-    // Asked as the pointer moves: a drawing with no manual centre annotation isn't looked at.
+    // Asked as the pointer moves: a drawing with no centre annotation, manual or automatic, isn't
+    // looked at.
     let d = s.drawing(CMD)?;
-    if d.centre_marks.is_empty() && d.centre_lines.is_empty() && d.centre_circles.is_empty() {
+    if d.centre_marks.is_empty() && d.centre_lines.is_empty() && d.centre_circles.is_empty() && d.views.iter().all(|v| v.centre_marks.is_none()) {
         return Ok(None);
     }
     let answer = extract(s, sheet)?;
+    // A view's automatic marks are read again from the model only when one is the nearest.
+    let automatic = nearest_automatic(s.drawing(CMD)?, &answer, point_mm, band_mm);
+    if let Some(view) = automatic
+        && let Some(hit) = automatic_centre_at(s, view, point_mm, band_mm)?
+    {
+        return Ok(Some(hit));
+    }
     let d = s.drawing(CMD)?;
     let object = |group: &Group| match group.kind {
         ObjectKind::CentreMark => d.centre_mark(group.object).map(|m| (m.view, CentreObject::Mark(m.id))),
@@ -831,7 +859,7 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     let shaded = |i: usize, item: &Item| match object {
         CentreObject::Circle(_) => round(item),
         CentreObject::Radius(..) => rays.get(i).copied().flatten() == ray,
-        CentreObject::Mark(_) | CentreObject::Line(_) | CentreObject::LineEnd(..) => true,
+        CentreObject::Mark(_) | CentreObject::Line(_) | CentreObject::LineEnd(..) | CentreObject::Automatic(..) => true,
     };
     let path: Vec<Seg2> = group
         .items
@@ -858,10 +886,61 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
             first.and_then(|first| arms.iter().find_map(|arm| cad_geom::line_pair::crossing(first, *arm, solidcraft_geom::LINEAR_TOL).ok()))
         }
         CentreObject::LineEnd(..) => end_point,
-        CentreObject::Line(_) | CentreObject::Radius(..) => None,
+        CentreObject::Line(_) | CentreObject::Radius(..) | CentreObject::Automatic(..) => None,
     };
     let turn = crate::drawing_dimension_paper::Turn::of(s.drawing_scenes.views.get(&view).map_or(0.0, |entry| entry.view.rotation));
-    Ok(Some(CentreHit { view, object, distance_mm, path, centre, turn }))
+    Ok(Some(CentreHit { view, object, distance_mm, path, centre, turn, rim: None }))
+}
+
+/// The view whose automatic mark or line the sheet `answer` draws nearest `point_mm`, within
+/// `band_mm`, when no manual centre annotation is drawn as near: a tie goes to the one placed by
+/// hand ([`centre_at`]).
+fn nearest_automatic(d: &Drawing, answer: &SheetView, point_mm: Vec2, band_mm: f64) -> Option<u64> {
+    let mut nearest: Option<(f64, Option<u64>)> = None;
+    for group in answer.scene.groups.iter().filter(|group| matches!(group.kind, ObjectKind::CentreMark | ObjectKind::CentreLine)) {
+        // An automatic one is its view's; a manual one, its record's.
+        let automatic = d.view(group.object).filter(|view| view.centre_marks.is_some()).map(|_| group.object);
+        if let Some((_, distance)) = nearest_stroke(&group.items, point_mm, band_mm)
+            && nearest.is_none_or(|(best, _)| distance < best || (automatic.is_none() && distance <= best))
+        {
+            nearest = Some((distance, automatic));
+        }
+    }
+    nearest.and_then(|(_, view)| view)
+}
+
+/// The hole centre an automatic mark or hole grid line of view `view` marks under `point_mm`, within
+/// `band_mm` ([`centre_at`]): of those drawn with a point to end on ([`marks::AutoPoint`]), the one
+/// drawn nearest, and of its points the nearest whose reach the pointer is within. None between a
+/// grid line's holes.
+fn automatic_centre_at(s: &mut Session, view: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
+    let Some((centre, drawn)) = automatic_drawn(s, view)? else { return Ok(None) };
+    let local = point_mm - centre;
+    let mut nearest: Option<(f64, usize, &marks::AutoDrawn)> = None;
+    for (i, one) in drawn.iter().enumerate().filter(|(_, one)| !one.points.is_empty()) {
+        let Some(group) = &one.mark.group else { continue };
+        // `<=`: of two as near, the one drawn later, as the sheet paints them.
+        if let Some((_, distance)) = nearest_stroke(&group.items, local, band_mm)
+            && nearest.is_none_or(|(best, ..)| distance <= best)
+        {
+            nearest = Some((distance, i, one));
+        }
+    }
+    let Some((distance_mm, mark, one)) = nearest else { return Ok(None) };
+    let within = one.points.iter().enumerate().filter(|(_, point)| point.at.dist(local) <= point.reach_mm + band_mm);
+    let Some((end, point)) = within.min_by(|(_, p), (_, q)| p.at.dist(local).total_cmp(&q.at.dist(local))) else { return Ok(None) };
+    let (Ok(mark), Ok(end)) = (u32::try_from(mark), u8::try_from(end)) else { return Ok(None) };
+    let items = one.mark.group.iter().flat_map(|group| &group.items);
+    let path = items
+        .filter_map(|item| match item {
+            Item::Stroke { path, .. } => Some(shifted(path, centre)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let turn = crate::drawing_dimension_paper::Turn::of(s.drawing_scenes.views.get(&view).map_or(0.0, |entry| entry.view.rotation));
+    let rim = Some(point.rim.clone());
+    Ok(Some(CentreHit { view, object: CentreObject::Automatic(mark, end), distance_mm, path, centre: Some(point.at + centre), turn, rim }))
 }
 
 /// For each of a pitch circle's items, the number of the hole whose radial line it draws, or none

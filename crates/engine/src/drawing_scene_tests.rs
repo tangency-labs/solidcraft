@@ -12515,6 +12515,40 @@ fn hole_grids_draw_centre_lines_through_their_rows_and_columns() {
     assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 4);
 }
 
+/// The Dimension tool reads an automatic mark as the hole centre it marks (#32487): on a cross's
+/// arm, its hole's centre, named by the rim a click there would hide. On a hole-grid line, within
+/// its reach past an end hole, that hole's centre; between its holes, nothing, as the whole line
+/// names no model line. Three Ø6 holes in a row at 1:2: each circle is 1.5 mm round on paper and
+/// each arm and line end runs 2 mm past it.
+#[test]
+fn the_dimension_lookup_reads_an_automatic_mark_as_the_hole_centre_it_marks() {
+    let (mut s, sheet, front) = bolted(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0]]);
+    let at = |s: &Session, x: f64| paper_of(s, sheet, front, Vec3::new(x, 0.0, 30.0));
+    let (left, middle, right) = (at(&s, 20.0), at(&s, 50.0), at(&s, 80.0));
+    settled(&mut s, sheet);
+    // The middle hole's arm square to the row, 2.5 mm from its centre.
+    let way = (right - middle) * (1.0 / middle.dist(right));
+    let arm = middle + Vec2::new(-way.y, way.x) * 2.5;
+    let hit = centre_at(&mut s, sheet, arm, 0.5).unwrap().unwrap();
+    assert!(matches!(hit.object, CentreObject::Automatic(_, 0)), "{hit:?}");
+    assert!(hit.centre.is_some_and(|centre| centre.dist(middle) < 1e-6), "{hit:?}");
+    let rim = automatic_mark_at(&mut s, front, arm, 0.5).unwrap().unwrap().sources.first().cloned();
+    assert_eq!(hit.rim, rim, "the rim a click there hides");
+
+    // Hole grid lines only: the row's line, with no cross on its holes.
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"patterns": true, "holes": false}}));
+    settled(&mut s, sheet);
+    let past = right + way * 3.0;
+    let end = centre_at(&mut s, sheet, past, 0.5).unwrap().unwrap();
+    assert!(matches!(end.object, CentreObject::Automatic(..)) && end.rim.is_some(), "{end:?}");
+    assert!(end.centre.is_some_and(|centre| centre.dist(right) < 1e-6), "the right hole's centre: {end:?}");
+    let before = centre_at(&mut s, sheet, left - way * 3.0, 0.5).unwrap().unwrap();
+    assert!(before.centre.is_some_and(|centre| centre.dist(left) < 1e-6), "the left hole's centre: {before:?}");
+    assert_ne!(before.object, end.object, "each end is its own");
+    assert_eq!(centre_at(&mut s, sheet, (left + middle) * 0.5, 0.5).unwrap(), None, "between holes, nothing");
+}
+
 /// Hole grid lines follow the drawing's defaults, and only full grids get them: a square of four
 /// holes on one circle is left to its bolt circle (its four lines drawn once bolt circles are off),
 /// a row of three evenly spaced is one line, and an uneven row, a stagger and a grid with a place
