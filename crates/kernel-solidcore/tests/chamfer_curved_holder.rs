@@ -4,6 +4,8 @@
 //! against the round wall instead of extending that short seam outside the solid.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -31,13 +33,13 @@ fn holder() -> Body {
 /// `2 asin(distance / 120)`: y = 70 - 60 cos(turn) at depth 60 sin(turn). The bevel is the straight line
 /// between the feet.
 fn expected_removed(distance: f64) -> f64 {
-    let turn = 2.0 * (distance / 120.0).asin();
+    let turn = 2.0 * (distance / 120.0).det_asin();
     let center_y = 10.0 - distance;
-    let contact_y = 70.0 - 60.0 * turn.cos();
-    let depth = 60.0 * turn.sin();
+    let contact_y = 70.0 - 60.0 * turn.det_cos();
+    let depth = 60.0 * turn.det_sin();
     let area = |y: f64| {
         let u = (y - 10.0).clamp(-10.0, 0.0);
-        u * (100.0 - u * u).sqrt() + 100.0 * (u / 10.0).asin() + 20.0 * (y - 10.0).max(0.0)
+        u * (100.0 - u * u).sqrt() + 100.0 * (u / 10.0).det_asin() + 20.0 * (y - 10.0).max(0.0)
     };
     let n = 4000;
     let h = depth / n as f64;

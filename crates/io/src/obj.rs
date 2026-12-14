@@ -46,8 +46,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
         match it.next() {
             Some("v") => {
@@ -87,7 +87,18 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             }
             Some("o") | Some("g") => {
                 let is_o = line.starts_with('o');
-                let name = it.collect::<Vec<_>>().join(" ");
+                // The name is the rest of the line as written, with its own spacing: `A  B` and
+                // `A B` are two names. A `#` in it is part of the name (`o Part #2`, as this
+                // crate's writer names a body called that), not a comment. A `#` right after the
+                // keyword (`o# note`) leaves no name at all. A tab or other control character
+                // becomes a space, as this crate's writer writes one: a body's name holds none.
+                let name = match raw.trim_start().split_once(char::is_whitespace) {
+                    Some(("o" | "g", rest)) => {
+                        let spaced: String = rest.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        spaced.trim().to_string()
+                    }
+                    _ => String::new(),
+                };
                 if name.is_empty() || (!is_o && named_by_o) {
                     continue;
                 }
@@ -202,6 +213,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
@@ -234,7 +246,7 @@ mod tests {
         assert_eq!(object.triangles.len(), 3);
         assert_eq!(object.corner_normals.len(), 3);
         let theta = 15f64.to_radians();
-        let shared = Vec3::new(0., theta.sin(), theta.cos());
+        let shared = Vec3::new(0., theta.det_sin(), theta.det_cos());
         assert!((object.corner_normals[0][0] - shared).len() < 1e-12);
         assert_eq!(object.corner_normals[0][0], object.corner_normals[2][1]);
         assert!(object.corner_normals[1].iter().all(|n| n.is_finite() && (n.len() - 1.).abs() < 1e-12));
@@ -256,6 +268,51 @@ mod tests {
         assert_eq!(objs[0].positions.len(), 8);
         assert_eq!(objs[1].name, "Tri");
         assert_eq!(objs[1].triangles.len(), 1);
+    }
+
+    /// A body's name may hold a `#` ("Plate #2"), and the writer writes it as it is. Read back,
+    /// each body keeps its name and its own triangles: a `#` in a name line is not a comment.
+    #[test]
+    fn a_name_with_a_hash_in_it_reads_back_as_written() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Plate #1", "#2", "Plate", "a#b # c"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len(), o.positions.len())).collect::<Vec<_>>(), names.map(|name| (name, 4, 4)));
+        // A comment is still a comment: on its own line, and after the numbers of another line.
+        let src = "# o Not a name\no Tri\nv 0 0 0 # origin\nv 1 0 0\nv 0 1 0\nf 1 2 3 # the face\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("Tri", 1)]);
+        // A comment right after the keyword names nothing, so the groups after it are still read.
+        let src = "o# a note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\ng First\nf 1 2 3\ng Second\nf 1 2 4\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("First", 1), ("Second", 1)]);
+    }
+
+    /// Names that differ only in their spacing are different names, and each reads back as
+    /// written. Spacing round the name is not part of it.
+    #[test]
+    fn a_name_keeps_the_spacing_inside_it() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Base  plate", "Base plate", "Left   side"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), names);
+        // A tab or other control character in a name is one space, one at its edge none.
+        let src = " \to \t Spaced \t out\u{1}of\tdoors \u{1}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Spaced   out of doors"]);
     }
 
     #[test]

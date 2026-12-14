@@ -1,7 +1,7 @@
 //! Thin portable ordered-solve façade for the fill assemblers.
 use crate::bspline::SplineError;
-use cad_nurbs::ordered_solve::LinearSolveFailure as Failure;
-pub(crate) use cad_nurbs::ordered_solve::{Band, Normal};
+use solidcore_nurbs::ordered_solve::LinearSolveFailure as Failure;
+pub(crate) use solidcore_nurbs::ordered_solve::{Band, Normal};
 impl From<Failure> for SplineError {
     fn from(error: Failure) -> Self {
         let text = match error {

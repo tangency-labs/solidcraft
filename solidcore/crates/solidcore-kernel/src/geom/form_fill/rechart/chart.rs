@@ -4,11 +4,11 @@
 use super::Tensor;
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve;
-use crate::eval::plan::uv::{Domain, Starts};
-use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::{Result, SolidError, Vec3};
+use solidcore_nurbs::plan::uv::{Domain, Starts};
+use solidcore_nurbs::plan::{uv, EvalSurface};
 
 const OP: &str = "geom::form_fill::rechart::chart";
 const MAX_POINTS: usize = 1 << 20;
@@ -21,8 +21,8 @@ fn error(reason: NurbsFailure) -> SolidError {
     SolidError::nurbs(OP, reason)
 }
 fn dimensions(degree: [usize; 2], knots: &[Vec<f64>; 2], len: usize) -> Result<[usize; 2]> {
-    use cad_nurbs::tensor::Refusal;
-    cad_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
+    use solidcore_nurbs::tensor::Refusal;
+    solidcore_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
         error(match refusal {
             Refusal::Degree => NurbsFailure::Degree,
             Refusal::Storage => NurbsFailure::Storage,
@@ -59,7 +59,7 @@ fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
 
 /// Read a validated positive tensor at its original parameter, preserving the
 /// local-basis and homogeneous accumulation order of the authoring evaluator
-/// (`cad_nurbs::tensor::point`, in the kernel's vector).
+/// (`solidcore_nurbs::tensor::point`, in the kernel's vector).
 pub fn point<C>(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -68,7 +68,7 @@ pub fn point<C>(
     uv: [f64; 2],
     components: impl Fn(&C) -> [f64; 4],
 ) -> Option<Vec3> {
-    cad_nurbs::tensor::point(degree, knots, count, controls, uv, components)
+    solidcore_nurbs::tensor::point(degree, knots, count, controls, uv, components)
         .map(|[x, y, z]| Vec3::new(x, y, z))
 }
 
@@ -309,14 +309,15 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
     .into_iter()
     .enumerate()
     .find_map(|(corner, [u, v, su, sv])| {
-        let (_, a, b) = crate::eval::plan::nurbs_derivs(
+        let (_, a, b) = solidcore_nurbs::plan::nurbs_derivs(
             tensor.degree,
             &tensor.knots,
             count,
             &tensor.controls,
             [u, v],
             |h| *h,
-        )?;
+        )
+        .map(crate::geom::vector3d::from_plain3)?;
         let (a, b) = (a.normalized()? * su, b.normalized()? * sv);
         (a.cross(b).len() < det::sin(0.5_f64.to_radians())).then_some(corner)
     }))
@@ -335,11 +336,11 @@ impl Source {
     /// Validate before copying into the existing kernel evaluator.
     pub fn new(tensor: Tensor) -> Result<Self> {
         let count = validate(&tensor)?;
-        if tensor.controls.len() > cad_nurbs::MAX_EVAL_POINTS
+        if tensor.controls.len() > solidcore_nurbs::MAX_EVAL_POINTS
             || tensor
                 .knots
                 .iter()
-                .any(|k| k.len() > cad_nurbs::MAX_EVAL_KNOTS)
+                .any(|k| k.len() > solidcore_nurbs::MAX_EVAL_KNOTS)
         {
             return Err(error(NurbsFailure::Storage));
         }
@@ -399,14 +400,15 @@ impl Source {
         {
             return None;
         }
-        let (_, du, dv) = crate::eval::plan::nurbs_derivs(
+        let (_, du, dv) = solidcore_nurbs::plan::nurbs_derivs(
             self.tensor.degree,
             &self.tensor.knots,
             self.count,
             &self.tensor.controls,
             uv,
             |h| *h,
-        )?;
+        )
+        .map(crate::geom::vector3d::from_plain3)?;
         let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
         let leave = normal.cross(tangent);
         leave.is_finite().then_some([leave, normal])
@@ -416,11 +418,11 @@ impl Source {
             &self.eval,
             &self.parameter_domain,
             &self.starts,
-            p,
+            p.into(),
             None,
             f64::INFINITY,
         )?;
-        Some((uv, self.eval.derivs(uv[0], uv[1])?.0))
+        Some((uv, self.eval.derivs(uv[0], uv[1])?.0.into()))
     }
     fn stations(&self, domain: [[f64; 2]; 2]) -> Result<[Vec<f64>; 2]> {
         let mut result: [Vec<f64>; 2] = domain.map(|[a, b]| {

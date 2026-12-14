@@ -1,4 +1,5 @@
 use crate::{Document, ModelBody, ModelState, PlaneRef};
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource, Sketch};
@@ -1100,7 +1101,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
     let mut sketch = Sketch::default();
     let at = |radius, turn: f64| {
         let angle = turn * std::f64::consts::TAU;
-        Vec2::new(angle.cos(), angle.sin()) * radius
+        Vec2::new(angle.det_cos(), angle.det_sin()) * radius
     };
     let mut sources = Vec::new();
     let mut outputs = Vec::new();
@@ -1148,6 +1149,51 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         let curve = other.curve_link_geom(other.link_curves(&id)[0]).unwrap();
         assert!(matches!(curve, LinkGeom::Circle(_, radius) if (radius - 20.).abs() < 1e-8), "{curve:?}");
     }
+}
+
+#[test]
+fn numbered_revolve_arcs_reopen_after_motion_normal_to_the_projection_plane() {
+    // Independent annular section: R=20, r=10, height=5, hence V=1500*pi.
+    let mut doc = ring();
+    let mut sketch = Sketch::new();
+    let at = |turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        Vec2::new(angle.det_cos(), angle.det_sin()) * 20.
+    };
+    for piece in 0..3 {
+        let start = f64::from(piece) / 3.;
+        let end = f64::from(piece + 1) / 3.;
+        let pick = at((start + end) / 2.);
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(pick.x, pick.y, 7.) };
+        sketch.add_link(LinkKind::Project, source, &[LinkGeom::Arc { c: Vec2::ZERO, a: at(start), b: at(end) }]).unwrap();
+        sketch.links.last_mut().unwrap().edge_name = Some(format!("F2:side:l2#{}|F2:side:l3#{}", piece + 1, piece + 1));
+    }
+    let projected = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&reopened);
+    assert!(model.result(projected).unwrap().error.is_none(), "{:?}", model.result(projected));
+    let state = model.state();
+    let body = state.body("Ring").unwrap();
+    assert!((body.volume().unwrap() - 1500. * std::f64::consts::PI).abs() < 1e-7);
+    let solved = &state.sketches.iter().find(|s| s.feature == projected).unwrap().sketch;
+    for (piece, link) in solved.links.iter().enumerate() {
+        assert!(!link.lost);
+        let curves = solved.link_curves(&link.id);
+        assert_eq!(curves.len(), 1);
+        let LinkGeom::Arc { c, a, b } = solved.curve_link_geom(curves[0]).unwrap() else { panic!("saved arc must remain an arc") };
+        assert!(c.dist(Vec2::ZERO) < 1e-8);
+        assert!(a.dist(at(piece as f64 / 3.)) < 1e-8);
+        assert!(b.dist(at((piece + 1) as f64 / 3.)) < 1e-8);
+    }
+    // A radial edit changes the projected carrier, so matching a stem cannot recover it.
+    let mut changed = reopened;
+    let crate::FeatureKind::Sketch { sketch, .. } = &mut changed.feature_mut(projected).unwrap().kind else { panic!("sketch") };
+    let LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+    at.x *= 0.9;
+    at.y *= 0.9;
+    model.evaluate(&changed);
+    assert!(model.result(projected).unwrap().error.is_some());
 }
 
 #[test]
@@ -1254,7 +1300,7 @@ fn a_drafted_face_projects_its_edge_as_one_ellipse() {
     let lean = faces.iter().filter_map(|f| f.plane_normal).find(|n| n.z > 0.9).unwrap();
     let angle = 3f64.to_radians();
     let lean_sign = if lean.y >= 0.0 { 1.0 } else { -1.0 };
-    let normal = Vec3::new(0.0, lean_sign * angle.sin(), angle.cos());
+    let normal = Vec3::new(0.0, lean_sign * angle.det_sin(), angle.det_cos());
     let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 30.0), normal).unwrap();
     let mut body = ModelBody::new("Drafted".into(), drafted, 1);
     body.names = crate::naming::NameCell::known(Arc::new(vec![String::new(); faces.len()]));
@@ -1265,7 +1311,7 @@ fn a_drafted_face_projects_its_edge_as_one_ellipse() {
     // The edge comes to the sketch as one ellipse, not as the point set of a spline.
     let [LinkGeom::Ellipse { c, major, minor }] = resolved.geom.as_slice() else { panic!("{:?}", resolved.geom) };
     assert!(c.len() < 1e-10);
-    assert!((major.dist(*c) - 20.0 / angle.cos()).abs() < 1e-10);
+    assert!((major.dist(*c) - 20.0 / angle.det_cos()).abs() < 1e-10);
     assert!((minor - 20.0).abs() < 1e-10);
     assert!(
         resolved.geom.iter().any(|g| matches!(g, LinkGeom::Ellipse { .. })),
@@ -1456,8 +1502,8 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         .add_feature(
             crate::FeatureKind::ConstructionPlane {
                 plane: PlaneRef::Midplane {
-                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None }),
-                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None }),
+                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
+                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
                     old_frame: false,
                 },
             },
@@ -1481,7 +1527,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         &st,
         &Plane::XY,
         LinkKind::Project,
-        &LinkSource::Plane { name: "Mid".into() },
+        &LinkSource::ConstructionPlane { feature: mid },
         Some(&(7, PART_FRAME)),
     )
     .unwrap();
@@ -1694,7 +1740,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
             });
         }
         let mut target = solidcraft_sketch::ModelPlane {
-            source: LinkSource::Plane { name: "Shelf".into() },
+            source: LinkSource::ConstructionPlane { feature: id },
             face_name: None,
             resolved: None,
             resolved_face: None,
