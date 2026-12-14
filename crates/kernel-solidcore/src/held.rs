@@ -651,6 +651,56 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// What a held body's validity reads comes from its kernel, with no record made: the shells
+    /// that are not closed from the regions its topology gives (the record's, numbered the same),
+    /// the volume from its kernel's measure.
+    #[test]
+    fn a_held_bodys_open_shells_and_volume_read_its_kernel_with_no_record() {
+        #[derive(Debug)]
+        struct Shaped {
+            record: Brep,
+            mass: solidcraft_kernel_api::HeldMass,
+            bounds: [[f64; 3]; 2],
+        }
+        impl HeldBody for Shaped {
+            fn backend(&self) -> BackendId {
+                BackendId("shaped")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.record.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+                Some(self.bounds)
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(&self.record)))
+            }
+            fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+                Some(Ok(self.mass))
+            }
+        }
+        let shaped = |solid: &Body| {
+            let m = crate::measure_mass(solid).unwrap();
+            let b = solid.exact_bounds().unwrap();
+            let mass = solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: [m.centroid.x, m.centroid.y, m.centroid.z] };
+            Body::held(Arc::new(Shaped { record: solid.record().clone(), mass, bounds: [[b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]] }))
+        };
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (pieces, rest) = crate::surfaces::unstitch(&solid, &[Vec3::new(5.0, 10.0, 30.0)]).unwrap();
+        let rest = rest.expect("the faces left");
+        for (what, body) in [("box", &solid), ("one face", &pieces[0]), ("five faces", &rest)] {
+            let held = shaped(body);
+            let want = body.topology().open_face_shells();
+            assert_eq!(held.topology().open_face_shells(), want, "{what}");
+            assert_eq!(want.is_empty(), what == "box", "{what}: only the box closes");
+            assert_eq!(held.validated_volume().unwrap().to_bits(), crate::measure_mass(body).unwrap().volume.to_bits(), "{what}");
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}: {:?}", record_reads().sites);
+        }
+    }
+
     /// A held body's kernel that answers a batch of points with one class too few is not
     /// trusted: callers pair classes with points by position, so the record answers instead.
     #[test]
