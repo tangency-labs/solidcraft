@@ -1371,7 +1371,12 @@ mod wr455 {
     /// A non-rational degree-1 B-spline is the polyline of its control points and the
     /// distance to a convex set is convex along a segment, so the control points' bounds
     /// cover it (PROVEN). An ellipse piece is bounded in closed form by [`arc_gap_above`].
-    fn piece_gap_above(plane: &Plane, dom: [f64; 4], c: &Curve) -> f64 {
+    ///
+    /// With the bound, the rounding allowance it holds (zero for a degree-1 piece, whose
+    /// point bounds keep theirs within the slack; `gamma(64)` of the absolute terms for an
+    /// arc, [`arc_gap_above`]), which can exceed the slack: an arc ending exactly on a side
+    /// at tolerance zero is bounded by that allowance alone (#32305).
+    fn piece_gap_above(plane: &Plane, dom: [f64; 4], c: &Curve) -> (f64, f64) {
         match c.kind() {
             CurveKind::BSpline(bs) => {
                 let nurb = bs.gw_nurb().expect("a NURB");
@@ -1383,7 +1388,7 @@ mod wr455 {
                     assert!(!g.is_nan());
                     worst = worst.max(g);
                 }
-                worst
+                (worst, 0.0)
             }
             CurveKind::Ellipse(e) => arc_gap_above(plane, dom, e),
             _ => panic!("an unexpected piece kind"),
@@ -1418,7 +1423,7 @@ mod wr455 {
     /// Rounding: `gamma(64)` of the absolute terms (ARGUED: a few dozen operations, `cos`,
     /// `sin`, `atan2` within an ulp as the platform libm documents). Any tolerance,
     /// including zero, is judged.
-    fn arc_gap_above(plane: &Plane, dom: [f64; 4], e: &Ellipse) -> f64 {
+    fn arc_gap_above(plane: &Plane, dom: [f64; 4], e: &Ellipse) -> (f64, f64) {
         let pos = plane.position();
         let s = plane.uv_scale();
         let (eo, eu, ev) = (pos.origin(), pos.x_axis() * s.x, pos.y_axis() * s.y);
@@ -1441,9 +1446,10 @@ mod wr455 {
         let reach = terms * (1.0 + g11.sqrt() + g22.sqrt())
             * (1.0 + g11 * g22 / det)
             + dom.iter().fold(0.0_f64, |m, d| m.max(d.abs())) * (g11.sqrt() + g22.sqrt());
-        let g = du * g11.sqrt() + dv * g22.sqrt() + off + gamma(64) * reach;
+        let rounding = gamma(64) * reach;
+        let g = du * g11.sqrt() + dv * g22.sqrt() + off + rounding;
         assert!(!g.is_nan());
-        g
+        (g, rounding)
     }
 
     /// The in-plane depth of `q` inside the domain (3D distance to the nearest boundary
@@ -1744,8 +1750,10 @@ mod wr455 {
                 };
                 if judge {
                     whole += 1;
-                    let g = piece_gap_above(&plane, region, p);
-                    if g > tol + sl {
+                    // off the region past the tolerance and the slack, beyond the
+                    // bound's own rounding allowance
+                    let (g, rounding) = piece_gap_above(&plane, region, p);
+                    if g > tol + sl + rounding {
                         unsound.push(format!("{name} piece {i}"));
                     }
                 }
