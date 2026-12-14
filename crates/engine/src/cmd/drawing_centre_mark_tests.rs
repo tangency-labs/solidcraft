@@ -969,3 +969,15 @@ fn center_style_set_changes_only_what_it_names_in_one_undo_step() {
         refused_without_change(&mut s, STYLE, params, why);
     }
 }
+
+/// `drawing.center_style.set` takes the break at dimensions too (#32487): 1 mm unless set, set in
+/// one undo step and named in the reply. A negative break is refused with nothing changed.
+#[test]
+fn center_style_set_takes_the_break_at_dimensions() {
+    let (mut s, _, _) = fixture();
+    assert_eq!(run(&mut s, STYLE, json!({}))["style"]["break_mm"], json!(1.0));
+    let steps = s.undo.len();
+    let set = run(&mut s, STYLE, json!({"break_mm": 2.5}));
+    assert_eq!((set["changed"].clone(), set["style"]["break_mm"].clone(), s.undo.len()), (json!(["break_mm"]), json!(2.5), steps + 1), "{set}");
+    refused_without_change(&mut s, STYLE, json!({"break_mm": -0.5}), "centre style");
+}

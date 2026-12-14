@@ -261,8 +261,9 @@ millimetres, so changing the view scale does not change that extension.
 
 How a drawing draws its centre marks and centre lines, as lengths on paper: how far automatic marks
 and lines run past their circle or ends (where the Center Mark and Center Line tools start too), and
-the gap between a centre mark's small cross and its arms, with the small cross's size. A drawing
-without a style of its own draws the default.
+the gap between a centre mark's small cross and its arms, with the small cross's size, and the break
+each side of a dimension that a centre mark or line crosses. A drawing without a style of its own
+draws the default.
 
 - **In SolidCraft:** `drawing.center_style.set`, and the drawing's `centre_style`.
 - **Elsewhere:** center mark style, centerline style.
