@@ -457,6 +457,12 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     if doc.certify_geometry {
         out.push(step("document.certify_geometry", json!({"on": true})));
     }
+    // Linked designs before anything that can read their parameters (sheet-metal and plastic
+    // rules evaluate theirs when they are made): the script links the same files (as resolved),
+    // so their parameters have the values the files have when it runs.
+    for design in &doc.linked_designs {
+        out.push(step("parameters.link_design", json!({"path": design.path, "scope": design.scope})));
+    }
     // Design properties, in one step. Keys `document.metadata.set` would refuse (a well-known
     // key holding something other than text, a key another tool wrote outside the rules) are
     // listed as left out instead of failing the replay.
@@ -602,6 +608,8 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     // User parameters go in as soon as everything they refer to exists, so each step sees the
     // values the design has (parameters are global; the order only has to let each one evaluate).
     let mut known: BTreeSet<String> = BTreeSet::new();
+    // The linked designs' parameters are there already (linked at the top).
+    known.extend(doc.linked_designs.iter().flat_map(|d| d.params.iter().map(|p| p.name.clone())));
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
     let flush = |pending: &mut Vec<&Param>, known: &mut BTreeSet<String>, out: &mut Vec<Value>| {
         while let Some(i) = pending.iter().position(|p| expr::references(&p.expr).iter().all(|r| known.contains(r))) {
