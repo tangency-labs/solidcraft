@@ -52,7 +52,7 @@ use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
-use solidcore::offset::draft::drafted_through;
+use solidcore::offset::draft::{drafted_through, thinnest_left};
 
 /// The largest offset distance or wall the operations take.
 const MAX_DISTANCE: f64 = 1e6;
@@ -1125,6 +1125,17 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
     Ok(moved)
 }
 
+/// Whether `e`, the refusal of a draft's local operation, is about the geometry it was given: a
+/// refusal with a reason or a bare status, not a defect of the kernel nor an argument's.
+fn draft_failed_on_geometry(e: &Error) -> bool {
+    match e {
+        Error::OffsetRefused { why, .. } => {
+            !matches!(why, OffsetRefusal::Phrase { defect: true, .. })
+        }
+        e => e.is_generic_kernel_failure(),
+    }
+}
+
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
 /// the draft's own argument ([`Error::Argument`]); a cone that would close within the face or a
 /// neutral plane at or past its apex is a geometric refusal ([`Error::OffsetRefused`]); any other
@@ -1203,7 +1214,8 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// cone's apex: [`OffsetRefusal::DraftNeutralPlanePastApex`]; a drafted cone that would reach a
 /// cavity's wall: [`OffsetRefusal::DraftClosesWall`], the largest angle that keeps the wall);
 /// [`Error::DraftCutsThrough`] for a draft the kernel refuses whose drafted face would cut
-/// through a face it does not meet ([`drafted_through`]), whatever stage of the local operation
+/// through a face it does not meet ([`drafted_through`]), [`Error::DraftLeavesThin`] for one that
+/// would leave a face too thin to keep ([`thinnest_left`]), whatever stage of the local operation
 /// then refuses; the kernel's other errors, its typed refusals passed on as they are;
 /// those of the plain call's result contract ([`Contract::Closed`]: [`finish_closed`]).
 pub fn draft(
@@ -1288,6 +1300,10 @@ pub fn draft_with(
         // effort: a check that fails itself leaves the kernel's own refusal, and never refuses
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
+        // a face the draft would leave too thin to keep (#30007), read and named the same way
+        let thin = thinnest_left(k, b, &picked, &surfaces, &the_draft)
+            .ok()
+            .flatten();
         mark_moved(b, &picked)?;
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
@@ -1314,7 +1330,15 @@ pub fn draft_with(
                             .to_owned(),
                     }
                 }
-                (refused, None) => refused,
+                // only a refusal of the geometry is named: a defect of the kernel stays one
+                (refused, None) => match thin {
+                    Some(t) if draft_failed_on_geometry(&refused) => Error::DraftLeavesThin {
+                        at: [t.at.x, t.at.y, t.at.z],
+                        width: t.width,
+                        meet: t.meet,
+                    },
+                    _ => refused,
+                },
             }));
         }
         if !moved_faces(b)? {

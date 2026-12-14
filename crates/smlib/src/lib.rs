@@ -111,6 +111,10 @@ pub enum Error {
     /// point of that face between the face's plane and its drafted plane, `depth` how far it
     /// lies past the drafted plane.
     DraftCutsThrough { at: [f64; 3], depth: f64 },
+    /// A draft refused by the kernel that would leave a face too thin to keep (solidcore's
+    /// `thinnest_left`). `at` is the middle of that face's corners, `width` how wide it would be
+    /// left, `meet` the angle in radians at which the drafted faces on both sides of it meet.
+    DraftLeavesThin { at: [f64; 3], width: f64, meet: f64 },
     /// A face move whose tangent blends cannot follow the moved faces, with solidcore's reason
     /// (`SmOffsetFacesExecutive`'s refusal comment): `exact` false where the blend cannot be taken
     /// off and put back ([`Error::Unsupported`] without a reason), true where following it needs a
@@ -260,6 +264,10 @@ impl std::fmt::Display for Error {
             Error::DraftCutsThrough { at: [x, y, z], depth } => write!(
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
+            ),
+            Error::DraftLeavesThin { at: [x, y, z], width, meet } => write!(
+                f,
+                "the draft would leave the face at ({x:.3}, {y:.3}, {z:.3}) {width:.1e} wide, too thin to keep: the drafted faces on both sides of it meet at {meet:.9} radians"
             ),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "not supported yet: a corner of this kind is not supported yet by SMLib's blends")?;

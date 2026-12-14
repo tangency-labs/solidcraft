@@ -259,6 +259,17 @@ pub enum Error {
         /// How far that point lies past the drafted plane.
         depth: f64,
     },
+    /// A draft the kernel refused that would leave a face too thin to keep (the kernel's
+    /// `thinnest_left`): two drafted sides lean in until they all but meet over it.
+    DraftLeavesThin {
+        /// The middle of the face's corners, before the draft.
+        at: [f64; 3],
+        /// How wide the draft would leave the face between the two sides.
+        width: f64,
+        /// The draft angle at which the two sides meet over the face, radians. Not an angle that
+        /// is known to build.
+        meet: f64,
+    },
     /// A planar profile the kernel refuses, and why (`solidcore::prism::profile::check_regions`).
     Profile(solidcore::prism::profile::ProfileRefusal),
     /// Input the caller's own checks declined, inside a guarded call ([`crate::session::run_declining`]):
@@ -701,6 +712,7 @@ impl Error {
             Error::ToolStopsShort => "ToolStopsShort",
             Error::BlendsNotFollowed { .. } => "BlendsNotFollowed",
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
+            Error::DraftLeavesThin { .. } => "DraftLeavesThin",
             Error::Profile(..) => "Profile",
             Error::Datum(..) => "Datum",
             Error::Declined { kind, .. } => kind,
@@ -849,6 +861,7 @@ impl Error {
             Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
+            | Error::DraftLeavesThin { .. }
             | Error::DraftCornerRefused {
                 why: crate::sweep::CornerRefusal::WallCloses,
                 ..
@@ -1794,6 +1807,14 @@ impl std::fmt::Display for Error {
             } => write!(
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
+            ),
+            Error::DraftLeavesThin {
+                at: [x, y, z],
+                width,
+                meet,
+            } => write!(
+                f,
+                "the draft would leave the face at ({x:.3}, {y:.3}, {z:.3}) {width:.1e} wide, too thin to keep: the drafted faces on both sides of it meet at {meet:.9} radians"
             ),
             Error::Profile(r) => write!(f, "planar profile refused: {r}"),
             Error::Declined { words, .. } => f.write_str(words),
@@ -3010,6 +3031,14 @@ mod remedy_tests {
                 None,
             ),
             (Error::DraftCutsThrough { at: p, depth: 0.2 }, SOME_SIZE),
+            (
+                Error::DraftLeavesThin {
+                    at: p,
+                    width: 5e-6,
+                    meet: 0.5,
+                },
+                SOME_SIZE,
+            ),
             (
                 Error::Profile(solidcore::prism::profile::ProfileRefusal::FreeForm),
                 None,

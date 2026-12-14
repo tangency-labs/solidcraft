@@ -1155,37 +1155,25 @@ mod smlib {
         assert!(!text.contains("not supported yet"), "{text}");
     }
 
-    /// #30007: the four sides of a 60 × 40 × 25 block drafted about its bottom lean in by
-    /// 25·tan(a) at the top, which is left 40 − 50·tan(a) wide. Where that is 0.00002 mm the
-    /// draft is refused, and the refusal names the width and the angle at which the long sides
-    /// meet, atan(40 / 50) = 38.659808254090095°. The same block a hundred times smaller is
-    /// refused at the same width, and so is one all but square, whose sides close to a ridge
-    /// 0.00003 mm long that is refused as well. A top 0.00005 mm wide and the 20 mm ridge still
-    /// build, at the prismatoid's volume H/6·(A1 + 4·Am + A2) worked by hand:
-    /// 1120001400001/48000000 and 70000/3 mm³.
+    /// #30007: a draft that leaves a block's top too thin to keep reads as that, with the width
+    /// and the angle its sides meet at, atan(40 / 50) = 38.659808254090095°, in degrees. Which
+    /// drafts those are is solidcore-ops' (`a_draft_leaving_a_top_too_thin_names_its_width_and_where_its_sides_meet`).
     #[test]
-    fn a_draft_leaving_a_top_too_thin_names_its_width_and_where_its_sides_meet() {
-        let left = |size: [f64; 3], w: f64| {
-            let [x, y, z] = size;
-            let block = box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap();
-            let (xm, ym, zm) = (x / 2.0, y / 2.0, z / 2.0);
-            let sides = [Vec3::new(0.0, ym, zm), Vec3::new(x, ym, zm), Vec3::new(xm, 0.0, zm), Vec3::new(xm, y, zm)];
-            let a = cad_geom::det::atan((y - w) / (2.0 * z));
-            crate::validation::validating(crate::Validation::EachStep, || offset_backend::draft(&block, &sides, &Plane::XY, Vec3::Z, a)).0
-        };
-        for size in [[60.0, 40.0, 25.0], [0.6, 0.4, 0.25], [40.00003, 40.0, 25.0]] {
-            let e = left(size, 0.00002).unwrap_err();
-            assert!(matches!(e, crate::KernelError::Invalid(_)), "{size:?}: {e:?}");
-            let text = e.to_string();
-            assert!(
-                text.ends_with("is left 0.00002 mm wide, too thin to keep; the faces on both sides of it meet at 38.659808°, so use a smaller angle"),
-                "{size:?}: {text}"
-            );
-        }
-        for (w, expected) in [(0.00005, 1_120_001_400_001.0 / 48_000_000.0), (0.0, 70_000.0 / 3.0)] {
-            let measured = volume(&left([60.0, 40.0, 25.0], w).unwrap());
-            assert!((measured - expected).abs() < 1e-6, "top {w}: measured={measured} expected={expected}");
-        }
+    fn a_draft_leaving_a_top_too_thin_says_its_width_and_where_its_sides_meet() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let sides = [Vec3::new(0.0, 20.0, 12.5), Vec3::new(60.0, 20.0, 12.5), Vec3::new(30.0, 0.0, 12.5), Vec3::new(30.0, 40.0, 12.5)];
+        // the top is left 40 - 50 tan(a) = 0.000005 wide
+        let a = cad_geom::det::atan((40.0 - 0.000_005) / 50.0);
+        let e = offset_backend::draft(&block, &sides, &Plane::XY, Vec3::Z, a).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            crate::KernelError::Invalid(
+                "draft: at this angle the face at (30, 20, 25) is left 0.000005 mm wide, too thin to keep; \
+                 the faces on both sides of it meet at 38.659808°, so use a smaller angle"
+                    .into()
+            )
+            .to_string()
+        );
     }
 
     /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm

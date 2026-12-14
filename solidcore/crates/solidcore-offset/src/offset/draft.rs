@@ -9,6 +9,7 @@
 //! | [`Cone::drafted_about_plane`] | `drafted_cone` |
 //! | [`DraftDefinition`] | none: the drafted surface's definition (#2485's contract) |
 //! | [`DraftRefusal`] | the capi's `SMLIB_ERR_UNSUPPORTED` / `SMLIB_ERR_ARGUMENT` refusals in them |
+//! | [`thinnest_left`] | none: the face a refused draft leaves too thin to keep (#30007) |
 //! | [`largest_clear_angle`], [`refuse_closing_wall`] | none: a draft into a cavity's wall refused naming the largest angle (#20767) |
 //!
 //! **A plane** parallel to the pull turns about its hinge, the line where it meets the
@@ -635,6 +636,44 @@ pub fn refuse_closing_wall(k: &Kernel, b: &Brep, faces: &[FaceId], draft: &Draft
     Ok(())
 }
 
+/// A plane face a draft turns: the face, its plane's origin and outward normal, and its drafted
+/// plane's origin and outward normal.
+type DraftedPlane = (FaceId, Point3, Vec3, Point3, Vec3);
+
+/// The plane faces of `faces` whose drafted surfaces (`surfaces`, in the same order) are planes.
+fn drafted_planes(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+) -> Result<Vec<DraftedPlane>> {
+    let mut bands = Vec::new();
+    for (&f, drafted) in faces.iter().zip(surfaces) {
+        let (Some(surf), Some(fu)) = (b.face(f)?.surface.as_ref(), outer_faceuse(b, f)?) else {
+            continue;
+        };
+        let (SurfaceKind::Plane(plane), SurfaceKind::Plane(tilted)) =
+            (surf.kind_with_nurb(k)?, drafted.kind_with_nurb(k)?)
+        else {
+            continue;
+        };
+        let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
+            1.0
+        } else {
+            -1.0
+        };
+        let (at, tilted_at) = (plane.position(), tilted.position());
+        bands.push((
+            f,
+            at.origin(),
+            at.z_axis() * sense,
+            tilted_at.origin(),
+            tilted_at.z_axis() * sense,
+        ));
+    }
+    Ok(bands)
+}
+
 /// Points tried on each edge of a face by [`drafted_through`], its ends included.
 const THROUGH_POINTS: usize = 17;
 
@@ -683,31 +722,7 @@ pub fn drafted_through(
     use crate::intersect::point_class::{PointClassType, PointClassification};
     use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
     use crate::topology::face::p4::{edges, vertices};
-    // each drafted plane face: its plane's origin and outward normal, and its drafted plane's
-    let mut bands = Vec::new();
-    for (&f, drafted) in faces.iter().zip(surfaces) {
-        let (Some(surf), Some(fu)) = (b.face(f)?.surface.as_ref(), outer_faceuse(b, f)?) else {
-            continue;
-        };
-        let (SurfaceKind::Plane(plane), SurfaceKind::Plane(tilted)) =
-            (surf.kind_with_nurb(k)?, drafted.kind_with_nurb(k)?)
-        else {
-            continue;
-        };
-        let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
-            1.0
-        } else {
-            -1.0
-        };
-        let (at, tilted_at) = (plane.position(), tilted.position());
-        bands.push((
-            f,
-            at.origin(),
-            at.z_axis() * sense,
-            tilted_at.origin(),
-            tilted_at.z_axis() * sense,
-        ));
-    }
+    let bands = drafted_planes(k, b, faces, surfaces)?;
     if bands.is_empty() {
         return Ok(None);
     }
@@ -791,6 +806,134 @@ pub fn drafted_through(
         }
     }
     Ok(None)
+}
+
+/// A face a draft would leave too thin to keep ([`thinnest_left`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeftThin {
+    /// The face, beside both drafted faces.
+    pub face: FaceId,
+    /// The two drafted faces it lies between.
+    pub sides: [FaceId; 2],
+    /// The middle of the face's corners, before the draft.
+    pub at: Point3,
+    /// The most the draft leaves of it between the two, where it is widest.
+    pub width: f64,
+    /// The draft angle at which the two meet over it, radians.
+    pub meet: f64,
+}
+
+/// How many times a corner's tolerance a face may be left wide to be named by
+/// [`thinnest_left`]. The local operation may raise an edge it makes, and its corners with it, to
+/// twice the edge's tolerance, and two corners nearer than their tolerances added are one, so a
+/// face is lost under four times the tolerance. Twice that, so that rounding at the limit does not
+/// decide: the answer only words a draft already refused, and refuses nothing.
+const THIN_TOLERANCES: f64 = 8.0;
+
+/// Not upstream (#30007): the thinnest face of `b` that drafting the plane faces `faces` onto the
+/// planes `surfaces` (in the same order) would leave, if too thin to keep. Such a face is a plane
+/// beside two drafted planes that are parallel, face away from each other and stand square to it;
+/// the draft leaves of it, at a corner q, the distances from q to the two drafted planes along
+/// the sides' normals, added. That sum is linear over the face, so its largest value at the
+/// corners bounds it. Parallel and square mean within the corners' tolerance over the face's own
+/// extent. Both sides lean by the draft angle where the neutral plane is square to the pull, so
+/// what they take off goes with the angle's tangent, and they meet where it takes all there was.
+///
+/// The widths are measured at the face's corners, not at the planes' stored origins. `None` where
+/// no face is left that thin, where one is left nothing (the sides have passed each other), and
+/// for a neutral plane not square to the pull. It says why a refused draft failed; it is no proof
+/// that a draft fails.
+///
+/// # Errors
+///
+/// Those of reading the faces, edges, vertices and surfaces.
+pub fn thinnest_left(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+    draft: &Draft,
+) -> Result<Option<LeftThin>> {
+    use crate::topology::face::p4::{edges, vertices};
+    let bands = drafted_planes(k, b, faces, surfaces)?;
+    let mut band_edges = Vec::with_capacity(bands.len());
+    for &(f, ..) in &bands {
+        band_edges.push(edges(b, f, None, false, None)?);
+    }
+    let tilt = draft.neutral_normal().cross(draft.pull()).length();
+    let turn = det::tan(draft.angle.abs());
+    let mut least: Option<LeftThin> = None;
+    for g in crate::topology::brep::p1::faces(b, None)? {
+        if faces.contains(&g) {
+            continue;
+        }
+        let g_edges = edges(b, g, None, false, None)?;
+        let beside: Vec<&DraftedPlane> = bands
+            .iter()
+            .zip(&band_edges)
+            .filter(|(_, of)| of.iter().any(|e| g_edges.contains(e)))
+            .map(|(band, _)| band)
+            .collect();
+        if beside.len() < 2 {
+            continue;
+        }
+        let Some(surf) = b.face(g)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surf.kind_with_nurb(k)? else {
+            continue;
+        };
+        let normal = plane.position().z_axis();
+        let (mut corners, mut tol) = (Vec::new(), 0.0_f64);
+        for vx in vertices(b, g, None, false, None)? {
+            let vertex = b.vertex(vx)?;
+            corners.push(vertex.point);
+            tol = tol.max(vertex.tolerance);
+        }
+        let Some(&first) = corners.first() else {
+            continue;
+        };
+        let extent = corners
+            .iter()
+            .fold(0.0_f64, |m, &q| m.max((q - first).length()));
+        if tilt * extent > tol {
+            continue;
+        }
+        for (i, &&(f, origin, n, hinge, m)) in beside.iter().enumerate() {
+            if n.dot(normal).abs() * extent > tol {
+                continue;
+            }
+            for &&(f2, origin2, n2, hinge2, m2) in beside.iter().skip(i + 1) {
+                if n.dot(n2) >= 0.0 || n.cross(n2).length() * extent > tol {
+                    continue;
+                }
+                // at a corner: what the draft leaves between the two, and what there was
+                let mut widest = (f64::NEG_INFINITY, 0.0);
+                for &q in &corners {
+                    let left = m.dot(hinge - q) / m.dot(n) + m2.dot(hinge2 - q) / m2.dot(n2);
+                    if left > widest.0 {
+                        widest = (left, n.dot(origin - q) + n2.dot(origin2 - q));
+                    }
+                    if left > THIN_TOLERANCES * tol {
+                        break;
+                    }
+                }
+                let (width, was) = widest;
+                let thin = width > 0.0 && width <= THIN_TOLERANCES * tol;
+                if !thin || was <= width || least.is_some_and(|l| l.width <= width) {
+                    continue;
+                }
+                least = Some(LeftThin {
+                    face: g,
+                    sides: [f, f2],
+                    at: crate::geom::datum::centroid(&corners)?,
+                    width,
+                    meet: det::atan(turn * was / (was - width)),
+                });
+            }
+        }
+    }
+    Ok(least)
 }
 
 #[cfg(test)]
@@ -1522,5 +1665,44 @@ mod tests {
             "the drafted plane does not reach the floor: {reaches}"
         );
         assert_eq!(drafted_through(&k, &mut b, &[f], &[s]).unwrap(), None);
+    }
+
+    /// #30007: a 60 x 40 x 25 block's four sides leaning in about its bottom leave the top
+    /// 40 - 50 tan(a) wide between the long ones, which meet over it at atan(40/50) at any
+    /// draft angle. Left 5e-6 wide it is named with both, near the origin and far from it; left
+    /// 1 mm wide, drafted past the ridge, leaning out, or with one long side drafted, nothing is.
+    #[test]
+    fn a_top_left_thin_is_named_with_its_width_and_where_its_sides_meet() {
+        let mut k = Kernel::default();
+        for [x, y, z] in [[0.0, 0.0, 0.0], [300.0, -120.0, 45.0]] {
+            let b = create_box(&mut k, Point3::new(x, y, z), 60.0, 40.0, 25.0).unwrap();
+            let top = flat_face(&k, &b, 2, z + 25.0);
+            let (front, back) = (flat_face(&k, &b, 1, y), flat_face(&k, &b, 1, y + 40.0));
+            let ends = [flat_face(&k, &b, 0, x), flat_face(&k, &b, 0, x + 60.0)];
+            let thin = |faces: &[FaceId], angle: f64| {
+                let d = Draft::new(Point3::new(x, y, z), Vec3::Z, Vec3::Z, angle).unwrap();
+                let s: Vec<Surface> = faces
+                    .iter()
+                    .map(|&f| draft_surface(&k, &b, f, &d).unwrap().unwrap())
+                    .collect();
+                thinnest_left(&k, &b, faces, &s, &d).unwrap()
+            };
+            let leaves = |w: f64| det::atan((40.0 - w) / 50.0);
+            let all = [front, ends[0], back, ends[1]];
+            let found = thin(&all, leaves(5e-6)).unwrap();
+            assert_eq!((found.face, found.sides), (top, [front, back]));
+            assert!((found.width - 5e-6).abs() < 1e-12, "{found:?}");
+            assert!((found.meet - det::atan(0.8)).abs() < 1e-14, "{found:?}");
+            let middle = Point3::new(x + 30.0, y + 20.0, z + 25.0);
+            assert!((found.at - middle).length() < 1e-12, "{found:?}");
+            for (faces, angle) in [
+                (&all[..], leaves(1.0)),
+                (&all[..], leaves(-1e-5)),
+                (&all[..], -leaves(5e-6)),
+                (&[front, ends[0], ends[1]][..], leaves(5e-6)),
+            ] {
+                assert_eq!(thin(faces, angle), None, "{faces:?} {angle}");
+            }
+        }
     }
 }

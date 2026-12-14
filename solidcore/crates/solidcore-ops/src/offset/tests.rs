@@ -7555,6 +7555,64 @@ mod drafts {
         assert_eq!(b.counts().unwrap()[0], 6);
     }
 
+    /// #30007: the four sides of a block x by y by h drafted in by `angle` about its bottom leave
+    /// its top y - 2 h tan(angle) wide. Left less than the block's tolerance wide the draft is
+    /// refused, naming the top, its width and where the long sides meet, atan(y / 2 h) =
+    /// atan(0.8): on the 60 x 40 x 25 block, on one a hundred times smaller, and on one all but
+    /// square, where the short sides are left 0.00003 further apart and are not the ones named.
+    /// Each body is left as it came in. A top 0.00005 wide and the ridge of the 60 x 40 x 25
+    /// block build, at the prismatoid's volume h/6 (A1 + 4 Am + A2) worked by hand:
+    /// 1120001400001/48000000 and 70000/3.
+    #[test]
+    fn a_draft_leaving_a_top_too_thin_names_its_width_and_where_its_sides_meet() {
+        /// atan(0.8).
+        const MEET: f64 = 0.674_740_942_223_552_7;
+        all_fixes();
+        let sides = |b: &crate::Body, o: &Order, x: f64, y: f64| {
+            [
+                side(b, o, 0, 0.0),
+                side(b, o, 0, x),
+                side(b, o, 1, 0.0),
+                side(b, o, 1, y),
+            ]
+        };
+        // the angle is atan((y - width) / 2 h), the double nearest it
+        for ([x, y, h], width, angle) in [
+            ([60.0, 40.0, 25.0], 5e-6, 0.674_740_881_247_94),
+            ([60.0, 40.0, 25.0], 2e-6, 0.674_740_917_833_308_3),
+            ([0.6, 0.4, 0.25], 5e-6, 0.674_734_844_632_832_8),
+            ([40.00003, 40.0, 25.0], 5e-6, 0.674_740_881_247_94),
+        ] {
+            let b = make_box([0.0; 3], [x, y, h]).unwrap();
+            let o = order(&b);
+            let before = b.to_smb(false).unwrap();
+            let refused = draft(&b, &o, &sides(&b, &o, x, y), [0.0; 3], Z, Z, angle);
+            let Err(Error::DraftLeavesThin {
+                at,
+                width: left,
+                meet,
+            }) = refused
+            else {
+                panic!("{x} x {y} x {h}, top {width}: {refused:?}");
+            };
+            assert!((left - width).abs() < 1e-12, "{left} {width}");
+            assert!((meet - MEET).abs() < 1e-13, "{meet}");
+            for (c, mid) in at.into_iter().zip([x / 2.0, y / 2.0, h]) {
+                assert!((c - mid).abs() < 1e-12, "{at:?}");
+            }
+            assert_eq!(b.to_smb(false).unwrap(), before);
+        }
+        for (angle, v) in [
+            (0.674_740_332_467_157_7, 1_120_001_400_001.0 / 48_000_000.0),
+            (MEET, 70_000.0 / 3.0),
+        ] {
+            let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+            let o = order(&b);
+            draft(&b, &o, &sides(&b, &o, 60.0, 40.0), [0.0; 3], Z, Z, angle).unwrap();
+            assert!((volume(&b) - v).abs() < 1e-6, "{} {v}", volume(&b));
+        }
+    }
+
     /// #26520: an 80 x 50 x 8 block, with and without a boss r 9, 5 high, joined on its top,
     /// away from the walls; the front (y = 0) drafted 5 degrees about the bottom, leaning in:
     /// a wedge of a h^2 tan(5 degrees) / 2 comes off and the boss stays. The top is extended

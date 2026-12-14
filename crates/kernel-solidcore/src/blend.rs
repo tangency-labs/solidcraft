@@ -3254,6 +3254,7 @@ mod tests {
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
+            E::DraftLeavesThin { at, width: 5e-6, meet: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
             E::CornerUnsupported { why: Some("four edges".into()), at: Some(at) },
             E::FaceClosesToPoint { at: Some(at) },
