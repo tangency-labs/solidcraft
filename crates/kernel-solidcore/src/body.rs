@@ -10,7 +10,7 @@ use crate::{Contact, EdgeCurveKind, EdgeLines, EdgeOnFace, KernelError, OpenStre
 
 /// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
 /// are none (solidcore-ops' own).
-pub use solidcore_ops::section_nearest::SectionNearest;
+pub use solidcraft_kernel_api::op_values::SectionNearest;
 
 #[path = "planar_regularize.rs"]
 pub(crate) mod planar_regularize;
@@ -2090,6 +2090,23 @@ impl Body {
     /// nothing.
     pub fn smlib_refused(&self) -> Option<&Refusal> {
         self.smlib.refusal()
+    }
+
+    /// Whether the body reads back in the kernel's own form (SMLib's, [`Self::smlib`]), made
+    /// now if it was not made yet and kept on the body: the router's question for a caller that
+    /// needs no SMLib type, which every build answers.
+    ///
+    /// # Errors
+    /// As [`Self::smlib`]: the kernel's refusal of the body, naming why.
+    pub fn native_form_check(&self) -> Result<()> {
+        self.smlib().map(|_| ())
+    }
+
+    /// Why the kernel's own form (SMLib's) refused the body when it was last sent there
+    /// ([`Self::smlib_refused`]'s reason); `None` when it took it or the body was not sent yet.
+    /// Sends nothing.
+    pub fn native_refusal_why(&self) -> Option<&str> {
+        self.smlib_refused().map(|r| r.why.as_str())
     }
 
     /// The very same body (shared data), not just an equal-looking one. Its history (how an
@@ -5220,7 +5237,8 @@ impl Body {
     pub fn open_stretches(&self, run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
         let form = self.exact_form("open stretches")?;
         let (body, _) = &*form;
-        body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))
+        let open = body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))?;
+        Ok(open.into_iter().map(open_stretch).collect())
     }
 
     /// Every contact between this body and `other` within `reach`, this body as body 0
@@ -5234,7 +5252,8 @@ impl Body {
     pub fn contacts_with(&self, other: &Body, reach: f64, tol: f64) -> Result<Vec<Contact>> {
         const WHAT: &str = "contacts";
         let (a, b) = (self.exact_form(WHAT)?, other.exact_form(WHAT)?);
-        solidcore_ops::edge_contacts::contacts((&a.0, &a.1), (&b.0, &b.1), reach, tol).map_err(|e| ops_failure(WHAT, e))
+        let found = solidcore_ops::edge_contacts::contacts((&a.0, &a.1), (&b.0, &b.1), reach, tol).map_err(|e| ops_failure(WHAT, e))?;
+        Ok(found.into_iter().map(contact).collect())
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
@@ -5280,7 +5299,7 @@ impl Body {
         let mine = self.exact_form(WHAT)?;
         let theirs = other.exact_form(WHAT)?;
         let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
-        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| section_failure(WHAT, e))
+        faces_nearest_in_section(faces, origin, along, tol).map(section_nearest).map_err(|e| section_failure(WHAT, e))
     }
 
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
@@ -6514,7 +6533,35 @@ pub fn open_stretches_among(others: &[&Body], run: [[f64; 3]; 2], gap: [f64; 2],
     const WHAT: &str = "open stretches";
     let forms = others.iter().filter(|b| !b.is_mesh()).map(|b| b.exact_form(WHAT)).collect::<Result<Vec<_>>>()?;
     let bodies: Vec<&solidcore_ops::Body> = forms.iter().map(|form| &form.0).collect();
-    solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))
+    let open = solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))?;
+    Ok(open.into_iter().map(open_stretch).collect())
+}
+
+/// solidcore's open stretch as kernel-api's.
+fn open_stretch(o: solidcore_ops::edge_contacts::OpenStretch) -> OpenStretch {
+    OpenStretch { t: o.t, run: o.run, gap: o.gap }
+}
+
+/// solidcore's contact as kernel-api's.
+fn contact(c: solidcore_ops::edge_contacts::Contact) -> Contact {
+    use solidcore_ops::edge_contacts::ContactKind as Ops;
+    let kind = match c.kind {
+        Ops::InsideCorner => crate::ContactKind::InsideCorner,
+        Ops::Flush => crate::ContactKind::Flush,
+    };
+    let arc = c.arc.map(|a| crate::RunArc { centre: a.centre, axis: a.axis, radius: a.radius, sweep: a.sweep });
+    Contact { kind, faces: c.faces, edge: c.edge, run: c.run, arc, gap: c.gap, air: c.air }
+}
+
+/// solidcore's nearest points in a section as kernel-api's.
+fn section_nearest(n: solidcore_ops::section_nearest::SectionNearest) -> SectionNearest {
+    use solidcore_ops::section_nearest::SectionNearest as Ops;
+    match n {
+        Ops::Found { points, gap } => SectionNearest::Found { points, gap },
+        Ops::NoAnswer => SectionNearest::NoAnswer,
+        Ops::OffSection => SectionNearest::OffSection,
+        Ops::Unsettled => SectionNearest::Unsettled,
+    }
 }
 
 /// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than

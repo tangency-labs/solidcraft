@@ -1833,7 +1833,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     ctl: &crate::SweepControl,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    sweep_sheet_whole_curves(plane, chains, &path.segs()?, ctl, one_curve)
+    sweep_sheet_whole_curves(plane, chains, &crate::point_path::path_segs(path)?, ctl, one_curve)
 }
 
 fn swept_sheet(
@@ -1903,7 +1903,7 @@ pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3
 /// lines between its points, as the solid sweep follows them ([`crate::sweep_point_path_with`]).
 /// A smooth spline is one smooth run, so each chain sweeps to one wall along it (#17828).
 pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepControl) -> Result<Body> {
-    sweep_sheet_with(plane, chains, &path.segs()?, ctl)
+    sweep_sheet_with(plane, chains, &crate::point_path::path_segs(path)?, ctl)
 }
 
 /// A surface lofted through two or more sections, each a chain of sketch segments on its plane,
@@ -2012,13 +2012,7 @@ pub fn loft_sheet_square_ends(
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
-/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
-/// or a chain of 3D sketch curves ([`crate::PointPath`]).
-#[derive(Clone, Debug)]
-pub enum SpaceLoftSection {
-    Planar { plane: Plane, segs: Vec<Seg2> },
-    Space(crate::PointPath),
-}
+pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
 /// sketch sections), all open, following 1…16 guide rails (`fit` saying how they reshape the
@@ -2118,7 +2112,7 @@ fn sheet_matched(
     if joins.is_none() && !shape.is_plain() {
         return Err(invalid("a loft's connectors and end angles need its sections' runs of one curve"));
     }
-    shape.refuse_leave_with_rails(rails.len())?;
+    loft_shape::refuse_leave_with_rails(shape, rails.len())?;
     if rails.len() > 2 && !shape.connectors.is_empty() {
         return Err(loft_shape::refuse_many_rails());
     }
@@ -2163,7 +2157,7 @@ pub fn loft_sheet_end_frames(
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
-    Ok(crate::LoftEndFrame::given(imp::lofted_end_frames(&lofted)?, reversed))
+    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted)?, reversed))
 }
 
 fn lofted_sheet(
@@ -2185,7 +2179,7 @@ fn lofted_sheet(
     }
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
+    let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed)?;
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
@@ -2605,7 +2599,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 raw.push(Raw { plane: Some(*plane), items, joined });
             }
             SpaceLoftSection::Space(path) => {
-                let segs = path.segs_by_piece()?;
+                let segs = crate::point_path::path_segs_by_piece(path)?;
                 if segs.is_empty() || segs.len() > 4096 {
                     return Err(invalid("a loft section has no curves, or too many"));
                 }
@@ -3173,7 +3167,7 @@ mod imp {
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
         let frames =
             solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2]).map_err(|e| failed(format!("surface loft end frames: {e}")))?;
-        Ok(frames.map(crate::LoftEndFrame::of))
+        Ok(frames.map(loft_shape::end_frame))
     }
 
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).
