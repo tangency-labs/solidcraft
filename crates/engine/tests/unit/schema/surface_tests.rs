@@ -366,7 +366,21 @@ fn assert_sheet_keeps_todays_errors(id: &str, calls: &[Value]) {
 fn surface_extend_and_trim_contracts_and_replies() {
     assert_keys(
         input_schema_for::<SurfaceExtendParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "edges", "mode", "name", "neighbours", "participants", "stays_surface", "up_to"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "distance",
+            "edges",
+            "extend_target",
+            "mode",
+            "name",
+            "neighbours",
+            "participants",
+            "stays_surface",
+            "up_to",
+        ],
     );
     assert_keys(
         input_schema_for::<SurfaceTrimParams>(),
@@ -378,6 +392,29 @@ fn surface_extend_and_trim_contracts_and_replies() {
         let params = json!({"body": "Sheet", "tool": tool, "keep": [2, 1, 0]});
         assert!(conforms(trim_schema, trim_schema, &params), "{params}");
     }
+    // Two faces extended at each other: `up_to` is the word `each_other`, with two edges.
+    let extend_schema = input_schema_for::<SurfaceExtendParams>();
+    let extend_schema = extend_schema.as_value();
+    let params = json!({"body": "Sheet", "edges": [[22, 20, 1], [20, 24, 1]], "up_to": "each_other"});
+    assert!(conforms(extend_schema, extend_schema, &params), "{params}");
+    // `conforms` reads no `const`, so the words `up_to` takes are read from the schema itself:
+    // its alternatives' consts are the two words, and no other.
+    fn up_to_words(node: &Value) -> Option<Vec<String>> {
+        match node {
+            Value::Object(m) => {
+                if let Some(Value::Array(alts)) = m.get("anyOf") {
+                    let words: Vec<String> = alts.iter().filter_map(|a| a.get("const").and_then(Value::as_str)).map(str::to_string).collect();
+                    if words.iter().any(|w| w == "bounds") {
+                        return Some(words);
+                    }
+                }
+                m.values().find_map(up_to_words)
+            }
+            Value::Array(a) => a.iter().find_map(up_to_words),
+            _ => None,
+        }
+    }
+    assert_eq!(up_to_words(extend_schema), Some(vec!["bounds".to_string(), "each_other".to_string()]));
     assert_strict_keeps_todays_errors(&[
         ("surface.extend", json!({})),
         ("surface.extend", json!({"body": 3})),
@@ -395,6 +432,8 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "wavy"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": 3}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "bounds", "mode": "tangent"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "each_other"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0], [5, 10, 0]], "up_to": "each_other", "mode": "law"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "angle": "10 deg"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "5 mm"}),
         ],
