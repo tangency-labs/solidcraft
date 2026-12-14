@@ -4626,6 +4626,106 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
     refuses(&mut s, &[(&lost, json!({"line_through_mm": [200, 190]}), "what it measures has no place to draw on its view")]);
 }
 
+/// A dimension made ready to drag and laid out a way off is, byte for byte, what is drawn for it alone
+/// on its sheet once `drawing.object.move` moves it that way: a length, a hole's diameter, an angle,
+/// the distance between the box's side faces, a length on the view turned 30° and a horizontal length
+/// on a broken view. Making it ready and laying it out change nothing: the drawing, its undo steps and
+/// the session's revision stay as they were.
+#[test]
+fn a_dragged_dimensions_scene_is_its_scene_after_the_move() {
+    fn alone(s: &Session, id: u64) -> Value {
+        let d = s.drawing("test").unwrap().clone();
+        let dimension = d.dimension(id).unwrap();
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        let read = sessions.read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions).unwrap();
+        let (.., scene) = alone_on_sheet(s, &d, dimension, &read[0]).unwrap_or_else(|why| panic!("{why:?}"));
+        serde_json::to_value(scene).unwrap()
+    }
+    fn dragged_and_moved(s: &mut Session, view: u64, kind: Value, by: Vec2, what: &str) {
+        let id = ids::decode(add(s, view, kind)["dimension"].as_str().unwrap()).unwrap();
+        let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len(), s.revision);
+        let drag = DimensionDrag::new(s, id).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let shown = serde_json::to_value(drag.scene(by).unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap();
+        let after = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len(), s.revision);
+        assert_eq!(after, before, "{what}: making it ready and laying it out change nothing");
+        let reply = run(s, "drawing.object.move", json!({"objects": [ids::encode(id)], "by_mm": [by.x, by.y]}));
+        assert!(reply.get("not_moved").is_none(), "{what}: {reply}");
+        assert_eq!(shown, alone(s, id), "{what}: the drag shows what the move draws");
+    }
+    let (mut s, view) = holed_front_view();
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
+    dragged_and_moved(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), Vec2::new(15.0, 12.0), "a length");
+    dragged_and_moved(&mut s, view, json!({"radial": {"edge": hole}}), Vec2::new(-20.0, 25.0), "a diameter");
+    dragged_and_moved(&mut s, view, json!({"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}), Vec2::new(5.0, 8.0), "an angle");
+    dragged_and_moved(&mut s, view, json!({"faces": {"a": [0, 20, 15], "b": [80, 20, 15]}}), Vec2::new(10.0, 8.0), "between faces");
+
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 30.0}}));
+    dragged_and_moved(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), Vec2::new(12.0, 10.0), "on a turned view");
+
+    let (mut s, view) = front_view();
+    let breaks = json!({"view": ids::encode(view), "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 20, "end": 60, "gap_mm": 5}]});
+    run(&mut s, "drawing.view.break", breaks);
+    let across = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    dragged_and_moved(&mut s, view, across, Vec2::new(6.0, 9.0), "on a broken view");
+}
+
+/// A drag reads its dimension once and sets its text once, when it is made ready; laid out again and
+/// again as the pointer moves, it reads nothing and sets no text. The move command reads and sets
+/// once too, where it read twice and set the text three times.
+#[test]
+fn a_dimension_drag_reads_its_dimension_once() {
+    use crate::drawing_dimension_paper::dimension_texts;
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    drag_reads::take();
+    dimension_texts::take();
+    let drag = DimensionDrag::new(&s, id).unwrap();
+    assert_eq!((drag_reads::take(), dimension_texts::take()), (1, 1), "made ready: read once, its text set once");
+    for k in 0..20 {
+        drag.scene(Vec2::new(f64::from(k), 0.5 * f64::from(k))).unwrap();
+    }
+    assert_eq!((drag_reads::take(), dimension_texts::take()), (0, 0), "laid out 20 times: nothing read or set again");
+    run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [5, 4]}));
+    assert_eq!((drag_reads::take(), dimension_texts::take()), (1, 1), "the move reads once and sets its text once");
+}
+
+/// A chain's texts sit on its members, so a drag of one of them is refused in the words edit's
+/// `text_to_mm` refuses it in.
+#[test]
+fn a_chains_text_drag_is_refused_in_its_own_words() {
+    let (mut s, view) = front_view();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}));
+    let drag = DimensionDrag::new(&s, ids::decode(chain["dimension"].as_str().unwrap()).unwrap()).unwrap();
+    let why = drag.ready.at(Drag::Text(Vec2::new(200.0, 190.0)), Some(&drag.text)).unwrap_err().to_string();
+    assert!(why.contains("a chain's or a set's texts sit on their members: drag its line"), "{why}");
+}
+
+/// A dimension whose text waits for a font to fall back to has no size to drag by yet: made ready, its
+/// place and its scene are refused in those words, and the move leaves it where it is and says why,
+/// with no undo step. The character is this test's alone.
+#[test]
+fn a_text_waiting_for_its_font_is_not_dragged() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    // Held back, so the drag sees the text waiting however fast the search thread is.
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{30fe}');
+    edit(&mut s, &added["dimension"], json!({"override_text": "\u{30fe} 80"}));
+    let drag = DimensionDrag::new(&s, id).unwrap();
+    let by = Vec2::new(5.0, 4.0);
+    for why in [drag.place(by).err(), drag.scene(by).err()] {
+        let why = why.map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains(TEXT_WAITS), "{why}");
+    }
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": [added["dimension"]], "by_mm": [by.x, by.y]}));
+    assert_eq!(reply["not_moved"][0]["why"], TEXT_WAITS, "{reply}");
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before, "nothing moved, no undo step");
+    drop(hold);
+}
+
 /// A dimension on a view turned 90° keeps reading the same value (#13044's acceptance): the box's 80
 /// mm width, measured horizontally on the view's own axes. Its line turns with the view, so it runs up
 /// the sheet, and its text reads along it, up. Turned 180°, its line is horizontal again on the other

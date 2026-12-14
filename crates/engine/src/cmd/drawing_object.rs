@@ -20,7 +20,7 @@ use crate::schema::drawing_object::{MoveParams, MoveResult, NotMoved};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
-const MOVE: &str = "drawing.object.move";
+pub(super) const MOVE: &str = "drawing.object.move";
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 
 /// The most a call moves: the things of a busy sheet, and a bit.
@@ -115,7 +115,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         let went = if let Some(dimension) = original.dimension(id) {
             match way(Some(dimension.view)) {
                 None => true,
-                Some(way) => match super::drawing_dimension::text_moved(s, &staged, id, way, MOVE) {
+                Some(way) => match super::drawing_dimension::DimensionDrag::of(s, &staged, id, MOVE).and_then(|drag| drag.place(way)) {
                     Ok(placed) => {
                         texts.push((id, placed));
                         true

@@ -26,12 +26,15 @@ use solidcraft_geom::prelude::*;
 
 use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::annotate::EndStyle;
-use solidcraft_sketch::PaperFonts;
+use solidcraft_sketch::{PaperFonts, TextStyle};
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
-use crate::drawing_scene::{NO_PLACE, moved};
+use crate::drawing_dimension_paper::{
+    Drag, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out, paper_group,
+    set_dimension_text,
+};
+use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
@@ -284,7 +287,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if let Some(drag) = drag {
         let mut staged = record.clone();
         staged.add_dimensions([Arc::new(dimension.clone())]);
-        (dimension.offset_mm, dimension.text) = drag_on_sheet(s, &staged, id, drag, ADD)?;
+        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, id, ADD)?.at(drag, None)?;
     }
     s.edit_drawing(ADD, |d| {
         d.add_dimensions([Arc::new(dimension)]);
@@ -795,7 +798,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if let Some(drag) = drag {
-            placed = Some(drag_on_sheet(s, &staged, id, drag, EDIT)?);
+            placed = Some(Ready::of(s, &staged, id, EDIT)?.at(drag, None)?);
         }
     }
     let changed = s.edit_drawing(EDIT, |d| change(d, id, set, targets, placed, tolerance))?;
@@ -843,45 +846,89 @@ fn drag_asked(set: &DimensionSet) -> Result<Option<Drag>> {
     Ok(Some(drag))
 }
 
-/// The offset and text place that put dimension `id` of `d` where `drag`, a point of its sheet, puts it
-/// ([`dragged`]): read on the session its view draws from and laid out through its view's frame, as
-/// inspect's layout and the sheet are. Refused in their words when its view isn't drawn or it has no
-/// place there, and when the drag can't place it.
-fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Result<(f64, TextPlace)> {
-    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
-    let read = crate::drawing_view::ViewSessions::new(s)
-        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
-        .map_err(|e| bad(cmd, e.to_string()))?;
-    let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
-    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).map_err(|why| bad(cmd, why))?;
-    let lettering = PaperFonts::new(&d.font, &d.language, false);
-    // What an ordinate set's leaders stand off, as its layout reads it.
-    let drawn =
-        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
-    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
-    let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, dimension);
-    dragged(
-        dimension,
-        &r,
-        &on.frame,
-        on.rotation,
-        on.breaks.as_ref(),
-        TextDirection::of(d),
-        &lettering,
-        shape,
-        drag.seen_from(on.centre),
-        text_height_mm,
-    )
-    .map_err(|why| {
-        let words = match why {
-            NotDragged::NoPlace => NO_PLACE,
-            NotDragged::MemberTexts => "a chain's or a set's texts sit on their members: drag its line",
-            NotDragged::BetweenEnds => "the dimension line cannot be placed between the measured ends. Place it past an end.",
-            NotDragged::WithinSet => "a set's lines stand outside what it measures: drag past its outermost point on one side",
-            NotDragged::TextWaits => TEXT_WAITS,
+/// Dimension `id` of a drawing made ready for a drag ([`Ready::at`]): read on the session its view
+/// draws from and placed through its view's frame, as inspect's layout and the sheet read and place
+/// it. What `drawing.dimension.add` and `.edit` drag by, and a [`DimensionDrag`] lays out from.
+struct Ready {
+    /// The command it is refused as.
+    cmd: &'static str,
+    dimension: Dimension,
+    read: Resolved,
+    on: crate::drawing_view::ViewOnSheet,
+    /// What an ordinate set's leaders stand off, as its layout reads it: read only for one.
+    shape: Option<ShapeNow>,
+    /// Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
+    lettering: PaperFonts,
+    text_height_mm: f64,
+    direction: TextDirection,
+}
+
+impl Ready {
+    /// Dimension `id` of `d` read and placed, refused as `cmd` in the sheet's words when it isn't read
+    /// or its view isn't drawn.
+    fn of(s: &Session, d: &Drawing, id: u64, cmd: &'static str) -> Result<Ready> {
+        #[cfg(test)]
+        drag_reads::count();
+        let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
+        let read = crate::drawing_view::ViewSessions::new(s)
+            .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+            .map_err(|e| bad(cmd, e.to_string()))?;
+        let read = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
+        let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).map_err(|why| bad(cmd, why))?;
+        let ordinate = matches!(dimension.kind, DimensionKind::Ordinate { .. });
+        Ok(Ready {
+            cmd,
+            dimension: dimension.clone(),
+            read,
+            on,
+            shape: if ordinate { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None },
+            lettering: PaperFonts::new(&d.font, &d.language, false),
+            text_height_mm: crate::drawing_dimension_paper::text_height_mm(d, dimension),
+            direction: TextDirection::of(d),
+        })
+    }
+
+    /// The offset and text place that put it where `drag`, a point of its sheet, puts it
+    /// ([`crate::drawing_dimension_paper::dragged`]), its text's size from `text` when kept, or else
+    /// set when the drag needs it. Refused in the drag's words when it can't place it there.
+    fn at(&self, drag: Drag, text: Option<&Text>) -> Result<(f64, TextPlace)> {
+        let half = || match text {
+            Some(text) => half_of(text),
+            None => half_of(&set_dimension_text(&self.read, &self.lettering, self.text_height_mm)),
         };
-        bad(cmd, words)
-    })
+        let on = &self.on;
+        let shape = ShapeNow::shape(self.shape.as_ref());
+        dragged_with(&self.dimension, &self.read, &on.frame, on.rotation, on.breaks.as_ref(), self.direction, shape, drag.seen_from(on.centre), &half)
+            .map_err(|why| {
+                let words = match why {
+                    NotDragged::NoPlace => NO_PLACE,
+                    NotDragged::MemberTexts => "a chain's or a set's texts sit on their members: drag its line",
+                    NotDragged::BetweenEnds => "the dimension line cannot be placed between the measured ends. Place it past an end.",
+                    NotDragged::WithinSet => "a set's lines stand outside what it measures: drag past its outermost point on one side",
+                    NotDragged::TextWaits => TEXT_WAITS,
+                };
+                bad(self.cmd, words)
+            })
+    }
+}
+
+/// Counts the dimensions [`Ready::of`] reads on this thread, for tests of what a drag reads again.
+#[cfg(test)]
+pub(crate) mod drag_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        READ.with(|read| read.set(read.get() + 1));
+    }
+
+    /// The reads since the last ask.
+    pub(crate) fn take() -> usize {
+        READ.with(|read| read.replace(0))
+    }
 }
 
 /// A new radial dimension's default from its arc as read (its centre, start and middle): a diameter
@@ -1109,20 +1156,92 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
     }
 }
 
-/// The offset and text place that move dimension `id` of `d`'s text by `by` on paper: from where its
-/// text's centre is now, as inspect lays it out, by the drag that `drawing.dimension.edit`'s
-/// `text_to_mm` is ([`drag_on_sheet`]). Refused in the drag's words where it can't go, such as a
-/// chain's texts, which sit on its members.
-pub(super) fn text_moved(s: &Session, d: &Drawing, id: u64, by: Vec2, cmd: &str) -> Result<(f64, TextPlace)> {
-    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
-    let read = crate::drawing_view::ViewSessions::new(s)
-        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
-        .map_err(|e| bad(cmd, e.to_string()))?;
-    let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
-    let (paper, centre, _) = alone_on_sheet(s, d, dimension, &r).map_err(|why| bad(cmd, why.unwrap_or_else(|| NO_PLACE.to_owned())))?;
-    let corners = paper.layout.text_boxes.first().ok_or_else(|| bad(cmd, "its text has no box on the sheet to move"))?;
-    let text = corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + centre;
-    drag_on_sheet(s, d, id, Drag::Text(text + by), cmd)
+/// One dimension of a drawing made ready to drag on its sheet: read once on the session its view draws
+/// from, its view placed once, its texts set once and laid out once where it is. [`DimensionDrag::place`]
+/// and [`DimensionDrag::scene`] are then arithmetic and one layout, so the window follows the pointer
+/// with them; and `drawing.object.move` places with the same `place`, so what the drag shows is what
+/// the release does.
+pub struct DimensionDrag {
+    ready: Ready,
+    /// Its own text, as its layout sets it ([`set_dimension_text`]).
+    text: Text,
+    /// A chain's or a set's members' texts and an ordinate set's origin's, each by what it reads.
+    members: Vec<(String, Text)>,
+    /// Where its text's centre is on the sheet now, or why it has none to move, in inspect's words.
+    text_at: std::result::Result<Vec2, String>,
+}
+
+impl DimensionDrag {
+    /// Dimension `id` of the drawing open made ready to drag, refused as `drawing.object.move` refuses
+    /// to move it.
+    pub fn new(s: &Session, id: u64) -> Result<DimensionDrag> {
+        DimensionDrag::of(s, s.drawing(super::drawing_object::MOVE)?, id, super::drawing_object::MOVE)
+    }
+
+    /// Dimension `id` of `d` (the drawing open, or a staged copy of it) made ready to drag, refused as `cmd`.
+    pub(super) fn of(s: &Session, d: &Drawing, id: u64, cmd: &'static str) -> Result<DimensionDrag> {
+        let ready = Ready::of(s, d, id, cmd)?;
+        let (cap_mm, lettering) = (ready.text_height_mm, &ready.lettering);
+        let text = set_dimension_text(&ready.read, lettering, cap_mm);
+        let mut reads: Vec<String> = ready.read.members.iter().map(|member| member.text.clone()).collect();
+        if matches!(ready.dimension.kind, DimensionKind::Ordinate { .. }) {
+            reads.push(ORIGIN_TEXT.to_owned());
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        let members = reads
+            .into_iter()
+            .map(|said| {
+                let set = Text::set(Some(said.as_str()), cap_mm, lettering, &TextStyle::default());
+                (said, set)
+            })
+            .collect();
+        let mut drag = DimensionDrag { ready, text, members, text_at: Err(String::new()) };
+        drag.text_at = drag.text_centre();
+        Ok(drag)
+    }
+
+    /// `dimension` (this one, perhaps placed elsewhere) laid out as the sheet lays it out, from its
+    /// kept read, view place and texts.
+    fn laid(&self, dimension: &Dimension) -> Option<OnPaper> {
+        let r = &self.ready;
+        let set = |said: Option<&str>| match self.members.iter().find(|(text, _)| Some(text.as_str()) == said) {
+            Some((_, kept)) => kept.clone(),
+            None => Text::set(said, r.text_height_mm, &r.lettering, &TextStyle::default()),
+        };
+        let text = || self.text.clone();
+        let (on, shape) = (&r.on, ShapeNow::shape(r.shape.as_ref()));
+        laid_out(dimension, &r.read, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, r.direction, shape, r.text_height_mm, &set, &text)
+    }
+
+    /// Where its text's centre is on the sheet as it is laid out now, or why it has none to move, as
+    /// inspect's layout says it ([`alone_on_sheet`]).
+    fn text_centre(&self) -> std::result::Result<Vec2, String> {
+        let paper = self.laid(&self.ready.dimension).ok_or_else(|| NO_PLACE.to_owned())?;
+        alone_scene(&paper, self.ready.on.centre, self.ready.on.size)?;
+        let corners = paper.layout.text_boxes.first().ok_or_else(|| "its text has no box on the sheet to move".to_owned())?;
+        Ok(corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + self.ready.on.centre)
+    }
+
+    /// The offset and text place that move its text by `by` on paper from where it is now, by the drag
+    /// that `drawing.dimension.edit`'s `text_to_mm` is. Refused in the drag's words where it can't go,
+    /// such as a chain's texts, which sit on its members.
+    pub fn place(&self, by: Vec2) -> Result<(f64, TextPlace)> {
+        match &self.text_at {
+            Ok(at) => self.ready.at(Drag::Text(*at + by), Some(&self.text)),
+            Err(why) => Err(bad(self.ready.cmd, why.clone())),
+        }
+    }
+
+    /// It alone on its sheet, moved by `by` ([`DimensionDrag::place`]) and drawn exactly as the sheet
+    /// draws it once the move is made: what the window shows while it is dragged. It reads nothing and
+    /// sets no text.
+    pub fn scene(&self, by: Vec2) -> Result<Scene> {
+        let (offset_mm, text) = self.place(by)?;
+        let there = Dimension { offset_mm, text, ..self.ready.dimension.clone() };
+        let paper = self.laid(&there).ok_or_else(|| bad(self.ready.cmd, NO_PLACE))?;
+        alone_scene(&paper, self.ready.on.centre, self.ready.on.size).map_err(|why| bad(self.ready.cmd, why))
+    }
 }
 
 /// Dimension `id` of `d` given `offset` and `text`, as a drag places them.
