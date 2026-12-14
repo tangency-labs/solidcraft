@@ -143,14 +143,15 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
             kept.push(KeptComponent { component: c.id, name: c.name.clone(), why });
             continue;
         }
-        // Two components of one name get files of their own: `Plate.scprt`, `Plate (2).scprt`.
+        // Two components of one name get files of their own: `Plate.scprt`, `Plate (2).scprt`. One
+        // name is what a disk that ignores case and Unicode form takes it for.
         let stem = file_stem(&c.name);
         let mut n = 1;
         let file = loop {
             let name = if n == 1 { format!("{stem}.{}", solidcraft_io::PART_EXT) } else { format!("{stem} ({n}).{}", solidcraft_io::PART_EXT) };
             let file = folder.join(name);
             // Never the design's own file, nor one it links: those get another name.
-            if taken.insert(file.to_string_lossy().to_lowercase()) && super::component_link::file_in_use(s, &file).is_none() {
+            if taken.insert(solidcraft_io::vfs::name_key(&file.to_string_lossy())) && super::component_link::file_in_use(s, &file).is_none() {
                 break file;
             }
             n += 1;

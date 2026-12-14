@@ -552,12 +552,23 @@ fn end_across_bevel(b: &ModelBody, face: usize, own: &CylinderFace, name: &str) 
 pub(super) fn named_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: Option<&str>) -> Result<Option<Round>> {
     let nf = named_face(doc, st, component, pick, face)?;
     let Some(own) = nf.own_round() else { return Ok(None) };
-    let chosen = end
-        .and_then(|name| {
-            end_named(nf.body, nf.face, &own, name).or_else(|| (!own.is_cone()).then(|| end_across_bevel(nf.body, nf.face, &own.cyl, name)).flatten())
-        })
-        .unwrap_or_else(|| end_by_pick(&nf, &own, pick));
+    let chosen = end.and_then(|name| end_by_name(&nf, &own, name)).unwrap_or_else(|| end_by_pick(&nf, &own, pick));
     Ok(Some(own.at_end(chosen, &nf.offset)))
+}
+
+/// The end of named round face `own` whose rim meets the face called `name`, directly or across
+/// an added chamfer or fillet; `None` when neither rim does.
+fn end_by_name(nf: &NamedFace, own: &RoundFace, name: &str) -> Option<(f64, f64)> {
+    end_named(nf.body, nf.face, own, name).or_else(|| (!own.is_cone()).then(|| end_across_bevel(nf.body, nf.face, &own.cyl, name)).flatten())
+}
+
+/// Whether a rim of the round face called `face` meets the face called `end`, as
+/// [`named_round`] looks for it (`false`: it takes the end nearer `pick` instead). `None` when
+/// the face is gone or not round.
+pub(super) fn named_end_meets(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: &str) -> Option<bool> {
+    let nf = named_face(doc, st, component, pick, face).ok()?;
+    let own = nf.own_round()?;
+    Some(end_by_name(&nf, &own, end).is_some())
 }
 
 /// A conical round face at `pick` (component coordinates) and its circular rim end nearer `pick`,
