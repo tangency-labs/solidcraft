@@ -97,10 +97,10 @@ pub const MAX_REGULARITY_PATCHES: usize = 20_000;
 
 #[cfg(test)]
 thread_local! {
-    /// The quarters the last [`certify_regular_on`] on this thread put back to search that
-    /// were the whole box they came from: tests count the work spent on a box the parameters
-    /// cannot split.
-    static COPIES_SEARCHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The halves of boxes as narrow as the parameters go in one direction that the last
+    /// [`certify_regular_on`] on this thread put back to search: tests count the work spent
+    /// next to a point the parameters cannot split.
+    static NARROW_HALVES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 /// The degree of a certified offset in both directions.
 const DEGREE: usize = 3;
@@ -2856,6 +2856,16 @@ impl Geometry {
         })
     }
 
+    /// The halves in one direction, as [`RegularityForms::halves`].
+    fn halves(&self, along_u: bool) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            p: self.p.each_ref().map(|c| c.half(along_u, upper)),
+            w: self.w.as_ref().map(|w| w.half(along_u, upper)),
+            frob: self.frob.half(along_u, upper),
+        };
+        [r(false), r(true)]
+    }
+
     /// The four quarters, in [`RegularityForms::quarters`]' order.
     fn quarters(&self) -> [Self; 4] {
         let r = |upper_u: bool, upper_v: bool| Self {
@@ -3343,6 +3353,18 @@ impl RegularityForms {
         self.q0.f.eval(0.5, 0.5) - x * self.q1.f.eval(0.5, 0.5)
     }
 
+    /// The lower and upper halves of the patch in one direction (`along_u`), the other whole:
+    /// where a box's middle rounds to an end in one direction, it is split in the other only.
+    fn halves(&self, along_u: bool) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            q0: self.q0.half(along_u, upper),
+            q1: self.q1.half(along_u, upper),
+            x2: self.x2.half(along_u, upper),
+            pole_factored: self.pole_factored,
+        };
+        [r(false), r(true)]
+    }
+
     fn quarters(&self) -> [Self; 4] {
         let r = |upper_u: bool, upper_v: bool| Self {
             q0: self.q0.quarter(upper_u, upper_v),
@@ -3485,6 +3507,17 @@ impl FaceRegion for WholeBox {
 /// parameter box, whether it lies on the face whole, and its first box's larger side.
 type RegularityEntry = (f64, RegularityForms, Option<Geometry>, [f64; 4], bool, f64);
 
+/// How many splits in all one proof of [`certify_regular_on`] makes of boxes that are as narrow as the
+/// parameters go in one direction (#3447). Such a box's middle rounds to an end there, so it is
+/// split in the other direction only, its halves keeping its range in the narrow one: their
+/// forms are true halves of the patch, so a narrow patch that is regular still proves regular,
+/// as it did when every quarter was searched. Next to a point where the normal vanishes none of
+/// them certifies, and the splits would go on until the budget is spent; past this many, a
+/// narrow box is left uncertified. The count is shared by the whole proof, not kept per chain
+/// of splits: each split makes two halves, so a cap per chain would still let the work grow
+/// as two to the power of the cap. Shared, it bounds the halves to twice the cap.
+const MAX_COLLAPSED_SPLITS: usize = 32;
+
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
 /// covers: the patches proved off the face are left out, a fold counts only at a point
 /// proved on the face, and the largest wall is the smallest radius of curvature on the face
@@ -3541,11 +3574,12 @@ pub fn certify_regular_on(
     let mut examined = 0usize;
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
-    // a patch not searched in full: its box is as small as the parameters go in a direction,
-    // so a quarter was left out or none could be split off
+    // a patch left uncertified: its box is as small as the parameters go in both directions, or
+    // in one once the proof has made MAX_COLLAPSED_SPLITS such splits
     let mut unsplittable = false;
+    let mut narrow_splits = 0usize;
     #[cfg(test)]
-    COPIES_SEARCHED.with(|c| c.set(0));
+    NARROW_HALVES.with(|c| c.set(0));
     while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
         k.check_cancelled(OP)?;
         examined += 1;
@@ -3566,45 +3600,62 @@ pub fn certify_regular_on(
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
         }
-        let ranges = [
-            [u0, um, v0, vm],
-            [um, u1, v0, vm],
-            [u0, um, vm, v1],
-            [um, u1, vm, v1],
-        ];
-        let searched = searched_quarters(&ranges);
-        if searched.contains(&false) {
-            // A quarter left out still holds half of this patch's polynomial: the forms are split
-            // at their own middle, and only the range's label, rounded to the parameters,
-            // collapsed. That half is not searched, so the face is not proved regular.
-            unsplittable = true;
-        }
-        if searched
-            .iter()
-            .zip(&ranges)
-            .all(|(&s, r)| !s || *r == range)
-        {
-            // No quarter is smaller than the box: the parameters cannot split it, and it is
-            // searched no further (#3447: where a round runs out its net has no normal, and
-            // 59,868 copies of that one patch spent the budget, 12 s a proof). It stays
-            // uncertified, so the face is not proved regular; the other patches are still
-            // searched for a fold.
+        let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
+        if !split_u && !split_v {
+            // The parameters cannot split the box in either direction, and it is searched no
+            // further (#3447: where a round runs out its net has no normal, and 59,868 copies
+            // of that one patch spent the budget, 12 s a proof). It stays uncertified, so the
+            // face is not proved regular; the other patches are still searched for a fold.
             unsplittable = true;
             continue;
         }
-        let mut quarters: Vec<RegularityEntry> = Vec::with_capacity(4);
-        let parts = geometry
-            .as_ref()
-            .map(|g| g.quarters().map(Some))
-            .unwrap_or_default();
-        for (((q, g), r), _) in forms
-            .quarters()
-            .into_iter()
-            .zip(parts)
-            .zip(ranges)
-            .zip(searched)
-            .filter(|(_, searched)| *searched)
-        {
+        let narrow = !(split_u && split_v);
+        if narrow {
+            if narrow_splits >= MAX_COLLAPSED_SPLITS {
+                unsplittable = true;
+                continue;
+            }
+            narrow_splits += 1;
+        }
+        let parts: Vec<(RegularityForms, Option<Geometry>, [f64; 4])> = if narrow {
+            // split where the box still has width, its range kept whole in the other direction
+            let ranges = if split_u {
+                [[u0, um, v0, v1], [um, u1, v0, v1]]
+            } else {
+                [[u0, u1, v0, vm], [u0, u1, vm, v1]]
+            };
+            let geometries = geometry
+                .as_ref()
+                .map(|g| g.halves(split_u).map(Some))
+                .unwrap_or_default();
+            forms
+                .halves(split_u)
+                .into_iter()
+                .zip(geometries)
+                .zip(ranges)
+                .map(|((q, g), r)| (q, g, r))
+                .collect()
+        } else {
+            let ranges = [
+                [u0, um, v0, vm],
+                [um, u1, v0, vm],
+                [u0, um, vm, v1],
+                [um, u1, vm, v1],
+            ];
+            let geometries = geometry
+                .as_ref()
+                .map(|g| g.quarters().map(Some))
+                .unwrap_or_default();
+            forms
+                .quarters()
+                .into_iter()
+                .zip(geometries)
+                .zip(ranges)
+                .map(|((q, g), r)| (q, g, r))
+                .collect()
+        };
+        let mut quarters: Vec<RegularityEntry> = Vec::new();
+        for (q, g, r) in parts {
             let place = if inside {
                 Place::Inside
             } else {
@@ -3612,8 +3663,8 @@ pub fn certify_regular_on(
             };
             if place != Place::Outside {
                 #[cfg(test)]
-                if r == range {
-                    COPIES_SEARCHED.with(|c| c.set(c.get() + 1));
+                if narrow {
+                    NARROW_HALVES.with(|c| c.set(c.get() + 1));
                 }
                 quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
             }
@@ -3651,29 +3702,6 @@ pub fn certify_regular_on(
     } else {
         Regularity::NotCertified
     })
-}
-
-/// Which of a box's four quarters `ranges` [`certify_regular_on`] searches: each but one that
-/// lies inside another quarter, or is a copy of an earlier one. Where a box is as narrow as the
-/// parameters go in a direction, its middle there falls on an end, so a quarter's range is a side
-/// of zero width inside the one beside it, or the box itself (#3447). Its forms are still half of
-/// the patch's, so a box with a quarter left out is not searched in full, and the caller does not
-/// call the face regular.
-fn searched_quarters(ranges: &[[f64; 4]; 4]) -> [bool; 4] {
-    let within = |inner: &[f64; 4], outer: &[f64; 4]| {
-        let [a0, a1, b0, b1] = *inner;
-        let [c0, c1, d0, d1] = *outer;
-        c0 <= a0 && a1 <= c1 && d0 <= b0 && b1 <= d1
-    };
-    let mut searched = [true; 4];
-    for ((i, r), s) in ranges.iter().enumerate().zip(searched.iter_mut()) {
-        // a quarter held by another one, or the same as an earlier one, is left out
-        *s = !ranges
-            .iter()
-            .enumerate()
-            .any(|(j, o)| j != i && within(r, o) && (o != r || j < i));
-    }
-    searched
 }
 
 /// The point of the face `net` at `(u, v)`: the middle of its enclosure, `None` where that
@@ -5461,8 +5489,10 @@ mod tests {
     /// patch x = u² - v², y = 2uv, whose normal is 4(u² + v²) long; a round's run-out in the
     /// issue), the boxes about it shrink until the parameters cannot split them, and such a box
     /// was put back to search as a copy of itself, again and again (on the issue's round,
-    /// 59,868 copies of one patch, 12 s a proof). None is put back now: the face stays not
-    /// certified, as before. On the old code this test fails with thousands of copies.
+    /// 59,868 copies of one patch, 12 s a proof). Now such a box is split only where it still has
+    /// width, for at most [`MAX_COLLAPSED_SPLITS`] splits in all: the face stays not certified,
+    /// as before, after a few dozen halves. On the old code this test fails with thousands of
+    /// copies.
     #[test]
     fn a_box_the_parameters_cannot_split_is_not_searched_again() {
         // u² and v² in the quadratic Bernstein basis are [0, 0, 1]; u and v are [0, 1/2, 1]
@@ -5484,19 +5514,18 @@ mod tests {
             certify_regular(&k, &patch, 0.5, None).unwrap(),
             Regularity::NotCertified
         );
-        let copies = COPIES_SEARCHED.with(core::cell::Cell::get);
-        assert_eq!(
-            copies, 0,
-            "{copies} copies of an unsplittable box searched again"
+        let halves = NARROW_HALVES.with(core::cell::Cell::get);
+        assert!(
+            halves <= 4 * MAX_COLLAPSED_SPLITS,
+            "{halves} halves of narrow boxes searched"
         );
     }
 
     /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
-    /// patch above at its corner. Its middle in u rounds to an end, so the quarters on that side
-    /// are left out, while their forms are half of the patch's and hold the corner. The face is
-    /// therefore not proved regular, and no copy is searched. `main` gives the same answer
-    /// (`NotCertified`) only once its 20,000-patch budget is spent, in about 8.6 s in a debug test
-    /// build.
+    /// patch above at its corner. Its middle in u rounds to an end, so it is split in v only, and
+    /// the half holding the corner never certifies: after [`MAX_COLLAPSED_SPLITS`] such splits in all it
+    /// is left, and the face is not proved regular. `main` gives the same answer (`NotCertified`)
+    /// only once its 20,000-patch budget is spent, in about 8.6 s in a debug test build.
     #[test]
     fn a_quarter_left_out_keeps_the_face_from_being_proved_regular() {
         let square = [0.0, 0.0, 1.0];
@@ -5519,8 +5548,41 @@ mod tests {
             certify_regular(&k, &patch, 0.5, None).unwrap(),
             Regularity::NotCertified
         );
-        let copies = COPIES_SEARCHED.with(core::cell::Cell::get);
-        assert_eq!(copies, 0, "{copies} copies searched");
+        let halves = NARROW_HALVES.with(core::cell::Cell::get);
+        assert!(
+            halves <= 2 * MAX_COLLAPSED_SPLITS,
+            "{halves} halves of narrow boxes searched"
+        );
+    }
+
+    /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
+    /// still proves `Regular`, as on `main`. Its forms prove positive only once split in u,
+    /// while its middle in v rounds to an end; its halves in u keep its range in v, and their
+    /// forms are true halves of the patch. The parabola's apex radius is 10, so the offsets
+    /// at 5 and 9.5 towards the centre are regular. A version that left out a collapsed
+    /// quarter and gave up on the box answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_one_direction_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow =
+            Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], vec![1., 1., h, h]).unwrap();
+        let k = Kernel::default();
+        for d in [5.0, 9.5] {
+            assert_eq!(
+                certify_regular(&k, &narrow, d, None).unwrap(),
+                Regularity::Regular,
+                "d {d}"
+            );
+        }
+        assert!(matches!(
+            certify_regular(&k, &narrow, 11.0, None).unwrap(),
+            Regularity::Folds { .. }
+        ));
     }
 
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
