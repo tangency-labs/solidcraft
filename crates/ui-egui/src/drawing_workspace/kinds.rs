@@ -113,6 +113,8 @@ pub(crate) enum Grips {
     DetailRegion,
     /// A balloon's arrow tip, moved apart from its circle.
     BalloonTip,
+    /// A placed symbol: a turn about its insertion point and a scale there (#32740).
+    PlacedSymbol,
 }
 
 /// The grips record `object` of `drawing` shows when it is selected alone: none for a kind with none
@@ -126,12 +128,12 @@ pub(crate) fn grips(drawing: &Drawing, object: u64) -> Option<Grips> {
             _ => None,
         },
         RecordKind::Balloon => Some(Grips::BalloonTip),
+        RecordKind::PlacedSymbol => Some(Grips::PlacedSymbol),
         RecordKind::Dimension
         | RecordKind::Note
         | RecordKind::CentreMark
         | RecordKind::CentreLine
         | RecordKind::CentreCircle
-        | RecordKind::PlacedSymbol
         | RecordKind::SheetImage
         | RecordKind::RevisionTag
         | RecordKind::FeatureFrame
@@ -162,16 +164,16 @@ pub(crate) fn browser_row(kind: RecordKind) -> Option<BrowserRow> {
         RecordKind::Note => row(3, "note", ""),
         RecordKind::SheetImage => row(4, "image", ""),
         RecordKind::RevisionTag => row(5, "revision_tag", ""),
+        RecordKind::PlacedSymbol => row(6, "placed_symbol", ""),
         // Views are listed as a tree of their own, each under the view it is projected from.
         RecordKind::View => None,
         // Not listed yet, so they have no Open either (#32740): GD&T frames and datums, centre
-        // annotations, placed symbols, sheet sketches and their fills.
+        // annotations, sheet sketches and their fills.
         RecordKind::FeatureFrame
         | RecordKind::DatumFeature
         | RecordKind::CentreMark
         | RecordKind::CentreLine
         | RecordKind::CentreCircle
-        | RecordKind::PlacedSymbol
         | RecordKind::Sketch
         | RecordKind::Fill => None,
     }

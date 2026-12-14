@@ -1,12 +1,13 @@
 //! Grips on a drawing sheet (#32740): the handles of what is selected alone, written once for every
-//! kind that has them: a section's cutting line ([`cut_line`]), a detail's region ([`detail_region`])
-//! and a balloon's arrow tip ([`balloon_tip`]). A kind says where its handles are on paper, how a drag
-//! of each reshapes it, and what its release sends or why the drawing would refuse it ([`GripSet`]).
-//! This module takes the press, follows the pointer with nothing sent, previews the shape (in the
-//! error colour, with the rule's words, while the drawing would refuse it) and on release runs the
-//! kind's one command: one undo step, or a status line saying why nothing was sent. Esc, an undo,
-//! another selection or the pan and zoom tools drop the drag with nothing sent. The workspace's table
-//! of kinds says which record shows which grips ([`kinds::grips`]).
+//! kind that has them: a section's cutting line ([`cut_line`]), a detail's region ([`detail_region`]),
+//! a balloon's arrow tip ([`balloon_tip`]) and a placed symbol's turn and scale ([`symbol_grips`]). A
+//! kind says where its handles are on paper, how a drag of each reshapes it, and what its release
+//! sends or why the drawing would refuse it ([`GripSet`]). This module takes the press, follows the
+//! pointer with nothing sent, previews the shape (in the error colour, with the rule's words, while
+//! the drawing would refuse it) and on release runs the kind's one command: one undo step, or a status
+//! line saying why nothing was sent. Esc, an undo, another selection or the pan and zoom tools drop
+//! the drag with nothing sent. The workspace's table of kinds says which record shows which grips
+//! ([`kinds::grips`]).
 use cad_values::Vec2;
 use egui::{Align2, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::Value;
@@ -17,7 +18,7 @@ use solidcraft_engine::{
 };
 use solidcraft_theme::Tokens;
 
-use super::{OnScreen, balloon_tip, cut_line, detail_region};
+use super::{OnScreen, balloon_tip, cut_line, detail_region, symbol_grips};
 use crate::{SolveApp, drawing_workspace::kinds};
 
 /// How near the pointer must be to a handle to take it (screen points).
@@ -84,6 +85,7 @@ pub(super) enum Live {
     Cut(Drag<cut_line::Cut>),
     Region(Drag<detail_region::Region>),
     Tip(Drag<balloon_tip::Tip>),
+    Symbol(Drag<symbol_grips::Placed>),
 }
 
 /// The grips shown, of the record selected alone.
@@ -92,6 +94,7 @@ enum Shown {
     Cut(cut_line::Cut),
     Region(detail_region::Region),
     Tip(balloon_tip::Tip),
+    Symbol(symbol_grips::Placed),
 }
 
 /// What of the sheet the grips read: the drawing, what the sheet draws (its objects, its sections'
@@ -115,6 +118,7 @@ fn shown(app: &SolveApp, sheet: Sheet) -> Option<Shown> {
         kinds::Grips::CuttingLine => cut_line::Cut::of(sheet, *object).map(Shown::Cut),
         kinds::Grips::DetailRegion => detail_region::Region::of(sheet, *object).map(Shown::Region),
         kinds::Grips::BalloonTip => balloon_tip::Tip::of(sheet, *object).map(Shown::Tip),
+        kinds::Grips::PlacedSymbol => symbol_grips::Placed::of(sheet, *object).map(Shown::Symbol),
     }
 }
 
@@ -149,6 +153,7 @@ fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, 
         Some(Shown::Cut(set)) => take(app, set, at, screen, press, placed_under).map(Live::Cut),
         Some(Shown::Region(set)) => take(app, set, at, screen, press, placed_under).map(Live::Region),
         Some(Shown::Tip(set)) => take(app, set, at, screen, press, placed_under).map(Live::Tip),
+        Some(Shown::Symbol(set)) => take(app, set, at, screen, press, placed_under).map(Live::Symbol),
         None => None,
     };
     if let Some(live) = selected {
@@ -184,6 +189,7 @@ pub(super) fn follow(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Respons
         Live::Cut(drag) => follow_set(app, ui, response, at, drag).map(Live::Cut),
         Live::Region(drag) => follow_set(app, ui, response, at, drag).map(Live::Region),
         Live::Tip(drag) => follow_set(app, ui, response, at, drag).map(Live::Tip),
+        Live::Symbol(drag) => follow_set(app, ui, response, at, drag).map(Live::Symbol),
     }
 }
 
@@ -221,9 +227,11 @@ pub(super) fn paint(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, at: 
         (Shown::Cut(set), Some(Live::Cut(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Region(set), Some(Live::Region(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Tip(set), Some(Live::Tip(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
+        (Shown::Symbol(set), Some(Live::Symbol(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Cut(set), _) => paint_set(ui, painter, at, &set, None, hover),
         (Shown::Region(set), _) => paint_set(ui, painter, at, &set, None, hover),
         (Shown::Tip(set), _) => paint_set(ui, painter, at, &set, None, hover),
+        (Shown::Symbol(set), _) => paint_set(ui, painter, at, &set, None, hover),
     }
 }
 

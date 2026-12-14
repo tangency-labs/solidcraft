@@ -412,9 +412,54 @@ pub fn split_along(by: Vec2, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
     Some((slide, by - slide))
 }
 
+/// The scale and the turn (radians, anticlockwise positive, at most half a turn either way) about
+/// `centre` that take `from` to `to`: how much a handle dragged from `from` to `to` stretches and
+/// turns what it holds. None when either point is not apart from `centre`.
+#[must_use]
+pub fn scale_and_turn_about(centre: Vec2, from: Vec2, to: Vec2) -> Option<(f64, f64)> {
+    let (a, b) = (from - centre, to - centre);
+    let apart = |d: Vec2| d.len() > EPS && d.len().is_finite();
+    (apart(a) && apart(b)).then(|| (b.len() / a.len(), det::atan2(a.cross(b), a.dot(b))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handle dragged about a centre gives the stretch and the turn that take it there:
+    /// anticlockwise positive, clockwise negative, half a turn at most; a point on the centre gives
+    /// neither.
+    #[test]
+    fn a_drag_about_a_centre_gives_its_scale_and_turn() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let (c, from) = (Vec2::new(2.0, 1.0), Vec2::new(4.0, 1.0));
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(2.0, 5.0)).unwrap();
+        assert!(
+            (s - 2.0).abs() < 1e-12 && (t - FRAC_PI_2).abs() < 1e-12,
+            "{s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(3.0, 0.0)).unwrap();
+        assert!(
+            (s - 0.5f64.sqrt()).abs() < 1e-12 && (t + FRAC_PI_4).abs() < 1e-12,
+            "clockwise: {s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(0.0, 1.0)).unwrap();
+        assert!(
+            (s - 1.0).abs() < 1e-12 && (t - PI).abs() < 1e-12,
+            "half a turn: {s} {t}"
+        );
+        assert_eq!(
+            scale_and_turn_about(c, from, from),
+            Some((1.0, 0.0)),
+            "no move"
+        );
+        assert_eq!(scale_and_turn_about(c, c, from), None);
+        assert_eq!(scale_and_turn_about(c, from, c), None);
+        assert_eq!(
+            scale_and_turn_about(c, from, Vec2::new(f64::INFINITY, 1.0)),
+            None
+        );
+    }
 
     /// A move splits into its part along a line and its part square to it, which add up to the
     /// move, whichever way the line runs; a line whose ends meet splits nothing.

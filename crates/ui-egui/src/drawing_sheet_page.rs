@@ -32,6 +32,7 @@ mod balloon_tip;
 mod cut_line;
 mod detail_region;
 mod grips;
+mod symbol_grips;
 mod view_tools;
 
 use std::cell::RefCell;
