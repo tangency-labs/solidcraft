@@ -11,8 +11,9 @@
 //! for a pen.
 //!
 //! Which device is a pen comes from what X says about it: its XInput device type (`TABLET`,
-//! `STYLUS`, `ERASER`) or an absolute `Abs Pressure` axis, never its name. Touchscreens are left to
-//! winit's touch events.
+//! `STYLUS`, `ERASER`) or an absolute `Abs Pressure` axis, never its name. A device X calls a
+//! touchpad (`TOUCHPAD`, or `TOUCH` for a tablet's finger surface) stays the mouse, pressure axis or
+//! not. Touchscreens are left to winit's touch events.
 
 use std::collections::HashMap;
 
@@ -58,6 +59,8 @@ pub fn classify(type_name: Option<&str>, valuators: &[Valuator], direct_touch: b
     let source = match type_name {
         Some("ERASER") => Source::Eraser,
         Some("TABLET" | "STYLUS") => Source::Pen,
+        // A touchpad or a tablet's finger surface reports pressure too; it stays the mouse.
+        Some("TOUCHPAD" | "TOUCH") => Source::Mouse,
         _ if pressure.is_some() => Source::Pen,
         _ => Source::Mouse,
     };
@@ -327,8 +330,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A device is a pen when X's device type says so, or when it has an absolute pressure axis;
-    /// an eraser device is the eraser, a touchscreen is left to winit, and anything else is a mouse.
+    /// A device is a pen when X's device type says so, or when it has an absolute pressure axis and
+    /// X doesn't call it a touchpad; an eraser device is the eraser, a touchscreen is left to winit, and anything else is a mouse.
     #[test]
     fn devices_are_what_x_says_they_are() {
         let pressure = [Valuator { label: "Abs Pressure", axis: axis(2, 0.0, 1.0), absolute: true }];
@@ -338,6 +341,8 @@ mod tests {
         assert_eq!(classify(None, &pressure, false).unwrap().source, Source::Pen);
         assert_eq!(classify(Some("MOUSE"), &[], false).unwrap().source, Source::Mouse);
         assert_eq!(classify(Some("TOUCHPAD"), &[], false).unwrap().source, Source::Mouse);
+        assert_eq!(classify(Some("TOUCHPAD"), &pressure, false).unwrap().source, Source::Mouse);
+        assert_eq!(classify(Some("TOUCH"), &pressure, false).unwrap().source, Source::Mouse);
         let relative = [Valuator { label: "Abs Pressure", axis: axis(2, 0.0, 1.0), absolute: false }];
         assert_eq!(classify(None, &relative, false).unwrap().source, Source::Mouse);
         assert_eq!(classify(Some("TOUCHSCREEN"), &pressure, true), None);
