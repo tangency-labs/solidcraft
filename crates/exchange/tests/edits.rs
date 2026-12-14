@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 
 use common::*;
 use solidcraft_exchange::{
-    AppliedEdit, BodyName, Curve, Direction, Edit, Error, FeatureId, FeatureKind, Mm, Operation, Plane, Point, Surface, open, to_json,
+    AppliedEdit, BodyName, Curve, Direction, Edit, Error, FeatureId, FeatureKind, Mm, Operation, Options, Plane, Point, Surface, open, to_json,
 };
 
 fn plane(point: [f64; 3], normal: [f64; 3]) -> Plane {
@@ -43,6 +43,21 @@ fn features_list_their_kinds_dimensions_and_faces() {
     }
     let made = |id: FeatureId| body.faces.iter().filter(|f| f.features.first() == Some(&id)).count();
     assert_eq!((made(block.id), made(hole.id)), (6, 1));
+}
+
+/// An extrude of a sliver on a spline, picked span by span, after a parameter changed how many
+/// pieces of the spline bound it (`fixtures/spline-sliver.json`, built at `cal` = 6.08 mm, saved at
+/// 6.83 mm): the snapshot lists the one profile the extrude builds, the sliver, found by the order
+/// of its curves as the rebuild finds it, not every profile of the sketch. Its body is 2 mm of it.
+#[test]
+fn an_extrude_lists_the_profile_its_rebuild_finds() {
+    let s = open(include_bytes!("fixtures/spline-sliver.json")).unwrap().snapshot(&Options::default().with_mass(true)).unwrap();
+    let extrude = s.features.iter().find(|f| f.name == "E").unwrap();
+    let FeatureKind::Extrude { sketch: Some(sketch), distance: Some(Mm(distance)), .. } = &extrude.kind else { panic!("{:?}", extrude.kind) };
+    assert_eq!(sketch.profiles.len(), 1, "{:?}", sketch.profiles.iter().map(|p| (p.index, p.area)).collect::<Vec<_>>());
+    let sliver = &sketch.profiles[0];
+    let volume = s.bodies[0].mass.unwrap().volume;
+    assert!((volume - distance * sliver.area).abs() < 1e-3 * volume, "{volume} mm³ from {} mm² by {distance} mm", sliver.area);
 }
 
 /// A cylinder's axis is its expressions evaluated and normalized, as the model builds it (#18836).
