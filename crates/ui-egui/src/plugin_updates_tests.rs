@@ -440,3 +440,68 @@ fn the_store_build_never_checks_offers_or_downloads_plugin_updates() {
     assert!(h.app.plugin_updates.download.is_none() && h.app.plugin_updates.pending.is_none());
     assert!(h.app.plugin_install.ask.is_none());
 }
+
+// Managed document regression tests: injected fetches never use the network.
+fn managed_entry(bytes: &[u8], version: &str) -> Value {
+    use crate::policy::document::*;
+    json!([{ID:"gears", VERSION:version, URL:"https://example.org/gears.zip", SHA256:sha256(bytes)}])
+}
+
+#[test]
+fn managed_plugins_lifecycle() {
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join("plugins");
+    h.app.session.plugin_state.plugins_dir = Some(dir.clone());
+    let first = package("gears", "1.0.0");
+    crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&first, "1.0.0"), &|_, _, _| Ok(first.clone())).unwrap();
+    let installed = solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap();
+    assert!(crate::managed_plugins::owned(&dir.join("gears"), &installed.approval));
+    assert!(h.app.session.execute("plugin.remove", &json!({"id":"gears"})).is_err());
+    assert!(h.app.session.plugin_state.grants["gears"].folders.is_empty(), "document grants no folders");
+    let next = package("gears", "2.0.0");
+    crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&next, "2.0.0"), &|_, _, _| Ok(next.clone())).unwrap();
+    assert_eq!(solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "2.0.0");
+    let user = solidcraft_engine::plugin::install::unpack(&package("personal", "1.0.0")).unwrap();
+    solidcraft_engine::plugin::install::install(&user, &dir, false).unwrap();
+    crate::managed_plugins::reconcile(&mut h.app.session, &json!([]), &|_, _, _| Err("must not fetch".into())).unwrap();
+    assert!(!dir.join("gears").exists());
+    assert!(dir.join("personal").exists());
+    let user = solidcraft_engine::plugin::install::unpack(&first).unwrap();
+    solidcraft_engine::plugin::install::install(&user, &dir, false).unwrap();
+    crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&next, "2.0.0"), &|_, _, _| Err("must not fetch user plugin".into()))
+        .unwrap();
+    assert_eq!(solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "1.0.0");
+    crate::managed_plugins::reconcile(&mut h.app.session, &json!([]), &|_, _, _| Err("must not fetch".into())).unwrap();
+    assert!(dir.join("gears").exists());
+}
+
+#[test]
+fn managed_plugins_failures_keep_current() {
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join("plugins");
+    h.app.session.plugin_state.plugins_dir = Some(dir.clone());
+    let first = package("gears", "1.0.0");
+    crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&first, "1.0.0"), &|_, _, _| Ok(first.clone())).unwrap();
+    let next = package("gears", "2.0.0");
+    let section = managed_entry(&next, "2.0.0");
+    assert!(crate::managed_plugins::reconcile(&mut h.app.session, &section, &|_, _, _| Err("unreachable".into())).is_err());
+    assert!(crate::managed_plugins::reconcile(&mut h.app.session, &section, &|_, _, _| Ok(first.clone())).is_err(), "bad hash");
+    assert!(crate::managed_fetch::verify(b"oversized", &sha256(b"oversized"), 2).is_err());
+    assert!(
+        crate::managed_plugins::reconcile(&mut h.app.session, &section, &|_, _, max| Ok(vec![0; max + 1])).is_err(),
+        "oversized fetch is refused before unpacking"
+    );
+    let mut hostile = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    hostile.start_file("../escape", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut hostile, b"hostile").unwrap();
+    let hostile = hostile.finish().unwrap().into_inner();
+    assert!(crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&hostile, "2.0.0"), &|_, _, _| Ok(hostile.clone())).is_err());
+
+    for bytes in [b"hostile zip".to_vec(), vec![], b"PK\x03\x04".to_vec()] {
+        assert!(crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&bytes, "2.0.0"), &|_, _, _| Ok(bytes.clone())).is_err());
+    }
+    for section in [json!(null), json!({}), json!([null]), json!([{ "Id":"../escape" }])] {
+        assert!(crate::managed_plugins::reconcile(&mut h.app.session, &section, &|_, _, _| Err("must not fetch".into())).is_err());
+    }
+    assert_eq!(solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "1.0.0");
+}

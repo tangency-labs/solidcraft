@@ -82,6 +82,7 @@ const MAX_MANIFEST_BYTES: u64 = solidcraft_engine::plugin::MAX_MANIFEST_BYTES as
 #[derive(Clone, Debug)]
 pub struct Plugin {
     pub id: String,
+    pub managed: bool,
     pub name: String,
     pub version: String,
     pub description: String,
@@ -178,6 +179,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         return Err("the description must be at most 240 characters with no line breaks".into());
     }
     Ok(Plugin {
+        managed: false,
         id: m.id,
         name: name.to_string(),
         version: version.to_string(),
@@ -288,6 +290,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let mut plugin = check(Manifest { id: parsed.id, name: parsed.name, version: parsed.version, description: parsed.description }, folder)?;
     plugin.declarations = parsed.runtime.as_ref().and_then(|runtime| runtime.ui.clone()).unwrap_or_default();
     plugin.path = dir.to_string_lossy().into_owned();
+    plugin.managed = crate::managed_plugins::owned(dir, &approval);
     plugin.approval = approval;
     plugin.shaders = shaders;
     plugin.tints = tints;
@@ -657,7 +660,7 @@ fn spawn_package(
     level: Option<solidcraft_engine::schema::ParamCheck>,
     action: PackageAction,
 ) -> Result<(), String> {
-    if busy(app) {
+    if busy(app) || crate::managed_plugins::busy(app) {
         return Err(busy_message(app));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1101,7 +1104,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         update: update_label.as_deref(),
     };
     let remove_label = tr!(app, "prefs.plugin_remove").to_owned();
-    let can_remove = !busy(app) && Path::new(&plugin.path) == dir.join(&plugin.id);
+    let can_remove = !plugin.managed && !crate::managed_plugins::busy(app) && !busy(app) && Path::new(&plugin.path) == dir.join(&plugin.id);
     let card = ui
         .push_id(&plugin.id, |ui| {
             ui_kit::settings_plugin_card_with_actions(
@@ -1122,7 +1125,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     let ((folder, check, update), remove) = card.inner;
     // What the user approved for this exact package, under its card.
     ui.add_space(solidcraft_theme::Tokens::get().space_2);
-    let approved = approved_text(app, plugin);
+    let approved = if plugin.managed { tr!("managed.plugin_origin").to_owned() } else { approved_text(app, plugin) };
     let t = solidcraft_theme::Tokens::get();
     ui.horizontal_wrapped(|ui| {
         ui.add_space(t.space_12);
@@ -2638,6 +2641,7 @@ mod tests {
     #[test]
     fn search_matches_the_name_the_id_and_the_description() {
         let plugin = Plugin {
+            managed: false,
             path: String::new(),
             approval: String::new(),
             disabled: false,

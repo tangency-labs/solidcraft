@@ -546,6 +546,7 @@ mod tests {
     fn export_menu_names_folder_and_zip_targets_for_a_files_slot() {
         let mut h = crate::scenario::Harness::new();
         let plugin = plugins::Plugin {
+            managed: false,
             id: "cabinet".into(),
             name: "Cabinet".into(),
             version: "1".into(),
@@ -590,6 +591,7 @@ mod tests {
     fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
         solidcraft_engine_app::install();
         let plugin = plugins::Plugin {
+            managed: false,
             id: "helper".into(),
             name: "Helper".into(),
             version: "1".into(),
