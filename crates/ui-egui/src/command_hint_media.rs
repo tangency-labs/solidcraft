@@ -460,8 +460,8 @@ fn media_size(ui: &egui::Ui) -> egui::Vec2 {
     let viewport = ui.ctx().content_rect().size();
     let viewport_room = egui::vec2((viewport.x - tokens.space_24).max(0.0), (viewport.y - text_room - chrome_room).max(0.0));
     let room = ui.available_size().min(viewport_room);
-    let scale = (room.x / size.x).min(room.y / size.y).clamp(0.0, 1.0);
-    size * scale
+    // egui fits the illustration: its token size when there is room, else shrunk into the room keeping its aspect ratio.
+    egui::ImageSize { maintain_aspect_ratio: true, max_size: room, fit: egui::ImageFit::Original { scale: 1.0 } }.calc_size(room, size)
 }
 
 fn start_decode(ctx: &egui::Context, asset: &Asset) -> DecodeTask {
