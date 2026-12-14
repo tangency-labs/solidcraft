@@ -8403,6 +8403,59 @@ mod glass_tests {
         }
     }
 
+    /// #32073: the ground shadow keeps its GPU buffers from frame to frame. A part placed twice
+    /// casts it; the coverage is worked out again for each new section plane, and every time it
+    /// writes into the buffers it has (the quad's and the placements'), so a software WebGPU
+    /// adapter never runs out of them. Skipped without a GPU.
+    #[test]
+    fn the_ground_shadow_keeps_its_buffers_from_frame_to_frame() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        let mesh = cad_mesh::Mesh {
+            positions: vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)],
+            normals: vec![Vec3::Z; 4],
+            triangles: vec![[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
+            tri_face: vec![0; 4],
+            ..Default::default()
+        };
+        let mut part = InstancedMesh {
+            key: 1,
+            tris: Arc::new(SharedTris::new(&mesh)),
+            instances: Vec::new(),
+            look: InstanceLook::Opaque,
+            levels: Vec::new(),
+            closed: true,
+            edges: None,
+        };
+        let mut scene = GpuScene::default();
+        let color = scene.color([150, 150, 150, 255]);
+        for x in [-15.0, 5.0] {
+            part.place([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, -5.0], [0.0, 0.0, 1.0, 1.0]], color);
+        }
+        scene.instanced.push(part);
+        let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::new(-15.0, -5.0, 1.0), max: Vec3::new(15.0, 5.0, 11.0) };
+        let projection = ground_shadow::Projection::new(bounds, 0.0, &solidcraft_viewport::Camera::default(), 0.3, Vec::new());
+        scene.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut made = Vec::new();
+        for x in [0.0, 0.2, 0.4, 0.6, 0.8] {
+            frame.clip[0] = [1.0, 0.0, 0.0, x];
+            render_frame(&mut renderer, &device, &queue, &frame, false);
+            made.push(renderer.pic.shadow.as_ref().map(|s| s.kept.made));
+        }
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "the frames are drawn without a validation error: {error:?}");
+        // A kept buffer may be made again once, larger, as the first frames fill it; after that
+        // each frame writes into the buffers it has (before #32073, two more each frame).
+        assert!(made.iter().all(|m| m.is_some_and(|m| (2..=3).contains(&m))), "{made:?}");
+        assert!(made[1..].windows(2).all(|w| w[0] == w[1]), "no buffer made once settled: {made:?}");
+    }
+
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
     /// near black too: the shader decodes for an sRGB surface with sRGB's straight segment, which
     /// the surface's encoding then undoes. Without that segment, 1/255 showed as 13/255.
