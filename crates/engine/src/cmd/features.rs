@@ -375,7 +375,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
             "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; a depth past the wall it reaches threads that whole wall, with a warning); ",
-            "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
+            "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
@@ -603,7 +603,7 @@ pub fn extrude_reach(s: &Session, p: &Value) -> Option<f64> {
         };
         return Some(h).filter(|h| h.is_finite());
     }
-    let d = s.doc.eval(&expr(p, "distance")?, Kind::Length).ok()?;
+    let d = built_length(s, &expr(p, "distance")?).ok()?;
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -d } else { d })
 }
@@ -674,7 +674,7 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let start = match p.get("from").and_then(|from| object_target(s, from, base, n, frame)) {
         Some(ObjectTarget::Point(from)) if grouped.is_none() => (from - base).dot(n),
         Some(ObjectTarget::Level(h)) if grouped.is_none() => h,
-        _ => expr(p, "start_offset").and_then(|e| s.doc.eval(&e, Kind::Length).ok()).unwrap_or(0.0),
+        _ => expr(p, "start_offset").and_then(|e| built_length(s, &e).ok()).unwrap_or(0.0),
     };
     let start = if start.is_finite() { start } else { 0.0 };
     let base = base + n * start;
@@ -705,7 +705,15 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         parts.clear();
     }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
-    let mut bodies: Vec<_> = if !parts.is_empty() {
+    // A part scope (`*component:<id>`, T-6296), which an edited cut gives back, is every body of
+    // that part, as the evaluator reads it.
+    let part_scope = match parts.as_slice() {
+        [one] => one.strip_prefix(solidcraft_doc::PART_SCOPE).and_then(|c| c.parse::<u64>().ok()),
+        _ => None,
+    };
+    let mut bodies: Vec<_> = if let Some(component) = part_scope {
+        st.bodies.iter().filter(|b| !b.envelope && b.component == component).collect()
+    } else if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
         let parts: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
         st.bodies.iter().filter(|b| parts.contains(b.name.as_str())).collect()
@@ -1206,8 +1214,23 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
     }
 }
 
+/// The length `e` comes to as the feature reads it when it is rebuilt: a bare number beside a
+/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
+/// [`solidcraft_doc::Document::eval`] reads it as mm. So does a bare number in a formula naming
+/// none (`1 + 0` is 1 in and 0 in).
+pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
+    // Only a formula reads differently; a plain number needs no parameter values.
+    if solidcraft_doc::expr::is_literal(e) {
+        s.doc.eval(e, Kind::Length)
+    } else {
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), e, Kind::Length)
+    }
+}
+
+/// Whether `e` can be read as a `kind`: a length as the feature reads it ([`built_length`]).
 pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str) -> Result<()> {
-    s.doc.eval(e, kind).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
+    let read = if kind == Kind::Length { built_length(s, e) } else { s.doc.eval(e, kind) };
+    read.map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
 /// A number or an expression under `key` that may be left out: `None` when absent, null or blank
@@ -1418,7 +1441,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
-    if participants.len() > 10_000 || participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none()) {
+    let part_scope = matches!(participants.as_slice(), [one] if one.starts_with(solidcraft_doc::PART_SCOPE));
+    if participants.len() > 10_000 || (!part_scope && participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none())) {
         return Err(EngineError::Other(format!("`{key}` must list existing bodies")));
     }
     // A cut or intersect made where the active component has no body of its own (a sketch in
@@ -1483,6 +1507,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
+    }
+    // With the history rolled back, a name a feature after the marker gives its body is numbered
+    // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
+    // the name and the later features that name it, and the later body would be renamed.
+    let later = super::clipboard::later_body_names(s);
+    if !later.is_empty() {
+        let state = s.model.state();
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
+            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            taken.push(n.clone());
+        }
     }
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
@@ -1570,7 +1606,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
     let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.record() == b.record())
+        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
     };
     let changed: Vec<&str> = st
         .bodies
@@ -1931,10 +1967,14 @@ pub fn sketch_join_target(s: &Session, sketch: u64) -> Option<String> {
     face_body_reached(s, sketch).ok().flatten()
 }
 
-/// The bodies a cut or intersect from a profile on a body's face takes part in when it names
-/// none and that body is in a component inside the active one (#5679): the active component's
-/// own bodies, as by default, and that body. `None` when the default already reaches it: it is
-/// one of the active component's, or a component with no body of its own cuts every body.
+/// What a cut or intersect from a profile on a body's face takes part in when it names no
+/// bodies and that body is in a component inside the active one (#5679): every body of that
+/// body's part, as a part scope ([`solidcraft_doc::PART_SCOPE`]) the evaluator reads as the
+/// part's bodies at each rebuild. All stays inside the part the sketch is on: the active
+/// component's own bodies and the other parts are left alone, and a body added to the part
+/// later is cut too (T-6296). `None` when the body is one of the active component's own, whose
+/// bodies a cut that names none already takes, or the sketch is on no body's face: a component
+/// with no body of its own then cuts every body (#1234).
 fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_body: Option<String>, cmd: &str) -> Result<Option<Vec<String>>> {
     if !matches!(operation, Operation::Cut | Operation::Intersect)
         || !string_list(cmd, p, "targets")?.is_empty()
@@ -1944,16 +1984,11 @@ fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_bod
     }
     let Some(body) = face_body_reached(s, sketch)?.or(face_body) else { return Ok(None) };
     let st = s.model.state();
-    if s.cut_takes_every_body(&st) {
+    let Some(component) = st.body(&body).map(|b| s.doc.model_body_component(b)) else { return Ok(None) };
+    if component == s.active_component || !s.doc.component_within(component, s.active_component) {
         return Ok(None);
     }
-    let mut parts: Vec<String> = active_scope(s, &st).into_iter().map(|b| b.name.clone()).collect();
-    let within = st.body(&body).is_some_and(|b| s.doc.component_within(s.doc.model_body_component(b), s.active_component));
-    if parts.contains(&body) || !within {
-        return Ok(None);
-    }
-    parts.push(body);
-    Ok(Some(parts))
+    Ok(Some(solidcraft_doc::part_scope_participants(component)))
 }
 
 /// The curve ids of one `profiles` entry: `[ids]`, `{curves: [...]}` or the outer loop of
@@ -2418,7 +2453,7 @@ fn thin_regions(
     thin: &ThinWall,
     profiles: &ProfileSel,
 ) -> std::result::Result<Vec<cad_values::Region2>, String> {
-    let length = |e: &str| s.doc.eval(&s.doc.with_design_unit(e, Kind::Length), Kind::Length).map_err(|e| e.to_string());
+    let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| e.to_string());
     let t = length(&thin.thickness)?;
     let (inside, outside) = match thin.side {
         ThinSide::Center => (t / 2.0, t / 2.0),
@@ -2433,6 +2468,13 @@ fn thin_regions(
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the
 /// side(s), a second distance, a start offset, a taper, and from an object.
 pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> {
+    // `extent` is only the keyword; an object (the shape a feature stores) or any other value
+    // would be dropped unseen, with the distance and taper beside it used instead (#31759).
+    if p.get("extent").is_some_and(|v| {
+        !v.is_null() && !str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all") || e.eq_ignore_ascii_case("to_next"))
+    }) {
+        return Err(bad(cmd, "`extent` must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)"));
+    }
     let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
@@ -4067,7 +4109,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` needs `offset_edges: round`"));
         }
         check_expr(s, r, Kind::Length, cmd, "offset_radius")?;
-        if !s.doc.eval(r, Kind::Length).is_ok_and(|v| v > 0.0) {
+        if !built_length(s, r).is_ok_and(|v| v > 0.0) {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
@@ -4075,6 +4117,11 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     // A body that is one of several placements of a part is made independent first, so the
     // combine takes this placement only.
     let (target, tools, made_independent) = separate_placements(s, cmd, &target, tools, keep_tools, op == Operation::Join)?;
+    // The copies now precede the suppressed Combine. Its replacement and any transfer
+    // of the result to a new component belong after that slot.
+    if let Some(at) = s.redefining.and_then(|id| s.doc.feature_index(id)) {
+        s.doc_mut().marker = Some(at + 1);
+    }
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
@@ -4178,7 +4225,7 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for (key, length) in std::iter::once(("clearance", &clearance)).chain(edge_offset.as_ref().map(|length| ("edge_offset", length))) {
         check_expr(s, length, Kind::Length, cmd, key)?;
-        let value = s.doc.eval(length, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+        let value = built_length(s, length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
         if !value.is_finite() || value < 0.0 {
             return Err(bad(cmd, format!("{key} must be a non-negative length")));
         }
@@ -4843,6 +4890,14 @@ fn finish_pattern(
 ) -> Result<Value> {
     let comps = string_list(UNKNOWN_COMMAND, p, "components")?;
     let paths = pattern_occurrences(p, "pattern (components)")?;
+    // `components` copies each component from its first placement and `occurrences` the
+    // placements picked: given both, the picked placements were dropped without a word.
+    if !comps.is_empty() && !paths.is_empty() {
+        return Err(bad(
+            "pattern",
+            "give `components` (each copied from its first placement) or `occurrences` (the placements picked by their paths), not both",
+        ));
+    }
     let join = match p.get("join") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad("pattern", "`join` must be true or false"))?,
@@ -4865,7 +4920,7 @@ fn finish_pattern(
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
-    let previous = s.pattern_edit.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
+    let previous = s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
@@ -4947,7 +5002,7 @@ fn finish_pattern(
     // pattern made with a component placed moved or turned active: its feature goes into that
     // component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
-    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
     let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
@@ -5522,7 +5577,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
         return Err(bad(cmd, format!("`{reference}` supplies direction {k}'s extent and spacing")));
     }
     let mut target = match super::construct::geo_form(value) {
-        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None },
+        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
         Ok(GeoForm::Saved(target)) => target,
         _ => super::construct::geo(s, Some(value), cmd, &reference)?,
@@ -5536,7 +5591,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
         target.name_picks(&*s.world_state()?);
     }
     let distance = if p.get(&offset).is_some() { req_expr(cmd, p, &offset)? } else { "0 mm".into() };
-    let amount = s.doc.eval(&distance, Kind::Length).map_err(|err| bad(cmd, format!("{offset}: {err}")))?;
+    let amount = built_length(s, &distance).map_err(|err| bad(cmd, format!("{offset}: {err}")))?;
     if !amount.is_finite() || amount < 0.0 {
         return Err(bad(cmd, format!("`{offset}` must be a finite distance of zero or more")));
     }
@@ -6785,12 +6840,14 @@ pub(super) fn brief(text: &str) -> String {
 
 /// ISO 273's clearance holes for metric bolts: (size, close, normal, loose fit), M1.6 to M64.
 fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
-    const TABLE: [(f64, f64, f64, f64); 21] = [
+    const TABLE: [(f64, f64, f64, f64); 30] = [
         (1.6, 1.7, 1.8, 2.0),
         (2.0, 2.2, 2.4, 2.6),
         (2.5, 2.7, 2.9, 3.1),
         (3.0, 3.2, 3.4, 3.6),
+        (3.5, 3.7, 3.9, 4.2),
         (4.0, 4.3, 4.5, 4.8),
+        (4.5, 4.8, 5.0, 5.3),
         (5.0, 5.3, 5.5, 5.8),
         (6.0, 6.4, 6.6, 7.0),
         (8.0, 8.4, 9.0, 10.0),
@@ -6798,12 +6855,19 @@ fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
         (12.0, 13.0, 13.5, 14.5),
         (14.0, 15.0, 15.5, 16.5),
         (16.0, 17.0, 17.5, 18.5),
+        (18.0, 19.0, 20.0, 21.0),
         (20.0, 21.0, 22.0, 24.0),
+        (22.0, 23.0, 24.0, 26.0),
         (24.0, 25.0, 26.0, 28.0),
+        (27.0, 28.0, 30.0, 32.0),
         (30.0, 31.0, 33.0, 35.0),
+        (33.0, 34.0, 36.0, 38.0),
         (36.0, 37.0, 39.0, 42.0),
+        (39.0, 40.0, 42.0, 45.0),
         (42.0, 43.0, 45.0, 48.0),
+        (45.0, 46.0, 48.0, 52.0),
         (48.0, 50.0, 52.0, 56.0),
+        (52.0, 54.0, 56.0, 62.0),
         (56.0, 58.0, 62.0, 66.0),
         (60.0, 62.0, 66.0, 70.0),
         (64.0, 66.0, 70.0, 74.0),
@@ -6896,7 +6960,7 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
         (None, None | Some(Value::Null)) => Expr::new(format!("{HEAD_GAP_MM} mm")),
         (None, v) => return Err(bad(cmd, format!("`head_gap` {}", expr_problem(v)))),
     };
-    let g = s.doc.eval(gap.as_str(), Kind::Length).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
+    let g = built_length(s, gap.as_str()).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
     if !(0.0..=dk).contains(&g) {
         return Err(bad(cmd, format!("`head_gap` must be 0 to {dk} mm (the head's diameter), not {g}")));
     }
@@ -6924,6 +6988,27 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // No points named: every sketch point (standalone points and circle centres, not
             // line or arc ends, not the origin).
             let ids = if p.get("points").is_some() { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
+            // With no points named, an empty list is the sketch's: it is not built yet, or has
+            // nothing to drill at (#31568).
+            if ids.is_empty() && p.get("points").is_none() {
+                // A sketch not built (suppressed, or past the history marker) has no points read:
+                // it says which, and asks where neither is known.
+                if s.model.state().sketch(sketch).is_none() {
+                    let at = s.doc.features.iter().position(|f| f.id == sketch);
+                    let why = if s.doc.feature(sketch).is_some_and(|f| f.suppressed) {
+                        "the sketch is suppressed: unsuppress it to drill at its points"
+                    } else if at.zip(s.doc.marker).is_some_and(|(at, marker)| at >= marker) {
+                        "the sketch is past the history marker: move the marker after it to drill at its points"
+                    } else {
+                        "the sketch's points are not known yet (is it past the history marker?)"
+                    };
+                    return Err(bad(cmd, why));
+                }
+                return Err(bad(
+                    cmd,
+                    "the sketch has no points or circle centres to drill at (line and arc ends are not hole sites): add a point where each hole goes",
+                ));
+            }
             if ids.is_empty() || ids.len() > 10_000 {
                 return Err(bad(cmd, "`points` must list 1…10000 sketch point ids"));
             }
@@ -7017,7 +7102,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         if thread.is_none() {
             return Err(bad(cmd, "`thread_depth` requires `thread` (a tapped hole)"));
         }
-        let depth = s.doc.eval(d, Kind::Length).map_err(|e| bad(cmd, format!("`thread_depth`: {e}")))?;
+        let depth = built_length(s, d).map_err(|e| bad(cmd, format!("`thread_depth`: {e}")))?;
         if !depth.is_finite() || depth <= 0.0 {
             return Err(bad(cmd, "`thread_depth` must be finite and positive"));
         }
@@ -7199,7 +7284,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if let Some(tapped) = &tapped
         && (expr(p, "diameter").is_some() || str_(p, "clearance").is_some())
     {
-        let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
+        let given = built_length(s, &diameter).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }
     if let Some(d) = &depth {
@@ -7288,7 +7373,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     }
     match (&kind, &head_clearance) {
         (solidcraft_doc::HoleKind::Countersink { .. }, Some(hc)) => {
-            let v = s.doc.eval(hc, Kind::Length).map_err(|err| bad(cmd, format!("head_clearance: {err}")))?;
+            let v = built_length(s, hc).map_err(|err| bad(cmd, format!("head_clearance: {err}")))?;
             if !(v >= 0.0 && v.is_finite()) {
                 return Err(bad(cmd, "`head_clearance` must be non-negative"));
             }
@@ -7400,6 +7485,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             face_as_drawn: false,
             // Never given: a hole made now is cut with continuous flanks.
             half_turn_flanks: false,
+            // Never given: a hole made now is drilled at its modelled thread's size.
+            drilled_then_sized: false,
             to: to.map(FacePick),
             to_ref,
             references,
@@ -7549,14 +7636,14 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
         return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(s.doc.eval(&r.distance, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().map(|r| (r.edge.0, None)).collect();
     let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;
@@ -7634,7 +7721,16 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
 pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
-    let names = crate::frames::picked(p)?;
+    model_bodies_of(s, crate::frames::picked(p)?)
+}
+
+/// [`picked_bodies`] for the running command's `nth` pick seen at `p` (counting from 0): two
+/// picks on parts placed apart can be one point in their own frames.
+pub(super) fn picked_bodies_nth(s: &Session, p: Vec3, nth: usize) -> Option<Vec<String>> {
+    model_bodies_of(s, crate::frames::picked_nth(p, nth)?)
+}
+
+fn model_bodies_of(s: &Session, names: Vec<String>) -> Option<Vec<String>> {
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| names.iter().any(|n| n == b.definition_name())).map(|b| b.name.clone()).collect();
     (!bodies.is_empty()).then_some(bodies)
@@ -8689,7 +8785,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = optional_expr(p, "offset", cmd)?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
-        let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
+        let value = built_length(s, o).map_err(|err| bad(cmd, format!("offset: {err}")))?;
         if !(value >= 0.0 && value.is_finite()) {
             return Err(bad(cmd, solidcraft_doc::THREAD_OFFSET_NEGATIVE));
         }

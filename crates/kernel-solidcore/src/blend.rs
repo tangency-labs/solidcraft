@@ -1339,10 +1339,24 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
-/// tangentially all along it, so a blend of it is refused (there is nothing to round).
+/// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
+/// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
+/// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    smooth_joins(body, &edges)
+    edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
+}
+
+/// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
+/// edge it cannot test is not, so the blend is tried and says why.
+fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, &[e]) {
+        Ok(smooth) => Ok(smooth.first() == Some(&true)),
+        Err(e) if stops(&e) => Err(crate::body::ops_failure("deciding which edges are smooth", e)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1357,10 +1371,10 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
 /// where the two tubes are tangent): the crease closes up there.
 /// Picks that find no edge are refused.
 pub fn tangent_chain(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let (rec, chain, picked) = picked_chain(body, picks)?;
+    let (chain, picked) = picked_chain(body, picks)?;
     let mut out = picks.to_vec();
     for e in chain.into_iter().skip(picked) {
-        out.push(edge_middle(&rec, e).ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?);
+        out.push(crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?);
     }
     Ok(out)
 }
@@ -1403,27 +1417,30 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
 /// as near to each, and on a copy rounding takes either (#16934). The middle is on the edge's own
 /// curve, at the middle of its parameter interval. Picks that find no edge are refused.
 pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let rec = Faces::of(body)?;
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    edges.into_iter().map(|e| edge_middle(&rec, e).ok_or_else(|| KernelError::Failed("a point on a picked edge".into()))).collect()
+    edges
+        .into_iter()
+        .map(|e| crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a picked edge".into())))
+        .collect()
 }
 
 /// [`tangent_chain`] as the record's edge indices (the display's edge indices,
 /// [`Body::edges`]): the edges `picks` take, each once, then the edges that continue them.
 /// For a caller that shows the chain: it needs no point looked up on a tessellated edge.
 pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
-    picked_chain(body, picks).map(|(_, chain, _)| chain)
+    picked_chain(body, picks).map(|(chain, _)| chain)
 }
 
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
 pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
-    let (rec, chain, _) = picked_chain(body, &[pick])?;
+    let (chain, _) = picked_chain(body, &[pick])?;
+    let topology = body.topology();
     let mut ends: Vec<(u32, usize)> = Vec::new();
     for e in &chain {
-        let edge = rec.rec.edges.get(*e).ok_or_else(|| KernelError::Failed("an edge of the chain".into()))?;
-        for v in edge.vertices {
+        let vertices = topology.edge_vertices(*e).ok_or_else(|| KernelError::Failed("an edge of the chain".into()))?;
+        for v in vertices {
             match ends.iter_mut().find(|(w, _)| *w == v) {
                 Some((_, n)) => *n += 1,
                 None => ends.push((v, 1)),
@@ -1442,7 +1459,11 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// runs past the end of, so its middle alone does not tell. Picks that find no edge are
 /// refused; a mesh body has no chain.
 pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
-    let (_, chain, picked) = picked_chain(body, picks)?;
+    let (chain, picked) = picked_chain(body, picks)?;
+    if chain.len() <= picked {
+        // Nothing beyond the picks: no edge to look along, and no form of the body asked for.
+        return Ok(Vec::new());
+    }
     let most = usize::try_from(solidcore_ops::EDGE_POINTS_MAX).unwrap_or(1);
     let per_edge = if per_edge == 0 { 1 } else { per_edge.min(most) };
     let Some(form) = body.ops_body() else {
@@ -1459,13 +1480,12 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
         .collect()
 }
 
-/// The body's record, the picked edges' tangent chain as its edge indices (the picked edges
-/// first, each once), and how many of those the picks took.
-fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Faces, Vec<usize>, usize)> {
+/// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
+/// once), and how many of those the picks took.
+fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
     if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
     }
-    let rec = Faces::of(body)?;
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
     for e in seeds {
@@ -1473,8 +1493,8 @@ fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Faces, Vec<usize>, usize
             picked.push(e);
         }
     }
-    let chain = chain_of(&rec, &picked, &hidden)?;
-    Ok((rec, chain, picked.len()))
+    let chain = chain_of(body, &picked, &hidden)?;
+    Ok((chain, picked.len()))
 }
 
 /// Faces meeting at an angle (radians) below this meet tangentially, a smooth edge with nothing
@@ -1491,7 +1511,7 @@ fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
 
 /// The point halfway along record edge `e` of `body`, if it has one.
 pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
-    edge_middle(&Faces::of(body).ok()?, e)
+    crate::curvature_comb::edge_middle(body, e).ok().flatten()
 }
 
 /// How far from a face's surface a point may lie for its normal there.
@@ -1517,21 +1537,17 @@ pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
 /// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
 /// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
 /// stops the work.
-fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+pub(crate) fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
     if edges.is_empty() {
         return Ok(Vec::new());
     }
+    // A body another kernel holds: its kernel's exact answer, when it gives one, so no record of
+    // it is made.
+    if let Some(given) = body.held_edges_within(edges, angle) {
+        return Ok(given);
+    }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
-    let stops = |e: &solidcore_ops::Error| {
-        matches!(
-            e,
-            solidcore_ops::Error::Reentered
-                | solidcore_ops::Error::Cancelled
-                | solidcore_ops::Error::OutOfFuel { .. }
-                | solidcore_ops::Error::Argument
-        )
-    };
     let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
     match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
         Ok(all) => Ok(all),
@@ -1549,6 +1565,15 @@ fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<b
     }
 }
 
+/// Whether solidcore's failure stops the work (a cancel, a spent budget, a bad argument), rather
+/// than leaving one edge undecided.
+fn stops(e: &solidcore_ops::Error) -> bool {
+    matches!(
+        e,
+        solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } | solidcore_ops::Error::Argument
+    )
+}
+
 /// [`smooth_joins`] of the one edge `e`.
 #[cfg(test)]
 fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
@@ -1560,12 +1585,23 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 /// passes over. The walk is solidcore's ([`solidcore_ops::tangent_chain_with`]): edges continue
 /// within [`solidcraft_geom::TANGENT_CHAIN`], an edge is smooth within [`TANGENT`], and a chain
 /// stops where the crease of two curved faces closes.
-fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
+fn chain_of(body: &Body, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
-    let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
+    // A body another kernel holds: its kernel's walk, when it gives one, so no record of it is made.
+    let asked = solidcraft_kernel_api::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    if let Some(given) = body.held_tangent_chain(seeds, &passed_over, asked) {
+        return Ok(given);
+    }
+    chain_walk(body, seeds, &passed_over, asked)
+}
+
+/// solidcore's walk of the tangent chain of `seeds` on `body` ([`chain_of`]), `passed_over` the
+/// edges a pick passed over: what the loopback kernel answers for a body it holds.
+pub(crate) fn chain_walk(body: &Body, seeds: &[usize], passed_over: &[usize], asked: solidcraft_kernel_api::ChainAngles) -> Result<Vec<usize>> {
+    let angles = solidcore_ops::ChainAngles { join: asked.join, smooth: asked.smooth, stop_where_creases_close: asked.stop_where_creases_close };
+    let form = body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
-    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
+    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
 }
@@ -1832,14 +1868,14 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
 /// tangent chain cut short may be the cause ([`with_continuation`]). A walk that fails names
 /// nothing.
 fn continued_into(body: &Body, edges: &[usize], hidden: &[bool]) -> Option<Vec3> {
-    let rec = Faces::of(body).ok()?;
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
         if !seeds.contains(&e) {
             seeds.push(e);
         }
     }
-    chain_of(&rec, &seeds, hidden).ok()?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next))
+    let next = *chain_of(body, &seeds, hidden).ok()?.get(seeds.len())?;
+    crate::curvature_comb::edge_middle(body, next).ok().flatten()
 }
 
 /// A blend's failure `e` on exactly `edges` of `body` (the record's edges the picks took),
@@ -2640,7 +2676,8 @@ mod tests {
     /// Blends of [`walled_plate`]'s inside edge through where they run past the top's end at
     /// x 30. A chamfer `d` is the triangle of its two sides, `d^2 sin(wedge) / 2`, and past the
     /// end it loses its tip there, `d - 10` long and as high as its line stands off the top at
-    /// x 30. Up to 10 it is SMLib's; past it SMLib refuses it and carrying the top on builds it.
+    /// x 30. It is SMLib's at every size: past 10 the chamfer is wider than the top, which it
+    /// fills up to the top's end continued (the same body carrying the top on builds).
     /// A round whose contacts are `c` from the edge (radius `c tan(wedge / 2)`) is the kite of
     /// the edge, its contacts and its centre less its sector, and loses what stands past x 30:
     /// `r - sqrt(r^2 - w^2)` off the top, `w` from 0 to `c - 10` short of its contact. With its
@@ -2657,10 +2694,7 @@ mod tests {
             let plain = chamfer(&body, &[WALL_EDGE], d);
             let out = chamfer_carrying_face(&body, &[WALL_EDGE], d).unwrap_or_else(|e| panic!("{wedge}°, {d}: {e}"));
             match plain {
-                Ok(plain) if d < 10.0 => {
-                    assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, {d}")
-                }
-                Err(KernelError::TooLarge(_)) if d > 10.0 => {}
+                Ok(plain) => assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, {d}"),
                 other => panic!("{wedge}°, {d}: SMLib gave {:?}", other.map(|_| ())),
             }
             let tip = (d - 10.0).max(0.0);
@@ -3001,10 +3035,11 @@ mod tests {
     /// By a wall the first distance is along the wall's side, and with `flip` along the plate's
     /// top: the wall and the top both stand upright, so they lean alike along up and `flip`
     /// swaps the two distances. 5 along the wall and
-    /// 15 along the plate's top runs 5 past the top's end at x 30, which SMLib refuses; carried
-    /// on it is the triangle of its two sides less its tip past x 30, 5 long and as high as its
-    /// line stands off the top there, also where the wall leans back and the chamfer stands over
-    /// its foot (a wedge of 120°). One face, one shell.
+    /// 15 along the plate's top runs 5 past the top's end at x 30: wider than the top, it fills
+    /// the top up to the top's end continued, and SMLib builds it (the same body carrying the top
+    /// on builds). It is the triangle of its two sides less its tip past x 30, 5 long and as high
+    /// as its line stands off the top there, also where the wall leans back and the chamfer
+    /// stands over its foot (a wedge of 120°). One face, one shell.
     #[test]
     fn a_two_distance_chamfer_by_a_wall_runs_on_past_the_tops_end() {
         for wedge in [90.0_f64, 120.0] {
@@ -3023,8 +3058,9 @@ mod tests {
                 let flip = false;
                 let first = first_face_normal(&body, WALL_EDGE, flip).expect("the first face");
                 assert!(first.dist(Vec3::new(sin, -cos, 0.0)) < 1e-12, "{wedge}° flip {flip}: {first:?}");
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip), Err(KernelError::TooLarge(_))), "{wedge}°");
+                let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: SMLib: {e}"));
                 let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: {e}"));
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}° flip {flip}");
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{wedge}° flip {flip}: added {} of {full}", m.volume - before);
                 assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{wedge}° flip {flip}");
@@ -3037,8 +3073,9 @@ mod tests {
     /// the faces): the chamfer's contact on the plate's top is `d sin(angle) / sin(wedge + angle)`
     /// from the edge. 8 at 60° and 5 at 80° by an upright wall (13.86 and 28.36 along the top),
     /// and 8 at 45° by a wall leaning back 30° (21.86, the chamfer standing over the wall's
-    /// foot), run past the top's end at x 30, which SMLib refuses. Carried on, each is the
-    /// triangle of its two sides less its tip past x 30, its contact line on the wall is the
+    /// foot), run past the top's end at x 30: wider than the top, each fills the top up to the
+    /// top's end continued, and SMLib builds it (the same body carrying the top on builds). Each is
+    /// the triangle of its two sides less its tip past x 30, its contact line on the wall is the
     /// distance up it, and its line meets the plane of the top's end as high as the tip is. With
     /// the angle taken from the top instead, 8 at 60° would reach 4.62 along the top and fit.
     /// One face, one shell.
@@ -3070,8 +3107,9 @@ mod tests {
                 let flip = false;
                 let what = format!("{wedge}°, {d} at {degrees}°, flip {flip}");
                 let side = ChamferSide::Angle(angle);
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], d, side, flip), Err(KernelError::TooLarge(_))), "{what}");
+                let plain = chamfer_sides(&body, &[WALL_EDGE], d, side, flip).unwrap_or_else(|e| panic!("{what}: SMLib: {e}"));
                 let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], d, side, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{what}");
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{what}: added {} of {full}", m.volume - before);
                 for z in [0.0, 20.0] {
@@ -3084,27 +3122,30 @@ mod tests {
         }
     }
 
-    /// The top is carried on as a slab that reaches four times the body's size and the distance
-    /// from the edge. By an upright wall, 5 at 88.6° reaches 204.59 along the top, short of the
-    /// slab's end (207.62), and builds: the triangle of its two sides less its tip past x 30.
-    /// At 88.7° it would reach 220.33, past the slab: it runs off the slab's end as it ran off
-    /// the top's, and SMLib's refusal stands.
+    /// The top would be carried on as a slab that reaches four times the body's size and the
+    /// distance from the edge. By an upright wall, 5 at 88.6° reaches 204.59 along the top, short of
+    /// the slab's end (207.62), and 5 at 88.7° 220.33, past it. Both are wider than the top, which
+    /// each fills up to the top's end continued, and SMLib builds both: carrying the top on does
+    /// not run, so the slab's reach does not bound them. Each is the triangle of its two sides less
+    /// its tip past x 30, one face, one shell.
     #[test]
-    fn a_distance_and_angle_chamfer_reaching_past_the_carried_on_slab_keeps_smlibs_refusal() {
+    fn a_distance_and_angle_chamfer_reaching_past_the_carried_on_slab_is_smlibs() {
         let body = walled_plate(90.0);
         let before = crate::measure(&body).unwrap().volume;
         let slab = 4.0 * (body.size() + 5.0);
         let (short, past) = (88.6_f64.to_radians(), 88.7_f64.to_radians());
         assert!(5.0 * short.det_tan() < slab && slab < 5.0 * past.det_tan(), "the slab reaches {slab}");
-        let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(short), false).unwrap();
-        let along_top = 5.0 * short.det_tan();
-        let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).det_powi(2) * 5.0 / along_top);
-        let m = crate::measure(&out).unwrap();
-        assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "added {} of {full}", m.volume - before);
-        let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
-        assert!(matches!(plain, KernelError::TooLarge(_)), "{plain}");
-        let kept = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
-        assert_eq!(kept.to_string(), plain.to_string());
+        for angle in [short, past] {
+            let side = ChamferSide::Angle(angle);
+            let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, side, false).unwrap_or_else(|e| panic!("{angle}: SMLib: {e}"));
+            let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, false).unwrap();
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{angle}");
+            let along_top = 5.0 * angle.det_tan();
+            let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).det_powi(2) * 5.0 / along_top);
+            let m = crate::measure(&out).unwrap();
+            assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{angle}: added {} of {full}", m.volume - before);
+            assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{angle}");
+        }
     }
 
     /// On the boss's base edge the distance is along the plate and the angle is from it:
@@ -3208,7 +3249,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false, below: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true, rails_cross: None },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
@@ -3891,7 +3932,7 @@ mod tests {
     fn a_chain_runs_on_into_a_curvature_rounds_end_curve() {
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
         let rounded = fillet_g2(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
-        let (_, chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
+        let (chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
         assert_eq!(picked, 1);
         assert!(chain.len() >= 2, "the side edge runs on into the round's end curve: {chain:?}");
         let form = rounded.ops_body().unwrap();
@@ -3919,7 +3960,8 @@ mod tests {
             ("plate and boss", &plate, vec![Vec3::new(26.796894836538296, -10.5, -12.0)], 0),
         ];
         for (name, body, picks, expected) in cases {
-            let (rec, chain, _) = picked_chain(body, &picks).unwrap();
+            let (chain, _) = picked_chain(body, &picks).unwrap();
+            let rec = Faces::of(body).unwrap();
             let (seeds, hidden) = crate::blend_smlib::picked_edges(body, &picks).unwrap();
             let mut unique: Vec<usize> = Vec::new();
             for e in seeds {
@@ -3948,7 +3990,7 @@ mod tests {
             seed_sets.extend(lateral.iter().filter(|&&b| b != a).map(|&b| vec![a, b]));
         }
         for seeds in seed_sets {
-            let chain = chain_of(&rec, &seeds, &none).unwrap();
+            let chain = chain_of(&pyramid, &seeds, &none).unwrap();
             assert_eq!(chain, chain_by_scan(&rec, &seeds, &none), "pyramid from {seeds:?}: the chain changed");
             let at_apex = chain.iter().skip(seeds.len()).take_while(|&&e| rec.rec.edges[e].vertices.contains(&apex)).count();
             most_at_apex = most_at_apex.max(at_apex);
@@ -5080,6 +5122,59 @@ mod tests {
         match err {
             KernelError::TooLarge(why) => assert!(why.contains("34.9"), "{why}"),
             other => panic!("expected TooLarge naming 34.9, got {other:?}"),
+        }
+    }
+
+    /// Part of #31631: rounding the foot of the larger of two overlapping `solid.cylinder` bosses
+    /// (with `cylinder`'s own default seam) builds across the 0.7–1.0 mm window and matches the
+    /// exact slice-integrated volume.
+    #[test]
+    fn issue_31631_overlapping_bosses_default_cylinder_seam() {
+        let disc_union_area = |r1: f64, r2: f64, d: f64| -> f64 {
+            let pi = std::f64::consts::PI;
+            let a1 = cad_geom::det::acos(((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).clamp(-1.0, 1.0));
+            let a2 = cad_geom::det::acos(((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).clamp(-1.0, 1.0));
+            let overlap = r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
+            pi * (r1 * r1 + r2 * r2) - overlap
+        };
+        let expected_added_volume = |r1: f64, r2: f64, d: f64, r: f64| -> f64 {
+            let base_area = disc_union_area(r1, r2, d);
+            // Substitute h = r * (1 - sin(theta)), w = r * (1 - cos(theta)) so the integrand is smooth.
+            let n = 128_u32;
+            let dt = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let theta = f64::from(i) * dt;
+                let c = cad_geom::det::cos(theta);
+                let w = r * (1.0 - c);
+                let extra = (disc_union_area(r1 + w, r2, d) - base_area) * r * c;
+                let weight = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += weight * extra;
+            }
+            sum * dt / 3.0
+        };
+
+        let plate = crate::box_solid(Vec3::new(-40.0, -40.0, 0.0), Vec3::new(40.0, 40.0, 20.0)).unwrap();
+        let b1 = crate::cylinder(Vec3::new(0.0, 0.0, 20.0), Vec3::Z, 9.0, 12.0).unwrap();
+        let b2 = crate::cylinder(Vec3::new(-13.0, 0.0, 20.0), Vec3::Z, 4.5, 12.0).unwrap();
+        let part = crate::boolean(&plate, &b1, crate::BoolOp::Union).unwrap().unwrap();
+        let part = crate::boolean(&part, &b2, crate::BoolOp::Union).unwrap().unwrap();
+        let base_vol = crate::measure(&part).unwrap().volume;
+
+        for r in [0.7, 0.8, 1.0] {
+            let rounded = fillet(&part, &[Vec3::new(9.0, 0.0, 20.0)], r).unwrap_or_else(|e| panic!("r={r} failed: {e}"));
+            assert!(rounded.validity().is_empty(), "r={r}: {:?}", rounded.validity());
+            let v = crate::validity(&rounded);
+            assert!(matches!(v.smlib, Some(crate::SmlibCheck::Valid)), "r={r}: {:?}", v.smlib);
+            let added = crate::measure(&rounded).unwrap().volume - base_vol;
+            let expected = expected_added_volume(9.0, 4.5, 13.0, r);
+            assert!((added - expected).abs() < 1e-3, "r={r}: added {added:.6} != expected {expected:.6}");
         }
     }
 }

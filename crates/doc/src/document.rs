@@ -1839,6 +1839,11 @@ pub enum FeatureKind {
         /// Only the format note sets it; an edit keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         half_turn_flanks: bool,
+        /// A modelled tapped thread saved before such holes were drilled at the thread's size keeps
+        /// its hole drilled at `diameter`, the thread then setting the wall to its size (#28931).
+        /// Only the format note sets it; an edit keeps it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drilled_then_sized: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
         /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3867,6 +3872,8 @@ pub enum FeatureKind {
     /// (tangent, curvature), or a strip built from the edges themselves leaving them at `angle`
     /// to the surface (law; 0° when missing). `neighbours`: the edges next to an extended edge
     /// are lengthened to meet it (else the extension's sides run square to the edge).
+    /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
+    /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -3886,6 +3893,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Up to a whole body: the target body's faces the extension stops on grow to meet it
+        /// (#31077). Saved only when set; designs saved before it leave the target as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend_target: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -4010,8 +4021,10 @@ pub enum FeatureKind {
     /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
     /// keeps the connected region of `keep`; a plane or face keeps its side. With `keep_more`,
     /// it keeps the regions (pieces that hang together once cut) those points pick instead.
-    /// With `with`, a mutual trim: `body` and `with` (one face each) cut each other, `with`
-    /// keeping the side of its one `keep_with` point or the regions of several; `extend`
+    /// With `with`, a mutual trim: `body` and `with` (either or both of several faces) cut each
+    /// other, each by the other's surface extended where the other is one face or lies on one
+    /// surface, else by the other's whole sheet as it is; `with` keeps what its `keep_with`
+    /// points say, as `keep` does for `body`; `extend`
     /// extends one that stops short of the other to meet it, and `stitch` sews the two kept
     /// pieces into `body` (`with` is then gone).
     SurfaceTrim {
@@ -4360,6 +4373,10 @@ pub enum ExtendMode {
     /// A ruled run-off in the surface's tangent plane (G1).
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
+    ///
+    /// Natural, Tangent and Curvature extend a trimmed edge of a curved face too: its trim grows
+    /// across the surface (the edge moved by its offset along the surface, its neighbours always
+    /// carried on to meet it), the surface continued where the new trim passes its bounds.
     Curvature,
     /// A ruled strip built from the edges themselves, leaving them at the feature's angle to the
     /// surface (trimmed edges too).
@@ -6169,6 +6186,18 @@ define_default_feature_kinds!(
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
 
+/// The `participants` entry that stands for every body of one component, as the evaluator finds
+/// them each time the feature runs: `*component:<id>`. A cut or intersect sketched on a part's
+/// face from an assembly's top level takes part in that part's bodies, those added to it later
+/// included, and never in another part's (T-6296). See [`Feature::part_scope`].
+pub const PART_SCOPE: &str = "*component:";
+
+/// The `participants` of a feature that takes part in every body of `component`
+/// ([`PART_SCOPE`]).
+pub fn part_scope_participants(component: u64) -> Vec<String> {
+    vec![format!("{PART_SCOPE}{component}")]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -6292,6 +6321,13 @@ pub struct Feature {
     /// when a configuration suppresses the feature using it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_kept_names: Vec<String>,
+    /// Names for the pieces a join that keeps touching bodies apart (`Touching::Separate`) splits
+    /// off its targets, past each target's first piece, which keeps the target's name (#30840):
+    /// in the order the join lists them; missing ones are named after the target (`A (1)`). Kept
+    /// apart from `body_names`, which hold the names of the bodies a feature makes itself, and
+    /// those a primitive made before it was turned into a join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -6317,6 +6353,15 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// The component whose bodies the feature takes part in when its `participants` are a part
+    /// scope ([`PART_SCOPE`]); `None` otherwise.
+    pub fn part_scope(&self) -> Option<u64> {
+        match self.participants.as_slice() {
+            [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);
@@ -6349,11 +6394,12 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names.
+    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6380,8 +6426,9 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let len =
-            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+        let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -8295,7 +8342,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
@@ -8745,6 +8792,7 @@ impl Document {
             keep_removed: false,
             kept_names: Vec::new(),
             requested_kept_names: Vec::new(),
+            split_names: Vec::new(),
             profile_frame: None,
             kind,
         };
@@ -9146,10 +9194,29 @@ impl Document {
     pub fn eval(&self, e: &str, kind: Kind) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values, and evaluating every parameter of a large design for
-        // each of them made every new feature cost more than the last.
-        let vals: std::cell::OnceCell<std::collections::BTreeMap<String, expr::Value>> = std::cell::OnceCell::new();
+        // each of them made every new feature cost more than the last. Then only the ones it
+        // reads are: a field that names a parameter is evaluated on every frame, and evaluating
+        // them all took milliseconds each time in a large design.
+        let read: std::cell::RefCell<Option<std::collections::BTreeMap<String, Option<expr::Value>>>> = std::cell::RefCell::new(None);
         expr::eval_with(e, &|n| {
-            vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+            let known = read.borrow().as_ref().and_then(|read| read.get(n).copied());
+            let value = match known {
+                Some(value) => value,
+                None => {
+                    // All the names the expression reads at once, the first time.
+                    let mut names = if read.borrow().is_none() { expr::references(e) } else { Vec::new() };
+                    names.push(n.to_string());
+                    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let vals = self.param_values_of(&wanted);
+                    let mut read = read.borrow_mut();
+                    let read = read.get_or_insert_with(Default::default);
+                    for name in &names {
+                        read.insert(name.clone(), vals.get(name).copied());
+                    }
+                    vals.get(n).copied()
+                }
+            };
+            value.ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
         })?
         .to_kind(kind)
     }
@@ -9836,6 +9903,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 

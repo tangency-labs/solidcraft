@@ -101,6 +101,7 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -1768,6 +1769,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -2522,6 +2524,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
     }
     d.validate().unwrap();
@@ -2648,6 +2651,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -3992,6 +3996,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+                reach: [None, None],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,
@@ -6682,7 +6687,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)));
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -9271,6 +9276,7 @@ fn an_uncut_section_view_draws_no_picture() {
         centre_marks: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -10174,9 +10180,6 @@ fn a_detail_views_region_and_what_it_refuses() {
     let (ga, gb) = (a.geometry().unwrap().shape().bounds(), b.geometry().unwrap().shape().bounds());
     assert!((ga.min - gb.min).len() < 1e-9 && (ga.max - gb.max).len() < 1e-9, "{a:?} {b:?}");
     let first = ids::decode(on_plane["view"].as_str().unwrap()).unwrap();
-    let line = json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"});
-    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
-    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
     for (p, why) in [
         (json!({"parent": ids::encode(front)}), "`boundary` or `boundary_mm` is needed"),
         (json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [0, 0], "radius": 0}}}), "radius"),
@@ -10189,14 +10192,81 @@ fn a_detail_views_region_and_what_it_refuses() {
             "not supported yet: a view made from a detail view",
         ),
         (json!({"parent": ids::encode(front), "boundary": {"square": {}}}), "boundary"),
-        (
-            json!({"parent": ids::encode(section), "boundary": {"circle": {"centre": [50, 10], "radius": 2}}}),
-            "not supported yet: a detail of a section view",
-        ),
     ] {
         let message = s.execute("drawing.view.detail", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
+}
+
+/// The paper items view `view` draws in `scene`.
+fn drawn_in(scene: &SheetScene, view: u64) -> Vec<&Item> {
+    scene.scene.groups.iter().filter(|g| g.object == view && g.kind == ObjectKind::View).flat_map(|g| &g.items).collect()
+}
+
+/// Whether every segment of `path` lies within `radius` of `centre`, sampled along it.
+fn within(path: &[Seg2], centre: Vec2, radius: f64) -> bool {
+    path.iter().all(|seg| (0..=8).all(|i| (seg.point_at(f64::from(i) / 8.0) - centre).len() <= radius + 1e-6))
+}
+
+/// A detail of a section view (#30348) keeps the section's cut: a region in the middle of the cut
+/// face draws the section's hatch lines and nothing else, each cut to the region, 12 mm round on
+/// paper (a 3 mm circle on the sheet, at 1:2, drawn at 2:1).
+#[test]
+fn a_detail_of_a_section_view_keeps_its_hatching_cut_to_its_region() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let line = json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = made["view"].clone();
+    let boundary = json!({"circle": {"centre": [300.0, 60.0], "radius": 3.0}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": section, "boundary_mm": boundary, "scale": "2:1", "place": {"at": [300.0, 200.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    assert!(d.resolve_view(detail).unwrap().cut.is_some(), "it keeps its parent's cut");
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == detail).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.hatches.iter().any(|h| h.body == "Block" && !h.filled && h.strokes > 0), "{:?}", state.hatches);
+    let items = drawn_in(&scene, detail);
+    let strokes: Vec<&[Seg2]> =
+        items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path.as_slice()) } else { None }).collect();
+    assert!(strokes.len() > 2, "its hatch lines: {items:?}");
+    let block = state.hatches.iter().find(|h| h.body == "Block").unwrap();
+    assert_eq!(block.strokes, strokes.len(), "its count is the lines its region kept, not the section's");
+    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+    assert!(items.iter().all(|item| matches!(item, Item::Stroke { width_mm, .. } if *width_mm == thin)), "only hatch lines inside the cut face");
+    assert!(strokes.iter().all(|path| within(path, Vec2::new(300.0, 200.0), 12.0)), "cut to its region: {strokes:?}");
+    assert!(strokes.iter().any(|path| !within(path, Vec2::new(300.0, 200.0), 11.0)), "reaching its edge: {strokes:?}");
+}
+
+/// A detail of a section through a plate too thin to hatch (#30348) paints the part of its cut
+/// face inside the region: the 0.5 mm strip, filled, crosses the 10 mm circle on paper and is cut
+/// to it rather than refused, as a fill crossing a clip's edge would be.
+#[test]
+fn a_detail_of_a_section_cuts_a_filled_face_to_its_region() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 0.5, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let line = json!({"kind": "full", "points": [[30.0, -50.0], [30.0, 50.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [250.0, 150.0]}}));
+    let boundary = json!({"circle": {"centre": [250.0, 150.0], "radius": 5.0}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": made["view"], "boundary_mm": boundary, "scale": "2:1", "place": {"at": [250.0, 60.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == detail).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.hatches.iter().any(|h| h.body == "Plate" && h.filled), "{:?}", state.hatches);
+    let items = drawn_in(&scene, detail);
+    let fills: Vec<&Region2> = items.iter().filter_map(|item| if let Item::Fill { region } = item { Some(region) } else { None }).collect();
+    assert!(!fills.is_empty(), "its painted face: {items:?}");
+    let centre = Vec2::new(250.0, 60.0);
+    assert!(fills.iter().all(|region| within(&region.outer.segs, centre, 10.0)), "cut to its region: {fills:?}");
+    let xs: Vec<f64> = fills.iter().flat_map(|region| region.outer.segs.iter().map(|seg| seg.start().x)).collect();
+    let across = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - xs.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(across > 19.0, "across the whole region: {across}");
 }
 
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;

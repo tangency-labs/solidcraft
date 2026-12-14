@@ -33,6 +33,7 @@ mod loci;
 mod model;
 mod nurbs;
 mod offset;
+mod offset_copy;
 mod offset_topology;
 mod paper_text;
 mod pattern;
@@ -182,6 +183,7 @@ pub use model::SketchView;
 pub use model::TwoCircles;
 pub use nurbs::Nurbs;
 pub use offset::OffsetChain;
+pub use offset_copy::CopiedOffsets;
 pub use offset_topology::OffsetCreated;
 pub use offset_topology::OffsetRole;
 pub use offset_topology::OffsetRoleFlags;
@@ -282,11 +284,13 @@ pub use symmetry_seed::line_on_support;
 pub use symmetry_seed::mirror_target;
 pub use symmetry_seed::seed_distance;
 pub use text::MAX_TEXT_CHARS;
+pub use text::SketchTextFontNote;
 pub use text::TextAlign;
 pub use text::TextMetrics;
 pub use text::TextStyle;
 pub use text::TextVerticalAlign;
 pub use text::saved_text_geometry;
+pub use text::sketch_text_font_note;
 pub use text::text_geometry;
 pub use text::text_geometry_in;
 pub use text::text_geometry_styled;
@@ -346,6 +350,8 @@ mod degenerate_line_tests;
 mod ends_tests;
 #[cfg(test)]
 mod font_tests;
+#[cfg(test)]
+mod island_cache_drag_tests;
 #[cfg(test)]
 mod least_motion_tests;
 #[cfg(test)]

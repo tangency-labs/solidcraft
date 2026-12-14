@@ -132,6 +132,10 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29710_tests;
+#[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
@@ -178,6 +182,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
@@ -191,6 +196,7 @@ pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
+mod kernel_case;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -226,6 +232,7 @@ mod sphere_area_tests;
 mod sphere_lens_tests;
 pub mod splitface;
 mod step;
+mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
@@ -310,6 +317,7 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
@@ -325,7 +333,6 @@ pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
 pub use body::PhysicalMaterial;
 pub use body::PlanStats;
-pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
@@ -343,6 +350,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
+pub use body::{CurvedFaces, FaceModes, PlanarFaces};
 pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
@@ -415,6 +423,7 @@ pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::body_distance;
+pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
@@ -531,7 +540,9 @@ pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
+pub use ops::behind_planes_with;
 pub use ops::half_space;
+pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
@@ -631,6 +642,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -644,6 +656,7 @@ pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_crossing::SolidcoreStepCrossing;
 pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
@@ -682,6 +695,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
@@ -731,6 +745,7 @@ pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
+pub use surface_extend::extend_surface_growing_target;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;

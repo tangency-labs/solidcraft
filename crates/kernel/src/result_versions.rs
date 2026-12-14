@@ -22,7 +22,9 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals; and surface
+    /// extensions (Surface Extend, and the sheet ends Midsurface carries with it), which move a
+    /// face's edges out along its surface ([`crate::extend_surface`]).
     Offset,
     /// Splits.
     Split,
@@ -109,13 +111,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 38),
-    (Family::Boolean, 49),
-    (Family::Blend, 74),
-    (Family::Offset, 50),
-    (Family::Split, 18),
-    (Family::Exchange, 23),
-    (Family::Sketch, 2),
+    (Family::Make, 50),
+    (Family::Boolean, 60),
+    (Family::Blend, 109),
+    (Family::Offset, 98),
+    (Family::Split, 29),
+    (Family::Exchange, 36),
+    (Family::Sketch, 4),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -206,7 +208,7 @@ thread_local! {
 /// Marks `op`'s family used on this thread ([`crate::which`] calls it for every operation it routes).
 pub(crate) fn mark(op: OpKind) {
     if let Some(family) = Family::of(op) {
-        USED.with(|u| u.set(u.get() | family.bit()));
+        mark_family(family);
     }
 }
 
@@ -289,6 +291,19 @@ mod tests {
         assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
+    /// A surface extension is numbered with the offset family: a change to what it makes adds an
+    /// `offset-` file to `result_versions/pending/`.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
     #[test]
     fn a_tag_holds_only_with_this_builds_numbers() {
         let _ = take_used();
@@ -302,5 +317,25 @@ mod tests {
         assert_eq!(from_tag([("boolean", 2)]), None);
         assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
+    }
+
+    /// A mutual trim is a split: run through the router ([`crate::mutual_trim`]), it marks the
+    /// split family, so a saved mutual trim's tag names the split family's number and a later
+    /// change to splits evaluates it again. Two 20 × 10 sheets crossing at right angles.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_mutual_trim_is_marked_a_split() {
+        use solidcraft_kernel_api::TrimKeep;
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2, Vec3};
+        let rect = |plane: &Plane, u0: f64, v0: f64, u1: f64, v1: f64| {
+            let outer = Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]);
+            crate::patch_region(plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0);
+        let wall = rect(&Plane::YZ, 0.0, -10.0, 10.0, 10.0);
+        let _ = take_used();
+        let (keep_floor, keep_wall) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
+        crate::mutual_trim(&floor, &wall, keep_floor, keep_wall, false).unwrap();
+        assert!(take_used().has(Family::Split));
     }
 }
