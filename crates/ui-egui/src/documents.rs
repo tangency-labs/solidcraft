@@ -1116,11 +1116,14 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
             crate::agent_chat::rebind_and_continue_in_document(app);
         } else if let Some(owner_tab) = dedicated_following_owner {
             crate::agent_chat::rebind_following_dedicated_turn(app, owner_tab);
+            // Main changed design too: an idle Main drops the old design's picks and context.
+            crate::agent_chat::continue_main_in_document(app);
         } else if out.dedicated_chat && out.agent_chat.following_document {
             // The Dedicated assistant that follows is the outgoing tab's own: it is in `out` until
             // the caller puts it in that tab's place, so its turn is bound to the incoming tab here.
             let tab = app.docs.active_tab();
             crate::agent_chat::rebind_dedicated_turn_on(&mut out.agent_chat, tab, &app.session);
+            crate::agent_chat::continue_main_in_document(app);
         } else if !app.docs.active_dedicated_chat && !app.agent_chat.has_active_turn() {
             crate::agent_chat::continue_in_document(app);
         } else {

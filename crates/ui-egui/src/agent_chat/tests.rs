@@ -12558,6 +12558,57 @@ fn dedicated_activate_from_its_shown_assembly_moves_its_turn_to_the_part() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Put a pick in the idle Main assistant's box, wherever Main is, as the user would on the shown design.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_in_main_box(app: &mut SolveApp) {
+    let main = main_chat_mut(app);
+    main.pills = vec![Pill { id: 1, label: "old pick".into(), context: Context::default() }];
+    main.input = pills::marker(1, "old pick");
+    main.chips_version += 1;
+}
+
+/// A Dedicated assistant that brings a linked tab to the front, from its own tab or from a tab it
+/// followed, changes the design idle Main sits on as well: Main's picks of the old design leave its box.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_activate_clears_idle_main_picks_of_the_design_left() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let owner_tab = app.docs.active_tab();
+    let (dir, parts) = linked_parts(&mut app, "dedicated-activate-main-picks", 2, true);
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "work on the parts".into());
+    assert!(!main_chat(&app).has_active_turn(), "Main is idle");
+
+    // From its own tab, shown: its conversation leaves with the assembly's tab.
+    pick_in_main_box(&mut app);
+    let (part_tab, part_id, _) = parts[0].clone();
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the first part is shown");
+    assert!(main_chat(&app).pills.is_empty(), "Main's pick of the assembly left its box");
+    assert!(!main_chat(&app).input.contains("old pick"), "and so did its mark: {:?}", main_chat(&app).input);
+
+    // From the part it followed: its conversation stays behind with the assembly's tab.
+    pick_in_main_box(&mut app);
+    let (part_tab, part_id, _) = parts[1].clone();
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the second part is shown");
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(part_tab), "Dedicated's turn followed");
+    assert!(main_chat(&app).pills.is_empty(), "Main's pick of the first part left its box");
+    assert!(!main_chat(&app).input.contains("old pick"), "and so did its mark: {:?}", main_chat(&app).input);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Dedicated assistant working on linked part B that closes another linked part C it opened keeps
 /// working on B, and the reply names B; closing the part it works on sends it back to its assembly.
 #[cfg(not(target_arch = "wasm32"))]
