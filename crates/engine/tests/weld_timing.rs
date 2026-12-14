@@ -904,6 +904,24 @@ fn weld_floor_timing() {
             .map(|r| format!("{:.1} ms {}/{} x{}", r.self_time.as_secs_f64() * 1e3, r.category, r.name, r.count))
             .collect();
         println!("WF   spans (warm) {}", warm_spans.join("; "));
+        // the first picture (#24180 Q4): the panel's stand-in, shown while a slow build runs, and
+        // its mesh, warm (after one call), with its own spans
+        let _ = solidcraft_engine::weld_beads::weld_stand_in(&w, &world);
+        solidcraft_profile::reset();
+        solidcraft_profile::set_enabled(true);
+        let start = Instant::now();
+        let quick = solidcraft_engine::weld_beads::weld_stand_in(&w, &world).unwrap_or_default();
+        let meshed = quick.iter().filter(|b| b.mesh(&tolerance(b)).is_ok()).count();
+        let first = ms(start);
+        solidcraft_profile::set_enabled(false);
+        let quick_spans: Vec<String> = solidcraft_profile::report()
+            .sorted()
+            .iter()
+            .take(8)
+            .map(|r| format!("{:.1} ms {}/{} x{}", r.self_time.as_secs_f64() * 1e3, r.category, r.name, r.count))
+            .collect();
+        let first_line =
+            format!("WF   first picture | {name} | stand-in {first:.1} ms, {} solids ({meshed} drawn) | {}", quick.len(), quick_spans.join("; "));
         let beads = match built {
             Ok(beads) if !beads.is_empty() => beads,
             Ok(_) => {
@@ -936,5 +954,6 @@ fn weld_floor_timing() {
             beads.len(),
             face_kinds(&beads)
         );
+        println!("{first_line}");
     }
 }

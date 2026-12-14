@@ -631,8 +631,22 @@ fn on_sheets(weld_type: &str, process: Option<&str>, size: &[(&str, f64)], kind:
 
 #[test]
 fn a_resistance_spot_weld_builds_from_its_record() {
-    let build = |there| on_sheets("spot", None, &[("d", 5.0)], "point", &[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], there);
+    let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+    let build = |there| on_sheets("spot", None, &[("d", 5.0)], "point", &points, there);
     same_moved(&build(false), &build(true), "spot");
+    // the panel's stand-in while it builds (#24180 Q4): one disc a spot, its diameter wide and the
+    // marks' height high, standing on the top sheet at the spot
+    let [lower, upper] = sheets(false);
+    let top = face_at(&upper, UP, points[0]);
+    let s = saved("spot", &[("d", 5.0)], vec![("point", points.iter().map(|&p| face("upper", top, p)).collect())], |_| {});
+    let quick = super::stand_in(&s, &[("lower", &lower), ("upper", &upper)]).expect("a spot's stand-in");
+    assert_eq!(quick.len(), 2, "one disc a spot");
+    for (q, p) in quick.iter().zip(points) {
+        let b = q.exact_bounds().unwrap();
+        let (mid, wide) = ([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0], b.max.x - b.min.x);
+        assert!((mid[0] - p[0]).abs() < 1e-3 && (mid[1] - p[1]).abs() < 1e-3 && (wide - 5.0).abs() < 1e-3, "{b:?} at {p:?}");
+        assert!((b.min.z - p[2]).abs() < 1e-3 && (b.max.z - p[2] - super::MARK_HEIGHT).abs() < 1e-3, "{b:?} on the face at {p:?}");
+    }
 }
 
 #[test]
@@ -803,7 +817,18 @@ fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
     let picks = [on(52.5, -10.0), on(52.5, 10.0)].iter().map(|&p| face("upper", top, p)).collect();
     let area = vec![face("lower", hit(&lower, on(51.5, 0.0)), on(51.5, 0.0))];
     let s = saved("seam", &[("w", 5.0)], vec![("line", picks), ("area", area)], |_| {});
-    assert_eq!(built(&s, &[("lower", &lower), ("upper", &upper)]).len(), 6);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    assert_eq!(built(&s, &parts).len(), 6);
+    // the panel's stand-in while it builds (#24180 Q4): one band along the 20 mm path, the seam's
+    // width and the marks' height, its foot on the outer face all along (the path runs along the
+    // cylinder), so a box centred over the path's middle on the face
+    let quick = super::stand_in(&s, &parts).expect("a curved seam's stand-in");
+    let [band] = &quick[..] else { panic!("one band, not {}", quick.len()) };
+    let (v, want) = (band.volume_at(1e-9).unwrap(), 20.0 * 5.0 * super::MARK_HEIGHT);
+    assert!((v - want).abs() <= 1e-3 * want, "{v} against {want}");
+    let b = band.exact_bounds().unwrap();
+    let (cx, cy, cz) = ((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0);
+    assert!(((cx * cx + cy * cy).sqrt() - (52.5 + super::MARK_HEIGHT / 2.0)).abs() < 1e-3 && cz.abs() < 1e-3, "{b:?}");
 }
 
 #[test]
@@ -1073,6 +1098,9 @@ fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
             let qb = q.exact_bounds().unwrap();
             let inside = qb.min.x >= bb.min.x - 1e-6 && qb.max.x <= bb.max.x + 1e-6 && qb.min.y >= bb.min.y - 1e-6 && qb.max.y <= bb.max.y + 1e-6;
             assert!(inside && qb.min.z >= 8.0 - 1e-6 && qb.max.z <= 12.0 + 1e-6, "{what}: stand-in {qb:?} outside {bb:?}");
+            // a kernel solid, never a mesh: a bead's section (area 8) along a run of at least 8 mm
+            let v = q.volume_at(1e-9).unwrap_or(0.0);
+            assert!(!q.is_mesh() && v >= 8.0 * 8.0 * 0.99, "{what}: stand-in volume {v}");
         }
     }
 }

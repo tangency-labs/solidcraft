@@ -978,9 +978,10 @@ fn far_side_is_free(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 }
 
 /// A quick stand-in for a weld whose exact build takes seconds, for the Weld panel to show while
-/// that build runs (#24180 W6): all around a part's foot, a straight bead or ring on each joint
-/// round it, the corners not wrapped; a pass layout, the weld as one bead. `None` where the weld
-/// is not one of these, or no stand-in builds.
+/// that build runs (#24180 W6, Q4): all around a part's foot, a straight bead or ring on each joint
+/// round it, the corners not wrapped; a pass layout, the weld as one bead; a resistance spot, a
+/// disc a spot ([`spot_stand_in`]); a resistance seam on a curved sheet, one band a piece of its
+/// path ([`seam_stand_in`]). `None` where the weld is not one of these, or no stand-in builds.
 pub fn stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>> {
     let _span = solidcraft_profile::span("weld", "stand_in");
     if wants_passes(s) && s.passes.iter().sum::<u32>() > 1 {
@@ -988,12 +989,94 @@ pub fn stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>> 
         one.passes.clear();
         return build_weld(&one, parts).ok().map(|built| built.bodies);
     }
+    if s.weld_type == "spot" {
+        return spot_stand_in(s, parts);
+    }
+    if s.weld_type == "seam" {
+        return seam_stand_in(s, parts);
+    }
     if s.weld_type != "fillet" || !s.all_around || fillet_runs_closed(s, parts) {
         return None;
     }
     let (size, face) = (fillet_size(s).ok()?, fillet_face(s));
     let beads: Vec<Body> = around_picks(s, parts)?.iter().filter_map(|pick| quick_fillet(pick, parts, size, face)).collect();
     (!beads.is_empty()).then_some(beads)
+}
+
+/// A resistance spot weld's stand-in: at each spot's place, its mark on the top sheet
+/// ([`spot_mark`], a disc of its diameter on the face along its normal), no zones, no lower marks.
+fn spot_stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>> {
+    let _span = solidcraft_profile::span("weld", "spot_stand_in");
+    if !matches!(heat(s), Ok(Heat::Resistance)) {
+        return None;
+    }
+    let (_, top, places) = spot_places(s, parts).ok()?;
+    let d = size(s, "d").ok()?;
+    places.iter().map(|&(face, at)| spot_mark(parts[top].1, face, at, d).ok()).collect()
+}
+
+/// A resistance seam weld's stand-in on a curved top sheet (a flat one builds in well under the
+/// stand-in's time): along each straight piece of its path, one band of its width and the marks'
+/// height laid on the face, no zones, no lower marks; none where a piece runs round the curve.
+/// shortcut: clicks on the face only (no edge picked), no From/To or intermittent lengths, a
+/// one-click path along the face's nearest straight edge without the part under it, straight runs
+/// along the face only; until the stand-in is wanted there.
+fn seam_stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>> {
+    let _span = solidcraft_profile::span("weld", "seam_stand_in");
+    if !matches!(heat(s), Ok(Heat::Resistance)) || s.extent.is_some() || s.spans.is_some() {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let lead = line.first().copied()?;
+    let sheet = parts[lead.part].1;
+    let face = lead.index;
+    if lead.edge || sheet.planar_face(face).is_some() {
+        return None;
+    }
+    let w = size(s, "w").ok()?;
+    let path_span = solidcraft_profile::span("weld", "seam_stand_in_path");
+    let own: Vec<[f64; 3]> = line.iter().filter(|p| p.part == lead.part && !p.edge && p.index == face).filter_map(|p| at(p).ok()).collect();
+    let path = if own.len() >= 2 {
+        own
+    } else {
+        let (from, to) = seam_path(sheet, face, at(&lead).ok()?, None, None, w)?;
+        vec![from, to]
+    };
+    drop(path_span);
+    path.windows(2).map(|leg| seam_band(sheet, face, [leg[0], leg[1]], w)).collect()
+}
+
+/// How far a seam stand-in's straight band may stand off its face along its path (mm): the
+/// 0.01 mm weld shapes are held to (12 Dec 2026).
+const STAND_IN_SAG: f64 = 0.01;
+
+/// One band of a seam's stand-in: on face `face` of `sheet` from `a` to `b`, `w` wide and
+/// [`MARK_HEIGHT`] high, a straight box on the face (no facets); `None` where the face is not
+/// found under it or sags under it more than [`STAND_IN_SAG`] (the path runs round the curve).
+fn seam_band(sheet: &Body, face: usize, [a, b]: [[f64; 3]; 2], w: f64) -> Option<Body> {
+    let _span = solidcraft_profile::span("weld", "seam_stand_in_rays");
+    let n = sheet.face_normal_at(face, a.into()).ok()??;
+    let length = dot(vsub(b, a), vsub(b, a)).sqrt();
+    let along = vunit(vsub(b, a))?;
+    let up = vunit(vsub([n.x, n.y, n.z], vscale(along, dot([n.x, n.y, n.z], along))))?;
+    // the face under the point `t` along the chord, as (t, its height over the chord)
+    let foot_at = |t: f64| -> Option<Vec2> {
+        // from above the face, a piece's length up (past any bulge of the face over the chord)
+        let from = vadd(vadd(a, vscale(along, t)), vscale(up, length + w));
+        let hits = sheet.face_hits_by_ray(from, vscale(up, -1.0)).ok()?;
+        let hit = hits.iter().filter(|h| h.face == face).min_by(|x, y| x.distance.total_cmp(&y.distance))?;
+        Some(Vec2::new(t, dot(vsub(hit.point, a), up)))
+    };
+    // a face that sags under the chord would need its band in facets: none, the exact build shows it
+    let (first, middle, last) = (foot_at(0.0)?, foot_at(length / 2.0)?, foot_at(length)?);
+    if (middle.y - (first.y + last.y) / 2.0).abs() > STAND_IN_SAG {
+        return None;
+    }
+    // the band's side (foot along, then its top back: counter-clockwise), swept `w` across
+    let corners = [first, last, Vec2::new(last.x, last.y + MARK_HEIGHT), Vec2::new(first.x, first.y + MARK_HEIGHT)];
+    let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let frame = Plane { origin: Vec3::from(a), x: Vec3::from(along), y: Vec3::from(up) };
+    extrude_planar_regions(&frame, &[region], -w / 2.0, w / 2.0).ok()
 }
 
 /// Whether a fillet's run is closed: every joint its picks name is a ring ([`ring_joint`]: round
@@ -2092,7 +2175,9 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
 /// general builder.
 fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<Body> {
     let _span = solidcraft_profile::span("weld", "quick_fillet");
+    let joint_span = solidcraft_profile::span("weld", "quick_fillet_joint_faces");
     let (pair, on) = joint_faces(pick, parts)?;
+    drop(joint_span);
     let body = |i: usize| parts[on[i].0].1;
     // whether a point lies on part `i` of the joint
     let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
@@ -2148,14 +2233,17 @@ fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, fa
             };
             // the corner is as long as both faces reach along it (a face the corner crosses the
             // middle of, a plate's top under a standing plate, has no edge there)
+            let spans_span = solidcraft_profile::span("weld", "quick_fillet_edge_spans");
             let (from, to) = match (span(0), span(1)) {
                 (Some(a), Some(b)) => (a.0.max(b.0), a.1.min(b.1)),
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => return None,
             };
+            drop(spans_span);
             if to - from <= 0.1 {
                 return None;
             }
+            let _touch_span = solidcraft_profile::span("weld", "quick_fillet_touches");
             // the faces meet, and each leg lies on its part, at both ends and in the middle
             for t in [from + 0.05, (from + to) / 2.0, to - 0.05] {
                 let at = vadd(root, vscale(along, t));
@@ -3267,10 +3355,10 @@ fn fit_up(notice: SpotNotice, projection: Option<usize>, order: &[usize], parts:
     WeldNotice::FitUp { part, projection, notice }
 }
 
-fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
-    let _span = solidcraft_profile::span("weld", "spot");
+/// A spot weld's picks in `point`, the top sheet (its index in `parts`), and its spots' places on
+/// it: each face and point (points picked, vertices or sketch points, replace the clicks).
+fn spot_places(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>, usize, Vec<(usize, [f64; 3])>)> {
     let points = picked(s, "point", parts)?;
-    let area = picked(s, "area", parts)?;
     if points.iter().any(|p| p.edge) {
         return Err(WeldBuildRefusal::Picks("a spot is picked on a face or at a point, not on an edge"));
     }
@@ -3304,6 +3392,14 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             })
             .collect::<Result<_>>()?
     };
+    Ok((points, top, places))
+}
+
+fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "spot");
+    let (points, top, places) = spot_places(s, parts)?;
+    let area = picked(s, "area", parts)?;
+    let body = parts[top].1;
     let named_sheets = named(&[&points, &area]);
     let picked_below = named_sheets.iter().any(|&i| i != top);
     let d = size(s, "d")?;
