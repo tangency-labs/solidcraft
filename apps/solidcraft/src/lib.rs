@@ -2761,7 +2761,8 @@ pub fn run() -> eframe::Result {
                 solidcraft_engine::crash::phase("first frame");
             });
         Ok(App {
-            // Before `app` moves: the settings as read, already on disk.
+            // Before `app` moves: the settings as read, already on disk unless a migration changed
+            // them, in which case the first pass writes them.
             prefs_writer: if !safe_mode && solidcraft_ui_egui::prefs::migration_unwritten(stored_ui.as_deref()) {
                 PrefsWriter::read_unwritten(std::time::Instant::now())
             } else {

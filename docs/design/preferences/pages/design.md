@@ -39,7 +39,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
 | Origin plane names | Segmented: "XY . XZ . YZ" / "Top . Front . Right" | `Prefs.origin_plane_names` (`OriginPlaneNames`: Xyz, TopFrontRight) | Xyz | none | none | Moves from Interface. |
-| Origin visibility | Segmented: Shown, Automatic, Hidden | `Prefs.hide_origin` (`OriginDisplay`) | Automatic: hides as the first sketch starts or the first body is made | none | none | Settings saved while Shown was the default read as Automatic once (`Prefs.origin_display_migrated`); Hidden stays, and Shown chosen afterwards stays. |
+| Origin visibility | Segmented: Shown, Automatic, Hidden | `Prefs.hide_origin` (`OriginDisplay`) | Automatic: hides as the first sketch starts or the first body is made | none | none | Settings saved while Shown was the default (0.62 and earlier) read as Automatic once (`Prefs.origin_display_migrated`); Hidden stays, and Shown chosen afterwards stays. |
 | Origin axes across the whole view | Checkbox | `Prefs.origin_axes_across_view` | `false` | "Draw the X, Y and Z origin axes through the origin to the edges of the view, in both directions. Off: short axes at the origin." | none | Off by default: short solid-then-dashed axes. Also available in the bottom bar's Display menu. |
 
 ## Linked designs

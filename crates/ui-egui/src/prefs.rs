@@ -1011,7 +1011,8 @@ impl OriginPlaneNames {
 pub enum OriginDisplay {
     Shown,
     /// Shown until the first sketch starts or the design has a body, as the model is at the history marker.
-    /// The default, also for a value this version doesn't know (`lenient`); a saved `false` stays Shown.
+    /// The default, also for a value this version doesn't know (`lenient`). A saved `false` stays Shown,
+    /// except once in a file from 0.62 or earlier, where Shown was the default ([`migrate`]).
     #[default]
     Automatic,
     Hidden,
@@ -4858,8 +4859,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
     }
-    // Every file saved while Shown was the origin's default carries `false`, chosen or not; it reads
-    // as the new default, Automatic, once. Hidden stays, and Shown chosen from then on stays.
+    // Every file saved while Shown was the origin's default (0.62 and earlier) carries `false`, chosen
+    // or not; it reads as the new default, Automatic, once. Hidden stays, and Shown chosen from then on
+    // stays, as does one from a later release (`lenient` marks those files).
     if !p.origin_display_migrated {
         if p.hide_origin == OriginDisplay::Shown {
             p.hide_origin = OriginDisplay::Automatic;
@@ -5052,10 +5054,25 @@ fn pop_out_window_defaults<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// Saved preferences with the origin migration's marker set when they come from 0.63 or later:
+/// Automatic was already the origin's default there, so their `false` is a Shown chosen on purpose,
+/// which [`migrate`] keeps. Those releases write `value_box_dock`, which 0.62 and earlier never did.
+fn origin_display_saved_as_automatic(saved: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    let mut saved = std::borrow::Cow::Borrowed(saved);
+    if saved.get("origin_display_migrated").is_none() && saved.get("value_box_dock").is_some() {
+        if let Some(o) = saved.to_mut().as_object_mut() {
+            o.insert("origin_display_migrated".into(), serde_json::Value::Bool(true));
+        }
+    }
+    saved
+}
+
 /// Saved preferences, keeping every one that still reads. A value this version doesn't
 /// understand (a setting a newer or older release saved differently, a hand edit) falls back to
 /// its default on its own instead of discarding all of them.
 pub fn lenient(saved: &serde_json::Value) -> Prefs {
+    let saved = origin_display_saved_as_automatic(saved);
+    let saved: &serde_json::Value = &saved;
     if let Ok(p) = serde_json::from_value::<Prefs>(saved.clone()) {
         return limit_toolbar_tabs(limit_disabled_plugins(migrate(p)));
     }
@@ -13285,6 +13302,14 @@ mod tests {
         assert_eq!((partial.hide_origin, marker(&partial)), (Automatic, json!(true)), "lenient path");
         let partial = lenient(&json!({"hide_origin":false, MARKER:true, "msaa":"lots"}));
         assert_eq!(partial.hide_origin, Shown, "lenient path, with the marker");
+        // 0.63 and 0.64 already defaulted to Automatic and wrote `value_box_dock` but no marker:
+        // their `false` is a Shown chosen on purpose and stays; their other values are as saved.
+        for (saved, choice) in [(json!(false), Shown), (json!("automatic"), Automatic), (json!("hidden"), Hidden)] {
+            let read = lenient(&json!({"hide_origin":saved, "value_box_dock":"", "zoom_reverse":true}));
+            assert_eq!((read.hide_origin, marker(&read), read.zoom_reverse), (choice, json!(true), true), "0.63: {saved}");
+            let partial = lenient(&json!({"hide_origin":saved, "value_box_dock":"", "msaa":"lots"}));
+            assert_eq!(partial.hide_origin, choice, "0.63, lenient path: {saved}");
+        }
 
         // The host writes the migrated file at start: only an older file lacks the marker on disk.
         let on_disk = |prefs: serde_json::Value| Some(json!({"preferences": prefs}).to_string());
