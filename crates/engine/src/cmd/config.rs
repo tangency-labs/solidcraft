@@ -10,14 +10,17 @@ use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace}
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams,
-    ConfigRowReply, ConfigRuleParams, ConfigTable, ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate,
-    ConfigUpdateParams, RowProblems,
+    ConfigActivateParams, ConfigActivation, ConfigActivationOutput, ConfigActivationSummary, ConfigColumnParams, ConfigConfigureParams,
+    ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRowSummary, ConfigRuleParams, ConfigTable,
+    ConfigTableOutput, ConfigTableParams, ConfigTableReadParams, ConfigTableReply, ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate,
+    ConfigUpdateParams, RowProblems, RowReplyKind,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 const TABLE_CONTRACT: TypedContract<ConfigTableParams> = TypedContract::new();
+const TABLE_READ_CONTRACT: TypedContract<ConfigTableReadParams> = TypedContract::new();
+const ACTIVATE_CONTRACT: TypedContract<ConfigActivateParams> = TypedContract::new();
 const ROW_CONTRACT: TypedContract<ConfigRowParams> = TypedContract::new();
 const CONFIGURE_CONTRACT: TypedContract<ConfigConfigureParams> = TypedContract::new();
 const COLUMN_CONTRACT: TypedContract<ConfigColumnParams> = TypedContract::new();
@@ -35,13 +38,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
-    CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
+    CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show_table))
         .at("SOLID", "CONFIGURE")
         .icon("configuration_table")
         .noundo()
-        .contract(&TABLE_CONTRACT)
-        .output(output_schema_for::<ConfigTableReply>)
-        .params("→ columns (param:<name>, suppress:<feature>, suppress_joint:<joint>, suppress_folder:<folder>, …), rows (each with its fixed id), the active row's name and whether the design still matches it"),
+        .contract(&TABLE_READ_CONTRACT)
+        .output(output_schema_for::<ConfigTableOutput>)
+        .params("reply?: full (default, the whole table) or short (column keys, row ids and names, row_count and active row)"),
     CommandSpec::new("config.column", "Configuration Column", crate::checked!("config.column", column))
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
@@ -56,9 +59,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
-        .contract(&ROW_CONTRACT)
-        .output(output_schema_for::<ConfigActivation>)
-        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions; a row whose features or sketches fail is switched to and they are listed in errors, unless refuse_failures?: true"),
+        .contract(&ACTIVATE_CONTRACT)
+        .output(output_schema_for::<ConfigActivationOutput>)
+        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions; feature failures are listed in errors; refuse_failures?: true to refuse a failing row; reply?: full (default) or short (active row, row_count, errors, row diagnostics and created/changed/removed body names)"),
     CommandSpec::new("config.update_from_design", "Update Configuration from Design", crate::checked!("config.update_from_design", update_from_design))
         .icon("configuration_table")
         .contract(&UPDATE_CONTRACT)
@@ -325,6 +328,32 @@ fn show(s: &mut Session, _p: &Value) -> Result<Value> {
     to_reply("config.table", ConfigTableReply { table, param_warnings: Vec::new() })
 }
 
+fn reply_kind(p: &Value, cmd: &str) -> Result<RowReplyKind> {
+    match p.get("reply") {
+        None | Some(Value::Null) => Ok(RowReplyKind::Full),
+        Some(Value::String(reply)) if reply == "full" => Ok(RowReplyKind::Full),
+        Some(Value::String(reply)) if reply == "short" => Ok(RowReplyKind::Short),
+        _ => Err(bad(cmd, "`reply` must be full or short")),
+    }
+}
+
+fn show_table(s: &mut Session, p: &Value) -> Result<Value> {
+    if reply_kind(p, "config.table")? == RowReplyKind::Full {
+        return show(s, p);
+    }
+    let t = &s.doc.configs;
+    to_reply(
+        "config.table",
+        ConfigTableSummary {
+            columns: t.columns.iter().map(|column| s.doc.config_key(column)).collect(),
+            rows: t.rows.iter().map(|row| ConfigRowSummary { id: row.id, name: row.name.clone() }).collect(),
+            row_count: t.rows.len(),
+            active: t.active.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
 fn to_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
@@ -407,7 +436,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         add_column(s, c, cmd)?;
     }
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     show(s, p)
 }
@@ -609,11 +638,38 @@ fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<us
     )
 }
 
-fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// Rows [`validate_rows`] built on this thread, for the tests of which rows a rule edit checks.
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether row `id` puts the same design on the table's rules now as on the rules of `before`,
+/// the document before a rule edit: the rule edit changes nothing the row sets, so the row builds
+/// as it did. A row either document refuses is not the same.
+fn row_as_before(now: &solidcraft_doc::Document, before: &solidcraft_doc::Document, id: u64) -> bool {
+    let (mut now, mut before) = (now.clone(), before.clone());
+    if now.apply_configuration(RowKey::Id(id)).is_err() || before.apply_configuration(RowKey::Id(id)).is_err() {
+        return false;
+    }
+    // The rules themselves are what was edited; everything they set is compared.
+    before.configs.rules.clone_from(&now.configs.rules);
+    now == before
+}
+
+/// Checks that every row builds, each on a copy of the design. With `before`, the document before
+/// a rule edit, only the rows the edit changes are built ([`row_as_before`]): each row costs a
+/// rebuild of the design, and a rule edit rebuilt them all (#31847).
+fn validate_rows(s: &Session, before: Option<&solidcraft_doc::Document>, cmd: &str) -> Result<()> {
     if !s.doc.configs.rules.is_empty() && s.doc.configs.rows.is_empty() {
         return Err(bad(cmd, "rules require at least one configuration row"));
     }
     for row in &s.doc.configs.rows {
+        if before.is_some_and(|before| row_as_before(&s.doc, before, row.id)) {
+            continue;
+        }
+        #[cfg(test)]
+        ROWS_BUILT.with(|n| n.set(n.get() + 1));
         let mut trial = s.scratch();
         activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
     }
@@ -684,6 +740,7 @@ fn put_rule(s: &mut Session, value: &Value, cmd: &str) -> Result<()> {
 
 fn rule(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.rule";
+    let before = s.doc.clone();
     if let Some(value) = p.get("rule") {
         put_rule(s, value, cmd)?;
     } else if let Some(values) = p.get("rules") {
@@ -714,7 +771,7 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
             rules.insert(position, rule);
         }
     }
-    validate_rows(s, cmd)?;
+    validate_rows(s, Some(&before), cmd)?;
     show(s, p)
 }
 
@@ -791,7 +848,45 @@ fn rebuild_all(s: &mut Session, _p: &Value) -> Result<Value> {
 /// those features marked, as any failing feature is, and the reply's `errors` names them, so the
 /// user can go to the failing feature and fix it in that configuration.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
-    to_reply("config.activate", activation(s, p, failures_asked(p))?)
+    let cmd = "config.activate";
+    let short = reply_kind(p, cmd)? == RowReplyKind::Short;
+    let before = short.then(|| s.model.state());
+    let out = activation(s, p, failures_asked(p))?;
+    let Some(before) = before else {
+        return to_reply(cmd, out);
+    };
+    let after = s.model.state();
+    let old: BTreeMap<_, _> = before.bodies.iter().map(|body| (body.name.as_str(), &body.body)).collect();
+    let now: std::collections::BTreeSet<_> = after.bodies.iter().map(|body| body.name.as_str()).collect();
+    let created_bodies = after.bodies.iter().filter(|body| !old.contains_key(body.name.as_str())).map(|body| body.name.clone()).collect();
+    let changed_bodies = after
+        .bodies
+        .iter()
+        .filter(|body| {
+            old.get(body.name.as_str()).is_some_and(|previous| {
+                // Mesh bodies have empty B-rep records; compare their held shapes instead.
+                if previous.is_mesh() || body.body.is_mesh() { !previous.same_shape(&body.body) } else { !previous.same_content(&body.body) }
+            })
+        })
+        .map(|body| body.name.clone())
+        .collect();
+    let removed_bodies = before.bodies.iter().filter(|body| !now.contains(body.name.as_str())).map(|body| body.name.clone()).collect();
+    let problems =
+        out.table.rows.iter().find(|row| out.table.active.as_deref() == Some(row.name.as_str())).map(|row| row.problems.clone()).unwrap_or_default();
+    to_reply(
+        cmd,
+        ConfigActivationSummary {
+            active: out.table.active,
+            row_count: out.table.rows.len(),
+            errors: out.errors,
+            problems,
+            style_error: out.table.style_error,
+            created_bodies,
+            changed_bodies,
+            removed_bodies,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// What a switch's caller asked for features the row makes fail: reported, unless the call says
@@ -1016,7 +1111,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     }
     configs.active = Some(name.clone());
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row is now what the design builds: remembered as that, so a failure it had before
@@ -1222,6 +1317,163 @@ mod tests {
         // Without `reply`, an edit still replies with the whole table.
         let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
         assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
+    }
+
+    #[test]
+    fn configuration_short_replies_keep_row_identity_without_cell_values() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"width","expression":"10 mm"}));
+        run(&mut s, "config.configure", json!({"params":["width"]}));
+        for i in 0..30 {
+            run(&mut s, "config.row", json!({"name":format!("row{i}"),"values":{"width":format!("{} mm", i + 1)},"reply":"short"}));
+        }
+        let full = run(&mut s, "config.table", json!({}));
+        assert_eq!(full, run(&mut s, "config.table", json!({"reply":"full"})));
+        let short = run(&mut s, "config.table", json!({"reply":"short"}));
+        assert_eq!(short["columns"], full["columns"]);
+        assert_eq!(short["active"], full["active"]);
+        assert_eq!(short["row_count"], 31);
+        for (row, complete) in short["rows"].as_array().unwrap().iter().zip(full["rows"].as_array().unwrap()) {
+            assert_eq!(row, &json!({"id":complete["id"],"name":complete["name"]}));
+        }
+        assert!(short.get("rules").is_none());
+        assert!(short.get("style_status").is_none());
+        assert!(serde_json::to_vec(&short).unwrap().len() < serde_json::to_vec(&full).unwrap().len());
+    }
+
+    #[test]
+    fn configuration_short_activation_reports_changed_created_and_removed_bodies() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"width","expression":"10 mm"}));
+        run(&mut s, "solid.box", json!({"length":"width","width":5,"height":5,"body_name":"A","name":"Block"}));
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[30,0,0],"body_name":"B"}));
+        run(&mut s, "config.configure", json!({"params":["width"],"features":["Block"]}));
+        run(&mut s, "config.row", json!({"name":"Big","values":{"width":"20 mm"},"reply":"short"}));
+        run(&mut s, "config.row", json!({"name":"Without","values":{"suppress:Block":true},"reply":"short"}));
+        let short = run(&mut s, "config.activate", json!({"row":"Big","reply":"short"}));
+        assert_eq!(short, json!({"active":"Big","row_count":3,"errors":[],"created_bodies":[],"changed_bodies":["A"],"removed_bodies":[]}));
+        let unchanged = run(&mut s, "config.activate", json!({"row":"Big","reply":"short"}));
+        assert_eq!(unchanged["changed_bodies"], json!([]));
+        let removed = run(&mut s, "config.activate", json!({"row":"Without","reply":"short"}));
+        assert_eq!(removed["removed_bodies"], json!(["A"]));
+        assert_eq!(removed["created_bodies"], json!([]));
+        let created = run(&mut s, "config.activate", json!({"row":"Default","reply":"short"}));
+        assert_eq!(created["created_bodies"], json!(["A"]));
+        assert_eq!(created["removed_bodies"], json!([]));
+        let full = run(&mut s, "config.activate", json!({"row":"Default"}));
+        for key in ["rows", "columns", "trace", "styles"] {
+            assert!(full.get(key).is_some(), "{key}: {full}");
+        }
+        assert_eq!(full, run(&mut s, "config.activate", json!({"row":"Default","reply":"full"})));
+    }
+
+    #[test]
+    fn configuration_short_activation_keeps_rebuild_errors() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"radius","expression":"5 mm"}));
+        run(&mut s, "solid.sphere", json!({"radius":"radius","name":"Ball"}));
+        run(&mut s, "config.configure", json!({"params":["radius"]}));
+        run(&mut s, "config.row", json!({"name":"Invalid","values":{"radius":"-1 mm"},"reply":"short"}));
+        let full = run(&mut s, "config.activate", json!({"row":"Invalid"}));
+        assert!(!full["errors"].as_array().unwrap().is_empty());
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        let short = run(&mut s, "config.activate", json!({"row":"Invalid","reply":"short"}));
+        assert_eq!(short["active"], "Invalid");
+        assert_eq!(short["errors"], full["errors"]);
+        assert!(short.get("rows").is_none());
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!(s.execute("config.activate", &json!({"row":"Invalid","reply":"short","refuse_failures":true})).is_err());
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
+    }
+
+    #[test]
+    fn configuration_short_reply_rejects_invalid_modes_before_switching() {
+        for level in crate::schema::ParamCheck::ALL {
+            let mut s = Session::default();
+            run(&mut s, "config.configure", json!({}));
+            run(&mut s, "config.row", json!({"name":"Other"}));
+            s.param_check = level;
+            for reply in [json!(false), json!(1), json!([]), json!({}), json!("brief")] {
+                assert!(s.execute("config.activate", &json!({"row":"Other","reply":reply})).is_err(), "{level:?}: {reply}");
+                assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
+                assert!(s.execute("config.table", &json!({"reply":reply})).is_err(), "{level:?}: {reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_short_activation_keeps_joint_failures_outside_feature_errors() {
+        use solidcraft_doc::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+
+        let mut s = Session::default();
+        let arm = run(&mut s, "component.create", json!({"name":"Arm"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "joint.as_built", json!({"type":"rigid","a":0,"b":"Arm","name":"Fixed joint"}));
+        let conflict = s.doc_mut().allocate_id().unwrap();
+        s.doc_mut().assembly.joints.push(Joint {
+            id: conflict,
+            name: "Conflicting joint".into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(0, Snap::Frame { origin: [0.0, 0.0, 0.0].into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            b: JointOrigin::new(arm, Snap::Frame { origin: [25.0, 0.0, 0.0].into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0, 0.0],
+            angle: 0.0,
+            suppressed: true,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+        s.refresh();
+        let group = run(&mut s, "timeline.group", json!({"name":"Conflict","joints":[conflict]}))["group"].clone();
+        run(&mut s, "config.configure", json!({"folders":[group]}));
+        run(&mut s, "config.row", json!({"name":"Other","values":{"Conflict":false}}));
+        let full = run(&mut s, "config.activate", json!({"row":"Other"}));
+        let row = full["rows"].as_array().unwrap().iter().find(|row| row["name"] == "Other").unwrap();
+        assert_eq!(full["errors"], json!([]));
+        assert!(
+            row["failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|failure| failure.as_str().is_some_and(|message| message.contains("Conflicting joint")))),
+            "{row}"
+        );
+        let short = run(&mut s, "config.activate", json!({"row":"Other","reply":"short"}));
+        assert_eq!(short["errors"], full["errors"]);
+        assert_eq!(short["failures"], row["failures"]);
+    }
+
+    #[test]
+    fn configuration_short_activation_reports_replaced_mesh_bodies() {
+        let mut doc = solidcraft_doc::Document::default();
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::MeshImport {
+                file: "triangle.stl".into(),
+                meshes: vec![solidcraft_doc::MeshData {
+                    name: "Mesh".into(),
+                    positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(),
+                    triangles: vec![0, 1, 2].into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            Some("Imported mesh"),
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "parameters.add", json!({"name":"shift","expression":"1 mm"}));
+        run(&mut s, "solid.move", json!({"bodies":["Mesh"],"translate":["shift",0,0]}));
+        run(&mut s, "config.configure", json!({"params":["shift"]}));
+        run(&mut s, "config.row", json!({"name":"Moved","values":{"shift":"2 mm"},"reply":"short"}));
+        let reply = run(&mut s, "config.activate", json!({"row":"Moved","reply":"short"}));
+        assert_eq!(reply["changed_bodies"], json!(["Mesh"]));
+        assert_eq!(reply["errors"], json!([]));
     }
 
     /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
@@ -1862,6 +2114,11 @@ mod tests {
         // Compute All starts again from nothing: it forgets them.
         run(&mut s, "timeline.compute_all", json!({}));
         assert!(s.row_models.is_empty());
+        // So does a rebuild on another kernel: a row built on the kernel before is not taken.
+        run(&mut s, "config.activate", json!({"row": "With"}));
+        assert!(!s.row_models.is_empty());
+        s.rebuild_on_kernel();
+        assert!(s.row_models.is_empty(), "rows built on the kernel before are forgotten");
     }
 
     /// Rows have fixed ids (#14750): `config.table` lists them, and activate, preview and row take
@@ -2323,6 +2580,81 @@ mod tests {
         assert_eq!(s.doc, before);
         let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
         assert_eq!(reopened.configs.rules, s.doc.configs.rules);
+    }
+
+    /// #31847: a rule edit builds only the rows it changes. A rule that drives the rows with the
+    /// switch off builds those; an edit of it that changes nothing a row sets builds none; a row it
+    /// changes that cannot build is still refused, by name.
+    #[test]
+    fn a_rule_edit_builds_only_the_rows_it_changes() {
+        let built = |s: &mut Session, p: Value| {
+            super::ROWS_BUILT.with(|n| n.set(0));
+            let result = s.execute("config.rule", &p);
+            (result, super::ROWS_BUILT.with(|n| n.get()))
+        };
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"50 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"on","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":20,"height":10}));
+        run(&mut s, "solid.hole", json!({"position":[25,10,10],"diameter":4}));
+        run(&mut s, "config.configure", json!({"params":["W","on"]}));
+        for (name, width, on) in [("a", 60, 0), ("b", 70, 1), ("c", 80, 0), ("d", 90, 1)] {
+            run(&mut s, "config.row", json!({"name":name,"values":{"param:W":format!("{width} mm"),"param:on":on.to_string()}}));
+        }
+        let rule = |width: &str, name: &str| {
+            json!({"rule":{"id":"off","name":name,"enabled":true,
+            "condition":{"type":"parameter","parameter":"on","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":width}}})
+        };
+        let (result, rows) = built(&mut s, rule("55 mm", "off"));
+        result.unwrap();
+        assert_eq!(rows, 2, "rows a and c have the switch off; the other three keep their values");
+        let (result, rows) = built(&mut s, rule("55 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 0, "a rename changes nothing a row sets");
+        let (result, rows) = built(&mut s, rule("65 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 2);
+        // A plate of no width cannot be built: the rows the rule changes are built and refused.
+        let before = s.doc.clone();
+        let (result, rows) = built(&mut s, rule("0 mm", "Off, renamed"));
+        let refused = result.unwrap_err().to_string();
+        assert!(refused.contains("row `a`"), "{refused}");
+        assert_eq!(rows, 1, "the first row that fails ends the check");
+        assert_eq!(s.doc, before);
+        // The rule deleted, the rows it drove are built on their own values again.
+        let (result, rows) = built(&mut s, json!({"id":"off","delete":true}));
+        result.unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    /// What saving one rule costs on a table of ten rows, each a plate with 400 patterned holes
+    /// (#31847's design), and what a rule that drives half the rows to one width costs. Run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "manual rule check measurement"]
+    fn rule_check_cost() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"500 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"Enable","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":500,"height":10,"body_name":"A"}));
+        run(&mut s, "solid.hole", json!({"position":[5,5,10],"diameter":4,"name":"Hole"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Hole"],"dir1":[1,0,0],"count1":20,"spacing1":"10 mm","dir2":[0,1,0],"count2":20,"spacing2":"10 mm"}),
+        );
+        run(&mut s, "config.configure", json!({"params":["W","Enable"],"features":["Hole"]}));
+        for i in 0..10 {
+            let values = json!({"param:W":format!("{} mm", 300 + 10 * i),"param:Enable":(i % 2).to_string()});
+            run(&mut s, "config.row", json!({"name":format!("row{i}"),"reply":"short","values":values}));
+        }
+        let rule = json!({"id":"off","name":"off","enabled":true,
+            "condition":{"type":"parameter","parameter":"Enable","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":"250 mm"}});
+        let t = std::time::Instant::now();
+        run(&mut s, "config.rule", json!({"rule":rule}));
+        println!("RULECHECK rows={} rule_ms={:.0}", s.doc.configs.rows.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]

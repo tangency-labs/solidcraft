@@ -282,6 +282,12 @@ impl Surface {
             SurfaceKind::ProceduralBlend(pb) if pb.definition_map().2 => [2usize, 3, 0, 1],
             _ => [0, 1, 2, 3],
         };
+        // the direction of the sides being extended (u: true), with the surface as it stood
+        // before the first of them grew (`None`: this one): a blend's bound past each of them
+        // grows from that surface's, which holds over its whole box, and not from the bound
+        // the side before it proved, which grew once already
+        // (`Surface::extended_by_distance_from`)
+        let mut run: Option<(bool, Option<Surface>)> = None;
         for at in side_order {
             let Some(&source_side) = BoxSide::ALL.get(at) else {
                 continue;
@@ -356,8 +362,14 @@ impl Surface {
                     None => {}
                 }
             }
+            if run.as_ref().map(|r| r.0) != Some(source_side.is_u()) {
+                run = Some((source_side.is_u(), current.clone()));
+            }
+            let from = run.as_ref().and_then(|r| r.1.as_ref()).unwrap_or(self);
             let by = own.continuity_at(k, source_side, how)?;
-            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, by, ask)? else {
+            let Some(grown) =
+                surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from))?
+            else {
                 *done = SideExtension::Unchanged;
                 continue;
             };

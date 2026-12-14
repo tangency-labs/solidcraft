@@ -14648,6 +14648,39 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
 }
 
 #[test]
+fn plugin_panel_text_and_buttons_start_where_a_table_card_does() {
+    use solidcraft_engine::plugin::ui::*;
+    // #29501: only tables were set in from the panel's sides; text and buttons sat on its edge.
+    let mut panel = plugin_table_snapshot();
+    let table = panel.panel.layout.nodes[0].clone();
+    let text = Node { widget: Widget::Text("Operations, cut from the top down.".into()) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into() }]) };
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Group(vec![1, 2, 3, 4]) }, text, bar, table, apply] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+    for _ in 0..3 {
+        crate::scenario::clear_handles();
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0));
+    }
+    let side = solidcraft_theme::Tokens::get().space_12;
+    let row = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap();
+    let text = crate::scenario::rect_of("plugin-panel:machining:tools:text:1").unwrap();
+    let check = crate::scenario::rect_of("plugin-panel:machining:tools:button:check").unwrap();
+    let apply = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+    for (name, rect) in [("text", text), ("toolbar button", check), ("button", apply)] {
+        assert!((rect.left() - text.left()).abs() < 0.5, "the {name} starts where the text does: {rect:?} {text:?}");
+        assert!(rect.left() >= side - 0.5, "the {name} is set in by the table card's margin: {rect:?}");
+        // A row sits inside the card: past its border and the cell padding, never left of the text.
+        let inside = row.left() - rect.left();
+        assert!((0.0..=side).contains(&inside), "the {name} starts at the table card's edge, just left of its rows: {rect:?} {row:?}");
+        assert!(rect.right() <= screen.right() - side + 0.5, "the {name} ends inside the same margin: {rect:?}");
+    }
+}
+
+#[test]
 fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
     use solidcraft_engine::plugin::ui::*;
 
@@ -15433,6 +15466,50 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     h.frames(2);
     assert_eq!(super::preferences::preferences_value(&h.app).unwrap(), current);
     assert!(super::preferences::preferences_enabled(&h.app));
+}
+
+/// #31020: the Assistant was closed while it shared a tab group with History. History then moved
+/// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
+/// must open the Assistant where it may dock, not try to join that bottom group and fail.
+#[test]
+fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_moved_to_the_bottom() {
+    let mut h = production_content_harness(false, true);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let bottom = layout.containing(&id("history")).unwrap().clone();
+    assert_eq!(bottom.location.zone(), Zone::Bottom);
+    let group = layout.containing(&id("assistant")).unwrap().id.clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::JoinTab { section: group.clone(), index: 1 },
+        }]))
+        .unwrap();
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance: id("assistant") }])).unwrap();
+    h.frames(2);
+    let index = h.app.panel_runtime().unwrap().layout().layout().sections.len() - 1;
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::NewSection {
+                section: group.clone(),
+                index,
+                location: SectionLocation::Dock { zone: Zone::Bottom },
+                size: bottom.size,
+            },
+        }]))
+        .unwrap();
+    h.frames(2);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().section(&group).unwrap().location.zone(), Zone::Bottom);
+    let column = h.app.panel_runtime().unwrap().layout().layout().instance(&id("assistant")).unwrap().memory.column.clone();
+    assert!(column.is_some());
+    h.app.status = None;
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let zone = layout.containing(&id("assistant")).map(|section| section.location.zone());
+    assert!(matches!(zone, Ok(Zone::Left | Zone::Right)), "the Assistant reopens docked at a side, got {zone:?}; status {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no refusal is shown: {:?}", h.app.status);
+    assert_eq!(layout.containing(&id("assistant")).unwrap().column, column, "it returns to its own remembered column");
 }
 
 #[test]

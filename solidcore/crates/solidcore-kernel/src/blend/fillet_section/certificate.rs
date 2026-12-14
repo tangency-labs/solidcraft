@@ -182,9 +182,9 @@ use super::station::{
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
-    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayScalar, TAY,
+    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
 };
-use super::taylor_model::Tm;
+use super::taylor_model::{Tm, TmN};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
@@ -1117,7 +1117,10 @@ pub(crate) fn gn_enclose_over_using(
 /// where the continued piece is the face: the definition box's net piece, between two of
 /// its stations (`partials_on` in [`super::definition_box`] states why). `None` where no
 /// face's first box crosses such a line (not this case), where Krawczyk's test fails, or
-/// where the root it proves does not meet the piece's closed span (not on the face).
+/// where the root it proves does not meet the piece's closed span (not on the face). With
+/// the enclosure, which faces were taken on their held piece (the others hulled): a hulled
+/// face's part of the box may still cross a knot line of `C^2` or more by count, where the
+/// part is only as smooth as that line ([`every_crossing_face_held`]).
 ///
 /// # Errors
 ///
@@ -1134,7 +1137,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     order_s: usize,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
-) -> Result<Option<Enclosure>> {
+) -> Result<Option<(Enclosure, [bool; 2])>> {
     let (_, x0) = guess_box(at);
     let low = low_lines_in(faces_n, &x0);
     if !low.iter().any(|&l| l) {
@@ -1158,10 +1161,41 @@ pub(crate) fn gn_enclose_on_held_pieces(
             let (enc, b) = *e;
             let [c0, c1] = cells;
             let on = meets_own_cell(n0, c0, &b, 0) && meets_own_cell(n1, c1, &b, 1);
-            Ok(on.then_some(enc))
+            Ok(on.then_some((enc, low)))
         }
         Inner::Excluded | Inner::Straddles(_) | Inner::Crosses(_) | Inner::Unproved => Ok(None),
     }
+}
+
+/// Per face, whether its part of the enclosed feet's box `e.x` crosses any knot line of
+/// its net (strictly inside the part, at any continuity).
+pub(crate) fn feet_cross_a_knot(faces_n: [&Nurbs; 2], e: &Enclosure) -> [bool; 2] {
+    let [n0, n1] = faces_n;
+    let one = |n: &Nurbs, f: usize| {
+        let xu = e.x.get(2 * f).map_or_else(Ivl::whole, |x| x.at(0, 0));
+        let xv = e.x.get(2 * f + 1).map_or_else(Ivl::whole, |x| x.at(0, 0));
+        crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi)
+            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi)
+    };
+    [one(n0, 0), one(n1, 1)]
+}
+
+/// Whether feet enclosed by [`gn_enclose_on_held_pieces`] (`on_piece`: the faces it took on
+/// their held piece) are smooth to every order over the box: every face whose part of the
+/// box crosses a knot line was taken on its held piece (one polynomial piece continued).
+/// A hulled face's part across a line (`C^2` or more by count, as only lines below `C^2`
+/// are held) is only as smooth as that line: past it the face's higher partials jump, so
+/// a Taylor expansion over the box past the line's continuity has no valid remainder
+/// there (T-4812, kernel review of #28338).
+pub(crate) fn every_crossing_face_held(
+    faces_n: [&Nurbs; 2],
+    e: &Enclosure,
+    on_piece: [bool; 2],
+) -> bool {
+    feet_cross_a_knot(faces_n, e)
+        .iter()
+        .zip(on_piece)
+        .all(|(&crossed, held)| !crossed || held)
 }
 
 /// Whether each face's part of the box `x` crosses one of its knot lines below
@@ -2689,7 +2723,7 @@ pub fn gn_row_terms_over(
 }
 
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
-pub type ArcRows<S> = ([[Tay<S>; 3]; 3], [Tay<S>; 3]);
+pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
 
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
@@ -2699,15 +2733,15 @@ pub type ArcRows<S> = ([[Tay<S>; 3]; 3], [Tay<S>; 3]);
 /// over a ring S (`f64`, or intervals). `None` where a radius is not positive or the arc
 /// is a half turn or more (no single arc).
 #[must_use]
-pub fn arc_rows<S: TayScalar + GnScalar>(
-    rho1: &[Tay<S>; 3],
-    rho2: &[Tay<S>; 3],
-    m: &[Tay<S>; 3],
+pub fn arc_rows<S: TayScalar + GnScalar, const N: usize>(
+    rho1: &[TayN<S, N>; 3],
+    rho2: &[TayN<S, N>; 3],
+    m: &[TayN<S, N>; 3],
     o: [f64; 3],
-) -> Option<ArcRows<S>> {
-    let mut b11 = Tay::<S>::zero();
-    let mut b22 = Tay::<S>::zero();
-    let mut b12 = Tay::<S>::zero();
+) -> Option<ArcRows<S, N>> {
+    let mut b11 = TayN::<S, N>::zero();
+    let mut b22 = TayN::<S, N>::zero();
+    let mut b12 = TayN::<S, N>::zero();
     for ((&r1, &r2), &mq) in rho1.iter().zip(rho2).zip(m) {
         let b1 = r1 - mq;
         let b2 = r2 - mq;
@@ -2719,17 +2753,17 @@ pub fn arc_rows<S: TayScalar + GnScalar>(
         return None;
     }
     // cos^2(theta / 2) = (1 + cos theta) / 2
-    let half = (Tay::<S>::lift(1.0) + b12 / tay_sqrt(&(b11 * b22))) * Tay::<S>::lift(0.5);
+    let half = (TayN::<S, N>::lift(1.0) + b12 / tay_sqrt(&(b11 * b22))) * TayN::<S, N>::lift(0.5);
     if !half.at(0).is_positive() {
         return None; // a half turn or more: no single arc
     }
     let w = tay_sqrt(&half);
-    let inv = Tay::<S>::lift(1.0) / half;
-    let ws = [Tay::<S>::lift(1.0), w, Tay::<S>::lift(1.0)];
-    let mut h = [[Tay::<S>::zero(); 3]; 3];
+    let inv = TayN::<S, N>::lift(1.0) / half;
+    let ws = [TayN::<S, N>::lift(1.0), w, TayN::<S, N>::lift(1.0)];
+    let mut h = [[TayN::<S, N>::zero(); 3]; 3];
     for (q, (((&r1, &r2), &mq), &oq)) in rho1.iter().zip(rho2).zip(m).zip(&o).enumerate() {
-        let so = Tay::<S>::lift(oq);
-        let p1 = mq + ((r1 + r2) * Tay::<S>::lift(0.5) - mq) * inv;
+        let so = TayN::<S, N>::lift(oq);
+        let p1 = mq + ((r1 + r2) * TayN::<S, N>::lift(0.5) - mq) * inv;
         let [h0, h1, h2] = &mut h;
         if let (Some(a), Some(b), Some(c)) = (h0.get_mut(q), h1.get_mut(q), h2.get_mut(q)) {
             *a = r1 - so;
@@ -2914,10 +2948,37 @@ fn arc_terms_of<S: OverPiece>(
 /// over `[-1, 1]` term by term.
 #[must_use]
 pub fn centred_tm(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> Tay<Tm> {
-    let mut r = Tay::<Tm>::zero();
+    centred_tm_n(mid, top, kk, delta)
+}
+
+/// [`centred_tm`] with `N` coefficients, the caller's (those past `kk` are zero), each a
+/// Taylor model of `D` coefficients (the powers past them bounded into its remainder).
+#[must_use]
+pub fn centred_tm_n<const N: usize, const D: usize>(
+    mid: &[Ivl],
+    top: Ivl,
+    kk: usize,
+    delta: f64,
+) -> TayN<TmN<D>, N> {
+    let mut r = TayN::<TmN<D>, N>::zero();
     let dl = Ivl::from(delta);
     let mut coeffs = [IZ; MAX_S + 2];
-    for i in 0..=TAY {
+    for i in 0..N.min(kk.saturating_add(1)) {
+        if i == kk {
+            r.set(i, TmN::constant(top));
+            continue;
+        }
+        // a term past the scratch (an order above `MAX_S + 1`) goes into the remainder,
+        // bounded over `[-1, 1]` (`|t^j| <= 1`), never dropped
+        let mut rem = IZ;
+        let mut put = |j: usize, x: Ivl| {
+            if let Some(c) = coeffs.get_mut(j) {
+                *c = x;
+            } else {
+                let m = x.mag();
+                rem = rem + Ivl::checked(-m, m);
+            }
+        };
         let mut pow = Ivl::from(1.0);
         let mut j = 0;
         while i + j < kk {
@@ -2925,16 +2986,13 @@ pub fn centred_tm(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> Tay<Tm> {
                 pow = pow * dl;
             }
             let m = mid.get(i + j).copied().unwrap_or(IZ);
-            if let Some(c) = coeffs.get_mut(j) {
-                *c = Ivl::from(binom(i + j, i)) * m * pow;
-            }
+            put(j, Ivl::from(binom(i + j, i)) * m * pow);
             j += 1;
         }
         pow = pow * dl;
-        if let Some(c) = coeffs.get_mut(j) {
-            *c = Ivl::from(binom(kk, i)) * top * pow;
-        }
-        r.set(i, Tm::from_poly(coeffs.get(..=j).unwrap_or(&[]), IZ));
+        put(j, Ivl::from(binom(kk, i)) * top * pow);
+        let n = (j + 1).min(coeffs.len());
+        r.set(i, TmN::from_poly(coeffs.get(..n).unwrap_or(&[]), rem));
     }
     r
 }
@@ -3182,9 +3240,12 @@ struct FeetCtx<'a, 'l> {
     order: usize,
     law: Option<&'a GnLaw<'l>>,
     rows_vary: bool,
-    /// Whether the feet's Taylor models are taken at all (NURBS faces, not a blend's
-    /// definition, and a thumbweight that does not vary).
+    /// Whether the feet's Taylor models are taken at all (a thumbweight that does not
+    /// vary).
     on: bool,
+    /// The blends by their definition among the faces, for their partials' models (their
+    /// own copy: the pieces' stations they solve are cached there).
+    defs: Option<core::cell::RefCell<GnDefs<'a>>>,
 }
 
 /// The lesser of two upper bounds (a NaN is no bound).
@@ -3266,7 +3327,17 @@ fn meet_rows(a: &GnRowTerms, b: &GnRowTerms) -> GnRowTerms {
 /// cannot be for the same feet), the piece keeps its interval terms; either way there is
 /// nothing more to take.
 fn take_tight(p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
-    take_tight_with(p, fc, |inp| feet_tm(fc.k, &FeetTm::of(fc), inp))
+    take_tight_with(p, fc, |inp| {
+        let mut held = fc.defs.as_ref().map(core::cell::RefCell::borrow_mut);
+        let defs = match held.as_deref_mut() {
+            Some(d) => {
+                let [a, b] = &mut d.faces;
+                [a.as_mut(), b.as_mut()]
+            }
+            None => [None, None],
+        };
+        feet_tm(fc.k, &FeetTm::of(fc), inp, defs)
+    })
 }
 
 /// What [`feet_tm`] reads of a span's [`FeetCtx`] (all of it but the kernel).
@@ -3295,8 +3366,14 @@ impl<'a, 'l> FeetTm<'a, 'l> {
     }
 }
 
-/// A piece's feet Taylor models over its inputs ([`super::feet_tm::gn_enclose_tm`]), on `k`.
-fn feet_tm(k: &Kernel, ft: &FeetTm<'_, '_>, inp: &PieceInputs) -> Result<Option<Enclosure>> {
+/// A piece's feet Taylor models over its inputs ([`super::feet_tm::gn_enclose_tm`]), on `k`;
+/// `defs`: the faces that are blends by their definition, their partials' models from it.
+fn feet_tm(
+    k: &Kernel,
+    ft: &FeetTm<'_, '_>,
+    inp: &PieceInputs,
+    defs: [Option<&mut GnDefFace<'_>>; 2],
+) -> Result<Option<Enclosure>> {
     super::feet_tm::gn_enclose_tm(
         k,
         ft.faces_n,
@@ -3309,6 +3386,7 @@ fn feet_tm(k: &Kernel, ft: &FeetTm<'_, '_>, inp: &PieceInputs) -> Result<Option<
         ft.law,
         inp.mid,
         &inp.e4.x,
+        defs,
     )
 }
 
@@ -3370,8 +3448,11 @@ struct FeetAhead<'a, 'l> {
 }
 
 impl<'a, 'l> FeetAhead<'a, 'l> {
-    fn new(k: &'a Kernel, fc: &FeetCtx<'a, 'l>, which: Vec<usize>) -> Self {
-        let on = which.len() >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+    fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
+        // a blend by its definition caches the stations it solves in its own copy, one
+        // for the span: its models are taken in the level's order, not ahead
+        let on =
+            which.len() >= PIECES_AHEAD_FROM && fc.defs.is_none() && !crate::beside::declines(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3399,7 +3480,7 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
         let ft = self.ft;
         let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
-            Some(feet_tm(wk, &ft, inp))
+            Some(feet_tm(wk, &ft, inp, [None, None]))
         });
         let Some(made) = made else {
             self.on = false;
@@ -4550,14 +4631,11 @@ pub fn gn_certify_span_reusing(
     };
     // the touch circle of a varying ball takes the centre's s-derivative: one order more
     let extra = usize::from(arc && touch);
-    // the feet's Taylor models (#14405) enclose NURBS faces only, not a blend by its
-    // definition; and not where the thumbweight varies, whose rows' interval terms, not the
-    // feet's, keep its levels over the target (the tilted pipe's round of
-    // wr698_gn_round_is_its_definition took 2.7 times as long with them)
-    let tm_faces = vary.is_none()
-        && defs
-            .as_deref()
-            .is_none_or(|d| d.faces.iter().all(Option::is_none));
+    // the feet's Taylor models (#14405), on a blend by its definition from its partials'
+    // Taylor expansion (`definition_partials_tm`); not where the thumbweight varies, whose
+    // rows' interval terms, not the feet's, keep its levels over the target (the tilted
+    // pipe's round of wr698_gn_round_is_its_definition took 2.7 times as long with them)
+    let tm_faces = vary.is_none();
     let feet = FeetCtx {
         k,
         faces_n,
@@ -4569,6 +4647,10 @@ pub fn gn_certify_span_reusing(
         law,
         rows_vary,
         on: tm_faces,
+        defs: defs
+            .as_deref()
+            .filter(|d| d.faces.iter().any(Option::is_some))
+            .map(|d| core::cell::RefCell::new(d.clone())),
     };
     let sc = SpanCtx {
         a,
@@ -6381,6 +6463,7 @@ mod tests {
                 None,
                 m,
                 &e4.x,
+                [None, None],
             )
             .unwrap()
             .unwrap_or_else(|| panic!("{case}: the models over [{sa}, {sb}] not proved"));
@@ -7617,7 +7700,12 @@ mod tests {
             )
         };
         // on the flat piece, the feet at the span's middle there
-        let e = held(x(0.5)).unwrap().expect("proved on the held piece");
+        let (e, on_piece) = held(x(0.5)).unwrap().expect("proved on the held piece");
+        // the floor (across its fold) on its held piece, the wall hulled; only the floor's
+        // feet cross a line, so the part is smooth over the box
+        assert_eq!(on_piece, [false, true]);
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [false, true]);
+        assert!(every_crossing_face_held([&wall, &floor], &e, on_piece));
         for s in [0.0, 1.0] {
             let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
             for (f, w) in want.into_iter().enumerate() {
@@ -7647,6 +7735,99 @@ mod tests {
             [[x(0.1), r], [x(0.1), 0.0]],
         );
         assert!(matches!(away, Ok(None)));
+    }
+
+    /// T-4812 kernel review of #28338: a box held on one face's piece across a low line while
+    /// the other face, hulled, crosses a `C^2` seam is not smooth over the box. The floor
+    /// folded at x = 0 (`C^0`) and the ball's run of
+    /// [`feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece`], with the wall y = -r
+    /// now cubic in x with a simple knot at x = -0.002 (`C^2` by count, so not held: the
+    /// enclosure hulls it), its control points at the Greville abscissae so u = x exactly.
+    /// The feet are still proved on the held pieces, and the floor is on its piece; but the
+    /// wall's feet cross its knot, past which its third partials may jump, so the part is
+    /// refused as smooth (`partials_on` reports it not held and
+    /// `definition_partials_tm` keeps the interval enclosure).
+    #[test]
+    fn a_held_box_whose_hulled_face_crosses_a_c2_seam_is_not_smooth() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let kn = -0.002;
+        let wall_u = vec![-3.0, -3.0, -3.0, -3.0, kn, 3.0, 3.0, 3.0, 3.0];
+        let mut pw = Vec::new();
+        // the Greville abscissae: the means of each control point's three inner knots
+        for w in wall_u.windows(3).skip(1).take(5) {
+            let g = w.iter().sum::<f64>() / 3.0;
+            for z in [-3.0, 3.0] {
+                pw.extend([g, -r, z, 1.0]);
+            }
+        }
+        let wall = Nurbs {
+            p: 3,
+            q: 1,
+            nu: 5,
+            nv: 2,
+            u: wall_u,
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw,
+        };
+        let mut fpw = Vec::new();
+        for row in [
+            [-1.0, -3.0, 0.0],
+            [-1.0, 3.0, 0.0],
+            [0.0, -3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [1.0, -3.0, -0.5],
+            [1.0, 3.0, -0.5],
+        ] {
+            fpw.extend([row[0], row[1], row[2], 1.0]);
+        }
+        let floor = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw: fpw,
+        };
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let at = SpanAt {
+            s: Ivl::new(0.0, 1.0),
+            xa: [x(0.0), r, x(0.0), 0.0],
+            xb: [x(1.0), r, x(1.0), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let (_, b) = guess_box(&at);
+        // only the floor's fold is a low line: the wall's C^2 knot is hulled
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        let (e, on_piece) = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            [r, r],
+            [-1.0, 1.0],
+            2,
+            [EndContinuation::default(); 2],
+            [[x(0.5), r], [x(0.5), 0.0]],
+        )
+        .unwrap()
+        .expect("proved on the held pieces");
+        assert_eq!(on_piece, [false, true]);
+        let wu = e.x[0].at(0, 0);
+        assert!(wu.lo < kn && kn < wu.hi, "wall u {wu:?} crosses its knot");
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [true, true]);
+        assert!(!every_crossing_face_held([&wall, &floor], &e, on_piece));
     }
 
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and
@@ -8187,6 +8368,23 @@ mod tests {
                     "outward={outward} n={n} bound={bound:e}"
                 );
             }
+        }
+    }
+
+    /// A centred Taylor model whose order passes the coefficient scratch keeps its top
+    /// term: order 9, the middle's coefficients zero, the top 1 and delta 1, so
+    /// coefficient 0 is `t^9`, which is 1 at `t = 1`.
+    #[test]
+    fn a_centred_model_past_its_scratch_keeps_its_top_term() {
+        let mid = [Ivl::from(0.0); 9];
+        let r = centred_tm_n::<10, 3>(&mid, Ivl::from(1.0), 9, 1.0);
+        for t in [-1.0, 1.0] {
+            let e = r.at(0).at(t);
+            let want = if t > 0.0 { 1.0 } else { -1.0 };
+            assert!(
+                e.lo <= want && want <= e.hi,
+                "coefficient 0 at t {t}: {e:?} misses {want}"
+            );
         }
     }
 }

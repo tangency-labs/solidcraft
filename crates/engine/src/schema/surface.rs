@@ -238,7 +238,8 @@ fn faces_required(schema: &mut Schema) {
 }
 
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
-/// close). Planes and cylinders move exactly; other faces are fitted. One undo step.
+/// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
+/// over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
@@ -256,7 +257,8 @@ pub struct OffsetParams {
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
-    /// How far a fitted face may stray from the true offset. Default: 0.01 mm.
+    /// How far apart the offsets of two neighbouring faces may lie along their shared edge and
+    /// still be joined into one edge. It does not change any face's shape. Default: 0.01 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -474,7 +476,7 @@ fn extend_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn extend_mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
+        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
         "type": "string",
         "enum": ["natural", "tangent", "curvature", "law"]
     })
@@ -503,8 +505,8 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there); or a plane.",
-        "anyOf": [{"const": "bounds"}, face, whole, plane]
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
 
@@ -548,6 +550,11 @@ pub struct SurfaceExtendParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// With `up_to` a whole body: the faces of that body the extension stops on grow too, their
+    /// surfaces continued, so the two meet all along the extension's far end (a surface body's
+    /// faces only). Default: false, the body left as it is.
+    #[serde(default)]
+    pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -576,7 +583,7 @@ fn trim_keep_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     json_schema!({
-        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut.",
+        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused.",
         "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
     })
 }
@@ -592,7 +599,7 @@ fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Mutual trim: another surface body, one face each; each is cut where the other's surface (extended) meets it. Leave out `plane`, `tool` and `curves`.",
+        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`.",
         "type": "string"
     })
 }
@@ -652,10 +659,15 @@ pub struct SurfaceTrimParams {
     #[serde(default, deserialize_with = "trim_keep_with", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "keep_points_schema")]
     pub keep_with: Option<Value>,
-    /// Mutual trim: a surface that stops short of the other is extended to meet it.
+    /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
+    /// the other, nearest the other, is continued naturally up to the other's surface, or up to
+    /// its sheet as it is where its faces lie on several surfaces (refused where part of the
+    /// extension would pass beside that sheet). Without it, a surface short of the other is
+    /// refused.
     #[serde(default)]
     pub extend: Option<bool>,
-    /// Mutual trim: the kept pieces are sewn into `body`, and `with` is then gone.
+    /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
+    /// `with` is then gone; refused where they share no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -947,8 +959,14 @@ pub struct SurfaceLoftParams {
     /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
     /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
     /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
-    /// of their distance) along a way they move apart, or two kept planes almost parallel
-    /// (within 1e-6 rad) that the rails size differently across and along (stretch).
+    /// of their distance) along a way they move apart, two kept planes almost parallel
+    /// (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k
+    /// times, under about 1e-3 times the square root of k) that the rails size differently
+    /// across and along them, or a section whose sizing would round past 1e-9 of the loft's
+    /// size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead
+    /// of the other, along the line the kept planes run along, by more than about a million
+    /// times the distance between the section's two guided points across that line; rails
+    /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
