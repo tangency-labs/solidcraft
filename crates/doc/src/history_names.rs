@@ -551,7 +551,7 @@ impl<'a> OperandNames<'a> {
             }
             Operand::Made(roles) => made_face(roles, face, fid),
             Operand::Rebuilt { roles, feature } => made_face(roles, face, *feature),
-            Operand::CopiedTool { roles, feature, instance } => {
+            Operand::CopiedTool { roles, feature, instance, .. } => {
                 let named = |role: &String| format!("F{feature}:{role}@F{fid}.{instance}");
                 let (first, rest) = roles.get(face)?.split_first()?;
                 Some(Named { name: named(first), synonyms: rest.iter().map(named).collect(), verified: true, ..Named::default() })

@@ -1479,6 +1479,22 @@ fn check_parameters_reports_only_the_bodies_asked_for_in_summary() {
     assert_eq!(after["undo"], before["undo"], "{after}");
 }
 
+/// Some models quote the booleans in `bodies` because the same argument takes "names" (#31797).
+#[test]
+fn inspect_design_accepts_quoted_body_flags() {
+    for compact in [false, true] {
+        let mut s = server().with_options(crate::Options { compact, ..Default::default() });
+        tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 5, "height": 2}}));
+        for flag in [true, false] {
+            let native = tool(&mut s, "inspect_design", json!({"bodies": flag, "timeline": "summary"}));
+            let quoted = json!({"bodies": flag.to_string(), "timeline": "summary"});
+            assert_eq!(tool(&mut s, "inspect_design", quoted.clone()), native);
+            let batch = tool(&mut s, "batch", json!({"commands": [{"command": "inspect_design", "params": quoted}]}));
+            assert_eq!(batch["results"][0].get("bodies"), native.get("bodies"));
+        }
+    }
+}
+
 /// `timeline` and `bodies` keep `inspect_design` small on a large design (#14162), with and
 /// without compact output and as a batch step; left out, the call and its reply are as before.
 #[test]
@@ -5238,6 +5254,92 @@ fn running_sent_right_behind_a_batch_is_not_queued_behind_it() {
     let (order, held) = running_during_a_held_batch(true);
     assert_eq!(order, [json!(2), json!(1)], "`running` first");
     assert!(held, "the app was asked `control.running` while it held the batch");
+}
+
+/// A headless session, as `running` sees one: nothing to ask apart, and an `engine.execute` that
+/// holds until the test releases it (at most 10 s), saying when it has started.
+struct HeldHeadless {
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::backend::Backend for HeldHeadless {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        match method {
+            "engine.execute" => {
+                self.started.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(json!({"ok": true}))
+            }
+            "control.running" => Ok(json!({"running": []})),
+            _ => Ok(Value::Null),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        false
+    }
+    fn describe(&self) -> String {
+        "held headless".into()
+    }
+    fn in_process(&self) -> bool {
+        true
+    }
+}
+
+/// #14007 headless: a `running` call sent while a long call runs in the in-process session is
+/// answered at once, from what the server has read: that call, and the one queued behind it.
+#[test]
+fn headless_running_answers_at_once_and_names_the_call_in_progress() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    solidcraft_engine_app::install();
+    let (started, release) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+    let backend = HeldHeadless { started: started.clone(), release: release.clone() };
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(backend));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let call =
+        |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    writeln!(to_server, "{}", call(1, "execute", json!({"command": "solid.box", "params": {"length": 10}}))).unwrap();
+    let start = Instant::now();
+    while !started.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.load(Ordering::SeqCst), "`execute` reached the backend");
+    writeln!(to_server, "{}\n{}", call(2, "version", json!({})), call(3, "running", json!({}))).unwrap();
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let first = read();
+    release.store(true, Ordering::SeqCst);
+    let (second, third) = (read(), read());
+    drop(to_server);
+    server.join().unwrap();
+    assert_eq!(first["id"], 3, "`running` first, while the call still ran: {first}");
+    assert_eq!([&second["id"], &third["id"]], [&json!(1), &json!(2)], "then the others, in order");
+    let text = first["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let listing: Value = serde_json::from_str(text).unwrap();
+    let rows = listing["running"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listing}");
+    assert_eq!(rows[0]["id"], 1, "{listing}");
+    assert_eq!(rows[0]["method"], "tools/call", "{listing}");
+    assert_eq!(rows[0]["tool"], "execute", "{listing}");
+    assert_eq!(rows[0]["queued"], false, "{listing}");
+    assert_eq!(rows[0]["self"], true, "{listing}");
+    assert_eq!((&rows[1]["id"], &rows[1]["tool"], &rows[1]["queued"]), (&json!(2), &json!("version"), &json!(true)), "{listing}");
+    assert!(rows[0].get("arguments").is_none() && !text.contains("solid.box"), "never its parameters: {listing}");
 }
 
 /// #1989 with #1618: `cancel` goes out at once, not behind the request still running as other

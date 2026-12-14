@@ -61,6 +61,7 @@ mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
+mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
@@ -88,6 +89,7 @@ mod envelopes;
 mod export_stamp;
 mod extrude_component;
 mod face;
+mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -302,7 +304,11 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -348,6 +354,8 @@ pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
+#[cfg(test)]
+mod save_refresh_tests;
 #[cfg(test)]
 mod script_tests;
 mod sheet;
@@ -420,6 +428,7 @@ mod sketch_pierce;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
+pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
@@ -981,11 +990,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
+    v.extend(drawing_centre_circle::COMMANDS.iter());
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
@@ -1063,6 +1074,11 @@ pub fn normalize_command_id(id: &str) -> Option<&str> {
 /// letters away (`solid.extrud` → `solid.extrude`) come before ids that end in the same word
 /// (`file.open` → `doc.open`). The command an MCP tool of that name stands for comes first
 /// (`set_parameter` → `parameters.change`). Empty when nothing is close.
+///
+/// An id that is the start of real ids (`sketch.rectangle`, of `sketch.rectangle.center`) names
+/// those first, the shortest first: nothing is a few letters from it, and it ends in another word
+/// (#31963). An MCP tool that is no command (`body_topology`) says so, with the commands a script
+/// uses in its place where there are some.
 pub(crate) fn did_you_mean(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     if id.len() > 64 {
@@ -1070,22 +1086,30 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     }
     let tool_name = id.replace(['-', ' '], "_");
     let tool = crate::agent_tools::tool_command(&tool_name);
+    if tool.is_none() && crate::agent_tools::MESSAGE_TOOLS.contains(&tool_name.as_str()) {
+        return match tool_name.as_str() {
+            "body_topology" => " (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})".to_string(),
+            _ => format!(" (`{tool_name}` is an MCP tool, not a command)"),
+        };
+    }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let near = (id.chars().count() / 4).max(2);
-    let mut found: Vec<(bool, bool, usize, &str)> = command_specs()
+    let longer = |c: &str| c.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with('.'));
+    let mut found: Vec<(bool, bool, bool, usize, &str)> = command_specs()
         .iter()
         .filter_map(|c| {
             let d = edit_distance(&id, c.id);
             let alternative = command_verb_alternative(&id, c.id);
-            (alternative || d <= near || last(&id) == last(c.id)).then_some((!alternative, d > near, d, c.id))
+            let longer = longer(c.id);
+            (alternative || longer || d <= near || last(&id) == last(c.id)).then_some((!alternative, !longer, d > near, d, c.id))
         })
         .collect();
     if let Some(c) = tool {
-        found.push((false, false, 0, c));
+        found.push((false, false, false, 0, c));
     }
     found.sort();
-    found.dedup_by_key(|(_, _, _, c)| *c);
-    let ids: Vec<String> = found.iter().take(3).map(|(_, _, _, c)| format!("`{c}`")).collect();
+    found.dedup_by_key(|(_, _, _, _, c)| *c);
+    let ids: Vec<String> = found.iter().take(3).map(|(_, _, _, _, c)| format!("`{c}`")).collect();
     match ids.as_slice() {
         [] => String::new(),
         [one] => format!(" (did you mean {one}?)"),
