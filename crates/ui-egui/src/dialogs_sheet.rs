@@ -2399,6 +2399,11 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                         p["body"] = json!(body);
                     }
                     put(&mut p, &[("radius", radius), ("offset", offset)]);
+                    for key in ["k_factor", "bend_allowance"] {
+                        if let Some(v) = extra.get(key) {
+                            p[key] = v.clone();
+                        }
+                    }
                     for ((key, _), value) in FLANGE_ENDS.iter().zip(ends.iter()) {
                         put(&mut p, &[(key, value)]);
                     }
@@ -2769,10 +2774,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             end_setback,
             start_extension,
             end_extension,
-            ..
+            k_factor,
+            bend_allowance,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
+            }
+            // The dialog has no row for the bends' own K-factor or allowance (#32315): an edit
+            // keeps the one the feature has.
+            for (key, value) in [("k_factor", k_factor), ("bend_allowance", bend_allowance)] {
+                if let Some(v) = value {
+                    extra.insert(key.into(), json!(v.to_string()));
+                }
             }
             // The edges' segments, by the point of the edge each belongs to: the fractions the
             // design has (a split edge keeps them; the equal stretches are the dialog's own), each
