@@ -349,6 +349,7 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
     locate_edge(b, name, near).or_else(|miss| {
         recover_numbered_projected_edge(b, name, near)
             .or_else(|| recover_blend_numbered_edge(b, name, near))
+            .or_else(|| recover_old_copied_blend_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
             .or_else(|| recover_misnumbered_side_edge(b, name, near))
             .or_else(|| recover_numbered_edge_of_split_face(b, name, near))
@@ -626,6 +627,46 @@ fn recover_blend_numbered_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<
     });
     let edge = on.next().filter(|_| on.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Before parentheses delimited blend names, a copy suffix was attributed by feature id.
+/// Inserting a chamfer before an existing mirror gives the chamfer a *larger* id: the
+/// mirror suffix then reads as belonging to the blend's last input face (#9596).
+/// Move only that suffix, requiring the other edge face to carry the identical copy,
+/// and verify the corrected exact name and the saved point against the B-rep.
+fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, Rounds, Suffix};
+    if b.body.is_mesh() || !near.is_finite() || !crate::persistent_name::in_old_form(name) {
+        return None;
+    }
+    let read = EdgeName::parse(name).ok()?;
+    if read.tie.is_some() || read.faces.len() != 2 {
+        return None;
+    }
+    let mut found = None;
+    for index in 0..2 {
+        let mut candidate = read.clone();
+        let other = candidate.faces.get(1 - index)?.suffixes.clone();
+        let face = candidate.faces.get_mut(index)?;
+        if !face.suffixes.is_empty() {
+            continue;
+        }
+        let Base::Blend { feature, rounds: Rounds::Edge(edge) } = &mut face.base else { continue };
+        let Some(last) = edge.faces.last_mut() else { continue };
+        let Some(suffix @ Suffix::Copy { feature: copy, .. }) = last.suffixes.last().cloned() else { continue };
+        if copy > *feature || other.last() != Some(&suffix) {
+            continue;
+        }
+        last.suffixes.pop();
+        face.suffixes.push(suffix);
+        let Some(hit) = locate_edge(b, &candidate.to_string(), near).ok().filter(|hit| hit.verified && hit.on_point) else { continue };
+        // More than one interpretation is never silently resolved by candidate order.
+        if found.is_some() {
+            return None;
+        }
+        found = Some(hit);
+    }
+    found
 }
 
 fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
