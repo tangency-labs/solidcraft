@@ -1,0 +1,131 @@
+//! A body's terminals ([`crate::terminals`]) on parts built from boxes and cylinders, every
+//! dimension exact: a board with a raised pad, a square pin, a round pin and a pocket, whose tips
+//! and floors are known by construction.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
+)] // test
+
+use crate::boolean::boolean;
+use crate::terminals::{terminals, Terminal, TerminalKind};
+use crate::{make_box, make_cylinder, session, Body, BooleanOp, Error};
+
+fn fixes() {
+    session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()).unwrap();
+}
+
+fn union(a: Body, b: Body) -> Body {
+    boolean(a, b, BooleanOp::Union).unwrap().unwrap()
+}
+
+fn subtract(a: Body, b: Body) -> Body {
+    boolean(a, b, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// A 20 x 20 x 2 board with, on its top (z = 2): a pad 2.5 x 1.5, 0.1 high; a square pin
+/// 0.64 x 0.64, 4 high; a round pin of radius 0.5, 3 high; and a pocket 3 x 3, 1 deep.
+fn board() -> Body {
+    fixes();
+    let mut b = make_box([0.0; 3], [20.0, 20.0, 2.0]).unwrap();
+    b = union(b, make_box([2.0, 2.0, 2.0], [2.5, 1.5, 0.1]).unwrap());
+    b = union(b, make_box([10.0, 10.0, 2.0], [0.64, 0.64, 4.0]).unwrap());
+    b = union(b, make_cylinder([5.0, 15.0, 2.0], 0.5, 3.0).unwrap());
+    subtract(b, make_box([14.0, 3.0, 1.0], [3.0, 3.0, 2.0]).unwrap())
+}
+
+/// The terminals of `body` read on its own record.
+fn terminals_of(body: &Body, max_area: f64) -> crate::Result<Vec<Terminal>> {
+    let (record, order) = body.to_record()?;
+    terminals(body, &record, &order, max_area)
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+/// The terminal whose point lies at height `z` inside the box `[x0, y0]..[x1, y1]`.
+fn at(found: &[Terminal], x: [f64; 2], y: [f64; 2], z: f64) -> &Terminal {
+    found
+        .iter()
+        .find(|t| {
+            (x[0]..=x[1]).contains(&t.point[0])
+                && (y[0]..=y[1]).contains(&t.point[1])
+                && near(t.point[2], z, 1e-6)
+        })
+        .unwrap_or_else(|| panic!("no terminal at z = {z} in {x:?} x {y:?}: {found:?}"))
+}
+
+/// Each tip is the end of something that stands out, bounded by convex edges; the pocket's floor
+/// is bounded by concave ones. The board's sides (40 mm²) and bottom are larger than the limit;
+/// its top, the pins' and the pad's sides and the pocket's walls have edges of both senses.
+#[test]
+fn a_board_has_its_pad_pin_ends_and_pocket_floor() {
+    let found = terminals_of(&board(), 25.0).unwrap();
+    assert_eq!(found.len(), 4, "{found:?}");
+    let up = |t: &Terminal| near(t.normal[2], 1.0, 1e-9) && near(t.normal[0], 0.0, 1e-9);
+
+    let pad = at(&found, [2.0, 4.5], [2.0, 3.5], 2.1);
+    assert_eq!(pad.kind, TerminalKind::Tip);
+    assert!(near(pad.area, 3.75, 1e-6) && up(pad), "{pad:?}");
+
+    let square = at(&found, [10.0, 10.64], [10.0, 10.64], 6.0);
+    assert_eq!(square.kind, TerminalKind::Tip);
+    assert!(
+        near(square.area, 0.64 * 0.64, 1e-6) && up(square),
+        "{square:?}"
+    );
+
+    let round = at(&found, [4.5, 5.5], [14.5, 15.5], 5.0);
+    assert_eq!(round.kind, TerminalKind::Tip);
+    assert!(
+        near(round.area, std::f64::consts::PI * 0.25, 1e-6) && up(round),
+        "{round:?}"
+    );
+
+    let floor = at(&found, [14.0, 17.0], [3.0, 6.0], 1.0);
+    assert_eq!(floor.kind, TerminalKind::Floor);
+    assert!(near(floor.area, 9.0, 1e-6) && up(floor), "{floor:?}");
+}
+
+/// The largest area decides which faces count: below the pad's area only the pin ends remain.
+#[test]
+fn the_largest_area_keeps_smaller_faces_only() {
+    let found = terminals_of(&board(), 1.0).unwrap();
+    let mut areas: Vec<f64> = found.iter().map(|t| t.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{found:?}");
+    assert!(
+        near(areas[0], 0.64 * 0.64, 1e-6) && near(areas[1], std::f64::consts::PI * 0.25, 1e-6),
+        "{areas:?}"
+    );
+}
+
+/// Every face of a plain block is bounded by convex edges: with no limit on the area, all six
+/// are tips, which is why the area limit is what keeps a part's own faces out.
+#[test]
+fn every_face_of_a_block_is_a_tip_without_an_area_limit() {
+    fixes();
+    let block = make_box([0.0; 3], [3.0, 2.0, 1.0]).unwrap();
+    let found = terminals_of(&block, 1e6).unwrap();
+    assert_eq!(found.len(), 6, "{found:?}");
+    assert!(found.iter().all(|t| t.kind == TerminalKind::Tip));
+    assert!(
+        terminals_of(&block, 1.9).unwrap().is_empty(),
+        "the smallest face is 2 mm²"
+    );
+}
+
+#[test]
+fn a_bad_area_limit_is_refused() {
+    fixes();
+    let block = make_box([0.0; 3], [1.0, 1.0, 1.0]).unwrap();
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(terminals_of(&block, bad), Err(Error::Argument)),
+            "{bad}"
+        );
+    }
+}

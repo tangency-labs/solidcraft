@@ -1,0 +1,120 @@
+//! A body's terminals (tangency-labs/solidcraft#32651): the small flat faces where a wire, a plug
+//! or a probe meets a part. A face's boundary edges, read as convex or concave
+//! ([`crate::edge_convexity`]), say what it is, as in the attributed adjacency graph of feature
+//! recognition (Joshi and Chang, 1988):
+//!
+//! - a **tip** is a plane face every boundary edge of which is convex: the end of something that
+//!   stands out of the part (a pad's top, a pin's end, a plug's tip);
+//! - a **floor** is a plane face every boundary edge of which is concave: the bottom of something
+//!   cut into it (a socket's or a pocket's floor).
+//!
+//! Only faces no larger than a given area count: a block's end is bounded by convex edges too,
+//! and the area keeps the part's own faces out. A face whose edges are mixed, or one of whose
+//! edges cannot be read, is neither. Faces that share an edge with a coplanar neighbour (a pad
+//! joined flush to its trace) are one face of the record, larger than a pad, which is the known
+//! limit of the reading (features that interact, Han, Pratt and Regli, 2000).
+//!
+//! Ops reads the record and asks the kernel for each edge's sense, each face's area, a point
+//! inside it and its outward normal there; it computes nothing.
+use solidcore_record::brep::{Brep as Record, Loop, Surface};
+
+use crate::body::Body;
+use crate::edge_convexity::{convex_at_middle, face_sides};
+use crate::{Error, Result};
+
+/// The relative accuracy a face's area is measured to.
+const AREA_ACCURACY: f64 = 1e-6;
+
+/// What a terminal face is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKind {
+    /// Every boundary edge convex: the end of something that stands out.
+    Tip,
+    /// Every boundary edge concave: the floor of something cut in.
+    Floor,
+}
+
+/// A terminal face of a body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terminal {
+    /// The face, by its index in the body's record.
+    pub face: usize,
+    /// Tip or floor.
+    pub kind: TerminalKind,
+    /// A point inside the face.
+    pub point: [f64; 3],
+    /// The face's outward unit normal at `point`.
+    pub normal: [f64; 3],
+    /// The face's area, mm².
+    pub area: f64,
+}
+
+/// The terminal faces of `body` no larger than `max_area` (mm²), in face order. `record` is the
+/// body's record and `order` maps its entities to the body's, so the faces are the record's.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a `max_area` that is not finite or is negative; those of the record's
+/// reading and of the kernel's area, interior point and normal.
+pub fn terminals(
+    body: &Body,
+    record: &Record,
+    order: &solidcore_convert::brep::Order,
+    max_area: f64,
+) -> Result<Vec<Terminal>> {
+    if !max_area.is_finite() || max_area < 0.0 {
+        return Err(Error::Argument);
+    }
+    let sides = face_sides(record);
+    let mut out = Vec::new();
+    for (i, face) in record.faces.iter().enumerate() {
+        if !matches!(
+            face.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        ) || !sides.contains_key(&i)
+        {
+            continue;
+        }
+        let mut senses = Vec::new();
+        let mut unread = false;
+        for edge_use in face.loops.iter().flat_map(|l| match l {
+            Loop::Edges { edges } => edges.as_slice(),
+            Loop::Vertex { .. } => &[],
+        }) {
+            let edge = record
+                .edges
+                .get(edge_use.edge as usize)
+                .ok_or(Error::Exception)?;
+            match convex_at_middle(body, record, order, &sides, edge)? {
+                Some(convex) => senses.push(convex),
+                None => unread = true,
+            }
+        }
+        let kind = match (unread, senses.first()) {
+            (false, Some(&first)) if senses.iter().all(|&s| s == first) => {
+                if first {
+                    TerminalKind::Tip
+                } else {
+                    TerminalKind::Floor
+                }
+            }
+            _ => continue,
+        };
+        let area = body.face_area(order, i, AREA_ACCURACY)?;
+        if area > max_area {
+            continue;
+        }
+        let point = body.face_internal_point(order, i)?;
+        let Some(normal) = body.face_normal_at_point(order, i, point)? else {
+            continue;
+        };
+        out.push(Terminal {
+            face: i,
+            kind,
+            point,
+            normal: normal.value,
+            area,
+        });
+    }
+    Ok(out)
+}
