@@ -562,6 +562,38 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
     edge_sides(edge)
 }
 
+/// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
+/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
+/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+    if b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
+    let names = face_names(b);
+    // A face as the pick named it, whatever later split or copied it.
+    let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
+    let mesh = b.mesh();
+    let beside: Vec<String> = mesh
+        .edge_faces
+        .iter()
+        .zip(b.body.tangent_joins(&mesh))
+        .filter(|(_, tangent)| *tangent)
+        .filter_map(|(faces, _)| match faces.as_slice() {
+            [f, g] if *f as usize == face => names.get(*g as usize),
+            [f, g] if *g as usize == face => names.get(*f as usize),
+            _ => None,
+        })
+        .map(|n| plain(n))
+        .collect();
+    let mut found = edge_names
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let (i, _) = found.next()?;
+    found.next().is_none().then_some(i)
+}
+
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
 /// qualifiers (`F3:blend(side|start)` for `F3:blend(side#[start]|start)`), in the name's own form.
 pub(crate) fn blend_stem(name: &str) -> Option<String> {

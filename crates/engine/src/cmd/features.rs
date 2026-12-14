@@ -3687,15 +3687,37 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
                 format!("({old}) + ({more})")
             };
-            let new = grown(s, &old);
-            let mut set = json!({key: new});
-            // A fillet with a radius per edge is built from those: `radius` alone changes nothing.
-            // All of them grow, as every round of a constant fillet does; `radius` stays the first.
-            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
-                && !edge_radii.is_empty()
-            {
-                set["edge_radii"] = json!(edge_radii.iter().map(|r| grown(s, r)).collect::<Vec<_>>());
-            }
+            // A fillet with a radius per edge is built from those: only the pressed round's one
+            // changes. `radius` stays the first edge's.
+            let mut set = json!({});
+            let new = match &f.kind {
+                FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
+                    let mut radii = edge_radii.clone();
+                    let pressed = {
+                        let st = s.model.state();
+                        st.bodies
+                            .iter()
+                            .filter(|b| target_body.is_none_or(|t| b.name == t))
+                            .filter(|b| solidcraft_doc::naming::face_name_at_body(b, fp).as_deref() == Some(name.as_str()))
+                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names))
+                    };
+                    let Some((i, radius)) = pressed.and_then(|i| Some((i, radii.get_mut(i)?))) else {
+                        return Err(bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"));
+                    };
+                    let new = grown(s, radius);
+                    *radius = Expr::new(new.clone());
+                    set["edge_radii"] = json!(radii);
+                    if i == 0 {
+                        set[key] = json!(new);
+                    }
+                    new
+                }
+                _ => {
+                    let new = grown(s, &old);
+                    set[key] = json!(new);
+                    new
+                }
+            };
             // A vertex chamfer's own distances along its other edges: its face moves with all three.
             if let FeatureKind::VertexChamfer { distance2, distance3, .. } = &f.kind {
                 for (key, old) in [("distance2", distance2), ("distance3", distance3)] {
