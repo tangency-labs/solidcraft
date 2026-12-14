@@ -1679,13 +1679,25 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
 /// pick's distance from it. Empty for any other feature.
 fn edge_picks(s: &Session, id: u64) -> Vec<solidcraft_doc::BlendPick> {
-    let Some(FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. }) = s.doc.feature(id).map(|f| &f.kind) else {
+    let Some(feature) = s.doc.feature(id) else { return Vec::new() };
+    let (FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. }) = &feature.kind else {
         return Vec::new();
     };
     if edges.is_empty() {
         return Vec::new();
     }
-    solidcraft_doc::blend_picks(&s.model.state_before(id), body, &solidcraft_doc::plain(edges))
+    let mut picks = solidcraft_doc::blend_picks(&s.model.state_before(id), body, &solidcraft_doc::plain(edges));
+    // The feature keeps its picks in its component's frame (`to_active_frame`); the call gave
+    // them in the world, and that is the point it is told of: in a component moved 100 mm, a
+    // pick at x 100 would else read x 0, a point the caller never wrote.
+    let frame =
+        if feature.component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(feature.component) };
+    if !solidcraft_doc::is_identity(&frame) {
+        for pick in &mut picks {
+            pick.pick = solidcraft_doc::apply_point(&frame, pick.pick);
+        }
+    }
+    picks
 }
 
 /// What to say of the picks that are off the edge they took: farther than a five-hundredth of

@@ -381,7 +381,13 @@ fn a_fillet_or_chamfer_says_which_edge_each_pick_took_and_warns_of_a_pick_off_it
         let distance = pick["distance"].as_f64().unwrap_or(f64::NAN);
         assert!((distance - 0.6).abs() < 1e-9, "{id}: {off}");
         let edge = pick["edge"].as_str().unwrap_or_default();
-        assert!(!edge.is_empty() && pick["index"].is_u64(), "{id}: {off}");
+        // The issue's edge: the notch's top edge, at the place `model.edges` lists it.
+        assert_eq!(edge, "F1:+z|F2:+y", "{id}: {off}");
+        run(&mut s, "edit.undo", json!({}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+        let at = edges["edges"].as_array().and_then(|l| l.iter().position(|e| e["name"] == json!(edge)));
+        assert_eq!(pick["index"].as_u64(), at.map(|i| i as u64), "{id}: {off} in {edges}");
+        run(&mut s, "edit.redo", json!({}));
         let warning = off["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("[0, -10, 10] is 0.6 mm from the edge it took") && warning.contains(edge), "{id}: {off}");
 
@@ -392,6 +398,20 @@ fn a_fillet_or_chamfer_says_which_edge_each_pick_took_and_warns_of_a_pick_off_it
         assert!(picks.iter().all(|p| p["distance"].as_f64().is_some_and(|d| d < 1e-9)), "{id}: {on}");
         assert_ne!(picks[0]["index"], picks[1]["index"], "{id}: {on}");
         assert!(on["warning"].is_null(), "{id}: {on}");
+
+        // In a component moved 100 mm in X, the pick reported is the world point the call gave,
+        // not the point in the component's frame the feature keeps ([0, -10, 10]).
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [100, 0, 5]}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 1.2, "height": 1.8, "center": [100, -10, 10], "operation": "cut"}));
+        let moved = run(&mut s, id, json!({"edges": [[100, -10, 10]], size: 0.25}));
+        let [pick] = moved["picks"].as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("{id}: {moved}") };
+        assert_eq!(pick["pick"], json!([100.0, -10.0, 10.0]), "{id}: {moved}");
+        assert!((pick["distance"].as_f64().unwrap_or(f64::NAN) - 0.6).abs() < 1e-9, "{id}: {moved}");
+        let warning = moved["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("[100, -10, 10] is 0.6 mm from the edge it took"), "{id}: {moved}");
     }
 }
 
