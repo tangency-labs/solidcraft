@@ -275,7 +275,9 @@ fn spread<T>(items: &[T], most: usize) -> impl Iterator<Item = &T> {
 }
 
 /// Face `f`'s surface over its parameter box, and which way its outward normal runs against the
-/// surface's normal (read at the middle of the box from the face's outer use). `None` for a face
+/// surface's normal (read at the middle of the box from the face's outer use). The copy keeps the
+/// surface's definition (an offset sheet's `S + d n`), which an evaluation copy drops, so a wall
+/// between a sheet and its base is known by definition. `None` for a face
 /// without a surface or an outer use, or one whose normal at the middle is degenerate.
 ///
 /// # Errors
@@ -288,7 +290,7 @@ pub fn wall_face(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(FaceSurface,
         return Ok(None);
     };
     let fs = FaceSurface {
-        surface: s.clone_for_evaluation()?,
+        surface: s.clone_for_evaluation_keeping_definition()?,
         uv_domain: face::uv_domain(b, f)?,
         trims: true,
         scale: [1.0, 1.0],

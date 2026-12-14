@@ -212,9 +212,9 @@ pub struct MidsurfacePair {
     /// mm² for radii 20 and 18).
     pub wall: String,
     /// For a freeform wall: whether one face is the other's offset exactly (concentric spheres,
-    /// coaxial cones of one angle, tori of one ring, or a sheet whose offset definition the body
-    /// still carries), rather than proved within `deviation` (a fitted or exchanged face, and a
-    /// thickened or shelled spline sheet read back from the design, which keeps its net only).
+    /// coaxial cones of one angle, tori of one ring, or a sheet whose offset definition is the
+    /// other face: a thickened or shelled spline sheet), rather than proved within `deviation` (a
+    /// fitted or exchanged face).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
     /// For a freeform wall one face of which is proved the other's offset: the proved bound on how

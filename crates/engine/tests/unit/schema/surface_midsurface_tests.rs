@@ -689,18 +689,13 @@ fn leftovers_with(a: &Value, reason: &str) -> usize {
     a.get("leftovers").and_then(Value::as_array).map_or(0, |l| l.iter().filter(|x| x.get("reason").and_then(Value::as_str) == Some(reason)).count())
 }
 
-/// The one freeform pair of `pairs`, checked exact, confident and `t` thick within `within`.
+/// The one freeform pair of `pairs`, checked exact, confident, `t` thick within `within`, and
+/// its sheet within the tolerance.
 fn one_exact_wall(pairs: &[Value], t: f64, within: f64) -> Value {
-    one_wall(pairs, t, within, true)
-}
-
-/// The one freeform pair of `pairs`, checked confident, `t` thick within `within`, its sheet
-/// within the tolerance, and `exact` or proved.
-fn one_wall(pairs: &[Value], t: f64, within: f64, exact: bool) -> Value {
     assert_eq!(pairs.len(), 1, "{pairs:?}");
     let p = pairs[0].clone();
     assert_eq!(p.get("wall").and_then(Value::as_str), Some("freeform"), "{p}");
-    assert_eq!(p.get("exact").and_then(Value::as_bool), Some(exact), "{p}");
+    assert_eq!(p.get("exact").and_then(Value::as_bool), Some(true), "{p}");
     assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
     assert!((num(&p, "thickness") - t).abs() <= within, "{p}");
     assert!(num(&p, "deviation") <= num(&p, "tolerance"), "{p}");
@@ -764,16 +759,16 @@ fn a_shelled_frustum_gives_the_cone_halfway_between() {
 }
 
 /// The loft of two cubic splines, thickened 2 (#24360's case): the wall between the loft and its
-/// thickened offset is proved an offset wall within the tolerance (the thickened face's offset
-/// definition is not kept in the body's record, so the proof is the certified one), its four side
-/// strips its rims, and the sheet is built. A ruled surface's Gauss curvature is at most 0, so by Steiner's formula the sheet
-/// halfway (A(1) = (A(0) + A(2)) / 2 - integral of K) is no smaller than the mean of the two
-/// faces' areas (the pair's `area`) and, the loft twisting little, within a percent of it.
+/// thickened offset is an offset wall by definition (the thickened face keeps its offset
+/// definition, whose base is the loft), its four side strips its rims, and the sheet is built. A
+/// ruled surface's Gauss curvature is at most 0, so by Steiner's formula the sheet halfway
+/// (A(1) = (A(0) + A(2)) / 2 - integral of K) is no smaller than the mean of the two faces' areas
+/// (the pair's `area`) and, the loft twisting little, within a percent of it.
 #[test]
 fn a_thickened_spline_loft_gives_its_mid_sheet() {
     let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
     let (pairs, a) = analysed(&mut s, "Body1", json!({}));
-    let p = one_wall(&pairs, 2.0, 1e-5, false);
+    let p = one_exact_wall(&pairs, 2.0, 1e-6);
     assert_eq!(leftovers_with(&a, "rim"), 4, "{a}");
     let (area, warning) = midsurface_area(&mut s, "Body1", json!({}));
     let mean = num(&p, "area");
@@ -787,10 +782,32 @@ fn a_thickened_spline_loft_gives_its_mid_sheet() {
 fn a_thickened_extruded_spline_gives_the_mean_area() {
     let mut s = design(&spline_loft([[0, 0], [10, 15], [20, -15], [30, 0]]));
     let (pairs, _) = analysed(&mut s, "Body1", json!({}));
-    let p = one_wall(&pairs, 2.0, 1e-5, false);
+    let p = one_exact_wall(&pairs, 2.0, 1e-6);
     let (area, _) = midsurface_area(&mut s, "Body1", json!({}));
     let mean = num(&p, "area");
     assert!((area - mean).abs() <= 1e-4 * mean, "{area} against {mean}");
+}
+
+/// With "Certify geometry" off (a new design's setting), the thickened face's offset definition
+/// is kept with a sampled bound, not a proved one, so it is not taken as the wall's proof: the
+/// loft is offset and proved against the thickened face instead. The wall is the same, proved
+/// rather than exact, within the tolerance, and its sheet is built.
+#[test]
+fn a_thickened_spline_loft_without_certified_geometry_is_proved_not_exact() {
+    solidcraft_engine::kernel::rigor::following_designs(|| {
+        let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
+        assert!(!s.doc.certify_geometry);
+        let (pairs, _) = analysed(&mut s, "Body1", json!({}));
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        let p = &pairs[0];
+        assert_eq!(p.get("exact").and_then(Value::as_bool), Some(false), "{p}");
+        assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
+        assert!((num(p, "thickness") - 2.0).abs() <= 1e-5, "{p}");
+        assert!(num(p, "deviation") <= num(p, "tolerance"), "{p}");
+        let (area, _) = midsurface_area(&mut s, "Body1", json!({}));
+        let mean = num(p, "area");
+        assert!(area >= mean * (1.0 - 1e-6) && area <= mean * 1.01, "{area} against {mean}");
+    });
 }
 
 /// The commands of a loft from the cubic spline through `[[0, 0], [10, 15], [20, -15], [30, 0]]`
