@@ -1599,9 +1599,12 @@ impl Session {
             .collect()
     }
 
-    /// Drops occurrence `id`'s pending move ([`Session::clear_pending_moves_of`]).
+    /// Drops occurrence `id`'s pending move, its records and an exploded view's record of it, as
+    /// [`Session::clear_pending_moves_of`] does for several.
     pub(crate) fn clear_pending_move(&mut self, id: u64) {
-        self.clear_pending_moves_of(|o| o == id);
+        self.pending_moves.remove(&id);
+        self.exploded.remove(&id);
+        self.pending_move_records.retain(|r| r.occurrence != id);
     }
 
     /// Drops the pending moves of the occurrences `gone` names, and with them an exploded view's
