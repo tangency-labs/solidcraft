@@ -89,11 +89,17 @@ fn saved_raster_jobs_and_legacy_requests_share_output_without_runtime_overrides(
     }
     let started = s.execute("render.start", &named).unwrap();
     let id: JobId = serde_json::from_value(started["job"].clone()).unwrap();
+    // #30303: a raster job takes no job options, so its replies show none, not the GPU path
+    // tracer's defaults.
+    assert!(started.get("options").is_none(), "{started}");
     finish(&host);
     let status = s.execute("render.status", &json!({"job":id})).unwrap();
     assert_eq!(status["request"], checked["request"]);
     assert_eq!(status["resolved"]["executor"], "cpu-product");
     assert_eq!(status["progress"]["phase"], "completed");
+    assert!(status.get("options").is_none(), "{status}");
+    let cancelled = s.execute("render.cancel", &json!({"job":id})).unwrap();
+    assert!(cancelled.get("options").is_none(), "{cancelled}");
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(before, (s.revision, s.undo.len(), s.redo.len(), s.evaluations));
 }
@@ -347,6 +353,12 @@ fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_an
     assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status.error);
     assert_eq!(json!(status.request), checked["request"]);
     assert_eq!(status.options.exposure_ev, 0.0, "GPU options must not introduce a second CPU exposure");
+    // #30303: the job runs `request.raytrace` (exposure 1.25, seed 85), so its replies leave out
+    // `options`, which would show the GPU path tracer's defaults (exposure 0, seed 0).
+    assert!(started.get("options").is_none(), "{started}");
+    let reply = s.execute("render.status", &json!({"job":id})).unwrap();
+    assert_eq!((&reply["resolved"]["executor"], &reply["progress"]["phase"]), (&json!("cpu-raytrace"), &json!("completed")), "{reply}");
+    assert!(reply.get("options").is_none(), "{reply}");
     assert_eq!(s.doc.render.setups["CPU"], saved);
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(before, (s.revision, s.evaluations, s.undo.len(), s.redo.len(), s.is_dirty()));
@@ -526,6 +538,9 @@ fn additional_executor_routes_by_capability_and_survives_document_adoption() {
     let status = session.render_job_handle(id).unwrap().wait_timeout(std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(status.resolved.executor.as_str(), "test-progressive");
     assert_eq!(status.options.samples, 3);
+    // A registered executor runs with the job's options, and its replies show them (#30303).
+    assert_eq!(started["options"]["samples"], 3, "{started}");
+    assert_eq!(session.execute("render.status", &json!({"job":id})).unwrap()["options"], started["options"]);
     assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed);
     finish(&cpu);
     assert_eq!(session.execute("render.status", &json!({"job":cpu_id})).unwrap()["frame"]["executor"], "cpu-product");
@@ -1522,7 +1537,8 @@ fn registered_product_camera_fit_changes_only_view_and_keeps_orientation() {
     let doc = s.doc.to_json();
     let undo = s.undo.len();
     let inspected = s.execute("render.camera.get", &json!({})).unwrap();
-    assert_eq!(inspected["camera"], json!(camera));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(inspected["camera"], json!(camera.captured()));
     assert_eq!(inspected["document_changed"], false);
     assert!(s.execute("render.camera.get", &json!({"fit":true})).is_err());
     let fitted = s.execute("render.camera.fit", &json!({})).unwrap();
@@ -1560,7 +1576,8 @@ fn explicit_render_camera_preserves_orientation_and_refuses_invalid_state_atomic
         let camera = solidcraft_viewport::Camera { roll: 0.41, yaw: -0.3, pitch: 0.5, up, ..Default::default() };
         let reply = s.execute("render.camera.set", &json!({"camera":camera})).unwrap();
         assert_eq!(s.camera, Some(camera));
-        assert_eq!(reply["camera"], json!(camera));
+        // Test change: a reply's camera always says its frame, null for none (#6455).
+        assert_eq!(reply["camera"], json!(camera.captured()));
         assert_eq!(reply["document_changed"], false);
         for (key, value) in [
             ("roll", json!(null)),
@@ -4186,7 +4203,8 @@ fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consu
 
     let inspected = s.execute("render.camera.get", &json!({})).unwrap();
     assert_eq!(inspected["explicit_view"], json!(true));
-    assert_eq!(inspected["camera"], json!(custom));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(inspected["camera"], json!(custom.captured()));
 
     let no_settings = s.execute("render.preflight", &json!({})).unwrap();
     assert_eq!(no_settings["request"]["camera"], json!(custom));

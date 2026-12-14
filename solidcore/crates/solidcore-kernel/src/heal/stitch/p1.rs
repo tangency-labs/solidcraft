@@ -1060,6 +1060,12 @@ pub struct Stitch<'c> {
     /// When true, vertex/edge matching uses `tol_3d` directly instead of widening to
     /// `max(tol_3d, tol_a + tol_b)` (for sweeps whose walls and caps share exact curves).
     pub(crate) strict_tolerance: bool,
+    /// Not upstream: a pair of vertices within their two tolerances added and not within
+    /// `tol_3d`, where an edge longer than its own tolerance runs from the place of one to the
+    /// place of the other, is not glued (`edge_joins`; default `FALSE`, and only where small
+    /// edges are not squeezed). For sheets that are each the image of a face of one valid
+    /// body (the offset executive's), whose vertices an edge joins are two by construction.
+    pub(crate) keep_edge_ends: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1319,11 +1325,15 @@ impl<'c> Stitch<'c> {
                 }
             }
         }
+        // (not upstream: the faces' bounds the covers take, worked out ahead beside each other
+        // on the B-rep as the covers start; a cover takes one only where its edge's tolerance
+        // and fit are still those it was taken at, so it takes the bound it would work out)
+        let mut ahead = crate::topology::edgeuse::p3::JoinedBoundsAhead::new(k, b, &edges);
         // (a cover that fails keeps the raises it made before the failure, each to a proved
         // bound, and leaves the rest as upstream leaves it)
         for (e, faces) in &edges {
             ignored(crate::topology::edgeuse::p3::cover_joined_faces(
-                k, b, *e, faces,
+                k, b, *e, faces, &mut ahead,
             ))?;
         }
         outcome
@@ -1436,6 +1446,7 @@ impl<'c> Stitch<'c> {
             making_manifold_solid: true,
             remove_laminar_slivers: false,
             strict_tolerance: false,
+            keep_edge_ends: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }
@@ -2237,13 +2248,23 @@ impl<'c> Stitch<'c> {
                     .ok_or_else(past)?;
             }
 
-            // Now glue pVtx1 and pVtx2ToGlue; pVtx2ToGlue will be deleted. First set the
-            // surviving vertex to the midpoint, if they are far enough apart.
+            // Now glue `vtx1` and `vtx2_to_glue`; `vtx2_to_glue` will be deleted. First set
+            // the surviving vertex to the midpoint, if they are far enough apart — unless
+            // exactly one of the two sits on a closed face's singular pole, in which case
+            // keep the pole position so gluing does not expose an unedged seam stub.
             let mut check_gaps = false;
             let tol2 = vertex::tolerance(b, vtx2_to_glue)?;
-            if min_dist > (tol2 + tol2) / 4.0 {
-                let mid = (vertex::point(b, vtx1)? + point2) * 0.5;
-                self.edit_set_point(k, b, vtx1, mid)?;
+            let point1 = vertex::point(b, vtx1)?;
+            let pole1 = !vertex::poles_at(k, b, vtx1, point1)?.is_empty();
+            let pole2 = !vertex::poles_at(k, b, vtx2_to_glue, point2)?.is_empty();
+            if pole2 && !pole1 {
+                self.edit_set_point(k, b, vtx1, point2)?;
+                check_gaps = true;
+            } else if min_dist > (tol2 + tol2) / 4.0 {
+                if !pole1 || pole2 {
+                    let mid = (point1 + point2) * 0.5;
+                    self.edit_set_point(k, b, vtx1, mid)?;
+                }
                 check_gaps = true;
             }
 
@@ -3768,5 +3789,50 @@ mod tests {
             "{result:?}"
         );
         assert!(k.context.user_notify_callback().is_some());
+    }
+
+    #[test]
+    fn stitch_vertex_pairs_preserves_closed_sphere_pole() {
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p2::make_shell_vertex_topology;
+
+        let center = Point3::new(50.0, 0.0, 0.0);
+        let r = 2.5;
+        let north = Point3::new(50.0, 0.0, r);
+        let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
+
+        for pole_in_keep_list in [true, false] {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, center, r).unwrap();
+            b.set_editing_enabled(true);
+            let pole_v = b
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(north) < 1e-9)
+                .expect("north pole vertex");
+            let inf = b.infinite_region();
+            let (_, off_v) = make_shell_vertex_topology(&mut b, inf).unwrap();
+            b.vertex_mut(off_v).unwrap().point = off_pole;
+            b.vertex_mut(off_v).unwrap().tolerance = 1e-6;
+
+            let mut callback = DefaultStitchCallback::new();
+            let mut stitch = Stitch::new(&mut callback, 1e-4, false, false);
+            let (mut list1, mut list2) = if pole_in_keep_list {
+                (vec![Some(pole_v)], vec![Some(off_v)])
+            } else {
+                (vec![Some(off_v)], vec![Some(pole_v)])
+            };
+            let out = stitch
+                .stitch_vertex_pairs(&mut k, &mut b, &mut list1, &mut list2)
+                .unwrap();
+            assert_eq!(out.processed.len(), 1);
+            let survivor = out.processed[0];
+            assert!(
+                b.vertex(survivor).unwrap().point.distance(north) < 1e-12,
+                "pole_in_keep_list={pole_in_keep_list}: survivor moved to {:?}",
+                b.vertex(survivor).unwrap().point
+            );
+        }
     }
 }

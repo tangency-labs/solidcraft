@@ -177,6 +177,27 @@ fn references_match_the_golden_record() {
     check_golden("golden_refs.txt", GOLDEN_REFS, &ref_record());
 }
 
+/// #31340: a face pick that keeps the body it was picked on (a split body's cut face, whose
+/// name both halves hold) names that body as a reference, so a copy and a rename rewrite it
+/// with the body; a face pick without one has no body to rewrite.
+#[test]
+fn a_face_picks_body_is_remapped_with_the_body() {
+    use crate::construct::GeoRef;
+    let face = |body: Option<&str>| {
+        Box::new(GeoRef::Face {
+            at: cad_values::Vec3::new(10.0, 20.0, 5.0),
+            name: Some("F2:section".into()),
+            body: body.map(|b| crate::BodyName(b.into())),
+        })
+    };
+    let mut kind =
+        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
+    let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
+    assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");
+    assert!(matches!(&**b, GeoRef::Face { body: None, .. }), "{b:?}");
+}
+
 /// A whole-sheet cutter is a body reference, not a face pick. Copies and renames must
 /// rewrite that reference, and older face-tool designs must keep their saved shape.
 #[test]
@@ -321,4 +342,28 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
         let kind: FeatureKind = serde_json::from_value(v).unwrap();
         assert_eq!(kind.face_points().len(), 2, "bends {bends}: both picked faces are face picks");
     }
+}
+
+/// A Morph's projection direction is a direction of the model: moved into a turned frame (a
+/// component placed turned, or made while one is active), it turns with the bodies it projects,
+/// and the frame's shift does not move it. A mirror reverses it across the mirror plane.
+#[test]
+fn a_morphs_projection_direction_turns_with_its_frame() {
+    let v = serde_json::json!({"type": "surface_morph", "body": "B", "base": "B", "control": "B",
+        "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]}, "scale": "1", "tolerance": "0.01 mm"});
+    let turned = |m: crate::Mat| -> Vec<f64> {
+        let mut kind: FeatureKind = serde_json::from_value(v.clone()).unwrap();
+        kind.transform_geometry(&m);
+        let saved = serde_json::to_value(&kind).unwrap();
+        saved["projection"]["dir"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect()
+    };
+    let near = |got: &[f64], want: [f64; 3]| got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12);
+    // A quarter turn about Z, then a shift of (5, 6, 7): x goes to y, and the shift is ignored.
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let got = turned(quarter);
+    assert!(near(&got, [0.0, 1.0, 0.0]), "quarter turn: {got:?}, want (0, 1, 0)");
+    // A mirror in the plane x = 0 reverses it.
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let got = turned(mirror);
+    assert!(near(&got, [-1.0, 0.0, 0.0]), "mirror: {got:?}, want (-1, 0, 0)");
 }

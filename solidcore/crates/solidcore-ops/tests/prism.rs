@@ -10,6 +10,7 @@
     clippy::float_cmp
 )]
 
+mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
@@ -20,7 +21,9 @@ use solidcore_ops::prism::{
     prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
-use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -1324,8 +1327,8 @@ fn cut_by_faces(
 /// The tool of a unit square and a circle of radius 0.5 about (1.5, 0.5), which touches the
 /// square's right side at its middle, (1, 0.5), cut from the face [-1, 3] x [-1, 2]. The two
 /// faces touch at a point and overlap nowhere, so the cut takes both whole: 12 - 1 - pi / 4 is
-/// left. Right with the circle starting at angle 0, away from the touch; see
-/// [`tool_faces_touching_at_a_point_cut_nothing_known_failing`] for the angles it is wrong at.
+/// left, wherever the circle starts ([`tool_faces_touching_at_a_point_cut_both_whole`],
+/// [`tool_faces_touching_inside_an_edge_or_at_a_vertex_cut_both_whole`]).
 fn touching_square_and_circle(start: f64) -> (Outline, Outline, f64) {
     let mut tool = rectangle_curves(0.0, 0.0, 1.0, 1.0);
     tool.push(circle_curve(1.5, 0.5, 0.5, start));
@@ -1346,25 +1349,20 @@ fn tool_faces_touching_at_a_point_cut_both_whole() {
 }
 
 /// [`touching_square_and_circle`] with the circle starting at pi / 2 (the touch inside its edge)
-/// or at pi (its vertex at the touch): the 2D boolean gives no faces at all, an empty result,
-/// where 12 - 1 - pi / 4 should be left (tangency-labs/solidcraft#27249). Fails when it comes
-/// out right.
+/// or at pi (its vertex at the touch) is cut right too: 12 - 1 - pi / 4 is left. The 2D boolean
+/// gave no faces at all, an empty result (tangency-labs/solidcraft#27249), until
+/// `boolean2d` united the tool's faces that meet first, so that they share a vertex at the touch.
 #[test]
-fn tool_faces_touching_at_a_point_cut_nothing_known_failing() {
+fn tool_faces_touching_inside_an_edge_or_at_a_vertex_cut_both_whole() {
     all_fixes();
-    let mut passing = Vec::new();
     for start in [FRAC_PI_2, PI] {
         let (stock, tool, want) = touching_square_and_circle(start);
-        if let Ok(Some(left)) = cut_by_faces(&stock, &tool) {
-            if (left - want).abs() < 1e-9 * want {
-                passing.push(format!("circle from {start}"));
-            }
-        }
+        let left = cut_by_faces(&stock, &tool).unwrap().unwrap();
+        assert!(
+            (left - want).abs() < 1e-9 * want,
+            "circle from {start}: {left}, want {want}"
+        );
     }
-    assert!(
-        passing.is_empty(),
-        "passes, though listed as failing: {passing:#?}"
-    );
 }
 
 /// `PCBCraft`'s cut that is refused: the face (-5, -2)-(2, 6) less squares of side 0.9 about
@@ -1372,22 +1370,250 @@ fn tool_faces_touching_at_a_point_cut_nothing_known_failing() {
 /// which touches the left square's right side and the right square's left side at their middles,
 /// (-2.45, 1.05) inside its edge and (-1.95, 1.05) at its vertex. Nothing overlaps, so the cut
 /// takes all three whole: 7 x 8 less 2 (0.9^2) and pi 0.25^2, 56 - 1.62 - pi / 16, is left.
-/// Today the 2D boolean refuses: "solidcore failed (status 1001)", the kernel's reason
+/// The 2D boolean refused it: "solidcore failed (status 1001)", the kernel's reason
 /// "`boolean::topology_intersector::p1::record`: relating the operands' entities failed: an
 /// entity of the B-rep is related to an entity and was asked for an entity: another entity is
-/// already related to the other one" (tangency-labs/solidcraft#27249). The left square and the
-/// circle alone give an empty result, as in
-/// [`tool_faces_touching_at_a_point_cut_nothing_known_failing`]. Fails when it comes out right.
+/// already related to the other one" (tangency-labs/solidcraft#27249), until `boolean2d`
+/// united the tool's faces that meet first. The left square and the circle alone are cut right
+/// as well.
 #[test]
-fn tool_faces_touching_at_two_points_refused_known_failing() {
+fn tool_faces_touching_at_two_points_cut_all_three_whole() {
     all_fixes();
     let mut tool = rectangle_curves(-3.35, 0.6, -2.45, 1.5);
     tool.push(circle_curve(-2.2, 1.05, 0.25, 0.0));
     tool.extend(rectangle_curves(-1.95, 0.6, -1.05, 1.5));
     let want = 56.0 - 2.0 * 0.81 - PI / 16.0;
-    let out = cut_by_faces(&rectangle_curves(-5.0, -2.0, 2.0, 6.0), &tool);
-    let passes = matches!(out, Ok(Some(left)) if (left - want).abs() < 1e-9 * want);
-    assert!(!passes, "passes, though listed as failing: {out:?}");
+    let left = cut_by_faces(&rectangle_curves(-5.0, -2.0, 2.0, 6.0), &tool)
+        .unwrap()
+        .unwrap();
+    assert!((left - want).abs() < 1e-9 * want, "{left}, want {want}");
+    // the left square and the circle alone: 56 - 0.81 - pi / 16
+    let mut pair = rectangle_curves(-3.35, 0.6, -2.45, 1.5);
+    pair.push(circle_curve(-2.2, 1.05, 0.25, 0.0));
+    let want = 56.0 - 0.81 - PI / 16.0;
+    let left = cut_by_faces(&rectangle_curves(-5.0, -2.0, 2.0, 6.0), &pair)
+        .unwrap()
+        .unwrap();
+    assert!(
+        (left - want).abs() < 1e-9 * want,
+        "pair: {left}, want {want}"
+    );
+}
+
+/// [`touching_square_and_circle`]'s tool with the circle from pi / 2, intersected with and
+/// united to its stock (which holds it): the intersection is the tool itself, 1 + pi / 4, and
+/// the union the stock, 12. Both run into the touch as the cut does, and both are answered
+/// after `boolean2d` unites the tool's faces that meet (tangency-labs/solidcraft#27249).
+#[test]
+fn tool_faces_touching_at_a_point_intersect_and_unite_whole() {
+    all_fixes();
+    let (stock, tool, _) = touching_square_and_circle(FRAC_PI_2);
+    for (op, want) in [
+        (BooleanOp::Intersect, 1.0 + FRAC_PI_4),
+        (BooleanOp::Union, 12.0),
+    ] {
+        let s = solidcore_ops::sweep::planar_faces(&stock).unwrap();
+        let t = solidcore_ops::sweep::planar_faces(&tool).unwrap();
+        let area = solidcore_ops::boolean::boolean2d(s, t, op)
+            .unwrap()
+            .unwrap()
+            .area(1e-9)
+            .unwrap();
+        assert!(
+            (area - want).abs() < 1e-9 * want,
+            "{op:?}: {area}, want {want}"
+        );
+    }
+}
+
+/// The stock touching itself instead of the tool: [`touching_square_and_circle`]'s square and
+/// circle from pi / 2 as the stock, one sheet of a face each, and the tool [0.5, 3] x [-1, 2],
+/// which takes the square's right half and all of the circle. The cut leaves the square's
+/// left half, 0.5; the intersection is the rest, 0.5 + pi / 4. `boolean2d` unites the stock's
+/// touching faces too (tangency-labs/solidcraft#27249).
+#[test]
+fn stock_faces_touching_at_a_point_cut_and_intersect_whole() {
+    all_fixes();
+    let (_, stock, _) = touching_square_and_circle(FRAC_PI_2);
+    for (op, want) in [
+        (BooleanOp::Subtract, 0.5),
+        (BooleanOp::Intersect, 0.5 + FRAC_PI_4),
+    ] {
+        let s = solidcore_ops::sweep::planar_faces(&stock).unwrap();
+        let t = solidcore_ops::sweep::planar_faces(&rectangle_curves(0.5, -1.0, 3.0, 2.0)).unwrap();
+        let area = solidcore_ops::boolean::boolean2d(s, t, op)
+            .unwrap()
+            .unwrap()
+            .area(1e-9)
+            .unwrap();
+        assert!(
+            (area - want).abs() < 1e-9 * want,
+            "{op:?}: {area}, want {want}"
+        );
+    }
+}
+
+/// A tool whose faces' boxes meet though the faces do not: a circle of radius 1 about the
+/// origin and the square [0.8, 1.2]^2 inside its box's corner, 1.13 from the centre at its
+/// nearest. The face [-2, 2]^2 less both, 16 - pi - 0.16, is left (that the two faces are not
+/// grouped for a union is [`faces_that_touch_through_another_are_one_group`]'s).
+#[test]
+fn tool_faces_whose_boxes_meet_but_not_they_cut_both_whole() {
+    all_fixes();
+    let mut tool = vec![circle_curve(0.0, 0.0, 1.0, 0.0)];
+    tool.extend(rectangle_curves(0.8, 0.8, 1.2, 1.2));
+    let left = cut_by_faces(&rectangle_curves(-2.0, -2.0, 2.0, 2.0), &tool)
+        .unwrap()
+        .unwrap();
+    let want = 16.0 - PI - 0.16;
+    assert!((left - want).abs() < 1e-9 * want, "{left}, want {want}");
+}
+
+/// The faces of a sheet that touch with their boundaries apart, as `boolean2d` groups them
+/// before uniting each group (`faces_that_meet`, tangency-labs/solidcraft#27249): unit squares
+/// A at [0, 1], B at [1, 2] touching A along its right side, C at [2, 3] touching B but not A,
+/// and D at [5, 6] apart from all three; and, at x = 10, a circle of radius 1 with the square
+/// [10.8, 11.2] x [0.8, 1.2] in its box's corner, 1.13 from its centre: their boxes meet, the
+/// faces do not. A, B and C touch through B and are one group; D, the circle and the square
+/// are groups of their own. A square and a circle that touch at a point, united first, share
+/// their vertex there: they are related where they meet, and are two groups.
+#[test]
+fn faces_that_touch_through_another_are_one_group() {
+    all_fixes();
+    let mut outlines = Vec::new();
+    for x in [0.0, 1.0, 2.0, 5.0] {
+        outlines.extend(rectangle_curves(x, 0.0, x + 1.0, 1.0));
+    }
+    outlines.push(circle_curve(10.0, 0.0, 1.0, 0.0));
+    outlines.extend(rectangle_curves(10.8, 0.8, 11.2, 1.2));
+    let sheet = solidcore_ops::sweep::planar_faces(&outlines).unwrap();
+    // the record and its order: record face `i` is the kernel face `order.faces[i]`
+    let (rec, order) = sheet.to_record().unwrap();
+    let groups = session::run("faces_that_meet", |k| {
+        let g = sheet.lock();
+        solidcore::boolean::api_brep::faces_that_meet(k, &g, &order.faces).map(Some)
+    })
+    .unwrap()
+    .unwrap();
+    // the least x of record face `i`'s vertices
+    let x_of = |i: usize| {
+        rec.faces[i]
+            .loops
+            .iter()
+            .flat_map(|l| match l {
+                solidcore_record::brep::Loop::Edges { edges } => edges.clone(),
+                solidcore_record::brep::Loop::Vertex { .. } => Vec::new(),
+            })
+            .map(|oe| rec.vertices[rec.edges[oe.edge as usize].vertices[0] as usize].point[0])
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut named: Vec<Vec<f64>> = groups
+        .iter()
+        .map(|group| {
+            let mut xs: Vec<f64> = group.iter().map(|&i| x_of(i)).collect();
+            xs.sort_by(f64::total_cmp);
+            xs
+        })
+        .collect();
+    named.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(
+        named,
+        // the circle's one vertex, where it starts, is at x = 11
+        vec![vec![0.0, 1.0, 2.0], vec![5.0], vec![10.8], vec![11.0]]
+    );
+    // united first: the square and the circle share their vertex at the touch
+    let square = solidcore_ops::sweep::planar_faces(&rectangle_curves(0.0, 0.0, 1.0, 1.0)).unwrap();
+    let circle = solidcore_ops::sweep::planar_faces(&[circle_curve(1.5, 0.5, 0.5, PI)]).unwrap();
+    let united = solidcore_ops::boolean::boolean2d(square, circle, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (_, order) = united.to_record().unwrap();
+    let groups = session::run("faces_that_meet", |k| {
+        let g = united.lock();
+        solidcore::boolean::api_brep::faces_that_meet(k, &g, &order.faces).map(Some)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(groups, vec![vec![0], vec![1]]);
+}
+
+/// The chain of [`faces_that_touch_through_another_are_one_group`] used as a tool: unit squares
+/// A at [0, 1], B at [1, 2] and C at [2, 3] (A and C touch only through B) and D at [5, 6],
+/// all on y in [0, 1], against the stock [-1, 7] x [-1, 2] (8 x 3 = 24), which holds them all.
+/// They overlap nowhere, so a cut leaves 24 - 4 = 20, the intersection is the four squares, 4,
+/// and the union the stock, 24. The chain is united first as one group; this keeps that union
+/// from refusing input that built before it (tangency-labs/solidcraft#27249).
+#[test]
+fn a_chain_of_faces_touching_through_another_cuts_intersects_and_unites_whole() {
+    all_fixes();
+    let mut tool = Vec::new();
+    for x in [0.0, 1.0, 2.0, 5.0] {
+        tool.extend(rectangle_curves(x, 0.0, x + 1.0, 1.0));
+    }
+    let stock = rectangle_curves(-1.0, -1.0, 7.0, 2.0);
+    for (op, want) in [
+        (BooleanOp::Subtract, 20.0),
+        (BooleanOp::Intersect, 4.0),
+        (BooleanOp::Union, 24.0),
+    ] {
+        let s = solidcore_ops::sweep::planar_faces(&stock).unwrap();
+        let t = solidcore_ops::sweep::planar_faces(&tool).unwrap();
+        let area = solidcore_ops::boolean::boolean2d(s, t, op)
+            .unwrap()
+            .map_or(0.0, |b| b.area(1e-9).unwrap());
+        assert!(
+            (area - want).abs() < 1e-9 * want,
+            "{op:?}: {area}, want {want}"
+        );
+    }
+}
+
+/// Two parallelograms of a sheet with long diagonal sides close to each other: the lower,
+/// (0, 0), (100, 100), (100, 101), (0, 1), and the upper, the same moved up by 1.1, so the
+/// lower one's top side and the upper one's bottom side run along (1, 1) 0.1 apart (0.07
+/// across) for 141. The proof that the two sides are apart runs out of pieces there
+/// (tangency-labs/solidcraft#27249), so the sides are intersected: they meet nowhere, and
+/// `faces_that_meet` keeps the two faces apart, with no union. A stock [-10, 110] x
+/// [-10, 112] cut by the pair loses each one's area, 100.
+#[test]
+fn faces_with_long_close_diagonal_sides_are_not_grouped() {
+    all_fixes();
+    let parallelogram = |dy: f64| -> Outline {
+        let p = [
+            [0.0, dy],
+            [100.0, 100.0 + dy],
+            [100.0, 101.0 + dy],
+            [0.0, 1.0 + dy],
+        ];
+        (0..4)
+            .map(|i| solidcore_ops::sweep::Curve::Line {
+                start: [p[i][0], p[i][1], 0.0],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], 0.0],
+            })
+            .collect()
+    };
+    let outlines: Outline = parallelogram(0.0)
+        .into_iter()
+        .chain(parallelogram(1.1))
+        .collect();
+    let tool = solidcore_ops::sweep::planar_faces(&outlines).unwrap();
+    let (_, order) = tool.to_record().unwrap();
+    let groups = session::run("faces_that_meet", |k| {
+        let g = tool.lock();
+        solidcore::boolean::api_brep::faces_that_meet(k, &g, &order.faces).map(Some)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(groups, vec![vec![0], vec![1]]);
+    let stock =
+        solidcore_ops::sweep::planar_faces(&rectangle_curves(-10.0, -10.0, 110.0, 112.0)).unwrap();
+    let left = solidcore_ops::boolean::boolean2d(stock, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+        .area(1e-9)
+        .unwrap();
+    let want = 120.0 * 122.0 - 200.0;
+    assert!((left - want).abs() < 1e-9 * want, "{left}, want {want}");
 }
 
 /// Whether `a` and `b` are the same regions in the same order: loop for loop, segment for
@@ -1673,6 +1899,70 @@ fn planar_region_api_rejects_hostile_values_and_budgets() {
         planar_regions_boolean(&many, &[], BooleanOp::Union, 1e-7),
         Err(Error::Profile(_))
     ));
+}
+
+#[test]
+fn planar_profile_refusal_counts_segments_across_operands() {
+    // A rectangle with 8,189 segments along its lower edge and three other sides.
+    let points: Vec<_> = (0..=8_189)
+        .map(|x| v(f64::from(x), 0.0))
+        .chain([v(8_189.0, 2.0), v(0.0, 2.0)])
+        .collect();
+    let plate = Region2 {
+        outer: Loop2::polygon(&points),
+        holes: vec![],
+    };
+    let kept =
+        planar_regions_boolean(std::slice::from_ref(&plate), &[], BooleanOp::Union, 1e-7).unwrap();
+    assert_eq!(kept.as_slice(), std::slice::from_ref(&plate));
+
+    // A second rectangle with a split side adds five segments.
+    let other = Region2 {
+        outer: Loop2::polygon(&[
+            v(0.0, 3.0),
+            v(1.0, 3.0),
+            v(2.0, 3.0),
+            v(2.0, 4.0),
+            v(0.0, 4.0),
+        ]),
+        holes: vec![],
+    };
+    // The limit check stops at the second rectangle, before counting the third.
+    let later = rectangle(v(0.0, 5.0), v(2.0, 6.0));
+    let error =
+        planar_regions_boolean(&[plate], &[other, later], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: at least 8197 segments, past the limit of 8192. Simplify the profile."
+    );
+}
+
+#[test]
+fn planar_profile_refusal_identifies_an_empty_hole() {
+    let mut plate = rectangle(Vec2::ZERO, v(12.0, 10.0));
+    plate.holes.push(Loop2 { segs: vec![] });
+    let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: loop 2 is empty. Remove it or give it a closed boundary."
+    );
+}
+
+#[test]
+fn planar_profile_refusal_identifies_the_open_join() {
+    let mut plate = rectangle(Vec2::ZERO, v(12.0, 10.0));
+    let mut hole = rectangle(v(2.0, 2.0), v(4.0, 4.0)).outer;
+    // The first segment stops 1 mm before the start of the second.
+    hole.segs[0] = Seg2::Line {
+        a: v(2.0, 2.0),
+        b: v(3.0, 2.0),
+    };
+    plate.holes.push(hole);
+    let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: loop 2 does not close after segment 1. Join the adjacent ends."
+    );
 }
 
 #[test]
@@ -3505,6 +3795,79 @@ fn region_place_tells_material_hole_outside_and_boundary() {
         region_place(&r, v(f64::NAN, 1.0)),
         Err(Error::Argument)
     ));
+}
+
+/// #24937: a plane holding a face of the body sections it in that face. The box (0,0,0) to
+/// (20,10,5) has one face in each of z = 5, z = 0 and x = 0; the closed set of the box's points
+/// on such a plane is the face itself, so the section is one region of 20 x 10 = 200 (top and
+/// bottom) and 10 x 5 = 50 (the end), not a refusal as an open section. A plane just outside
+/// (z = 5.5) holds no point of the box: no region.
+#[test]
+fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    for (plane, expected) in [(at(5.0), 200.0), (at(0.0), 200.0), (Plane::YZ, 50.0)] {
+        let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+        assert_eq!(cut.len(), 1, "{expected}");
+        assert!((cut.iter().map(area).sum::<f64>() - expected).abs() < 1e-9);
+    }
+    assert!(plane_section_regions(&body, &at(5.5), 1e-6)
+        .unwrap()
+        .is_empty());
+}
+
+/// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
+/// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
+/// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
+/// (x - 2)^2 + (y - 2)^2 = 4 gives y = 0, so the body's points there are the whole square
+/// 0 <= y <= 10, 0 <= z <= 10: one region of 10 x 10 = 100. The seam lies on that plane and is
+/// an edge of both the round and the face y = 0, so the section gives it from each.
+#[test]
+fn a_plane_through_a_rounds_tangent_seam_sections_the_body_once() {
+    all_fixes();
+    let body = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+    let edge = common::edge_at(&body, [0.0, 0.0, 5.0]);
+    blend(&body, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(2.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+    assert_eq!(cut.len(), 1);
+    assert!((cut.iter().map(area).sum::<f64>() - 100.0).abs() < 1e-9);
+}
+
+/// #25109: a section that stays open is refused as an open section, sited where it stays open.
+/// The sheet of the one face [0, 4] x [0, 3] of z = 0 has, on the plane x = 1, the points of
+/// the line from (1, 0, 0) to (1, 3, 0) only: a curve that bounds no area and ends at those two
+/// points, so the loop stays open at one of them.
+#[test]
+fn a_section_that_stays_open_is_refused_where_it_stays_open() {
+    all_fixes();
+    let sheet = solidcore_ops::sweep::planar_faces(&rectangle_curves(0.0, 0.0, 4.0, 3.0)).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(1.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let refused = plane_section_regions(&sheet, &plane, 1e-6).unwrap_err();
+    let Error::SectionOpen {
+        at: [x, y, z],
+        joint,
+    } = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!((x - 1.0).abs() < 1e-9 && z.abs() < 1e-9, "{x} {y} {z}");
+    assert!(y.abs() < 1e-9 || (y - 3.0).abs() < 1e-9, "{y}");
+    assert_eq!(joint, None);
+    assert_eq!(
+        refused.remedy(),
+        Some(solidcore_ops::error::Remedy::Unsupported)
+    );
 }
 
 /// A box's top face is the one planar face on the plane through its top, facing up with the
