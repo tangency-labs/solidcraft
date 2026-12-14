@@ -1140,18 +1140,27 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 }
 
 /// The value rows after the inputs; true when Enter was pressed in one.
-/// Constrained dimensions are shown disabled with a notice explaining why.
-pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &MoveConstraint) -> bool {
+/// Constrained dimensions are shown disabled with a notice explaining why. With `handles`, the
+/// Joint Handles button sits right under that notice, where it is seen without scrolling; it is
+/// set when the button was pressed.
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &MoveConstraint, handles: Option<&mut bool>) -> bool {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
     // One joint holds the part: say which, plainly. The rows below show what it lets move.
     if let MoveConstraint::SingleJoint(j) = move_constraint {
         let heading = solidcraft_ui_text::tr_by_id("move.constrained_by_joint");
         host.show([
             Field::content("move_constraint_heading", crate::tool_form::Content::Heading(heading)),
-            Field::content("move_constraint", crate::tool_form::Content::ReadOnly(&j.joint_name)),
+            Field::content("move_constraint", crate::tool_form::Content::Caption(&j.joint_name)),
         ]);
     } else if let Some(note) = move_constraint.note() {
         host.show([Field::content("move_constraint", crate::tool_form::Content::Note(note))]);
+    }
+    // Move along the joint with its handles in the view instead, for this move only (nothing is
+    // remembered, so Move opens this panel next time).
+    if let Some(pressed) = handles {
+        host.show([Field::action("joint_handles", solidcraft_ui_text::tr_by_id("move.joint_handles"), true, pressed)
+            .with_help(solidcraft_ui_text::tr_by_id("move.joint_handles_hint"))
+            .target("dialog:joint_handles")]);
     }
     let (t_on, r_on, all_on) = match move_constraint {
         MoveConstraint::Free => ([true; 3], [true; 3], true),
