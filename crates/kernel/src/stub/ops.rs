@@ -333,6 +333,14 @@ pub fn split_faces_where_crossed(_body: &Body, _faces: &[usize], _tool: &SplitTo
     refused("split faces where crossed")
 }
 
+/// Split the listed faces of `body` with `tool` (`split_faces_with_map` without the map).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<Body> {
+    refused("split faces")
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres.
 ///
@@ -2120,6 +2128,24 @@ pub fn face_boundaries(_body: &Body, _face: usize) -> Result<Vec<Vec<crate::Boun
 /// Always, in the stub build.
 pub fn fitted_nurbs_sheet<S: ?Sized>(_surface: &S, _tolerance: f64) -> Result<(Body, f64)> {
     refused("fitted nurbs sheet")
+}
+
+/// A tensor spline surface as an open sheet on its own parameters. The solidcore build takes
+/// solidcraft-geom's `NurbsSurface`; the stub reads no surface, so it takes any.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn nurbs_sheet<S: ?Sized>(_surface: &S) -> Result<Body> {
+    refused("nurbs sheet")
+}
+
+/// [`nurbs_sheet`] for the region of the surface inside closed straight wires in its parameter
+/// plane.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    refused("nurbs region sheet")
 }
 
 /// [`fitted_nurbs_sheet`] for the region of the surface inside closed straight wires in its

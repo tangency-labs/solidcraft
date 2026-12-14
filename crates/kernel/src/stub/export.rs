@@ -18,6 +18,14 @@ fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
+/// `bodies` as STEP text, written by `system`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export(_bodies: &[&Body], _system: &str) -> Result<String> {
+    refused("STEP export")
+}
+
 /// Bodies as STEP text.
 ///
 /// # Errors

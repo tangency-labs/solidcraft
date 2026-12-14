@@ -783,12 +783,8 @@ fn coarse_tolerance(span: f64) -> f64 {
     (span * 0.01).clamp(1e-3, 1.0)
 }
 
-/// The tolerance a body of size `size` is displayed at: a chord of a thousandth of it, at least
-/// a micron, and [`DISPLAY_ANGLE`]. The display mesh (`ModelBody::mesh`) and the viewport's plan
-/// at Normal quality are made at it.
-pub fn display_tolerance(size: f64) -> MeshTolerance {
-    MeshTolerance { chord: (size * 1e-3).max(1e-3), angle: Some(DISPLAY_ANGLE) }
-}
+/// The tolerance a body of size `size` is displayed at (kernel-api's, so every build has it).
+pub use solidcraft_kernel_api::display_tolerance;
 
 /// How far [`Body::planar_edges`] lets a piece lie from its edge's curve on a part of size
 /// `size` (mm): `(size * 1e-7).max(1e-9) * 10`. The three numbers are this kernel's

@@ -1388,6 +1388,51 @@ impl Body {
         refused("a tessellation plan")
     }
 
+    /// The body's tessellation plan at `t` ([`Body::mesh_plan_shared`], unshared).
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan(&self, _t: &MeshTolerance) -> Result<solidcraft_kernel_api::TessPlan> {
+        refused("a tessellation plan")
+    }
+
+    /// A copy of this body that keeps its display plan for reuse: the stub plans none, so the
+    /// body itself.
+    #[must_use]
+    pub fn keeping_plans(&self) -> Body {
+        self.clone()
+    }
+
+    /// Whether this body's lazily placed record has been moved: the stub places no record, so
+    /// `false` (counted).
+    #[must_use]
+    pub fn lazy_move_made(&self) -> bool {
+        unanswered("Body::lazy_move_made", false)
+    }
+
+    /// For tests: whether the body keeps a kernel form now. The stub makes none: `false`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_kernel_form(&self) -> bool {
+        false
+    }
+
+    /// For tests: a clone with a ready record. The stub keeps no record: the body itself.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_ready_for_tests(&self) -> Body {
+        self.clone()
+    }
+
+    /// For tests: whether another kernel holds this body and its record was made, and how many
+    /// times it was read. The stub makes no record of a held body: `None`, as for a body no
+    /// other kernel holds.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_record_reads(&self) -> Option<(bool, u64)> {
+        None
+    }
+
     /// [`Body::mesh_plan_shared`] and its mesh.
     ///
     /// # Errors

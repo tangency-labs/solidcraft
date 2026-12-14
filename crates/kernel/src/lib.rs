@@ -75,7 +75,7 @@ pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, dista
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
-    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export_bodies, step_export_bodies_with_pmi,
+    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
     step_export_products, step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
@@ -197,6 +197,8 @@ pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_rec
 pub use solidcraft_kernel_api::continuity::{
     ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
 };
+/// The tolerance a body of size `size` is displayed at (kernel-api's), in every build.
+pub use solidcraft_kernel_api::display_tolerance;
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
