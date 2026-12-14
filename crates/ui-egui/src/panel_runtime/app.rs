@@ -5,6 +5,11 @@ use super::*;
 
 pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::LayoutCatalogue);
 
+/// The refusal of a panel command while a saved layout waits to be restored. It names the one
+/// command that ends the wait (#32618).
+const RESTORE_PENDING: &str =
+    "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
 impl PanelLayoutStore for CatalogueLayoutStore<'_> {
     fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
         self.0.state().remembered(workspace).map(commands::StoredEnvelope::bytes)
@@ -461,7 +466,7 @@ impl AppPanelRuntime {
         }
         let command = commands::parse_command(id, params)?;
         if !matches!(id, "panel.list" | "layout.get" | "layout.reset") && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending; reset explicitly to recover"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         self.reconcile(session)?;
         if !matches!(&command, commands::PanelCommand::HeaderAction(_)) {
@@ -482,7 +487,7 @@ impl AppPanelRuntime {
     }
     pub fn command_batch(&mut self, session: &Session, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
         if self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -549,7 +554,7 @@ impl AppPanelRuntime {
     }
     pub fn dispatch(&mut self, session: &Session, action: LayoutAction) -> PanelResult<LayoutReply> {
         if action != LayoutAction::Inspect && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();

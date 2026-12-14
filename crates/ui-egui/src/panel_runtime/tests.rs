@@ -1146,6 +1146,33 @@ fn unchanged_pending_record_is_not_a_successful_restore_until_actual_admission_s
     );
 }
 
+/// #32618: while a saved layout waits to be restored, the panels show the default arrangement
+/// as a fallback and every panel command is refused. Reset Layout was greyed out in the menu
+/// and in Preferences because that fallback equals the default, so nothing the user could
+/// reach ended the wait. It stays available now and the refusal names it.
+#[test]
+fn reset_layout_is_available_and_named_while_a_saved_layout_waits_to_be_restored() {
+    let mut source = crate::SolveApp::new(Default::default(), Default::default());
+    super::specimen::control_specimen(&mut source, &serde_json::json!({"preset":"overflow","remember":true})).unwrap();
+    let saved = source.prefs();
+    let mut app = crate::SolveApp::new(Default::default(), Default::default());
+    app.load_prefs(&saved);
+    super::specimen::control_specimen(&mut app, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    let small = LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 300.0, height: 200.0 } };
+    app.panel_runtime.as_mut().unwrap().prepare_host(&app.session, small).unwrap();
+    assert!(app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap().pending.is_some());
+    let view = layout_preferences_view(&app).unwrap();
+    assert!(view.restore_pending);
+    let refused = app.run_panel_command("layout.workspace.select", &serde_json::json!({"workspace": view.selected_workspace.0})).unwrap_err();
+    assert_eq!(refused.rule, Rule::Availability);
+    assert!(refused.detail.contains("run Reset Layout"), "{}", refused.detail);
+    // Reset Layout itself is let through. In this fixture the wait is for room (a 300 x 200
+    // window), which the default arrangement lacks as well, so the reset is refused for that and
+    // not for the wait.
+    let reset = app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap_err();
+    assert_eq!(reset.rule, Rule::NoSpace, "{}", reset.detail);
+}
+
 #[test]
 fn preference_restore_retains_live_controller_draft_and_failed_admission_is_atomic() {
     let mut fixture = PanelMountHarness::new(false).unwrap();
