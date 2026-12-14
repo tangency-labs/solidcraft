@@ -1457,6 +1457,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn moves_face_surface(&self, face: Handle) -> bool {
+        match face.object {
+            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
+                self.inner.moved_faces.contains(&f)
+            }
+            _ => false,
+        }
+    }
+
     fn refines_thread_corners(&self) -> bool {
         self.inner.has_thread_reach()
     }

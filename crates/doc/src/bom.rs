@@ -28,6 +28,10 @@
 //!
 //! A row's [`Quantity`] adds up what each of its placements means ([`quantity`]): each definition's
 //! quantity is evaluated once for every list made from the [`Tree`].
+//!
+//! A part whose bodies a body pattern or mirror in an assembly around it copied through one of its
+//! placements, the copies joining the part, is that many parts: each whole copy of its bodies counts
+//! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -242,7 +246,7 @@ pub struct Row {
     /// first's that gives one wins, as with its description.
     pub statics: Vec<Static>,
     /// How many are listed: in all, and in one of the row it is listed under (the assembly at the
-    /// top).
+    /// top). A placement of a part copied as bodies counts its copies too.
     pub count: u64,
     pub each: u64,
     /// What its placements add up to, when its definitions have quantities.
@@ -262,7 +266,7 @@ pub struct Row {
 /// The assembly as a whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Total {
-    /// Every placement listed, children included.
+    /// Every placement listed, children included, and each copy of a part copied as bodies.
     pub occurrences: u64,
     /// Its own bodies and all it holds but references, weighed from the design (with the rows'
     /// measurements), not added up from rows.
@@ -435,8 +439,12 @@ pub struct Tree<'a> {
     /// What each component places (by its id; 0 is the root), in occurrence order.
     children: HashMap<u64, Vec<Placed>>,
     components: HashMap<u64, &'a Component>,
-    /// Each component's own bodies, in body order; a component that owns none isn't here.
+    /// Each component's own bodies, in body order; a component that owns none isn't here. A part's
+    /// copies counted in `copies` aren't here: they are more of it, not part of one.
     bodies: HashMap<u64, Vec<&'a ModelBody>>,
+    /// How many more of each part every placement of it stands for: the whole copies of its bodies
+    /// that body patterns and mirrors around it made ([`copied_parts`]). A part without any isn't here.
+    copies: HashMap<u64, usize>,
     /// The components with a suppressed feature of their own in the timeline (before the marker).
     suppressing: HashSet<u64>,
     /// What one of each definition weighs, by what it stands for.
@@ -447,7 +455,7 @@ pub struct Tree<'a> {
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
-    sheets: &'a [crate::SurfaceSheet],
+    sheets: &'a crate::SurfaceSheets,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -460,6 +468,179 @@ struct Placed {
 /// What one of a component weighs: grams, and how many bodies that is (none: nothing to weigh).
 /// `None` when a body in it can't be measured, or measures inside out.
 type Weighed = Option<(f64, usize)>;
+
+type FaceOverrides<'a> = HashMap<&'a str, Vec<&'a crate::appearance::FaceLook>>;
+
+/// Whether `copy` is physically and visually the same part as `seed` for bill-of-materials
+/// counting: same material (and therefore density), same body and face appearance overrides, same
+/// body-offset volume scale, and same sheet perforations and press-in hardware.
+fn same_copy_as_seed<'a>(
+    doc: &'a Document,
+    creators: &crate::document::BodyCreators<'a>,
+    face_overrides: &std::cell::OnceCell<FaceOverrides<'a>>,
+    sheets: &crate::SurfaceSheets,
+    copy: &ModelBody,
+    seed: &ModelBody,
+) -> bool {
+    // Material determines both the listed material name and `Document::density`.
+    if doc.body_material_with(&copy.name, creators) != doc.body_material_with(&seed.name, creators) {
+        return false;
+    }
+    if doc.appearances.bodies.get(&copy.name) != doc.appearances.bodies.get(&seed.name) {
+        return false;
+    }
+    let scale = |body: &ModelBody| doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+    if !same_mass(scale(copy), scale(seed)) {
+        return false;
+    }
+    if !doc.appearances.faces.is_empty() {
+        let by_body = face_overrides.get_or_init(|| doc.face_overrides_by_body());
+        if by_body.contains_key(copy.definition_name()) || by_body.contains_key(seed.definition_name()) {
+            let copy_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(copy).into_iter().map(|(_, look)| look).collect();
+            let mut seed_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(seed).into_iter().map(|(_, look)| look).collect();
+            if copy_looks.len() != seed_looks.len() {
+                return false;
+            }
+            for look in &copy_looks {
+                let Some(pos) = seed_looks.iter().position(|other| other == look) else {
+                    return false;
+                };
+                seed_looks.swap_remove(pos);
+            }
+        }
+    }
+    if !sheets.is_empty() {
+        let perforation_volume = |name: &str| {
+            sheets
+                .iter()
+                .find(|sheet| sheet.body == name && !sheet.perforations.is_empty())
+                .map(|sheet| crate::sheet_surface_perforation::hole_masses(sheet).ok().map(|holes| holes.iter().map(|h| h.volume).sum::<f64>()))
+        };
+        let same_perforations = match (perforation_volume(&copy.name), perforation_volume(&seed.name)) {
+            (None, None) => true,
+            (Some(Some(a)), Some(Some(b))) => same_mass(a, b),
+            _ => false,
+        };
+        if !same_perforations {
+            return false;
+        }
+        let hardware = |name: &str| {
+            let mut out = Vec::new();
+            for sheet in sheets.iter().filter(|s| s.body == name) {
+                for h in sheet.hardware_holes() {
+                    let one = HardwareCount { kind: h.kind, thread: h.thread.clone(), length: h.length, part: h.part.clone(), count: 1 };
+                    HardwareCount::add(&mut out, &one, 1);
+                }
+            }
+            out.sort_by(HardwareCount::order);
+            out
+        };
+        if hardware(&copy.name) != hardware(&seed.name) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the part made of `seeds` (its own bodies, in its frame) is its own mirror image: symmetric
+/// about one of the mid-planes of its frame, as the kernel decides on its exact faces
+/// ([`crate::occurrence_mirror::symmetric_about`]). Its mirror image anywhere is then the part moved,
+/// not its other hand. A part the kernel cannot decide (a mesh body) is not.
+fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a ModelBody>) -> bool {
+    use crate::occurrence_mirror::{ComponentShape, mid_plane, symmetric_about};
+    let shape = ComponentShape::new(seeds.map(|b| (&b.body, doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY))));
+    !shape.is_empty() && (0..3).any(|axis| mid_plane(&shape, axis).is_some_and(|pl| symmetric_about(&shape, &pl)))
+}
+
+/// The parts that body patterns and mirrors in an assembly around them copied through a placement,
+/// each copy joining the part itself (it does when the part and what holds it are placed once): a
+/// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
+/// are, every one of its own bodies copied that often and matching its seed physically and visually
+/// ([`same_copy_as_seed`]); those copies come off `bodies`, so one of the part weighs and is made of
+/// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
+/// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
+/// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
+/// appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
+/// bracket are two parts), copies the part's own features made (a part of several bodies), copies
+/// that joined another component, and components that place others.
+fn copied_parts<'a>(
+    doc: &'a Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &mut HashMap<u64, Vec<&'a ModelBody>>,
+    sheets: &crate::SurfaceSheets,
+) -> HashMap<u64, usize> {
+    let mut copies = HashMap::new();
+    // A copy that joined another component than its feature's is transferred there.
+    if !bodies.values().flatten().any(|b| b.transferred) {
+        return copies;
+    }
+    let creators = crate::document::BodyCreators::indexed(doc);
+    let face_overrides = std::cell::OnceCell::new();
+    // The component an occurrence path from the root leads to.
+    let leads_to = |path: &[u64]| {
+        let step = |at: u64, id: &u64| children.get(&at)?.iter().find(|p| p.occurrence == *id).map(|p| p.member.component);
+        path.iter().try_fold(0u64, step)
+    };
+    for (&part, own) in bodies.iter_mut() {
+        if part == 0 || children.contains_key(&part) || !own.iter().any(|b| b.transferred) {
+            continue;
+        }
+        // Each copy of the part's bodies made through its placement, with the seed it was copied from
+        // and whether a mirror made it.
+        let seeds: HashMap<&'a str, (&'a str, bool)> = own
+            .iter()
+            .copied()
+            .filter(|b| b.transferred)
+            .filter_map(|b| {
+                let (f, seed, path) = creators.placed_copy_source(&b.name)?;
+                let mirrored = matches!(f.kind, crate::FeatureKind::Mirror { .. });
+                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), (seed, mirrored)))
+            })
+            .collect();
+        if seeds.is_empty() {
+            continue;
+        }
+        let by_name: HashMap<&'a str, &'a ModelBody> = own.iter().copied().map(|b| (b.name.as_str(), b)).collect();
+        // How many copies each of its own bodies has: a copy of a copy is one of the body first copied.
+        let mut per_body: HashMap<&'a str, usize> =
+            own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(*n)).map(|n| (n, 0)).collect();
+        let mut whole = true;
+        // Whether a copy is the part's other hand: an odd number of mirrors made it.
+        let mut opposite_hand = false;
+        for &copy in seeds.keys() {
+            let (mut from, mut odd) = (copy, false);
+            for _ in 0..seeds.len() {
+                match seeds.get(from) {
+                    Some(&(seed, mirrored)) => {
+                        from = seed;
+                        odd ^= mirrored;
+                    }
+                    None => break,
+                }
+            }
+            opposite_hand |= odd;
+            let (Some(n), Some(&copy_body), Some(&seed_body)) = (per_body.get_mut(from), by_name.get(copy), by_name.get(from)) else {
+                whole = false;
+                break;
+            };
+            if !same_copy_as_seed(doc, &creators, &face_overrides, sheets, copy_body, seed_body) {
+                whole = false;
+                break;
+            }
+            *n += 1;
+        }
+        let mut counts = per_body.values().copied();
+        let Some(n) = counts.next() else { continue };
+        if whole && n > 0 && counts.all(|m| m == n) {
+            if opposite_hand && !its_own_mirror_image(doc, own.iter().copied().filter(|b| !seeds.contains_key(b.name.as_str()))) {
+                continue;
+            }
+            own.retain(|b| !seeds.contains_key(b.name.as_str()));
+            copies.insert(part, n);
+        }
+    }
+    copies
+}
 
 impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
@@ -480,6 +661,7 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
+        let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
         let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
@@ -488,6 +670,7 @@ impl<'a> Tree<'a> {
             children,
             components,
             bodies,
+            copies,
             suppressing,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
@@ -501,6 +684,12 @@ impl<'a> Tree<'a> {
     /// ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
         !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+    }
+
+    /// How many parts one placement of component `id` stands for: one, and one more for each whole
+    /// copy of its bodies ([`copied_parts`]).
+    fn per_placement(&self, id: u64) -> usize {
+        self.copies.get(&id).map_or(1, |n| n.saturating_add(1))
     }
 
     /// The row of a design that places nothing but has bodies of its own (a single part, #19883),
@@ -602,17 +791,20 @@ impl<'a> Tree<'a> {
     }
 
     /// The press-in hardware of the parts `list` lists (#20112): the mounting holes each listed
-    /// part's sheet bodies still have, one for each hole, times the part's placements in the list,
-    /// gathered by kind, thread and length, in that order. A hole a later feature cut away is none.
+    /// part's sheet bodies still have, one for each hole, times the part's placements in the list
+    /// (each its typed number of pieces), gathered by kind, thread and length, in that order. A
+    /// hole a later feature cut away is none.
     pub fn press_in_hardware(&self, list: &Bom) -> Vec<HardwareCount> {
         let mut found: Vec<HardwareCount> = Vec::new();
         let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
         for (_, row) in list.rows_deep() {
-            // The placements by their components: each is a part the row counts, as many times as it is placed.
+            // The placements by their components: each is a part the row counts, as many times as it is
+            // placed, and once more for each copy of it.
             let mut placed: BTreeMap<u64, u64> = BTreeMap::new();
             for path in &row.members {
                 if let Some(component) = self.component_at(list.source, path) {
-                    *placed.entry(component).or_default() += 1;
+                    let parts = placed.entry(component).or_default();
+                    *parts = parts.saturating_add(self.per_placement(component) as u64);
                 }
             }
             if placed.is_empty()
@@ -620,7 +812,14 @@ impl<'a> Tree<'a> {
             {
                 placed.insert(*first, row.count);
             }
-            for (component, times) in placed {
+            for (component, placements) in placed {
+                // A placement of a part typed as a whole number of pieces is that many parts, as
+                // its row counts it; a length or a part fraction leaves it one.
+                let pieces = match self.amounts.get(&component) {
+                    Some(Some(Amount::Pieces(n))) if n.fract() == 0.0 => *n as u64,
+                    _ => 1,
+                };
+                let times = placements.saturating_mul(pieces);
                 let own = per_part.entry(component).or_insert_with(|| self.hardware_of(component));
                 for one in own.iter() {
                     HardwareCount::add(&mut found, one, one.count.saturating_mul(times));
@@ -687,7 +886,13 @@ impl<'a> Tree<'a> {
         let mut placed = vec![0u32; entries.len()];
         let mut kits = vec![0u32; entries.len()];
         for (i, entry) in entries.iter().enumerate().rev() {
-            let mut held: Vec<u32> = kids.get(i).into_iter().flatten().filter_map(|&k| placed.get(k).copied()).collect();
+            // A child that stands for several parts is held as many times.
+            let mut held: Vec<u32> = Vec::new();
+            for &k in kids.get(i).into_iter().flatten() {
+                if let (Some(&p), Some(child)) = (placed.get(k), entries.get(k)) {
+                    held.extend(std::iter::repeat_n(p, self.per_placement(child.member.component)));
+                }
+            }
             held.sort_unstable();
             let next = kit_ids.len() as u32;
             let kit = *kit_ids.entry(held).or_insert(next);
@@ -712,18 +917,21 @@ impl<'a> Tree<'a> {
         components.sort_unstable();
         components.dedup();
         let member = Member { component: *components.first()?, bom_type: first.member.bom_type };
-        let count = listed.len() as u64;
+        // A placement whose part was copied as bodies counts each copy too, and adds its quantity once
+        // for each.
+        let amounts = |e: &&Entry| std::iter::repeat_n(self.amounts.get(&e.member.component), self.per_placement(e.member.component));
+        let count = listed.iter().map(|e| self.per_placement(e.member.component) as u64).fold(0u64, u64::saturating_add);
         let mut taken: Vec<Vec<u64>> = members.iter().filter_map(|&i| paths.get_mut(i).map(std::mem::take)).filter(|p| !p.is_empty()).collect();
         taken.sort_unstable();
         // What one of it holds is listed under it.
         let inside: Vec<usize> = members.iter().flat_map(|&i| listing.kids.get(i).into_iter().flatten().copied()).collect();
         let mut chain = parents.to_vec();
         chain.push(member);
-        let quantity = quantity::add_up(listed.iter().map(|e| self.amounts.get(&e.member.component)));
+        let quantity = quantity::add_up(listed.iter().flat_map(amounts));
         let each_quantity = (per > 1).then(|| {
             let mut by_parent: BTreeMap<Option<usize>, Vec<Option<&Option<Amount>>>> = BTreeMap::new();
             for e in &listed {
-                by_parent.entry(e.kit).or_default().push(self.amounts.get(&e.member.component));
+                by_parent.entry(e.kit).or_default().extend(amounts(e));
             }
             quantity::in_one(quantity, by_parent.into_values())
         });
@@ -921,7 +1129,10 @@ impl<'a> Tree<'a> {
         } else {
             add(&mut total, self.weigh(id, Holds::Own, depth)?);
             for child in self.adding(id, holds) {
-                add(&mut total, self.weigh(child.component, holds, depth + 1)?);
+                let one = self.weigh(child.component, holds, depth + 1)?;
+                for _ in 0..self.per_placement(child.component) {
+                    add(&mut total, one);
+                }
             }
         }
         let weighed = total.filter(|(grams, _)| grams.is_finite());
@@ -931,11 +1142,17 @@ impl<'a> Tree<'a> {
 
     /// What one body weighs, in grams: its volume, measured once for the model
     /// ([`ModelBody::volume`]), scaled by a body offset as the offset scales what is drawn (a
-    /// damaged file's scaled offset weighs what is drawn).
+    /// damaged file's scaled offset weighs what is drawn). A sheet's perforation holes, which its
+    /// body does not have, come off it, as the physical properties take them off; holes that
+    /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+        let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
+            Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
+            None => 0.0,
+        };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| v * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 

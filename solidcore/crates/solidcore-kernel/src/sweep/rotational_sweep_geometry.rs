@@ -494,8 +494,8 @@ pub(crate) fn ends_on_axis(
 
 /// The earlier crossing check sees the original curve. Certify the meridian of
 /// the corrected circle too: a positive-weight spline stays in its control hull.
-/// The projected endpoints are constructed on the axis. Enclose the signed side
-/// of every other homogeneous control point directly.
+/// A projected endpoint or an unchanged endpoint proved on the axis contributes
+/// zero. Enclose the signed side of the remaining homogeneous control points.
 fn circular_profile_has_one_side(
     k: &Kernel,
     spline: &BSplineCurve,
@@ -507,12 +507,13 @@ fn circular_profile_has_one_side(
     use cad_geom::interval::box3::{boxed, cross, dot, scale, subtract};
     use cad_geom::interval::Ivl;
 
-    let origin = boxed([origin.x, origin.y, origin.z]);
+    let origin_box = boxed([origin.x, origin.y, origin.z]);
     let radial = cross(
         boxed([axis.x, axis.y, axis.z]),
         boxed([normal.x, normal.y, normal.z]),
     );
     let points = spline.nurb_ref()?.cpts();
+    let last = points.len().checked_sub(1);
     let [start, end] = snapped;
     let mut positive = true;
     let mut negative = true;
@@ -521,18 +522,43 @@ fn circular_profile_has_one_side(
         if !(point.w > 0.0 && point.w.is_finite()) {
             return Ok(false);
         }
-        if (start && index == 0) || (end && Some(index) == points.len().checked_sub(1)) {
+        if (start && index == 0) || (end && Some(index) == last) {
             continue;
         }
         let relative = subtract(
             boxed([point.x, point.y, point.z]),
-            scale(origin, Ivl::from(point.w)),
+            scale(origin_box, Ivl::from(point.w)),
         );
         let side = dot(relative, radial);
+        if side.lo < 0.0
+            && side.hi > 0.0
+            && (index == 0 || Some(index) == last)
+            && point.w == 1.0
+            && point_is_exactly_on_axis(Point3::new(point.x, point.y, point.z), origin, axis)
+        {
+            continue;
+        }
         positive &= side.lo >= 0.0;
         negative &= side.hi <= 0.0;
     }
     Ok(positive != negative)
+}
+
+/// Compare the two cross products exactly so cancellation in `point - origin`
+/// cannot mistake a nearby point for one on the axis.
+fn point_is_exactly_on_axis(point: Point3, origin: Point3, axis: Vec3) -> bool {
+    use crate::geom::expansion::{cross, is_zero, sub};
+
+    if point == origin && [point.x, point.y, point.z].into_iter().all(f64::is_finite) {
+        return true;
+    }
+    let (Some(point_cross), Some(origin_cross)) = (cross(point, axis), cross(origin, axis)) else {
+        return false;
+    };
+    point_cross
+        .iter()
+        .zip(&origin_cross)
+        .all(|(point, origin)| is_zero(&sub(point, origin)))
 }
 
 /// `sm_CheckEdgeOnAxis`: whether the edge is coincident with the rotation axis.
@@ -1695,6 +1721,24 @@ mod tests {
     use crate::topology::{
         Edge, Edgeuse, EdgeuseId, EdgeuseOwner, Region, Shell, Vertex, Vertexuse, VertexuseOwner,
     };
+
+    #[test]
+    fn an_exact_pole_can_lie_away_from_the_axis_origin() {
+        let axis = Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap();
+        let origin = Point3::new(4.0, 1.0, 0.0);
+        assert!(point_is_exactly_on_axis(
+            Point3::new(5.0, 0.0, 0.0),
+            origin,
+            axis,
+        ));
+        assert!(!point_is_exactly_on_axis(
+            Point3::new(5.0, f64::EPSILON, 0.0),
+            origin,
+            axis,
+        ));
+        let tiny_offset = Point3::new(5.0, 0.0, 1e-300);
+        assert!(point_is_exactly_on_axis(tiny_offset, tiny_offset, axis));
+    }
 
     /// A wire edge on the segment `a` -> `b` (parameters `[0, 1]`), as
     /// `MakeShellVertex` + `MakeWireEdgeVertex` link it.

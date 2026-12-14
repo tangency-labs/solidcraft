@@ -67,6 +67,81 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
 }
 
+/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
+#[test]
+fn run_and_eval_report_import_refusals_even_when_quiet() {
+    let dir = Scratch::new();
+    let script = dir.0.join("boxes.json");
+    let valid = dir.0.join("boxes.step");
+    let partial = dir.0.join("partial.step");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "body_name": "Rejected"}},
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "corner": [10, 0, 0], "body_name": "Kept"}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let exported = cli().arg("run").arg(&script).arg("--out").arg(&valid).arg("--quiet").output().unwrap();
+    assert!(exported.status.success(), "{}", String::from_utf8_lossy(&exported.stderr));
+
+    // Keep the exporter-created assembly and the second box intact. An empty shell is always
+    // invalid, independently of tolerances or which geometry the kernel supports this release.
+    let text = std::fs::read_to_string(&valid).unwrap();
+    let solid = text.lines().find(|line| line.contains("MANIFOLD_SOLID_BREP('Rejected',")).expect("the named solid");
+    let shell_id = solid.split("MANIFOLD_SOLID_BREP('Rejected',#").nth(1).unwrap().split(')').next().unwrap();
+    let shell_prefix = format!("#{shell_id}=CLOSED_SHELL(");
+    let shell = text.lines().find(|line| line.starts_with(&shell_prefix)).expect("the rejected solid's shell");
+    std::fs::write(&partial, text.replacen(shell, &format!("#{shell_id}=CLOSED_SHELL('',());"), 1)).unwrap();
+
+    // The real command already reports the refusal: this test is about the CLI retaining it,
+    // not teaching the importer to reject a particular shape or mocking its reply.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": partial})).unwrap();
+    let refusal = format!("solid 'Rejected': not imported: shell #{shell_id} has no faces");
+    assert!(opened["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains(&refusal))), "{opened}");
+    assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{opened}");
+
+    for mode in ["run", "eval"] {
+        let control = cli().arg(mode).arg(&valid).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert!(!stderr.contains("warning:"), "{mode}: clean import: {stderr}");
+        let report: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(report["bodies"].as_array().unwrap().len(), 2, "{mode}: {report}");
+
+        for use_in in [false, true] {
+            for quiet in [false, true] {
+                let mut command = cli();
+                command.arg(mode);
+                if use_in {
+                    command.arg("--in");
+                }
+                command.arg(&partial);
+                if quiet {
+                    command.arg("--quiet");
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, --in={use_in}, --quiet={quiet}");
+                // This change reports partial imports; it does not change their exit status.
+                assert!(output.status.success(), "{case}: {stderr}");
+                assert_eq!(stderr.matches(&refusal).count(), 1, "{case}: {stderr}");
+                assert!(stderr.contains("partial.step: warning:"), "{case}: {stderr}");
+                if quiet {
+                    assert!(output.stdout.is_empty(), "{case}: {:?}", output.stdout);
+                } else {
+                    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    let bodies = report["bodies"].as_array().unwrap();
+                    assert_eq!(bodies.len(), 1, "{case}: {report}");
+                    assert_eq!(bodies[0]["name"], "Kept", "{case}: {report}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();

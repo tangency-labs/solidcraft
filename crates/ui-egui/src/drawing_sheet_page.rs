@@ -232,6 +232,8 @@ pub struct Page {
     cam: Camera,
     /// Points per paper millimetre: the zoom, kept as the canvas changes size.
     scale: f64,
+    /// Host zoom used to calibrate the paper on the last sheet frame.
+    host_zoom: f32,
     /// The sheet and the size it was last fitted to: Fit sheet again when either changes.
     fitted: Option<(u64, [u64; 2])>,
     /// The canvas size the sheet was fitted on, while nothing has moved it since: the sheet is
@@ -260,6 +262,7 @@ impl Default for Page {
         Page {
             cam,
             scale: true_size(1.0, 1.0),
+            host_zoom: 1.0,
             fitted: None,
             fitted_on: None,
             sheet: None,
@@ -431,6 +434,12 @@ pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraf
     drawing_scene::line_at(&mut app.session, sheet, point, band).ok().flatten().map(|hit| (hit.view, hit.body))
 }
 
+/// The sheet shown and the point on its paper under screen point `at`, as the page last drew it.
+pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
+    let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
+    Some((sheet, on_screen.paper(at)))
+}
+
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
@@ -457,16 +466,28 @@ pub(crate) fn selected_drawing_view(app: &SolveApp) -> Option<u64> {
 
 /// The sheet at true size, about the canvas's centre.
 pub fn actual_size(app: &mut SolveApp, ctx: &egui::Context) {
-    app.drawing_workspace.page.fitted_on = None;
-    app.drawing_workspace.page.scale = true_size_now(app, ctx);
+    set_zoom(app, ctx, 1.0);
 }
 
 /// The sheet at `zoom` (1 is 100 %), about the canvas's centre, within [`ZOOM`].
 pub fn set_zoom(app: &mut SolveApp, ctx: &egui::Context, zoom: f64) {
+    set_zoom_at(app, ctx.zoom_factor(), zoom);
+}
+
+fn set_zoom_at(app: &mut SolveApp, host_zoom: f32, zoom: f64) {
     if zoom.is_finite() {
         app.drawing_workspace.page.fitted_on = None;
-        app.drawing_workspace.page.scale = true_size_now(app, ctx) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        app.drawing_workspace.page.scale = true_size(app.preferences.drawing_calibration, host_zoom) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
     }
+}
+
+pub(crate) fn set_navigation_zoom(app: &mut SolveApp, zoom: f64) {
+    set_zoom_at(app, app.drawing_workspace.page.host_zoom, zoom);
+}
+
+pub(crate) fn navigation_percent(app: &SolveApp) -> f32 {
+    let page = &app.drawing_workspace.page;
+    shown_percent(page.scale / true_size(app.preferences.drawing_calibration, page.host_zoom))
 }
 
 /// The current zoom readout, measured against the calibrated paper scale.
@@ -668,6 +689,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let owns_tools = app.drawing_workspace.page_view == 0 || app.session.view_context.focused() == app.drawing_workspace.page_view;
     let key = (sheet, [size.x.to_bits(), size.y.to_bits()]);
     let page = &mut app.drawing_workspace.page;
+    page.host_zoom = ui.ctx().zoom_factor();
     if page.fitted_on.is_some_and(|size| size != canvas.size()) {
         page.fitted = None;
     }
@@ -746,10 +768,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let placement_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
     let placing =
         owns_tools && crate::drawing_workspace::placement::on_sheet(app, &placement_painter, at, &drawing, sheet, on_paper, response.clicked());
-    if owns_tools && crate::drawing_workspace::placing_detail(app) {
+    // Each tool's hold on the click is read before it runs: Detail and Section put themselves away
+    // on the click that makes their view, and that click is still theirs, never a pick.
+    let placing_detail = owns_tools && crate::drawing_workspace::placing_detail(app);
+    if placing_detail {
         crate::drawing_workspace::detail::follow_sheet(app, sheet);
         if let Some(point) = on_paper {
             crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        }
+    }
+    let placing_section = owns_tools && crate::drawing_workspace::placing_section(app);
+    if placing_section {
+        crate::drawing_workspace::section::follow_sheet(app, sheet);
+        if let Some(point) = on_paper {
+            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
@@ -808,6 +840,34 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
+    let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
+    if placing_balloon && let Some(point) = on_paper {
+        // As the Dimension tool's: the second click of a double-click is not one of the tool's.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
+    if placing_image && let Some(point) = on_paper {
+        crate::drawing_workspace::insert_image::on_sheet(app, &placement_painter, at, sheet, point, response.clicked());
+    }
+    let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
+    if placing_centre_mark && let Some(point) = on_paper {
+        // One mark for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_centre_line = owns_tools && crate::drawing_workspace::placing_centre_line(app);
+    if placing_centre_line && let Some(point) = on_paper {
+        // One pick for a double-click, not a pick and a drop.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
+    if placing_tag && let Some(point) = on_paper {
+        // One tag for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::revision_tag::on_sheet(app, &placement_painter, at, point, sheet, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -817,12 +877,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
     let placing = placing
+        || placing_detail
+        || placing_section
         || placing_break
         || placing_note
         || placing_parts_list
         || placing_dimension
-        || gdt_clicks
-        || (owns_tools && crate::drawing_workspace::placing_detail(app));
+        || placing_balloon
+        || placing_image
+        || placing_centre_mark
+        || placing_centre_line
+        || placing_tag
+        || gdt_clicks;
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -870,8 +936,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::View
                 | ObjectKind::Dimension
                 | ObjectKind::Note
+                | ObjectKind::Balloon
                 | ObjectKind::PartsList
                 | ObjectKind::RevisionTable
+                | ObjectKind::RevisionTag
                 | ObjectKind::FeatureFrame
                 | ObjectKind::DatumFeature
         );

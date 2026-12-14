@@ -11,6 +11,32 @@ use solidcraft_geom::MeshGeom;
 
 use crate::Session;
 
+/// Refs #7843: both flat walls of a cornered sweep accept attached sketches.
+#[test]
+fn cornered_sweep_walls_accept_attached_sketches() {
+    for face in [[10, 5, 0], [35, 10, 0]] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "prof"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [5, -5], [5, 5], [-5, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.sweep", json!({"sketch": "prof", "path_sketch": "path", "path": ["l1", "l2"], "operation": "new"}));
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": face}, "name": "wall"}));
+        assert_eq!(made["attachment"], "exact_face", "wall at {face:?}: {made}");
+        assert_eq!(made["created"]["curves"].as_array().unwrap().len(), 4, "wall at {face:?}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+        // A 10×10 section follows two 30 mm legs. At the mitre, the
+        // outer half's extra material balances the inner half's missing material.
+        let state = s.world_state().unwrap();
+        let body = &state.body("Body1").unwrap().body;
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - 100.0 * (30.0 + 30.0)).abs() < 1e-6, "wall at {face:?}: expected 6000 mm³, measured {} mm³", measured.volume);
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -2499,6 +2525,127 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
             let built = state.body(body).unwrap();
             assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
         }
+    }
+}
+
+/// #4361: a tangent plane saved on the extension's separate cylindrical wall still
+/// touches that surface after the kernel merges it into the base's wall.
+#[test]
+fn saved_tangent_plane_follows_a_verified_merged_surface_alias() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "name": "Base"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "start_offset": 10, "operation": "join", "name": "Extension"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [5, 0, 15]}, "name": "Touch"}));
+    let old_name = format!("F{}:side:c", id(&s, "Extension"));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let touch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Touch").unwrap();
+    touch["plane"]["face"]["name"] = json!(old_name);
+    let cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(error(&cold, "Touch"), None);
+    assert!(cold.model.results.iter().all(|r| r.error.is_none()));
+    let state = cold.model.state();
+    let pick = Vec3::new(5.0, 0.0, 15.0);
+    let hit = solidcraft_doc::naming::merged_surface_face(&state, &old_name, pick).unwrap();
+    let body = &state.bodies[hit.body];
+    assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], format!("F{}:side:c", id(&cold, "Base")));
+    let plane = crate::view::construction_planes(&cold).into_iter().find(|p| p.1 == "Touch").unwrap().2;
+    assert!(cad_geom::sketch::plane_normal(&plane).x > 1.0 - 1e-10);
+    assert!((plane.origin.x - 5.0).abs() < 1e-10);
+    // Two joined cylinders: pi * r² * (h1 + h2) = 500 pi mm³.
+    assert!(has_volume(&cold, "Body1", 500.0 * std::f64::consts::PI));
+    // The strict material-face lookup still refuses the enlarged face.
+    assert!(solidcraft_doc::naming::locate_face(&state, &old_name, pick).is_none());
+    assert!(solidcraft_doc::naming::merged_surface_face(&state, &old_name, Vec3::new(6.0, 0.0, 15.0)).is_none());
+    assert!(solidcraft_doc::naming::merged_surface_face(&state, "F999:side:c", pick).is_none());
+    let mut ambiguous = (*state).clone();
+    ambiguous.bodies.push(body.clone());
+    assert!(solidcraft_doc::naming::merged_surface_face(&ambiguous, &old_name, pick).is_none());
+}
+
+/// #11588: the round wall's old half number also occurs inside the chamfer's name.
+#[test]
+fn numbered_round_wall_inside_a_chamfer_projection_reopens() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 0, 20]], "distance": 1, "name": "Rim"}));
+    let projection = run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "edge": [0, 10, 19]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.model.state();
+    let expected = &state.sketch(projection).unwrap().sketch;
+    for number in [1, 2] {
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(projection).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(format!("F2:side:c1#{number}|F3:blend:F2:side:c1#{number}|F2:top"));
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        assert_eq!(error(&cold, "Projection"), None);
+        let reopened = cold.model.state();
+        let actual = &reopened.sketch(projection).unwrap().sketch;
+        assert!(actual.links.iter().all(|link| !link.lost));
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.points, expected.points);
+        // Cylinder 2000π, minus the top annular wedge:
+        // ∫[0,1] π(100 - (10-t)^2) dt = 29π/3.
+        assert!(has_volume(&cold, "Body1", (2000.0 - 29.0 / 3.0) * std::f64::consts::PI));
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(projection).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].source = solidcraft_sketch::LinkSource::Edge { body: "Body1".into(), at: Vec3::new(0., 10.01, 19.) };
+        let refused = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        assert!(error(&refused, "Projection").is_some(), "a nearby edge is not the saved edge");
+    }
+}
+
+/// Inserting a chamfer before an existing mirror reverses their id order. The old colon
+/// spelling puts the mirror suffix on the blend itself, despite its smaller feature id.
+#[test]
+fn saved_projection_of_a_chamfer_inserted_before_a_mirror_reopens() {
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ", "name": "Mirror"}));
+    run(&mut s, "timeline.roll_to", json!({"feature": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 1, "name": "Chamfer"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(id(&s, "Chamfer") > id(&s, "Mirror"));
+    let profile = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [-40, 15, 9]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.model.state();
+    let expected = state.sketch(profile).unwrap().sketch.clone();
+    let block = id(&s, "Block");
+    let chamfer = id(&s, "Chamfer");
+    let mirror = id(&s, "Mirror");
+    let old = format!("F{block}:side:l2@F{mirror}.1|F{chamfer}:blend:F{block}:side:l2|F{block}:top@F{mirror}.1");
+    for on_edge in [true, false] {
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(old.clone());
+        if !on_edge {
+            let solidcraft_sketch::LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+            at.z += 3.0;
+        }
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        if !on_edge {
+            assert!(error(&cold, "Projection").is_some());
+            continue;
+        }
+        assert_eq!(error(&cold, "Projection"), None);
+        let reopened = cold.model.state();
+        let actual = &reopened.sketch(profile).unwrap().sketch;
+        assert!(actual.links.iter().all(|link| !link.lost));
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.points, expected.points);
+        // Each block loses a triangular prism: (1 * 1 / 2) * 30 = 15 mm³.
+        let volume = run(&mut cold, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 23970.0).abs() < 1e-5, "{volume}");
     }
 }
 

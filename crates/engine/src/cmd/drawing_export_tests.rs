@@ -301,6 +301,37 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
     }
 }
 
+/// A half section exports and is drawn (#13046): the line cuts along Z = 10 to X = 20 and turns up,
+/// so the section looks down on the box's left half cut, hatched, and its right half whole.
+#[test]
+fn a_sheet_with_a_half_section_exports_its_one_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "half", "points": [[-10, 10], [20, 10], [20, 30]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(exported["svg"].as_str().unwrap().as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 1, "{view}");
+    assert!(hatches[0]["body"] == "Block" && hatches[0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
+}
+
 /// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
 /// measured from the outline's lower left corner, and its length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -384,6 +415,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///
@@ -2300,6 +2332,27 @@ fn print_is_the_whole_drawings_pdf() {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
+}
+
+/// #31807: a sheet left out of printing (`excluded.print`) is not in Print's PDF, from the command
+/// and from the app's own print; an export still writes every sheet. With every sheet left out,
+/// Print refuses.
+#[test]
+fn print_leaves_out_the_sheets_not_printed() {
+    let (mut s, first, _) = front_and_top();
+    let second = run(&mut s, "drawing.sheet.add", json!({"excluded": {"print": true}}))["sheet"].clone();
+    let folder = Folder::new("drawing-print-excluded");
+    let path = folder.path("Drawing.pdf");
+    let printed = run(&mut s, "drawing.print", json!({"path": path}));
+    assert_eq!(printed["pages"], json!([ids::encode(first)]), "only the printed sheet: {printed}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    let (exported, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(exported["pages"], json!([ids::encode(first), second]), "an export writes every sheet: {exported}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(first), "excluded": {"print": true}}));
+    let message = s.execute("drawing.print", &json!({"path": path})).unwrap_err().to_string();
+    assert!(message.contains("every sheet is left out of printing"), "{message}");
+    assert!(super::print_pdf(&mut s).unwrap_err().to_string().contains("every sheet is left out of printing"));
 }
 
 /// What `drawing.check` lists as outside the sheet: for one sheet, or for every sheet.

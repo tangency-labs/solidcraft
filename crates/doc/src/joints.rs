@@ -1175,6 +1175,65 @@ thread_local! {
     /// Test counters: asks of [`Params::values`] (each was a `param_values()` before) and evaluations.
     pub(crate) static PARAM_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PARAM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test counter: joint origins on a part's bodies looked up and not found.
+    pub(crate) static FAILED_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// While a capture step solves its joints ([`keep_failures`]): the digest of what a failed
+    /// origin lookup reads of the design besides the model ([`lookup_digest`]).
+    static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Whether the solves on this thread may keep their failed lookups with the model states.
+    static KEEP_FAILURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets the solves on this thread keep the origins they fail to find with the model state they
+/// read ([`ModelState::origin_failures`]), until the guard is dropped. Only for states no one
+/// changes in place: a capture step's, which the evaluation holds shared.
+pub(crate) fn keep_failures() -> KeepFailures {
+    KeepFailures(KEEP_FAILURES.replace(true))
+}
+
+/// The guard [`keep_failures`] returns.
+pub(crate) struct KeepFailures(bool);
+
+impl Drop for KeepFailures {
+    fn drop(&mut self) {
+        KEEP_FAILURES.set(self.0);
+    }
+}
+
+/// Puts back the failure scope a solve found when it ends.
+struct FailureScope(Option<u64>);
+
+impl Drop for FailureScope {
+    fn drop(&mut self) {
+        FAILURE_SCOPE.set(self.0);
+    }
+}
+
+/// What a failed origin lookup reads of `doc` besides the model and the origin's own key: the
+/// component of each occurrence and feature, the bodies moved to other components and their
+/// offsets, and the linked components (`face::named_face` looks on the whole model for a name its
+/// component lacks).
+fn lookup_digest(doc: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for o in &doc.occurrences {
+        (o.id, o.component).hash(&mut h);
+    }
+    for f in &doc.features {
+        (f.id, f.component).hash(&mut h);
+    }
+    doc.body_components.hash(&mut h);
+    for (name, m) in &doc.body_offsets {
+        name.hash(&mut h);
+        m.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
+    }
+    for (c, link) in &doc.links {
+        (c, link.feature).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A design's parameter values, worked out the first time an expression names one and kept for
@@ -1183,11 +1242,14 @@ thread_local! {
 pub struct Params<'a> {
     doc: &'a Document,
     vals: std::cell::OnceCell<BTreeMap<String, crate::expr::Value>>,
+    /// The values features are evaluated with, which add the design's length unit: a plane is read
+    /// with these, as the rebuild reads it (`1 - w` in an inch design is in inches).
+    feature_vals: std::cell::OnceCell<BTreeMap<String, crate::expr::Value>>,
 }
 
 impl<'a> Params<'a> {
     pub fn new(doc: &'a Document) -> Params<'a> {
-        Params { doc, vals: std::cell::OnceCell::new() }
+        Params { doc, vals: std::cell::OnceCell::new(), feature_vals: std::cell::OnceCell::new() }
     }
 
     /// Every parameter's value, as `doc.param_values()` gives them, worked out once (`doc` is
@@ -1196,6 +1258,12 @@ impl<'a> Params<'a> {
         #[cfg(test)]
         PARAM_USES.with(|n| n.set(n.get() + 1));
         self.once()
+    }
+
+    /// Every parameter's value as the features read them ([`Document::evaluation_values`]), worked
+    /// out once: for planes, whose offsets a bare number beside a parameter gives in the design's unit.
+    pub(crate) fn plane_values(&self) -> &BTreeMap<String, crate::expr::Value> {
+        self.feature_vals.get_or_init(|| self.doc.evaluation_values())
     }
 
     fn once(&self) -> &BTreeMap<String, crate::expr::Value> {
@@ -1976,7 +2044,25 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Ok(found);
         }
-        let made = resolve_snap(doc, st, o, side, params)?;
+        // A failure depends on every body of the model (a name its component lacks is looked
+        // for on all of them): a capture step's solve keeps it with this very model.
+        let scope = FAILURE_SCOPE.get();
+        if let (Some(scope), Some((key, _))) = (scope, &kept)
+            && let Some(failed) = st.origin_failures.get(key, scope)
+        {
+            return Err(failed);
+        }
+        let made = match resolve_snap(doc, st, o, side, params) {
+            Ok(made) => made,
+            Err(e) => {
+                #[cfg(test)]
+                FAILED_LOOKUPS.with(|n| n.set(n.get() + 1));
+                if let (Some(scope), Some((key, _))) = (scope, kept) {
+                    st.origin_failures.put(key, scope, e.clone());
+                }
+                return Err(e);
+            }
+        };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
             st.origin_frames.put(key, made, bodies);
@@ -2069,11 +2155,11 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                     if doc.feature(feature.0).map(|f| f.component) != Some(comp) {
                         return Err(DocError::Unknown(format!("construction plane is not on this component (occurrence {})", o.occurrence)));
                     }
-                    doc.resolve_plane_in(params.values(), plane, 0, comp, Some(st))?
+                    doc.resolve_plane_in(params.plane_values(), plane, 0, comp, Some(st))?
                 }
                 _ => {
                     let inv = in_side(doc, side.occurrence, &side.inside)?;
-                    let world = doc.resolve_plane_in(params.values(), plane, 0, 0, Some(st))?;
+                    let world = doc.resolve_plane_in(params.plane_values(), plane, 0, 0, Some(st))?;
                     Plane::new(apply_point(&inv, world.origin), apply_vector(&inv, world.x), apply_vector(&inv, world.y)).ok_or_else(bad)?
                 }
             };
@@ -2224,6 +2310,16 @@ fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Ro
 /// The cylindrical face of a circle-centre snap (component coordinates).
 fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcraft_kernel::CylinderFace> {
     round_of(doc, st, o).map(|r| r.cylinder)
+}
+
+/// The radius of the round face a circle-centre origin names, found by that name alone (`None`:
+/// another snap, no name, or the named face is gone or neither a cylinder nor a cone). Unlike
+/// [`resolve_origin`], it never looks for a cylinder beside the named face.
+pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<f64> {
+    let Snap::CircleCenter { pick, face: Some(name), .. } = &o.snap else { return None };
+    let comp = component_of(doc, o.part()).ok()?;
+    // The end does not change the radius: none is looked for.
+    face::named_round(doc, st, comp, *pick, name, None).ok().flatten().map(|r| r.cylinder.radius)
 }
 
 /// Where a joint origin picked on the placement `path` (occurrence ids from the root) goes: the
@@ -4137,6 +4233,7 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
 pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
     let active = doc.active_assembly();
     let doc = &*active;
+    let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
     match placed::expand(doc, st) {
@@ -4921,7 +5018,7 @@ mod relations;
 
 #[path = "joints_combine.rs"]
 pub mod combine;
-pub use reach::{FrameCarry, REACH_TOL, Reach, Reached, reach, reach_frame};
+pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
 #[path = "joints_rigid_groups.rs"]

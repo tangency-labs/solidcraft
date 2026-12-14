@@ -1050,7 +1050,19 @@ pub struct RibbonGroup {
     /// A package-relative SVG path, checked and loaded by the host like an entry icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Entry names in menu order. A [`RibbonGroup::SEPARATOR`] between two names draws a line
+    /// between their rows.
     pub entries: Vec<String>,
+}
+
+impl RibbonGroup {
+    /// The `entries` item that stands for a separator line. No entry can have this name.
+    pub const SEPARATOR: &'static str = "-";
+
+    /// The entries this group lists, without its separators.
+    pub fn entry_names(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().filter(|name| *name != Self::SEPARATOR)
+    }
 }
 
 /// The package-relative SVG paths a host may read for plugin icons.
@@ -1240,10 +1252,22 @@ impl RuntimeManifest {
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
                 return Err(invalid(format!("{field}.icon"), "must be a relative .svg path inside the package, at most 128 characters"));
             }
-            if group.entries.is_empty() || group.entries.len() > 32 {
+            let names = group.entry_names().count();
+            if names == 0 || names > 32 {
                 return Err(invalid(format!("{field}.entries"), "requires 1..32 distinct entry names"));
             }
-            for name in &group.entries {
+            // A separator sits between two entries, so there are fewer of them than names.
+            let separator = |name: Option<&String>| name.is_some_and(|name| name == RibbonGroup::SEPARATOR);
+            if separator(group.entries.first())
+                || separator(group.entries.last())
+                || group.entries.windows(2).any(|pair| separator(pair.first()) && separator(pair.last()))
+            {
+                return Err(invalid(
+                    format!("{field}.entries"),
+                    "a separator `-` goes between two entry names: not first, not last, and not next to another",
+                ));
+            }
+            for name in group.entry_names() {
                 if !self.entries.iter().any(|entry| entry.name == *name) {
                     return Err(invalid(format!("{field}.entries"), format!("unknown entry `{name}`; name an entry from runtime.entries")));
                 }

@@ -15,19 +15,20 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, Planar
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
-    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
 };
 pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
-pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
+pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
+use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
-fn refused<T>(what: &str) -> Result<T> {
+pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
@@ -48,14 +49,61 @@ pub struct Body {
     /// Its opacity, face colours, colour names and layer for export, kept as the solidcore build
     /// keeps them ([`Paint::cleaned`]).
     paint: Option<Arc<Paint>>,
+    /// The lines its faces were split along on purpose (Split Face).
+    splits: Option<Arc<Vec<Vec<Vec3>>>>,
 }
 
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology =
-    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
+static NO_TOPOLOGY: Topology = Topology {
+    faces: Vec::new(),
+    edges: Vec::new(),
+    vertices: 0,
+    material_regions: 0,
+    shells: 0,
+    face_shells: 0,
+    shell_members: Vec::new(),
+    regions: Vec::new(),
+};
+
+/// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
+/// keeps none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelFormMask;
+
+/// A body's kernel forms without the body ([`Body::kernel_forms`]). The stub keeps no form of its
+/// own, so there is nothing to let go; it tells whether the body is gone and whose forms these are.
+#[derive(Clone, Debug)]
+pub struct KernelForms(std::sync::Weak<dyn HeldBody>);
+
+impl KernelForms {
+    /// Lets the forms go: the stub keeps none.
+    pub fn release(&self) {}
+
+    /// Whether a form is kept now: never in the stub.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        false
+    }
+
+    /// Whether the body, with every clone of it, is gone.
+    #[must_use]
+    pub fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
+    /// Has `count` go up whenever a form is kept again after it was let go: the stub keeps none,
+    /// so it never does.
+    pub fn tell(&self, _count: &Arc<std::sync::atomic::AtomicU64>) {}
+
+    /// Whether these are `body`'s forms.
+    #[must_use]
+    pub fn of(&self, body: &Body) -> bool {
+        std::ptr::addr_eq(self.0.as_ptr(), Arc::as_ptr(&body.held))
+    }
+}
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -91,7 +139,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -142,10 +190,31 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
     }
 
+    /// Whether face `index`'s normal is its surface's own; the stub holds no surface to turn.
+    #[must_use]
+    pub fn face_forward(&self, _index: usize) -> bool {
+        true
+    }
+
     /// Its edges, as its kernel counts them.
     #[must_use]
     pub fn edge_count(&self) -> usize {
         self.held.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
+    }
+
+    /// The record prepared for hidden lines: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
+        unanswered("Body::outline_prepared", None)
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: a body
+    /// another kernel holds is that kernel's to read, so there is nothing to read here.
+    ///
+    /// # Errors
+    /// None: the stub holds only other kernels' bodies.
+    pub fn reads_back(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
@@ -158,6 +227,17 @@ impl Body {
     #[must_use]
     pub fn is_surface(&self) -> bool {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
+    }
+
+    /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
+    /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
+    /// rounding).
+    #[must_use]
+    pub fn planar_edges_tolerance(&self) -> f64 {
+        match self.held.planar_edges_tolerance() {
+            Some(Ok(t)) if t.is_finite() && t >= 0.0 => t,
+            _ => unanswered("Body::planar_edges_tolerance", 0.0),
+        }
     }
 
     /// Characteristic size for tolerances: the diagonal of its kernel's box, or 1 where the
@@ -200,11 +280,10 @@ impl Body {
         self.topology().vertex_count()
     }
 
-    /// Lines faces were split along on purpose (Split Face). No operation runs in the stub build,
-    /// so no body has any.
+    /// Lines faces were split along on purpose (Split Face), as [`Body::with_split_lines`] set them.
     #[must_use]
     pub fn split_lines(&self) -> Option<&Arc<Vec<Vec<Vec3>>>> {
-        None
+        self.splits.as_ref()
     }
 
     /// Drops the kernel forms kept for the body. The stub keeps none.
@@ -212,6 +291,21 @@ impl Body {
 
     /// Hands the kernel forms kept for the body to `out`. The stub keeps none.
     pub fn take_kernel_form(&self, _out: &mut Vec<LetGoForm>) {}
+
+    /// Which kernel forms the body holds now: none in the stub.
+    #[must_use]
+    pub fn kernel_forms_snapshot(&self) -> KernelFormMask {
+        KernelFormMask
+    }
+
+    /// Releases the kernel forms made since `before`: the stub made none.
+    pub fn release_kernel_forms_since(&self, _before: KernelFormMask) {}
+
+    /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
+    #[must_use]
+    pub fn kernel_forms(&self) -> KernelForms {
+        KernelForms(Arc::downgrade(&self.held))
+    }
 
     /// Edges with polylines.
     ///
@@ -346,6 +440,14 @@ impl Body {
         refused("a mesh of the body")
     }
 
+    /// A mesh of the body with display paths `guides` laid along its triangles' sides.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh_with_guides(&self, _tolerance: &MeshTolerance, _guides: &[DisplayGuide]) -> Result<GuidedMesh> {
+        refused("a guided display mesh")
+    }
+
     /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
     /// none (the stub reads no record).
     #[must_use]
@@ -366,6 +468,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it numbers no body's record.
     pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
+    }
+
+    /// The body's record, shared with a query that outlives the body handle.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<solidcraft_kernel_api::record::brep::Brep>> {
         refused("the body's record")
     }
 
@@ -425,6 +535,145 @@ impl Body {
         refused("rim edges")
     }
 
+    /// Where the ray from `origin` along `dir` first meets the body.
+    ///
+    /// # Errors
+    /// Always, in the stub build, which numbers no faces.
+    pub fn fire_ray(&self, _origin: Vec3, _dir: Vec3) -> Result<Option<RayPick>> {
+        refused("a ray's first hit")
+    }
+
+    /// Edges `indices` read exactly in a plane parallel to `plane`: none, in the stub build,
+    /// which reads no edge's curve.
+    #[must_use]
+    pub fn planar_edges(&self, _plane: &Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        vec![None; indices.len()]
+    }
+
+    /// [`Body::planar_edges`] with a budget for big nets: none, in the stub build.
+    #[must_use]
+    pub fn planar_edges_within(&self, plane: &Plane, indices: &[usize], _nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges(plane, indices)
+    }
+
+    /// A mesh body's shared-vertex triangles: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_mesh(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
+        None
+    }
+
+    /// The constant-radius rounds that made this body: none known, in the stub build.
+    #[must_use]
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        None
+    }
+
+    /// How the body's lumps meet.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn region_contacts(&self) -> Result<Vec<solidcraft_kernel_api::record::brep::part::RegionContact>> {
+        refused("how a body's lumps meet")
+    }
+
+    /// The body cut into parts, one per group of its lumps.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn parts(&self, _groups: &[Vec<usize>]) -> Result<Vec<Body>> {
+        refused("a body's parts")
+    }
+
+    /// The same body: the stub keeps no meshes to reuse.
+    #[must_use]
+    pub fn keeping_meshes(&self) -> Body {
+        self.clone()
+    }
+
+    /// The same body: the stub certifies no planar construction supports to keep.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_preserved_planar_sources(self, _input: &Body) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// Keys any two bodies of the same shape ([`Body::same_shape`]) share: the held body's
+    /// identity.
+    #[must_use]
+    pub fn shape_keys(&self) -> (Option<usize>, Option<u64>) {
+        (Some(self.solid_id()), None)
+    }
+
+    /// Edge `edge` read in `plane` as a cylinder's rim seen along its axis: none, in the stub
+    /// build, which reads no edge's curve.
+    #[must_use]
+    pub fn cylinder_edge_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Edge `edge` read in `plane` as the circle its ends and end directions give: none, in the
+    /// stub build.
+    #[must_use]
+    pub fn end_tangent_circle_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Face `face_index`'s principal curvatures at `point`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_curvatures_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face curvature")
+    }
+
+    /// How far face `face` strays along `direction`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_straying(&self, _face: usize, _direction: [f64; 3]) -> Result<Option<f64>> {
+        refused("face straying")
+    }
+
+    /// Whether every face keeps clear of the column above `plane_limit`: not shown, in the stub
+    /// build (`false` is the answer for any doubt).
+    #[must_use]
+    pub fn faces_clear_above_plane_in_box(
+        &self,
+        _origin: Vec3,
+        _normal: Vec3,
+        _radius: f64,
+        _top: f64,
+        _column_box: cad_geom::Aabb3,
+        _plane_limit: f64,
+        _margin: f64,
+    ) -> bool {
+        false
+    }
+
+    /// Where the outline `outline` over `interval` crosses faces `faces`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn outline_cuts(
+        &self,
+        _faces: &[usize],
+        _outline: &solidcraft_kernel_api::record::brep::Curve,
+        _interval: [f64; 2],
+        _point: Vec3,
+        _normal: Vec3,
+    ) -> Result<Vec<f64>> {
+        refused("outline cuts")
+    }
+
+    /// The same body: the stub keeps no extrude cap certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
+        Ok(self)
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first.
     ///
     /// # Errors
@@ -446,6 +695,15 @@ impl Body {
     /// # Errors
     /// Always, in the stub build.
     pub fn face_normal_angle_interval(&self, _face_index: usize, _direction: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face normal angles")
+    }
+
+    /// The angles face `face_index`'s normals make with `direction`, rounds that run a whole
+    /// turn included.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normal_angle_interval_on_rounds(&self, _face_index: usize, _direction: Vec3) -> Result<Option<[f64; 2]>> {
         refused("face normal angles")
     }
 
@@ -511,26 +769,38 @@ impl Body {
     }
 }
 
+/// Equal shared values, as the solidcore build compares them: the same allocation (a clone of
+/// the body), else equal contents.
+fn same_shared<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The stub build's answers to the body queries the application asks by identity, topology and
 /// display, and its refusals of the ones that read geometry, under the solidcore build's names.
 impl Body {
-    /// Whether `other` is this very body: the same body its kernel holds.
+    /// Whether `other` is this very body, as the solidcore build's `same`: the same held body
+    /// with the same colour, paint and split lines.
     #[must_use]
     pub fn same(&self, other: &Body) -> bool {
-        Arc::ptr_eq(&self.held, &other.held)
+        self.same_shape(other) && self.color == other.color && same_shared(&self.paint, &other.paint) && same_shared(&self.splits, &other.splits)
     }
 
-    /// Whether `other` is the very same shape, whatever its colour: the same held body.
+    /// Whether `other` is the very same shape, whatever its colour, paint or split lines: the
+    /// same held body.
     #[must_use]
     pub fn same_shape(&self, other: &Body) -> bool {
-        self.same(other)
+        Arc::ptr_eq(&self.held, &other.held)
     }
 
     /// Whether `other` has the same content: in the stub build, the same held body (its kernel
     /// compares no geometry here).
     #[must_use]
     pub fn same_content(&self, other: &Body) -> bool {
-        self.same(other)
+        self.same_shape(other)
     }
 
     /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
@@ -624,6 +894,15 @@ impl Body {
         points.iter().map(|p| self.classify_point(*p)).collect()
     }
 
+    /// Points strictly inside its material, one under each of up to `max` faces: refused, the
+    /// stub has no kernel to step under a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
+        refused("Body::material_points")
+    }
+
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
     /// faces, or (counted) where its kernel gives none.
     #[must_use]
@@ -652,6 +931,13 @@ impl Body {
             }
             None => unanswered("Body::edge_exact", None),
         }
+    }
+
+    /// Edge `edge` when its curve is one straight line: the stub build reads no line from a
+    /// curve, so none (counted).
+    #[must_use]
+    pub fn edge_line(&self, _edge: usize) -> Option<solidcraft_kernel_api::body_values::EdgeLine> {
+        unanswered("Body::edge_line", None)
     }
 
     /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
@@ -708,6 +994,19 @@ impl Body {
     #[must_use]
     pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
         unanswered("Body::face_boxes", None)
+    }
+
+    /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
+    #[must_use]
+    pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
+        unanswered("Body::faces_near", None)
+    }
+
+    /// Whether blends made in one call on `before` kept to their copies: never in the stub
+    /// build, so the copies are blended one by one.
+    #[must_use]
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+        unanswered("Body::blends_kept_apart_from", false)
     }
 
     /// The face within `tol` of `p`: none in the stub build.
@@ -785,6 +1084,25 @@ impl Body {
     }
 }
 
+impl Body {
+    /// The points of face `face`'s surface nearest each of `points`, in order, as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::face_surface_points`]).
+    ///
+    /// # Errors
+    /// A face past the body's, and where its kernel gives no topology or no answer (an error, or
+    /// an answer of the wrong length): the stub reads no record.
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "a face's surface points";
+        let Some(id) = self.numbered().and_then(|(_, n)| n.face_id(face)) else { return refused(WHAT) };
+        match self.held.face_surface_points(id, points) {
+            Some(Ok(given)) if given.len() == points.len() => Ok(given),
+            Some(Ok(given)) => Err(KernelError::Failed(format!("{WHAT}: {} gives {} for {} points", self.held.backend(), given.len(), points.len()))),
+            Some(Err(e)) => Err(KernelError::Failed(format!("{WHAT}: {e}"))),
+            None => refused(WHAT),
+        }
+    }
+}
+
 /// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
 /// kernel that holds the body gives it; `None` past the faces or where its kernel gives none.
 #[must_use]
@@ -813,6 +1131,54 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
 /// Always, in the stub build: it reads no face.
 pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
     refused("planar faces on a plane")
+}
+
+/// The seam edges `picks` mean.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn pick_edges(_body: &Body, _picks: &[EdgePick]) -> Result<Vec<usize>> {
+    refused("continuity picks")
+}
+
+/// The continuity of the seams `edges` of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no seam.
+pub fn seam_diagnostics(_body: &Body, _edges: &[usize], _samples: usize, _tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
+    refused("continuity")
+}
+
+/// The points of the edges that continue the edges `picks` take tangentially.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] as edge indices.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// Whether the tangent chain of the edge at `pick` closes on itself.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_closes(_body: &Body, _pick: Vec3) -> Result<bool> {
+    refused("a tangent chain")
+}
+
+/// Points along each edge of the tangent chain past the picked edges.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_beyond_points(_body: &Body, _picks: &[Vec3], _per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
+    refused("a tangent chain")
 }
 
 /// Whether `a` and `b` share area: counted, and not decided, in the stub build.
@@ -961,7 +1327,8 @@ pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// The stub build's face offsets, as `solidcraft_kernel::surfaces` in the solidcore build.
 pub mod surfaces {
-    use super::{Body, Result, refused};
+    use super::{Body, Plane, Region2, Result, Vec3, refused};
+    use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
     /// Faces `picked` of `body` offset by `distance`, stitched within `tolerance`.
     ///
@@ -969,6 +1336,22 @@ pub mod surfaces {
     /// Always, in the stub build.
     pub fn offset_faces(_body: &Body, _picked: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
         refused("offset")
+    }
+
+    /// The slab between offsets `lo` and `hi` of the part of face `face` under the profiles.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn emboss_slab_under(
+        _body: &Body,
+        _face: usize,
+        _at: Vec3,
+        _plane: &Plane,
+        _regions: &[Region2],
+        _lo: f64,
+        _hi: f64,
+    ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
+        refused("emboss")
     }
 }
 
@@ -1040,6 +1423,75 @@ pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
     unanswered("face_label", FaceLabel::Other)
 }
 
+/// The stub build's body bookkeeping the solidcore build keeps on its bodies: none of it is
+/// read by a kernel, so the stub keeps what it can and answers the rest with nothing.
+impl Body {
+    /// A mesh body's corner normals: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
+        None
+    }
+
+    /// The same body: the stub checks no faces, so it keeps no list of faces to skip.
+    #[must_use]
+    pub fn with_unchecked_faces(self, _faces: Vec<usize>) -> Body {
+        self
+    }
+
+    /// The same body: the stub knows no rounds to blend again later.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no import certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_import_certificate(self, _digest: &str, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no extrude certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_certificates(self, _producer: u64, _sketch: u64, _curves: &[Option<String>]) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no cylinder certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_cylinder_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no box certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_box_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The measurements kept with the body: none, in the stub build.
+    #[must_use]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        (None, None)
+    }
+
+    /// The same body with split lines `s` (none when empty).
+    #[must_use]
+    pub fn with_split_lines(mut self, s: Option<Arc<Vec<Vec<Vec3>>>>) -> Body {
+        self.splits = s.filter(|l| !l.is_empty());
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,6 +1533,8 @@ mod tests {
         let body = Body::held(std::sync::Arc::new(Held));
         assert_eq!((body.face_count(), body.edge_count(), body.is_surface(), body.is_mesh()), (6, 12, false, false));
         assert_eq!(body.size(), 5.0);
+        // Its kernel gives no planar-edge tolerance: no piece is on an edge past rounding.
+        assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
@@ -1092,6 +1546,42 @@ mod tests {
         );
         assert!(boolean(&body, &body, BoolOp::Union).is_err());
         assert_eq!(body.vertex_point(0), None);
+    }
+
+    /// A body whose kernel gives this planar-edge tolerance answer.
+    #[derive(Debug)]
+    struct Tolerance(fn() -> Option<std::result::Result<f64, BackendError>>);
+
+    impl HeldBody for Tolerance {
+        fn backend(&self) -> BackendId {
+            BackendId("test")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Unsupported("export".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn planar_edges_tolerance(&self) -> Option<std::result::Result<f64, BackendError>> {
+            (self.0)()
+        }
+    }
+
+    /// The planar-edge tolerance is the kernel's own where it gives a finite, non-negative one,
+    /// and 0 (no piece on an edge past rounding) where it gives none, fails, or gives one that is
+    /// not finite or is negative.
+    #[test]
+    fn the_planar_edge_tolerance_is_the_kernels_or_zero() {
+        let of = |answer: fn() -> Option<std::result::Result<f64, BackendError>>| {
+            Body::held(std::sync::Arc::new(Tolerance(answer))).planar_edges_tolerance()
+        };
+        assert_eq!(of(|| Some(Ok(0.25))), 0.25);
+        assert_eq!(of(|| Some(Ok(0.0))), 0.0);
+        assert_eq!(of(|| None), 0.0);
+        assert_eq!(of(|| Some(Err(BackendError::Failed("no tolerance".into())))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::NAN))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::INFINITY))), 0.0);
+        assert_eq!(of(|| Some(Ok(-1.0))), 0.0);
     }
 
     /// The plastic features' calls: refused in the stub's words, a lone piece passed through, and
@@ -1118,6 +1608,37 @@ mod tests {
         #[allow(clippy::panic)]
         let caught = guard::<()>("lip", || panic!("boom"));
         assert_eq!(caught, Err(KernelError::Internal("lip: boom".into())));
+    }
+
+    /// The queries the app makes of a body in this build: those that need geometry refuse in the
+    /// stub's words (never a made-up answer), Split Face lines are kept as given (none when
+    /// empty), and two bodies share a shape key only when they share the held body. Face ids are
+    /// offset past 1000 so no answer can lean on a first face.
+    #[test]
+    fn body_queries_refuse_keep_split_lines_and_key_the_held_body() {
+        let body = Body::held(Arc::new(Held));
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let words = |e: KernelError| e.to_string();
+        let failed = |what: &str| format!("the operation failed: {what}: this build has no geometry kernel");
+        assert_eq!(body.fire_ray(o, z).map(|_| ()).map_err(words), Err(failed("a ray's first hit")));
+        assert_eq!(body.region_contacts().map(|_| ()).map_err(words), Err(failed("how a body's lumps meet")));
+        assert_eq!(body.parts(&[]).map(|_| ()).map_err(words), Err(failed("a body's parts")));
+        assert_eq!(body.face_principal_curvatures_at(1001, o).map_err(words), Err(failed("face curvature")));
+        assert_eq!(body.face_straying(1002, [0.0, 0.0, 1.0]).map_err(words), Err(failed("face straying")));
+        let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+        assert_eq!(body.outline_cuts(&[1003, 1004], &line, [0.0, 1.0], o, z).map_err(words), Err(failed("outline cuts")));
+
+        assert!(body.clone().with_split_lines(Some(Arc::new(vec![]))).split_lines().is_none());
+        let one = vec![vec![o, Vec3::new(1.0, 0.0, 0.0)]];
+        let split = body.clone().with_split_lines(Some(Arc::new(one.clone())));
+        assert_eq!(split.split_lines().map(|l| l.as_ref().clone()), Some(one));
+        assert!(!body.same(&split) && !split.same(&body), "a split copy is another body");
+        assert!(body.same_shape(&split) && body.same_content(&split), "a split copy keeps the shape");
+        assert!(split.same(&split.clone()), "a clone of a split body is the same body");
+
+        assert_eq!(body.shape_keys(), body.clone().shape_keys());
+        let other = Body::held(Arc::new(Held));
+        assert_ne!(body.shape_keys().0, other.shape_keys().0);
     }
 
     /// A triangle another kernel holds, in its own ids listed out of order.
