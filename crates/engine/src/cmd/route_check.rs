@@ -490,13 +490,16 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
     // A bend tighter than half the cable's outside diameter would fold its inner side on itself
-    // (#32658): flagged wherever the diameter is known, the call's or the saved route's.
+    // (#32658): flagged wherever the diameter is known, the call's or the saved route's. A turn
+    // whose arc at the anchor's radius is shorter than this is straight: anchors in line give a
+    // turn of rounding noise, not a bend (mm).
+    const STRAIGHT_ARC_MM: f64 = 1e-6;
     let half_od = explicit_od.or(saved.and_then(|route| route.od)).map(|od| od / 2.0);
     let turns = measured
         .turns
         .into_iter()
         .map(|turn| RouteTurn {
-            folds: turn.max_deg > 0.0 && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
+            folds: turn.arc_mm.is_some_and(|arc| arc > STRAIGHT_ARC_MM) && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
             anchor: turn.anchor,
             max_deg: turn.max_deg,
             at_sample: turn.at_sample,

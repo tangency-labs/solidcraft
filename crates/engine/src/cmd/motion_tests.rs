@@ -6138,6 +6138,19 @@ fn route_check_flags_a_corner_tighter_than_half_the_cable() {
         turn["folds"].as_bool().unwrap_or(false)
     };
     assert!(folds(1.0, Some(8.0)));
+    // Anchors in line on a diagonal: the turn is rounding noise, not a bend.
+    let mut s = Session::default();
+    for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("C", [40.0, 40.0, 0.0], false)] {
+        s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+    }
+    s.execute("joint.create", &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [0, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [40, 40, 10], "z": [0, 0, 1]}, "name": "S", "flip": true})).unwrap();
+    s.execute("route.create", &json!({"anchors": [
+        {"occurrence": "A:1", "point": [0, 0, 10]}, {"occurrence": "A:1", "point": [1, 1, 10], "radius": 1}, {"occurrence": "A:1", "point": [2, 2, 10]}
+    ], "od": 8})).unwrap();
+    let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert!(r["turns"][0]["folds"].is_null(), "a straight run does not fold: {r}");
     assert!(!folds(4.0, Some(8.0)));
     assert!(!folds(6.0, Some(8.0)));
     assert!(!folds(1.0, None));
