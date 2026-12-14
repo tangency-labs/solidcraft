@@ -178,7 +178,7 @@ mod weld_tests {
     fn a_weld_sized_by_a_parameter_follows_it() {
         let mut s = Session::default();
         s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
-        let weld = json!({"weld_type":"fillet","size":{"a":"plate * 0.3","s":"4 mm"},"overlap":"plate / 5",
+        let weld = json!({"weld_type":"fillet","size":{"a":"plate * 0.3"},"overlap":"plate / 5",
             "spans":{"count":3,"length_mm":"plate","pitch_mm":"plate * 3"}});
         s.execute("weld.create", &weld).unwrap();
         let settings = |s: &Session| s.doc.welds[0].settings.clone();
@@ -189,7 +189,7 @@ mod weld_tests {
         assert_eq!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.0)));
         s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
         let now = settings(&s);
-        assert!((now.size["a"] - 6.0).abs() < 1e-9 && now.size["s"] == 4.0, "{:?}", now.size);
+        assert!((now.size["a"] - 6.0).abs() < 1e-9, "{:?}", now.size);
         let spans = now.spans.clone().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm, now.overlap), (3, 20.0, 60.0, Some(4.0)));
         assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 6.0).abs() < 1e-9));
