@@ -709,6 +709,31 @@ fn redefine_keeps_allocator_above_component_and_occurrence_ids() {
 }
 
 #[test]
+fn redefine_names_the_edit_and_the_transfer_that_needs_the_missing_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 20, "body_name": "Stock"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [45, -5], "p1": [55, 45]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Divide", "sketch": "Slot", "distance": 30, "operation": "cut"}));
+    run(&mut s, "component.create", json!({"name": "Parts", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Stock (1)"], "component": "Parts"}));
+
+    // A shallower cut leaves one body, so the transfer loses its second piece.
+    let edit = json!({"feature": "Divide", "command": "solid.extrude", "params": {"sketch": "Slot", "distance": 10, "operation": "cut"}});
+    let before = s.doc.clone();
+    let error = s.execute("timeline.redefine", &edit).unwrap_err().to_string();
+    for detail in ["Divide", "Stock (1)", "BodyTransfer1", "Suppress or delete"] {
+        assert!(error.contains(detail), "{error}");
+    }
+    assert_eq!(*s.doc, *before);
+
+    run(&mut s, "timeline.suppress", json!({"feature": "BodyTransfer1"}));
+    run(&mut s, "timeline.redefine", edit);
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn redefine_cannot_publish_a_second_transfer_that_breaks_existing_ownership() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Base"}));
