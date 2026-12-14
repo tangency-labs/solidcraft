@@ -299,7 +299,11 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         // the other side of the standing part, a groove weld from the plates' other face
         if sided(state) {
             side_choice(sink, state, "side", "Side");
-            let side_hint = if groove {
+            let side_hint = if let Some(why) = state.no_other_side {
+                why
+            } else if state.weld_type == WeldType::Butt && state.t_one_face {
+                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line)."
+            } else if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
             } else if state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around) {
                 "Other side: inside the tube or box section. Both: inside and outside."
@@ -355,7 +359,8 @@ pub(super) fn sided(state: &WeldPanelState) -> bool {
         WeldType::Fillet => true,
         // (an edge weld's other side: the plates' far ends behind the joint)
         WeldType::Edge => true,
-        WeldType::Butt => matches!(state.groove, 7 | 8),
+        // (a T cut from one face too: pg2 W2, 14 Dec, the side follows the model)
+        WeldType::Butt => matches!(state.groove, 7 | 8) || state.t_one_face,
         _ => false,
     }
 }
@@ -365,26 +370,40 @@ pub(super) const SIDE_LABELS: [&str; 3] = ["ui.weld.arrow", "ui.weld.other", "ui
 
 /// Arrow side, other side or both sides, as one control of three icons (the words did not fit
 /// the panel: they are the icons' hover text). Both sides is kept as `both_sides` with the arrow
-/// side: the document knows the two sides only, and a flag for both.
+/// side: the document knows the two sides only, and a flag for both. Where the parts give the
+/// weld no other side ([`WeldPanelState::no_other_side`]) the arrow side is the only one: the
+/// control is greyed, its hover text saying why. A T cut from one face
+/// ([`WeldPanelState::t_one_face`]) greys Both alone.
 pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) {
+    let no_both = state.weld_type == WeldType::Butt && state.t_one_face;
+    if no_both {
+        state.both_sides = false;
+    }
     if state.both_sides {
         state.side = 0;
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    render(
-        sink,
-        [Field::control(
-            id,
-            Control::Icons {
-                leading: None,
-                label,
-                labels: &SIDE_LABELS,
-                icons: &["weld_side_arrow", "weld_side_other", "weld_side_both"],
-                selected: &mut selected,
-            },
-        )],
+    let off = state.no_other_side;
+    let field = Field::control(
+        id,
+        Control::Icons {
+            leading: None,
+            label,
+            labels: &SIDE_LABELS,
+            icons: &["weld_side_arrow", "weld_side_other", "weld_side_both"],
+            selected: &mut selected,
+            off: no_both.then_some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T)),
+        },
     );
+    let field = match off {
+        Some(why) => field.enabled(false).with_help(why),
+        None => field,
+    };
+    render(sink, [field]);
+    if off.is_some() || (no_both && selected == 2) {
+        return;
+    }
     if selected != current {
         state.both_sides = selected == 2;
         state.side = usize::from(selected == 1);
@@ -456,7 +475,7 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
     let mut selected = current;
     let labels: Vec<&'static str> = choices.iter().map(|choice| choice.2).collect();
     let icons: Vec<&'static str> = choices.iter().map(|choice| finish_icon(weld_type, choice.3)).collect();
-    render(sink, [Field::control(id, Control::Icons { leading: None, label, labels: &labels, icons: &icons, selected: &mut selected })]);
+    render(sink, [Field::control(id, Control::Icons { leading: None, label, labels: &labels, icons: &icons, selected: &mut selected, off: None })]);
     if selected != current
         && let Some((face, blended, ..)) = choices.get(selected)
     {

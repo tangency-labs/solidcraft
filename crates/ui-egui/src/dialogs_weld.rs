@@ -73,6 +73,10 @@ struct Built {
     closed: bool,
     /// For a seam weld, whether it is a stake weld (into a web standing under the skin).
     stake: bool,
+    /// Why it has no other side on these parts (Other side and Both greyed), if it has none.
+    no_other: Option<&'static str>,
+    /// For a butt weld, whether it joins a T whose stem is cut from one face only.
+    t_one_face: bool,
     /// What it was built from: the weld and the model.
     from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
 }
@@ -371,6 +375,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                         groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
                         stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
+                        no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
+                        t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
                         beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
@@ -381,6 +387,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Ok(None) => {
                 show_preview(state, Ok(Default::default()));
                 read_closed(state, false);
+                state.panel.no_other_side = None;
+                state.panel.t_one_face = false;
             }
             Err(why) => show_preview(state, Err(why)),
         }
@@ -410,6 +418,17 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             show_preview(state, built.beads);
             read_closed(state, built.closed || loop_closed);
             state.panel.stake = built.stake;
+            // no other side on these parts: the arrow side, the choice greyed with why (pg2 W2)
+            state.panel.no_other_side = built.no_other;
+            if built.no_other.is_some() {
+                state.panel.side = 0;
+                state.panel.both_sides = false;
+            }
+            // a T cut from one face: its side offered, Both greyed (that is a K)
+            state.panel.t_one_face = built.t_one_face;
+            if built.t_one_face {
+                state.panel.both_sides = false;
+            }
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
             if built.groove != state.read_groove {

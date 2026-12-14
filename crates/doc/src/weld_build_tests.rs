@@ -1333,6 +1333,59 @@ fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thicknes
     assert!(weld.bodies[0].volume_at(1e-9).is_some_and(|v| v > 0.0));
 }
 
+/// pg2 W2: Other side and Both are offered only where the parts give the weld another side (the
+/// Weld panel greys them with the reason otherwise): a web on a plate has its far corner, a sheet
+/// lapped on a curved sheet none; a solid stud has no inside, a tube one; flush plates have far
+/// ends, a tab in a slot is capped on top only.
+#[test]
+fn other_side_and_both_are_offered_only_where_the_parts_have_one() {
+    use super::{NO_FAR_CORNER, NO_INSIDE, NO_SLOT_BACK, no_other_side};
+    // a web on a plate: the corner behind the web
+    let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+    let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.0)], vec![("line", line)], |_| ());
+    assert_eq!(no_other_side(&s, &[("web", &web), ("base", &base)]), None, "web on a plate");
+    // a sheet's end on a curved sheet (pg-3 image 6): behind the end the sheet runs on, lapped
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let tube = |r0: f64, r1: f64| {
+        let outline = [l([-20.0, r0], [20.0, r0]), l([20.0, r0], [20.0, r1]), l([20.0, r1], [-20.0, r1]), l([-20.0, r1], [-20.0, r0])];
+        profiles::revolve_curves(&outline, [0.0; 3], [1.0, 0.0, 0.0], TAU, true, None).unwrap()
+    };
+    let lower = tube(100.0, 102.0);
+    let upper = solidcraft_kernel::boolean(&tube(102.0, 104.0), &block([-30.0, 10.0, -200.0], [30.0, 200.0, 200.0]), BoolOp::Cut).unwrap().unwrap();
+    let line =
+        vec![pick_by_ray("upper", &upper, [0.0, 50.0, 102.7], [0.0, -1.0, 0.0]), pick_by_ray("lower", &lower, [0.0, 20.0, 300.0], [0.0, 0.0, -1.0])];
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |_| ());
+    assert_eq!(no_other_side(&s, &[("lower", &lower), ("upper", &upper)]), Some(NO_FAR_CORNER), "a sheet lapped on a curved sheet");
+    // closed round its joint: a solid stud has no inside, a tube has
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    let p = [30.0, 0.0, 0.0];
+    let ring = |name: &str, part: &Body| {
+        let line = vec![pick_by_ray(name, part, [100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+        no_other_side(&saved("fillet", &[("z", 4.0)], vec![("line", line)], |_| ()), &[(name, part), ("plate", &plate)])
+    };
+    let stud = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 5.0, 40.0).unwrap();
+    assert_eq!(ring("stud", &stud), Some(NO_INSIDE), "a solid stud");
+    let outer = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 20.0, 40.0).unwrap();
+    let bore = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 16.0, 42.0).unwrap();
+    assert_eq!(ring("tube", &solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap()), None, "a tube");
+    // an edge weld: flush plates have their far ends; a tab in a slot is capped on top only
+    let [a, b] = [block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0])];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    assert_eq!(no_other_side(&saved("edge", &[("w", 6.0)], vec![("area", area)], |_| ()), &[("a", &a), ("b", &b)]), None, "flush plates");
+    let slotted =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 0.0]);
+    let (t, p) = ([0.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+    let area = vec![face("tab", face_at(&tab, UP, t), t), face("plate", face_at(&slotted, UP, p), p)];
+    let s = saved("edge", &[("w", 6.3)], vec![("area", area)], |_| ());
+    assert_eq!(no_other_side(&s, &[("tab", &tab), ("plate", &slotted)]), Some(NO_SLOT_BACK), "a tab in a slot");
+}
+
 #[test]
 fn the_weld_type_is_told_from_the_faces_clicked_on_two_parts() {
     use super::joint_weld_type;
@@ -2345,6 +2398,19 @@ fn a_t_joint_groove_reads_bevel_or_k_and_its_back_run_lies_behind_the_stem() {
     assert_eq!(backed.len(), 2, "the groove's bead and the back run");
     let back = backed.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| bb.max.x < -3.9).expect("a bead behind the stem");
     assert!(back.min.x < -4.5 && back.min.z > 8.0 - 1e-6 && back.max.z > 8.5, "{back:?}");
+    // pg2 W2, 14 Dec (the side follows the model): the single bevel is a T cut from one face, the
+    // K is not; its other side is the same bead in the bevel (the arrow on the stem's flat face)
+    let read_t = |stem: &Body| {
+        let bevel = stem.face_hits_by_ray([10.0, 0.0, 9.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("stem", bevel.face, bevel.point)])], |_| ());
+        super::t_cut_one_face(&s, &[("stem", stem), ("base", &base)])
+    };
+    assert!(read_t(&single) && !read_t(&k), "single bevel: a T cut from one face; K: not");
+    let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let (_, other) = butt(&single, &|s| s.side = "other".into());
+    let other = other.unwrap_or_else(|e| panic!("other side: {e}"));
+    let arrow = built.unwrap();
+    assert!(other.len() == 1 && (volume(&other) - volume(&arrow)).abs() < 1e-6 * volume(&arrow), "the same bead");
 }
 
 /// The playground's pipes (42.4 x 4, a gap of 2), built as there: a cylinder, its bore cut out,

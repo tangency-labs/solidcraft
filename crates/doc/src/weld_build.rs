@@ -1169,6 +1169,101 @@ pub fn fillet_runs_closed(settings: &WeldSettings, parts: &[(&str, &Body)]) -> b
     !picks.is_empty() && picks.iter().all(|pick| closed_joint(pick, parts))
 }
 
+/// Why a weld of `settings` has no other side on `parts`: the Weld panel greys Other side and
+/// Both with it (pg2 W2). `None` where it has one, where its picks name no joint yet (the
+/// preview says why), or for a type whose side the parts do not decide. A fillet's other side is
+/// the corner behind the standing part ([`far_pick`], or a T of sheets' second corner at the
+/// edge); all around or closed round its joint, the inside of a tube or a box section
+/// ([`has_inside`]). An edge weld's is the plates' far ends behind the joint: none for a tab in a
+/// slot (capped on top), for a weld all around the plates (every end is welded already), or
+/// where a plate has no flat far end.
+pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    match s.weld_type.as_str() {
+        "fillet" => {
+            let line = picked(s, "line", parts).ok()?;
+            let (picks, _) = fillet_joints(&line, parts);
+            if picks.is_empty() {
+                return None;
+            }
+            let closed = picks.iter().all(|p| closed_joint(p, parts));
+            let around = if s.all_around && !closed { around_picks(s, parts) } else { None };
+            if closed || around.is_some() {
+                return (!has_inside(&around.unwrap_or(picks), parts)).then_some(NO_INSIDE);
+            }
+            // (the kernel's own other side: the second corner at a T of sheets' edge)
+            let part = named(&[&line]).first().map(|&i| parts[i].1);
+            let second_corner = |q: [f64; 3]| {
+                part.and_then(|body| Some((body, *solidcraft_kernel::bead::edges_at(body, &[q]).ok()?.first()?)))
+                    .is_some_and(|(body, edge)| solidcraft_kernel::bead::corners(body, edge).is_ok_and(|c| c.len() > 1))
+            };
+            let behind = |pick: &FilletPick| far_pick(pick, parts).is_some() || matches!(*pick, FilletPick::Edge(q) if second_corner(q));
+            (!picks.iter().all(behind)).then_some(NO_FAR_CORNER)
+        }
+        "edge" => {
+            let tops: Vec<Picked> = picked(s, "line", parts).ok()?.into_iter().chain(picked(s, "area", parts).ok()?).collect();
+            if slot_of(parts, &tops).is_some() {
+                return Some(NO_SLOT_BACK);
+            }
+            let (pair, joints, _) = joints_between(s, parts, Some(JointKind::Flush), "").ok()?;
+            let ends = crate::weld_edge::free_ends(&joints.iter().map(|j| j.path).collect::<Vec<_>>());
+            if !joints.is_empty() && ends.iter().all(|e| !e[0] && !e[1]) {
+                return Some(NO_BACK_ALL_AROUND);
+            }
+            joints.iter().any(|j| matches!(crate::weld_edge::edge_far_ends(pair, j), Err(EdgeRefusal::NoOtherSide { .. }))).then_some(NO_FAR_ENDS)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a butt weld's plates are a T whose stem is cut from one face only (a single bevel, a
+/// J): its bead lies in that cut whichever side the arrow is on (pg2 W2, 14 Dec), and it has no
+/// Both (that is a K, cut from both faces). One plate picked: the other is the part nearest the
+/// pick, as [`groove_shape_for`] finds it.
+pub fn t_cut_one_face(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if s.weld_type != "butt" {
+        return false;
+    }
+    let Ok(groove) = picked(s, "groove", parts) else { return false };
+    let near = groove.iter().find_map(|p| p.at);
+    let [a, b] = match named(&[&groove])[..] {
+        [a, b] => [a, b],
+        [a] => {
+            let across = near.and_then(|q| {
+                (0..parts.len())
+                    .filter(|&o| o != a)
+                    .map(|o| (distance(parts[o].1, q), o))
+                    .filter(|(d, _)| *d <= NEIGHBOUR_REACH)
+                    .min_by(|x, y| x.0.total_cmp(&y.0))
+            });
+            let Some((_, b)) = across else { return false };
+            [a, b]
+        }
+        _ => return false,
+    };
+    // (the through part shows no groove faces)
+    let stem = match (read_plate(parts[a].1, parts[b].1), read_plate(parts[b].1, parts[a].1)) {
+        (Some(read), None) | (None, Some(read)) => read,
+        _ => return false,
+    };
+    arrow_up(&stem, &stem, near).is_some_and(|up| {
+        let [top, _, bottom] = plate_levels(&stem, up);
+        top.is_empty() != bottom.is_empty()
+    })
+}
+
+/// Why a T cut from one face has no Both ([`t_cut_one_face`]): the Weld panel greys it with this.
+pub const NO_BOTH_T: &str = "Both needs the stem cut from both faces (a K): this one is bevelled on one face only.";
+
+/// Why a fillet has no other side: no corner behind its standing part ([`no_other_side`]).
+const NO_FAR_CORNER: &str =
+    "No other side here: there is no corner behind the standing part for a second bead (it lies on the other part, or runs off it).";
+/// Why an edge weld round a tab in a slot has no other side ([`no_other_side`]).
+const NO_SLOT_BACK: &str = "No other side here: a tab in a slot is capped on top; weld its underside with a fillet.";
+/// Why an edge weld all around the plates has no other side ([`no_other_side`]).
+const NO_BACK_ALL_AROUND: &str = "No other side here: the weld runs all around the plates, so every end is welded already.";
+/// Why an edge weld has no other side where a plate has no flat far end ([`no_other_side`]).
+const NO_FAR_ENDS: &str = "No other side here: the plates have no flat ends behind the joint to weld.";
+
 /// Whether the joint `pick` names runs closed ([`ring_joint`]).
 fn closed_joint(pick: &FilletPick, parts: &[(&str, &Body)]) -> bool {
     joint_faces(pick, parts).is_some_and(|(pair, on)| ring_joint(pair, on, parts).is_some())
@@ -1320,15 +1415,17 @@ const FAR_SNAP: f64 = 2.0;
 /// the joint's two faces.
 fn bar_other_side(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
     let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
-    let (flat, origin, axis) = match (surface(0)?, surface(1)?) {
-        (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, .. }) => (0, origin, axis),
-        (FaceSurface::Cylinder { origin, axis, .. }, FaceSurface::Plane { .. }) => (1, origin, axis),
+    let (flat, origin, axis, radius) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius }) => (0, origin, axis, radius),
+        (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Plane { .. }) => (1, origin, axis, radius),
         _ => return None,
     };
     let n = on[flat].2;
     let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
-    // the bar lies along the face
-    if dot(a, n).abs() >= 1e-6 {
+    // the bar lies along the face, touching it (as in [`bar_ends`]): not a sheet's end standing on
+    // a curved sheet, whose axis lies far off the end face's plane (pg2 W2: it was mirrored to
+    // the sheet's other end)
+    if dot(a, n).abs() >= 1e-6 || (dot(vsub(o, pair[flat]), n) - radius).abs() > TOUCH {
         return None;
     }
     let across = vunit(cross(n, a))?;
@@ -2926,8 +3023,10 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Ok(built);
     }
     // the other side: welded from the opposite face. A groove closed there says so, rather than
-    // drawing the arrow side's bead again
-    butt_from(s, parts, s.side == "other", false)
+    // drawing the arrow side's bead again; but a T cut from one face (pg2 W2, 14 Dec: the side
+    // follows the model) keeps its bead in that cut, the other side being where the arrow points
+    // (the symbol under the line)
+    butt_from(s, parts, s.side == "other" && !t_cut_one_face(s, parts), false)
 }
 
 /// The refusal of a weld made on the stretch of a joint (T241) whose parts no longer meet there.

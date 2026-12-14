@@ -298,6 +298,13 @@ pub struct WeldPanelState {
     /// A seam weld is a stake weld, as read from the parts (its pick on a skin with a web
     /// standing under it): its own size sketch and its depth into the web.
     pub stake: bool,
+    /// Why the parts give this weld no other side, as read from them (a fillet with no corner
+    /// behind its standing part, an edge weld all around): Other side and Both are greyed with it.
+    pub no_other_side: Option<&'static str>,
+    /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
+    /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
+    /// Both is greyed (that is a K).
+    pub t_one_face: bool,
     /// A point of a sketch is among the picks: "All points of this sketch" is offered.
     pub sketch_points: bool,
     pub process: String,
@@ -397,6 +404,8 @@ impl Default for WeldPanelState {
             all_around: false,
             closed_run: false,
             stake: false,
+            no_other_side: None,
+            t_one_face: false,
             sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
