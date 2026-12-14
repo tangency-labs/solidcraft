@@ -14308,6 +14308,11 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
     for (command, params) in &values {
         run(&mut s, command, params.clone());
     }
+    // A face look keeps its place when a later one follows it in the list.
+    let face = ("appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    run(&mut s, face.0, face.1.clone());
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 0, 5]], "color": "#0000ff"}));
+    let values = values.into_iter().chain([face]);
     run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
     run(&mut s, "edit.undo", json!({}));
     let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());

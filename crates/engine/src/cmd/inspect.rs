@@ -1363,14 +1363,17 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let a = &mut doc.appearances;
     for (body, pt) in &faces {
-        // One entry per face: a new one replaces any at the same spot.
+        // One entry per face: a new one replaces any at the same spot, in its place in the list,
+        // so the look it already has leaves the design as it was.
+        let at = a.faces.iter().position(|f| f.body == *body && f.point.dist(*pt) < 1e-9);
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));
         if let Some(l) = &look {
             if a.faces.len() >= 100_000 {
                 return Err(bad(cmd, "too many face appearances"));
             }
             let name = st_names.iter().find(|(b, p, _)| b == body && p.dist(*pt) < 1e-12).and_then(|(_, _, n)| n.clone());
-            a.faces.push(FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, certificate: None });
+            let entry = FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, certificate: None };
+            a.faces.insert(at.map_or(a.faces.len(), |at| at.min(a.faces.len())), entry);
         }
     }
     for c in &comps {
