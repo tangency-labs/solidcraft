@@ -611,10 +611,10 @@ pub(crate) fn reach_into(a: &[Vec2], b: &[Vec2]) -> bool {
     let axes: Vec<Vec2> = sides(a).into_iter().chain(sides(b)).collect();
     !axes.is_empty()
         && axes.into_iter().all(|side| {
-        let axis = Vec2::new(-side.y, side.x) * (1.0 / side.len());
-        let ((a_lo, a_hi), (b_lo, b_hi)) = (span(a, axis), span(b, axis));
-        (a_hi - b_lo).min(b_hi - a_lo) > CLASH_MM
-    })
+            let axis = Vec2::new(-side.y, side.x) * (1.0 / side.len());
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (span(a, axis), span(b, axis));
+            (a_hi - b_lo).min(b_hi - a_lo) > CLASH_MM
+        })
 }
 
 /// Whether segments `a` and `b` are parallel, within [`ALONG_MM`] of each other, and share more
