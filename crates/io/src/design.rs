@@ -1265,10 +1265,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
-        match self.cache_before_document()? {
-            (model, CacheStanding::Current) => Some(model),
-            (_, CacheStanding::Stale) => None,
-        }
+        // This caller never displays stale bodies, so stop at their manifest.
+        self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
     }
 
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
@@ -4501,7 +4499,7 @@ mod tests {
         use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
 
         let per_edge = MAX_ITEMS / 5 + 1;
-        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.record().clone();
+        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.try_record().unwrap().clone();
         for edge in &mut record.edges[..5] {
             edge.curve = Curve::Polyline { points: (0..per_edge).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
         }
@@ -4513,7 +4511,7 @@ mod tests {
         assert_eq!(native_cache::take_last_cache_refusal(), None);
         let reopened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the saved model was dropped"))?;
         assert_eq!(reopened.bodies.len(), 1);
-        let back = reopened.bodies[0].record();
+        let back = reopened.bodies[0].try_record().unwrap();
         assert_eq!(back.faces.len(), 6);
         for edge in &back.edges[..5] {
             assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
@@ -5294,7 +5292,16 @@ mod tests {
             let (stale, standing) = reader.cache_before_document().expect("a stale cache is read for showing");
             assert_eq!(standing, CacheStanding::Stale, "{changed}");
             assert_eq!(stale.bodies[0].face_count(), geometry.bodies[0].face_count());
-            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry_before_document().is_none());
+            // CLI --in accepts only current geometry. It should read just as much as the
+            // manifest check, even though this file has a usable display model.
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let open = || DesignContainerReader::new(CountingReader { source: Cursor::new(bytes.clone()), count: count.clone() }).unwrap();
+            assert!(matches!(open().cache_or_stale_manifest(), Some(Err(_))));
+            let manifest_reads = count.replace(0);
+            let mut reader = open();
+            assert!(reader.geometry_before_document().is_none());
+            assert_eq!(count.get(), manifest_reads, "{changed}");
+            assert_eq!(reader.read_document().unwrap().to_json(), doc.to_json());
         }
         assert_eq!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().map(|(_, s)| s), Some(CacheStanding::Current));
         // Another format, producer, kernel or document is not shown either.
