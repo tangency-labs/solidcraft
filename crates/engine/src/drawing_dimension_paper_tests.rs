@@ -1,8 +1,10 @@
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status, symbol_name, text_shown};
+use solidcraft_doc::drawing::dimension::{text_with_fields, text_with_quantity};
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
+use solidcraft_geom::cell::Source as FieldSource;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
 use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::line::LineGroup;
@@ -1763,4 +1765,32 @@ fn a_symbol_beside_a_stacked_tolerance_stays_on_the_value_line() {
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
+}
+
+/// One text holding a field of its sheet, `{qty}` and a GD&T symbol together (#32090) is drawn in
+/// the order written: the field's value and the count as words, then the symbol's own strokes,
+/// then the number, each after the one before it along the line.
+#[test]
+fn a_field_a_count_and_a_symbol_in_one_dimension_text_are_drawn_in_order() {
+    let field = |source: FieldSource, key: &str| match (source, key) {
+        (FieldSource::Sheet, "number") => "2".to_owned(),
+        _ => String::new(),
+    };
+    let template = "SHEET {sheet.number} {qty}X {position} {value}";
+    let text = shown(&text_with_quantity(&text_with_fields(template, field), Some(4)), "80.00");
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let on = laid(&d, &read(&[[0.0, 0.0], [80.0, 0.0]], &text), &view_at("1:1")).unwrap();
+    assert!(on.why.is_none() && on.layout.text_boxes.len() == 1, "{:?} {:?}", on.why, on.layout);
+    let mut texts = runs(&on.group);
+    texts.sort_by(|a, b| a.origin.x.total_cmp(&b.origin.x));
+    let words: Vec<&str> = texts.iter().flat_map(|run| run.text.split_whitespace()).collect();
+    assert_eq!(words, ["SHEET", "2", "4X", "80.00"], "the field's value, the count, then the number");
+    let frame = gdt::symbol(Characteristic::Position, Style { text_height_mm: TEXT_MM }).unwrap();
+    let marks = last(&on.group, frame.items.len());
+    assert!(marks.iter().all(|item| matches!(item, Item::Stroke { width_mm, .. } if close(*width_mm, 0.35))), "the frame's strokes: {marks:?}");
+    let ink = ink_box(marks);
+    let at = |words: &str| texts.iter().find(|run| run.text.contains(words)).unwrap_or_else(|| panic!("no {words}: {texts:?}"));
+    let (count, number) = (at("4X"), at("80.00"));
+    assert!(count.origin.x + count.reach() <= ink.min.x + 1e-9, "the symbol after the count: {ink:?} {count:?}");
+    assert!(ink.max.x <= number.origin.x + 1e-9, "and before the number: {ink:?} {number:?}");
 }

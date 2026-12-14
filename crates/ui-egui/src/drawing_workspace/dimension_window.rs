@@ -402,4 +402,20 @@ mod tests {
         egui::TextBuffer::delete_char_range(&mut line, egui::text::CharIndex(12)..egui::text::CharIndex(13));
         assert_eq!(line.text(), "{value} () {{sheet.name}}", "a deletion inside the field takes it whole");
     }
+
+    /// The window's one token rule takes a field of its sheet, `{qty}` and a GD&T symbol in one
+    /// text (#32090): each is a token, as `{value}` is, and the text joins back as it was. A deletion
+    /// inside the symbol takes it whole.
+    #[test]
+    fn a_field_the_count_and_a_gdt_symbol_are_tokens_in_one_text() {
+        let text = "SHEET {sheet.number} {qty}X {position} {value}";
+        let spans = [6..20, 21..26, 28..38, 39..46];
+        assert_eq!(ui_kit::TokenText::ruled(text, dim::is_text_token, MAX_TEXT_BYTES).spans(), spans);
+        let d = draft(text);
+        assert_eq!((d.above.text(), d.line.spans(), d.below.text()), ("", spans.to_vec(), ""));
+        assert_eq!(d.text(), text);
+        let mut line = d.line.clone();
+        egui::TextBuffer::delete_char_range(&mut line, egui::text::CharIndex(30)..egui::text::CharIndex(31));
+        assert_eq!(line.text(), "SHEET {sheet.number} {qty}X  {value}", "a deletion inside the symbol takes it whole");
+    }
 }

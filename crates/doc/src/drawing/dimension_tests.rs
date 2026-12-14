@@ -1661,6 +1661,52 @@ fn a_dimensions_text_writes_in_the_fields_it_names() {
     assert!(!text_shows_value("{sheet.number}"), "a field alone still hides the number");
 }
 
+/// One text can hold a field of its sheet, `{qty}` and a GD&T symbol together (#32090): the one
+/// token scheme reads all three. The pieces come in the order written; shown, the field's value,
+/// then the count, then the symbol's mark stand where they were written. The drawing saves the
+/// text as written and reads it back unchanged.
+#[test]
+fn a_dimensions_text_holds_a_field_its_quantity_and_a_gdt_symbol_together() {
+    let text = "SHEET {sheet.number} {qty}X {position} {value}";
+    let pieces = text_pieces(text).unwrap();
+    assert_eq!(
+        pieces,
+        vec![
+            TextPiece::Words("SHEET ".into()),
+            TextPiece::Field { source: FieldSource::Sheet, name: "sheet.number".into() },
+            TextPiece::Words(" ".into()),
+            TextPiece::Quantity,
+            TextPiece::Words("X ".into()),
+            TextPiece::Symbol(Characteristic::Position),
+            TextPiece::Words(" ".into()),
+            TextPiece::Value,
+        ]
+    );
+    let mark = mark_of(Characteristic::Position);
+    assert_eq!(shown_text(&pieces, Some("Ø6.00")), format!("SHEET ? ?X {mark} Ø6.00"), "nothing written in: the field and the count read ?");
+    let read = |source: FieldSource, key: &str| match (source, key) {
+        (FieldSource::Sheet, "number") => "2".to_owned(),
+        _ => String::new(),
+    };
+    let filled = text_with_quantity(&text_with_fields(text, read), Some(4));
+    assert_eq!(filled, "SHEET 2 4X {position} {value}", "the field's value and the count written in, the symbol kept");
+    let shown = shown_text(&text_pieces(&filled).unwrap(), Some("Ø6.00"));
+    assert_eq!(shown, format!("SHEET 2 4X {mark} Ø6.00"));
+    assert_eq!(shown_pieces(&shown), vec![Shown::Words("SHEET 2 4X "), Shown::Symbol(Characteristic::Position), Shown::Words(" Ø6.00")]);
+    assert_eq!(readable(&shown), "SHEET 2 4X ⌖ Ø6.00");
+
+    let (mut d, [linear, ..]) = measured();
+    let id = ids::encode(linear);
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).override_text = Some(text.into());
+    d.validate().unwrap();
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &id)["override_text"], json!(text), "saved as written");
+    let back = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(back, d, "and read back unchanged");
+    assert_eq!(back.dimension(linear).and_then(|d| d.override_text.as_deref()), Some(text));
+}
+
 /// A dimension whose text names something only a newer build knows sets that dimension aside
 /// (#32090): the drawing still opens, says what it couldn't read, and saves the dimension back as
 /// it was. So this build reads a text naming a field a later build adds.
