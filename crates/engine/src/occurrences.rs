@@ -482,8 +482,10 @@ impl Session {
     /// body given one of their names starts shown. A name a body or a feature still holds stays.
     /// The delete's undo step keeps what it was.
     pub(crate) fn forget_deleted_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {
-        for (_, name) in self.made_bodies() {
-            gone.remove(&name);
+        // Which bodies still hold a name cannot be told: forget nothing.
+        let Ok(world) = self.world_state() else { return };
+        for body in &world.bodies {
+            gone.remove(&body.name);
         }
         for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
             gone.remove(name);

@@ -4280,6 +4280,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_world_state_that_fails_forgets_no_hide() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        s.visibility.hidden_bodies.push("Gone".to_string());
+        s.world_state().unwrap();
+        // The placed model this session holds, now one that could not be placed.
+        s.world_cache.lock().unwrap().as_mut().unwrap().world = Err("cannot place".into());
+        assert!(s.world_state().is_err());
+        s.forget_deleted_bodies(["Gone".to_string()].into());
+        assert_eq!(s.visibility.hidden_bodies, ["Gone"]);
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));
