@@ -5494,8 +5494,9 @@ mod tests {
     /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
     /// patch above at its corner. Its middle in u rounds to an end, so the quarters on that side
     /// are left out, while their forms are half of the patch's and hold the corner. The face is
-    /// therefore not proved regular, and no copy is searched. On the old code the halves kept
-    /// certified and the face was called regular.
+    /// therefore not proved regular, and no copy is searched. `main` gives the same answer
+    /// (`NotCertified`) only once its 20,000-patch budget is spent, in about 8.6 s in a debug test
+    /// build.
     #[test]
     fn a_quarter_left_out_keeps_the_face_from_being_proved_regular() {
         let square = [0.0, 0.0, 1.0];

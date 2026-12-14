@@ -1,0 +1,1 @@
+offset: an offset regularity proof that leaves out a quarter whose range collapsed (forms still a half) says not certified instead of regular (solidcore#3447)
