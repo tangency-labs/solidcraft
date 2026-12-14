@@ -6801,6 +6801,7 @@ impl SolveApp {
             let _ = req.reply.send(reply);
             return;
         }
+        let (apply_off_thread, agent_off_thread) = (self.apply_off_thread, self.preferences.agent_off_thread);
         if control_job::is_read_only_request(&req)
             && !(control_job::reads_design_contents(&req)
                 && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
@@ -6808,6 +6809,17 @@ impl SolveApp {
                 && self.docs.slot_for_tab(tab_id).is_some_and(|s| {
                     s.jobs.chat_jobs.answering.len() >= control_job::MAX_ANSWERING && control_job::copy_read_for(&s.session, &req).is_some()
                 }))
+            // It would wait for that design's checks on the window thread: it waits held instead.
+            && !self.docs.slot_for_tab_mut(tab_id).is_some_and(|s| {
+                control_job::background_checks_hold(
+                    &mut s.session,
+                    &mut s.jobs.chat_jobs.checks_waiting,
+                    s.jobs.chat_jobs.answering.len(),
+                    &req,
+                    apply_off_thread,
+                    agent_off_thread,
+                )
+            })
         {
             self.run_background_control_request(ctx, tab_id, req);
             return;

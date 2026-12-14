@@ -2299,6 +2299,8 @@ impl SolveApp {
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let mut check_idle_release = false;
+        // A request waits for its design's checks: a frame looks at them again soon.
+        let mut checks_running = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
@@ -2353,6 +2355,29 @@ impl SolveApp {
                         }
                         continue;
                     }
+                    // A request cancelled while it waited is answered now, not after the checks.
+                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| r.ticket.is_cancelled()) {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(cancelled_reply(&req.method));
+                            check_idle_release = true;
+                        }
+                        continue;
+                    }
+                    // It would wait for this design's checks on the window thread: it waits held,
+                    // first in line, and runs on a frame that finds them ended (#29136).
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && background_checks_hold(
+                            &mut slot.session,
+                            &mut slot.jobs.chat_jobs.checks_waiting,
+                            slot.jobs.chat_jobs.answering.len(),
+                            front,
+                            apply_off_thread,
+                            bg.preferences.agent_off_thread,
+                        )
+                    {
+                        checks_running = true;
+                        break;
+                    }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
                     check_idle_release = true;
                     if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
@@ -2394,6 +2419,8 @@ impl SolveApp {
         }
         if need_repaint {
             ctx.request_repaint();
+        } else if checks_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -2678,6 +2705,62 @@ fn answer_on_a_copy_for(
         }
     }
     None
+}
+
+/// Whether `req` for a background tab's design would wait on the window thread for the SMLib
+/// checks that design's last refresh left running (`control::handle_background_slot` answers with
+/// every feature checked, whatever `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` says). In the desktop app
+/// it waits for them held in the tab's queue instead, as a request on the active design does
+/// (`SolveApp::control_checks_hold`, #29136), and runs on a frame that finds them ended, with the
+/// same answer. Checks that end within [`crate::dialogs::APPLY_AT_ONCE`] are waited for here, once
+/// per hold. What [`offload_background_chat_control`] answers on a copy of the design does not
+/// wait for the checks, as before.
+pub(crate) fn background_checks_hold(
+    session: &mut solidcraft_engine::Session,
+    waiting: &mut bool,
+    answering: usize,
+    req: &ControlRequest,
+    apply_off_thread: Option<std::time::Duration>,
+    agent_off_thread: bool,
+) -> bool {
+    let checking = |session: &solidcraft_engine::Session| apply_off_thread.is_some() && session.model.checking_features();
+    if !checking(session) {
+        *waiting = false;
+        return false;
+    }
+    // Answered on a copy without the checks: a request still held for them keeps waiting, and
+    // the window does not wait for them again.
+    if answered_on_a_copy_now(session, answering, req, agent_off_thread) {
+        return false;
+    }
+    if *waiting || cfg!(target_arch = "wasm32") {
+        session.settle_feature_checks(false);
+    } else {
+        let deadline = std::time::Instant::now() + crate::dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            session.settle_feature_checks(false);
+            if !checking(session) {
+                break;
+            }
+        }
+    }
+    *waiting = checking(session);
+    *waiting
+}
+
+/// [`offload_background_chat_control`] answers `req` beside the window on a copy of the design
+/// as it is: a plugin run, a reading on a copy, or an export while an answering place is free
+/// ([`answered_on_a_copy`]).
+fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answering: usize, req: &ControlRequest, agent_off_thread: bool) -> bool {
+    // A plugin's own command (`acme.gear`) is a plugin run too: the queue makes it one
+    // (`plugins::normalize_request`) only once it takes the request.
+    let plugin_run = cfg!(not(target_arch = "wasm32")) && matches!(req.method.as_str(), "engine.execute" | "command") && {
+        let mut params = req.params.clone();
+        crate::plugins::normalize_request(session, &req.method, &mut params).is_ok()
+            && executed(&params).is_some_and(|(command, _)| command.eq_ignore_ascii_case("plugin.run"))
+    };
+    plugin_run || answered_on_a_copy(session, req, agent_off_thread && answering < MAX_ANSWERING)
 }
 
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
@@ -3152,6 +3235,60 @@ mod tests {
         };
         assert_eq!(got, direct);
         assert_eq!(got["ok"], true, "{got}");
+    }
+
+    /// A request for a background tab held for its design's checks keeps waiting when a read
+    /// answered on a copy comes meanwhile: the window waits for those checks once per hold, not
+    /// again after each such read.
+    #[test]
+    fn a_read_on_a_copy_leaves_a_background_request_waiting_for_the_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (revision, _revision_reply) = ControlRequest::new("engine.execute", json!({"command": "document.revision", "params": {}}));
+        let (edges, _edges_reply) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        assert!(copy_read_for(&s, &edges).is_some() && copy_read_for(&s, &revision).is_none());
+        let mut waiting = false;
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false), "the request waits held");
+        assert!(waiting);
+        assert!(!background_checks_hold(&mut s, &mut waiting, 0, &edges, on, false), "a read on a copy does not wait");
+        assert!(waiting, "the held request still waits for the checks");
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false));
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false) {
+            assert!(std::time::Instant::now() < deadline, "the checks never ended");
+            std::thread::yield_now();
+        }
+        assert!(!waiting && !s.model.checking_features());
+    }
+
+    /// A plugin's command called by its own id (`acme.gear`) is a plugin run, answered beside the
+    /// window: on a background tab whose checks run it does not wait for them, as `plugin.run`
+    /// does not, though the queue makes it a `plugin.run` only once it takes it.
+    #[test]
+    fn a_plugin_command_by_its_own_id_does_not_wait_for_a_background_designs_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        s.plugin_state.packages.insert("acme".into(), "plugins/acme".into());
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (gear, _gear_reply) = ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {"approval": "a"}}));
+        let mut normalized = gear.params.clone();
+        crate::plugins::normalize_request(&s, &gear.method, &mut normalized).unwrap();
+        assert_eq!(normalized["command"], "plugin.run", "{normalized}");
+        let mut waiting = false;
+        if cfg!(not(target_arch = "wasm32")) {
+            assert!(!background_checks_hold(&mut s, &mut waiting, 0, &gear, on, false), "the plugin's command does not wait");
+            assert!(!waiting);
+        }
+        let (other, _other_reply) = ControlRequest::new("engine.execute", json!({"command": "other.gear", "params": {"approval": "a"}}));
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &other, on, false), "a command of no installed plugin waits");
+        end();
+        s.settle_feature_checks(true);
     }
 
     /// #29136: requests that come while a check runs run in the order they came once it ends:

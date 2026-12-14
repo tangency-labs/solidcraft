@@ -646,6 +646,93 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
 
+/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
+/// while that design's SMLib checks run (it went to the background with them running) wait for
+/// them held in its tab's queue, not on the window thread. Frames return with the check still
+/// running and nothing answered; once it ends, the requests run in the order they came, with the
+/// answers they got when the window waited, every feature checked.
+#[test]
+fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
+    fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
+        h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
+    }
+    // The desktop app, an agent's design change running here.
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let doc_a = h.app.session.document_id.clone();
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc_a);
+    let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    // The check the first design went to the background with. A frame that waits for it on the
+    // window thread gets it ended after a while, so the test fails rather than hangs.
+    let end = slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO);
+    let end = std::sync::Arc::new(std::sync::Mutex::new(Some(end)));
+    let watchdog = std::sync::Arc::clone(&end);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        if let Some(end) = watchdog.lock().unwrap().take() {
+            end();
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
+    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
+    let (change, change_reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({
+            "document": doc_a,
+            "command": "solid.box",
+            "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
+        }),
+    );
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", revision());
+    for req in [first_read, change, read] {
+        tx.send(req).unwrap();
+    }
+    h.frames(2);
+    assert!(slot(&mut h, tab_a).session.model.checking_features(), "no frame waited for the background design's check");
+    assert!(
+        first_reply.try_recv().is_err() && change_reply.try_recv().is_err() && read_reply.try_recv().is_err(),
+        "nothing answered before the check ends"
+    );
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
+    if let Some(end) = end.lock().unwrap().take() {
+        end();
+    }
+    let mut read_got = None;
+    for _ in 0..3000 {
+        h.frames(1);
+        read_got = read_reply.try_recv().ok();
+        if read_got.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let read_got = read_got.expect("answered once the check ended");
+    let first_got = first_reply.try_recv().expect("the first read was answered");
+    let change_got = change_reply.try_recv().expect("the design change was answered");
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert!(slot(&mut h, tab_a).jobs.chat_jobs.held.is_empty());
+    assert_eq!(first_got["ok"], true, "{first_got}");
+    assert_eq!(first_got["result"], before, "the first read came before the change");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2);
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+    assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
+}
+
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
 /// computes it beside the window though the dialog has no live preview, and adopts it as one
 /// undo step.

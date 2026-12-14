@@ -104,6 +104,9 @@ pub(crate) struct ChatJobs {
     pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
     pub(crate) job: Option<crate::control_job::ControlJob>,
     pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// On a tab in the background, the first held request waits for the SMLib checks its design
+    /// left running ([`crate::control_job::background_checks_hold`]).
+    pub(crate) checks_waiting: bool,
 }
 
 impl ChatJobs {
