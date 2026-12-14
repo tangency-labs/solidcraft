@@ -104,7 +104,7 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
   2. Repeat it with `solid.pattern.circular {"features":["BoltHole"],"axis":"Z","count":"n"}`.
 
   Both the radius and the count follow their parameters.
-- **Parameter changes:** for one change, call `set_parameter {"name":"L","value":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one `set_parameter` call each.
+- **Parameter changes:** for one change, call `call_command parameters.change {"name":"L","expression":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one call each.
 - **Primitive booleans:** a `solid.box` or `solid.cylinder` cut that touches curved faces of the target can fail with `the exact fallback ... takes planar faces only`. Use a sketch profile and an extrude cut instead, for example a slot sketch rather than a box plus 2 cylinders.
 
 ## Worked example: parametric plate with 4 counterbored holes (1 batch)

@@ -47,7 +47,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
 - **Failures:** a batch is all-or-nothing. On failure, read `failed.index` and `failed.error`, fix that step only, and send the batch again.
 - **Kept, but failing:** an error with `failing` and no `failed` means every step went through and is kept, but a feature now fails (a parameter change made a wall too thick, for example). Do not send the batch again: fix the feature (`timeline.edit`) or undo. A dry run (`dry_run: true`, `rolled_back: true`) kept nothing: do not undo, change the steps instead.
 - **Risky steps:** put a risky step in a batch of its own, so a failure does not roll back the work around it. This covers booleans between curved faces that touch, and anything you have not done before.
-- **Reply size:** in large designs, pass `"verbose": false` to `batch` and `call_command`.
+- **Reply size:** in large designs, pass `"verbose": false` to `batch` (`call_command` already replies compactly and rejects `verbose`).
 - **Sketch ids are predictable,** so later steps in the same batch can use them:
   - Each sketch counts each kind from 1 (`l1`, `c1`, `a1`, `p1`).
   - Count what the earlier steps of that sketch created. For example, `rectangle.center` makes `l1`-`l6` and `p1`-`p5`.

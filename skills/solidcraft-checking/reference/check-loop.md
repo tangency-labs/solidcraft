@@ -14,7 +14,7 @@ Before the first build call, write a table: what must be true, the command that 
 
 **Size and shape**
 - `batch` with `report: true`, or `call_command` with `delta: true`: which bodies each step added, removed or changed and which features newly fail. Compare with what you said the step would do; a cut that changed no body has missed.
-- `expect {bodies, bbox}` on `batch` or `call_command`: the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
+- `expect {bodies, bbox}` on `batch` (a one-step `batch` for a single command; `call_command` does not take it): the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
 - `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.
