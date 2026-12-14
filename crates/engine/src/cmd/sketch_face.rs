@@ -451,14 +451,9 @@ fn refuse_exploded<'a>(s: &Session, ids: impl IntoIterator<Item = &'a u64>, cmd:
     let name = s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
     let view = crate::cmd::motion::exploded_view_placing(s, id)
         .map_or_else(|| "an exploded view".to_string(), |v| format!("the exploded view `{}`", v.name));
-    // Showing the design assembled drops every move not captured yet, so a move of the user's own
-    // is captured first, as `shown_as_placed` asks.
-    let advice = if s.uncaptured_moves().is_empty() {
-        "show it assembled (explode.show with no view) first"
-    } else {
-        "Capture Position (component.capture_position) first to keep the moves made since, then show it assembled (explode.show with no view)"
-    };
-    Err(bad(cmd, format!("`{name}` is shown in {view}: {advice}")))
+    // Showing the design assembled keeps the moves not captured yet (`explode.show` with no view),
+    // so that is the one advice, with or without such a move.
+    Err(bad(cmd, format!("`{name}` is shown in {view}: show it assembled (explode.show with no view) first")))
 }
 
 pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Result<()> {
