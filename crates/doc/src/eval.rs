@@ -30684,6 +30684,18 @@ mod repair_mesh_tests {
     }
 
     #[test]
+    fn a_converted_body_past_the_file_item_budget_is_kept() {
+        // A box whose first edge is a polyline of the file item budget's worth of points: more
+        // items than a file may carry, as Convert Mesh makes of 200 000 triangles.
+        use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
+        let mut record = kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap().record().clone();
+        record.edges[0].curve = Curve::Polyline { points: (0..MAX_ITEMS).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
+        assert!(record.validate().is_err());
+        let body = converted_body(record).unwrap();
+        assert_eq!(body.record().faces.len(), 6);
+    }
+
+    #[test]
     fn a_lone_flat_sheet_is_refused_as_one() {
         // A flat square of two facets: whether it encloses anything cannot be told, and the
         // refusal says so.
@@ -30721,23 +30733,17 @@ fn reconstruct_mesh(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
-    use solidcraft_kernel::api::record::brep::envelope;
-    use solidcraft_kernel::api::record::native::{self, Runtime, Saved};
-
     let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
-    let metadata = envelope::Metadata {
-        version: envelope::VERSION,
-        color: None,
-        paint: None,
-        boundaries: None,
-        face_sources: None,
-        history: None,
-        preserve_boundaries: false,
-    };
-    let runtime = Runtime { size: 0., coarse_missing: None };
-    let bytes = native::encode(&Saved { solid: result.body, metadata, runtime }).map_err(|error| DocError::Invalid(error.to_string()))?;
-    Ok((kernel::decode_native_body(&bytes)?, result.kind))
+    Ok((converted_body(result.body)?, result.kind))
+}
+
+/// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
+/// without the item cap of a record read from a file. A mesh of 200 000 triangles makes a record
+/// past that cap, and it was refused as "portable B-rep: item budget".
+#[cfg(feature = "mesh-convert")]
+fn converted_body(record: solidcraft_kernel::api::record::brep::Brep) -> Result<Body> {
+    Ok(kernel::Body::from_record(record)?)
 }
 
 /// The centre of the exact bounding box of a Scale's bodies, as the features before it leave
