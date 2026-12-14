@@ -2488,29 +2488,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         refusal
     }
 
-    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that replaces
-    /// one overlapping proto edge `group` whose lowest source topologies are `topos`: takes
-    /// the group out of the proto faces' coincident lists, deletes its proto edges, their
-    /// edge definitions and the proto vertices left without proto edges, classifies the
-    /// coincident curve against the source faces and makes the proto edges of the
-    /// classification. The curves deleted are added to `deleted_curves`.
+    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that takes the proto
+    /// edges of `group` out: out of the proto faces' coincident lists, their edge definitions
+    /// and the proto edges deleted, and the proto vertices left without proto edges with them.
+    /// The curves deleted are added to `deleted_curves`. Returns every proto face that listed
+    /// a proto edge of the group as coincident.
     ///
     /// # Errors
     ///
-    /// The first failing step's error; the caller refuses on it (#18927).
-    fn replace_overlap_group(
+    /// [`SolidError::InvalidInput`] for a deleted object.
+    fn take_out_proto_edges(
         &mut self,
-        k: &Kernel,
-        geometry: &mut impl ProtoBrep<O>,
-        ti_approx_tol_3d: f64,
-        tol: f64,
         group: &[ProtoEdgeId],
-        (topo1, topo2): (Option<O>, Option<O>),
         deleted_curves: &mut Vec<O>,
-    ) -> Result<()> {
+    ) -> Result<Vec<ProtoFaceId>> {
         // PFs keep a list of coincident PEs. Check every ProtoFace: the group can be
         // coincident with more than one, and its PEs are deleted below.
-        let mut replace_coin_pe = false;
         // every ProtoFace that listed a PE of the group
         let mut replace_pfs: Vec<ProtoFaceId> = Vec::new();
         let pfs: Vec<ProtoFaceId> = self.proto_faces().to_vec();
@@ -2522,7 +2515,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let size = list.len();
             list.retain(|p| !group.contains(p));
             if list.len() != size {
-                replace_coin_pe = true;
                 replace_pfs.push(pf);
             }
         }
@@ -2599,6 +2591,31 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
         }
+        Ok(replace_pfs)
+    }
+
+    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that replaces
+    /// one overlapping proto edge `group` whose lowest source topologies are `topos`: takes
+    /// the group out of the proto faces' coincident lists, deletes its proto edges, their
+    /// edge definitions and the proto vertices left without proto edges, classifies the
+    /// coincident curve against the source faces and makes the proto edges of the
+    /// classification. The curves deleted are added to `deleted_curves`.
+    ///
+    /// # Errors
+    ///
+    /// The first failing step's error; the caller refuses on it (#18927).
+    fn replace_overlap_group(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        ti_approx_tol_3d: f64,
+        tol: f64,
+        group: &[ProtoEdgeId],
+        (topo1, topo2): (Option<O>, Option<O>),
+        deleted_curves: &mut Vec<O>,
+    ) -> Result<()> {
+        let replace_pfs = self.take_out_proto_edges(group, deleted_curves)?;
+        let replace_coin_pe = !replace_pfs.is_empty();
 
         // classify the Edge->Curve against the SrcFaces
         let e1 = as_kind(topo1, ClassObjectKind::Edge);
