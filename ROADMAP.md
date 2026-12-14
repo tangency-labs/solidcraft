@@ -36,9 +36,9 @@ the tools you use, or a release's notes to see which changes shipped together.
 
 ## Next
 
-CNC machining development lives in the separate CamCraft app. The draft Craft bridge proposal
-describes how CamCraft could follow changes to a SolidCraft model and update its machining
-setup. [CAM decision](https://github.com/tangency-labs/solidcraft/pull/5751#issuecomment-6853354577) · [Craft bridge proposal](docs/rfcs/0001-craft-bridge.md)
+The plan is to add CamCraft as a workspace inside SolidCraft for CNC machining.
+The [Craft bridge proposal](docs/rfcs/0001-craft-bridge.md) describes an earlier plan
+for two separate applications.
 
 Other proposed work and its discussion can be found in the [full milestone list](https://github.com/tangency-labs/solidcraft/milestones)
 and the [issue tracker](https://github.com/tangency-labs/solidcraft/issues).
@@ -59,7 +59,7 @@ and the [issue tracker](https://github.com/tangency-labs/solidcraft/issues).
 ## Licence
 
 SolidCraft is available under the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) licence,
-at your option.
+at your option. Versions already released stay available under those licences permanently.
 
 ## How to follow along
 

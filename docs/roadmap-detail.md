@@ -19,12 +19,13 @@ The [GitHub milestones](https://github.com/tangency-labs/solidcraft/milestones) 
 closed work by area. The [user roadmap](../ROADMAP.md#in-progress-now) links directly to the
 modelling, assembly, sheet metal, drawing, rendering, interchange and app milestones.
 
-For manufacturing, SolidCraft can send selected bodies to a slicer. CNC machining development
-moved to CamCraft. The [Manufacturing / CAM milestone](https://github.com/tangency-labs/solidcraft/milestone/9)
-includes the earlier toolpath proposal and the slicer handoff. The
-[decision on the CAM core](https://github.com/tangency-labs/solidcraft/pull/5751#issuecomment-6853354577)
-and the [draft Craft bridge RFC](rfcs/0001-craft-bridge.md) explain the split and the proposed
-handoff between the apps.
+SolidCraft can send selected bodies to a slicer today. For CNC machining, the plan is
+to add CamCraft as a workspace inside SolidCraft. The
+[Manufacturing / CAM milestone](https://github.com/tangency-labs/solidcraft/milestone/9)
+tracks manufacturing work. The
+[earlier CAM decision](https://github.com/tangency-labs/solidcraft/pull/5751#issuecomment-6853354577)
+and [draft Craft bridge RFC](rfcs/0001-craft-bridge.md) document the previous plan for
+separate applications.
 
 ## Known limitations
 
