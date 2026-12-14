@@ -2134,6 +2134,30 @@ mod tests {
         assert_eq!(faces(&cold, "Swept"), 1);
     }
 
+    /// #32051: the side of an extruded closed spline, whose smallest radius of curvature is 4.8 mm
+    /// on its inside, offset inwards. Under the radius it builds; at it and past it the refusal
+    /// says why and names the limit, not a bare kernel status. Outwards it builds at any distance.
+    #[test]
+    fn an_offset_past_a_spline_faces_radius_says_so_and_names_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "nC"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "nC", "curves": ["s1"], "distance": 20, "body_name": "Sx", "name": "Sx"}));
+        let offset = |s: &mut Session, distance: f64, name: &str| {
+            s.execute("surface.offset", &json!({"faces": [[70, -8, 10]], "body": "Sx", "distance": distance, "body_name": name, "name": name}))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        offset(&mut s, 4.79, "In").unwrap();
+        offset(&mut s, -6.0, "Out").unwrap();
+        for (distance, why) in [(6.0, "fold over itself"), (4.9, "fold over itself"), (4.8, "collapses to a line")] {
+            let e = offset(&mut s, distance, "Past").unwrap_err();
+            assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
+            assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
+        }
+    }
+
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
     /// offset of it) still finds that face when the spline changes shape. The path runs from the
     /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
@@ -2575,6 +2599,132 @@ mod tests {
             let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
             assert_eq!(adopted.result(id).unwrap().warning.as_deref(), Some(expected.as_str()));
         }
+    }
+
+    /// Two 10 × 10 sheets side by side, A in the root (x 0…10) and B in a part moved 7 mm along
+    /// x: B is drawn at x 3…13 so that it is shown at x 10…20, beside A. They are sewn where they
+    /// are shown, along their shared side: one sheet of two faces and 7 edges, 200 in area, as
+    /// two sheets of one component are. Read where B is drawn, the two would overlap and not be
+    /// sewn (8 edges). Picked the other way round, the result is kept in B's part, shown at the
+    /// same place.
+    #[test]
+    fn stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown() {
+        for (bodies, kept) in [(["A", "B"], "A"), (["B", "A"], "B")] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            let check = |s: &Session| {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), 1, "{bodies:?}");
+                let body = &st.body(kept).unwrap().body;
+                assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{bodies:?}: sewn along the shared side");
+                assert!((area(s, kept) - 200.0).abs() < 1e-9, "{bodies:?}: {}", area(s, kept));
+                let bb = bbox(s, kept);
+                assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9, "{bodies:?}: {bb:?}");
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+            // Moving B's part 5 mm up afterwards parts the sheets: the stitch is made again (they
+            // no longer meet), as a fresh evaluation with no cache makes it.
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [0, 0, 5]}));
+            let mut fresh = solidcraft_doc::Model::new();
+            fresh.no_cache = true;
+            fresh.evaluate(&s.doc);
+            let made = |st: &solidcraft_doc::ModelState| {
+                let b = &st.body(kept).unwrap().body;
+                let bb = solidcraft_kernel::measure(b).unwrap().bbox;
+                (b.face_count(), b.edge_count(), [bb.min.x, bb.min.z, bb.max.x, bb.max.z].map(|v| (v * 1e6).round()))
+            };
+            let kept_now = made(&s.model.state());
+            assert_eq!(kept_now, made(&fresh.state()), "{bodies:?}: the kept stitch against a fresh evaluation");
+            assert_ne!(kept_now.1, 7, "{bodies:?}: parted sheets are not sewn");
+        }
+    }
+
+    /// Sheets placed by a body offset (as an imported or linked part's bodies are) are sewn
+    /// where they are shown too. A and B side by side in one part moved 7 mm along x, both
+    /// placed by the same offset of -5 mm along x: they meet as drawn, and are sewn (7 edges)
+    /// at x 2…22. Then A alone in the root, drawn at x 5…15 and placed by that offset at x 0…10,
+    /// and B in a part moved 7 mm, shown at x 10…20: sewn at x 0…20 whichever is picked first.
+    #[test]
+    fn stitch_sews_sheets_placed_by_a_body_offset_where_they_are_shown() {
+        let offset = solidcraft_doc::rigid(cad_values::Vec3::new(-5.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        let sewn = |s: &Session, kept: &str, x: [f64; 2], what: &str| {
+            let st = s.world_state().unwrap();
+            assert_eq!(st.bodies.len(), 1, "{what}");
+            let body = &st.body(kept).unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{what}: sewn along the shared side");
+            assert!((area(s, kept) - 200.0).abs() < 1e-9, "{what}: {}", area(s, kept));
+            let bb = bbox(s, kept);
+            assert!((bb.min.x - x[0]).abs() < 1e-9 && (bb.max.x - x[1]).abs() < 1e-9, "{what}: {bb:?}");
+        };
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        for name in ["A", "B"] {
+            s.doc_mut().body_offsets.insert(name.into(), offset);
+        }
+        s.refresh();
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        sewn(&s, "A", [2.0, 22.0], "one part, one offset");
+        for (bodies, kept) in [(["A", "B"], "A"), (["B", "A"], "B")] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [5.0, 0.0], [15.0, 10.0]);
+            s.doc_mut().body_offsets.insert("A".into(), offset);
+            s.refresh();
+            run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            sewn(&s, kept, [0.0, 20.0], &format!("{bodies:?}"));
+        }
+    }
+
+    /// A pattern of that Stitch copies the sheet it sewed in from where that sheet is shown too.
+    /// B is drawn at x 3…13 in a part moved 7 mm, so shown at x 10…20: its copy 30 mm along x is
+    /// at x 40…50 (at 33…43 from where it is modelled).
+    #[test]
+    fn a_pattern_of_a_stitch_copies_a_sheet_in_a_placed_component_from_where_it_is_shown() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+        sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let bb = bbox(&s, "A");
+        assert!((area(&s, "A") - 300.0).abs() < 1e-9 && bb.min.x.abs() < 1e-9 && (bb.max.x - 50.0).abs() < 1e-9, "{} {bb:?}", area(&s, "A"));
+        // Moving B's part 2 mm further afterwards takes the copy with it.
+        run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [2, 0, 0]}));
+        let bb = bbox(&s, "A");
+        assert!((bb.max.x - 52.0).abs() < 1e-9, "after moving the part: {bb:?}");
+    }
+
+    /// `stitch-moved-part-0.62.0.sc`: the design of
+    /// `stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown` (A first), saved by
+    /// SolidCraft 0.62.0, which sewed B where it is modelled: 2 faces and 10 edges, not sewn.
+    /// It opens showing what it saved, and the rebuild beside the window, which sews B where it
+    /// is shown, says that A came out differently; Undo shows the rebuilt sheet (7 edges).
+    #[test]
+    fn a_stitch_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!(edge_count(&s, "A"), 10, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("10 edges saved, 7 rebuilt"), "{said}");
+        assert_eq!(edge_count(&s, "A"), 10, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
     }
 
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.

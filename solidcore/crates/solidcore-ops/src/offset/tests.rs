@@ -4648,6 +4648,40 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// A cone r 25 to 10 over 50 with a notch r 1.2 in its top rim, its axis 10 from the cone's, at
+/// `at`. The top plane cuts both in circles, which part where 25 - 0.3 z = 10 - 1.2, at z = 54: the
+/// top rises by less than 4, and a move of 4 or more is refused naming the 4 (solidcraft#29693).
+/// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
+/// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
+#[test]
+fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
+    all_fixes();
+    for at in [[0.0, 0.0, 0.0], [300.0, -120.0, 45.0]] {
+        for (base, top, way) in [(25.0, 10.0, 1.0), (10.0, 25.0, -1.0)] {
+            let [x, y, z] = at;
+            let cone = crate::make_cone(at, base, top, 50.0).unwrap();
+            let notch = make_cylinder([x, y + top, z + 40.0], 1.2, 10.0).unwrap();
+            let b = crate::boolean::boolean(cone, notch, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let face = through(&b, &o, [x, y, z + 50.0]);
+            for d in [4.0, 4.001, 8.0] {
+                match offset_faces(&b, &o, &[face], way * d) {
+                    Err(Error::OffsetRefused {
+                        face: named,
+                        why: crate::OffsetRefusal::PastSide { largest },
+                    }) => {
+                        assert_eq!(named, Some(face));
+                        assert!((largest - 4.0).abs() < 1e-9, "{largest}");
+                    }
+                    other => panic!("{at:?}, top {top}, {d}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
 /// A ball r 10 at the origin less x < 0: its flat face is the disc x = 0. `make_sphere` puts the
 /// poles at +-z, so the flat face's rim is a great circle through both poles; `poles_on_rim`
 /// false turns the sphere first so its poles are at +-x and the rim is its equator.
@@ -6682,6 +6716,36 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
         let expected = super::refusal(&e).unwrap_or_else(|| crate::error::status(e.clone()));
         assert_eq!(super::status(e.clone(), &|_| None), expected, "{e:?}");
     }
+}
+
+/// solidcraft#29646: a kernel error an offset types into a bare status inside its call (a shell
+/// or a face move the kernel fails with no refusal of its own) leaves the kernel's own words for
+/// the caller to take, as a call failing with the kernel's error does; the shell said only
+/// "status 1001". A kernel error it types into a refusal of its own leaves none: the refusal
+/// says why.
+#[test]
+fn an_offset_typing_a_kernel_error_into_a_bare_status_keeps_the_kernels_words() {
+    all_fixes();
+    let kernel = solidcore::SolidError::sm_err("offset::the_routine");
+    let words = kernel.to_string();
+    drop(session::take_failure_detail());
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(kernel, &|_| None))));
+    let refused = r.unwrap().unwrap_err();
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(session::take_failure_detail(), Some(words));
+
+    let typed = solidcore::error::Failure::new(
+        "offset::the_routine",
+        solidcore::error::offset::OffsetFailure::SeamOpened {
+            face: solidcore::FaceId::from_index(0),
+        },
+    )
+    .into_error();
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(typed, &|_| None))));
+    assert!(!r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(session::take_failure_detail(), None);
 }
 
 /// A built body that fails what its input did not names the input's entity the kernel's check
@@ -9403,6 +9467,112 @@ mod drafts {
             ),
             "{got:?}"
         );
+    }
+
+    /// solidcraft#25963's step, as a prism 8 deep along y of the profile in x and z: a tower
+    /// -8 <= x <= 0 up to z = 39, a rib -22 <= x <= -8 up to z = 22 against it and a plate
+    /// -30 <= x <= -8 up to z = 8 under the rib and past its end x = -22. The rib's top is
+    /// drafted 45 degrees, pulled along -x, about its line on the plane x = `hinge`: at
+    /// `hinge` = -8 the top drops by its 14 mm length onto the plate's top at the rib's end,
+    /// and the end wall x = -22 (14 tall) closes to nothing. The rib above the plate is then
+    /// the triangle under z = 22 + (x - hinge), of area 98 - 14 (hinge + 8) in x and z, so
+    /// V = 8 (240 + 248 + 98 - 14 (hinge + 8)) = 4688 - 112 (hinge + 8). The prism's 10 faces,
+    /// 24 edges and 16 vertices lose the end wall, its two edges across the prism and one of
+    /// its edges along it (the rib's top now meets the plate's top there): 9, 21, 14.
+    /// Returns the outcome as measured: volume, counts, manifold, check failures.
+    fn draft_the_rib_top(hinge: f64) -> crate::Result<(f64, [usize; 3], bool, usize)> {
+        use crate::sweep::Curve;
+        let p = [
+            [-30.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 39.0],
+            [-8.0, 39.0],
+            [-8.0, 22.0],
+            [-22.0, 22.0],
+            [-22.0, 8.0],
+            [-30.0, 8.0],
+        ];
+        let profile: Vec<Curve> = (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                Curve::Line {
+                    start: [a[0], 0.0, a[1]],
+                    end: [b[0], 0.0, b[1]],
+                }
+            })
+            .collect();
+        let b = crate::sweep::extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            8.0,
+            0.0,
+            crate::sweep::DraftCorner::Curvature,
+            true,
+        )?;
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 22.0).abs() < 1e-9
+                && (bx.max().z - 22.0).abs() < 1e-9
+                && bx.min().x < -21.0
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        draft(
+            &b,
+            &o,
+            &[top],
+            [hinge, 0.0, 22.0],
+            pull,
+            pull,
+            std::f64::consts::FRAC_PI_4,
+        )?;
+        let report = b.check(crate::CheckLevel::All)?;
+        Ok((
+            volume(&b),
+            b.counts()?,
+            b.is_manifold_solid()?,
+            report.failures,
+        ))
+    }
+
+    /// solidcraft#25963 at its exact hinge, x = -8: the end wall closes to nothing and is
+    /// taken out ([`draft_the_rib_top`]).
+    #[test]
+    fn a_rib_top_drafted_onto_the_plate_at_its_end_loses_its_end_wall() {
+        all_fixes();
+        let got = draft_the_rib_top(-8.0);
+        println!("#25963 exact: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
+    }
+
+    /// solidcraft#25963 as reported: the design's hinge is 3.4e-10 inside the rib (the
+    /// sketch solver's rounding), so the end wall closes to a strip 3.4e-10 tall, far inside
+    /// the body's tolerance, where an edge cannot stand between its vertices. That strip
+    /// closes to nothing as at the exact hinge, the volume 4688 + 112 * 3.4e-10.
+    #[test]
+    fn a_rib_top_drafted_to_within_tolerance_of_the_plate_loses_its_end_wall() {
+        const DELTA: f64 = 3.4e-10;
+        all_fixes();
+        let got = draft_the_rib_top(-8.0 - DELTA);
+        println!("#25963 hinge -8 - {DELTA}: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0 + 112.0 * DELTA) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
+    }
+
+    /// solidcraft#25963 the other way: the hinge 3.4e-10 outside the rib, so the top drops
+    /// 3.4e-10 past the plate's plane at the rib's end, far inside the body's tolerance. The
+    /// end wall closes to nothing as at the exact hinge, the volume 4688 - 112 * 3.4e-10.
+    #[test]
+    fn a_rib_top_drafted_to_within_tolerance_past_the_plate_loses_its_end_wall() {
+        const DELTA: f64 = 3.4e-10;
+        all_fixes();
+        let got = draft_the_rib_top(-8.0 + DELTA);
+        println!("#25963 hinge -8 + {DELTA}: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0 - 112.0 * DELTA) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
     }
 
     /// A frustum r 100 at z = 0 to r 40 at z = 200 (its side leaning atan 0.3, 16.70 degrees,

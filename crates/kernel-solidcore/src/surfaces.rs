@@ -2818,12 +2818,45 @@ mod imp {
         crate::offset_backend::thicken(body, thickness, symmetric)
     }
 
+    /// SMLib's refusal of a face's offset by `d`, in the feature's words where the kernel says why
+    /// (#32051): a distance past the face's radius of curvature on that side, where the offset
+    /// folds over itself, or equal to it, where it collapses to a line. Each names the limit the
+    /// kernel found. Anything else stays SMLib's own error.
+    fn offset_refused(d: f64, e: solidcraft_smlib::Error) -> KernelError {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let mm = crate::blend::trimmed_mm;
+        let words = match &e {
+            Sm::WallFolds { largest: Some(largest), .. } if largest.is_finite() && *largest > 0.0 => Some(format!(
+                "offset: the distance {} mm is more than the face's smallest radius of curvature on that side, so the offset would fold over itself; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(d.abs()),
+                mm(*largest)
+            )),
+            Sm::WallFolds { .. } => Some(format!(
+                "offset: the distance {} mm is more than the face curves on that side, so the offset would fold over itself; use a smaller distance",
+                mm(d.abs())
+            )),
+            Sm::Refused(Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. })
+            | Sm::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. }, .. } => Some(format!(
+                "offset: the distance reaches the face's radius of curvature on that side, where the offset collapses to a line; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(*radius)
+            )),
+            _ => None,
+        };
+        match words {
+            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
+            None => sm("offset")(e),
+        }
+    }
+
     /// The face `f` of `r` alone, offset by `d` along its normal (`smlib_offset_sheet`), checked
     /// unless the evaluation's validation mode is off (`crate::validation`).
     pub(super) fn offset_face(r: &Brep, f: usize, d: f64) -> Result<Brep> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
-        let moved = sheet.offset_sheet(d).map_err(sm("offset"))?;
+        let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
     }
 
