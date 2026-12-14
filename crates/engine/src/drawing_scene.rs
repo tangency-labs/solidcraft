@@ -58,8 +58,9 @@
 //! way, in view-local paper coordinates, until its next accepted frame; an inspect command reads
 //! the model as it is now instead (`drawing.auto_center_mark.inspect`'s `reason`).
 //!
-//! [`hit`] says which of a scene's objects is under a point of the sheet, the one rule for picking
-//! there: the sheet page's hover and `drawing.scene.hit`.
+//! [`hit_sheet`] says which object is under a point of the sheet, the one rule for picking there: the
+//! sheet page's hover and clicks and `drawing.scene.hit`. It asks each way of [`HIT_ORDER`] in turn,
+//! strokes then boxes, and [`hit_by`] says which way finds each kind of record.
 //!
 //! The provider's work comes in one order (`Next`): a view out of date, then dimensions, then the
 //! sheet's fills and sketches, then a picture's setup, then its bands. The long kinds can also be
@@ -89,7 +90,7 @@ use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
-use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
+use solidcraft_doc::drawing::{Drawing, FillRegionStatus, RecordKind, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
@@ -601,34 +602,94 @@ impl CutState {
         };
         ends.into_iter().map(|end| (end, end + way * crate::drawing_dimension_paper::ARROW_LEN_MM)).collect()
     }
+
+    /// What a click finds the section by ([`HitBy::Stroke`]): the line, then each arrow, on the sheet.
+    fn strokes_mm(&self) -> Vec<Vec<Vec2>> {
+        let mut runs = vec![self.points_mm()];
+        runs.extend(self.arrows_mm().into_iter().map(|(base, tip)| vec![base, tip]));
+        runs
+    }
 }
 
-/// The section view whose cutting line or arrows on the sheet pass within `band_mm` of `point_mm`:
-/// of two as near, the later. Asked before [`hit`], so the line, the thinnest thing there, wins over
-/// the parent it is drawn on. A point that isn't finite is near nothing.
-pub fn cut_at(cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<u64> {
+/// How a click on a sheet finds a drawing object ([`hit_sheet`], #32740).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitBy {
+    /// By the strokes it draws: of those within the band of the point, the nearest.
+    Stroke,
+    /// By the box round what it draws: of the boxes that hold the point, the smallest ([`hit`]).
+    Box,
+}
+
+/// The order [`hit_sheet`] asks in: every kind found by its strokes, then every kind found by its box.
+/// Strokes go first, rather than views' boxes last, for two reasons. A stroke is drawn over other
+/// objects' boxes, so it must win over them: a section's cutting line over its parent view (#32740 Q3),
+/// a leader across a dimension's box. And the boxes keep the one smallest-box rule among themselves,
+/// so a small view under a large table is still found as before.
+pub const HIT_ORDER: [HitBy; 2] = [HitBy::Stroke, HitBy::Box];
+
+/// How a click finds each kind of record on a sheet, in one exhaustive `match`, so a new kind does not
+/// compile until it says. Every kind is found by its box. A section view is also found by its cutting
+/// line and arrows on its parent ([`CutState`]). A later kind found by its strokes (a centre line, a
+/// leader) says [`HitBy::Stroke`] here and joins [`stroked`]'s list.
+pub fn hit_by(kind: RecordKind) -> &'static [HitBy] {
+    match kind {
+        RecordKind::View => &[HitBy::Stroke, HitBy::Box],
+        RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::Table
+        | RecordKind::Sketch
+        | RecordKind::Fill => &[HitBy::Box],
+    }
+}
+
+/// Every record on the sheet found by its strokes, with its kind, what a click on it hits and the runs
+/// it draws: one list for every such kind.
+fn stroked(cuts: &[CutState]) -> impl Iterator<Item = (RecordKind, Hit, Vec<Vec<Vec2>>)> + '_ {
+    cuts.iter().map(|cut| (RecordKind::View, Hit { object: cut.view, kind: ObjectKind::View, on_edge: true }, cut.strokes_mm()))
+}
+
+/// Of the records found by their strokes ([`stroked`]), the one whose strokes pass nearest
+/// `point_mm`, within `band_mm`: of two as near, the later. A point or a band that isn't finite is
+/// near nothing.
+fn stroke_hit(cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
     if !point_mm.is_finite() || !band_mm.is_finite() {
         return None;
     }
-    let mut found: Option<(f64, u64)> = None;
-    for cut in cuts {
-        let mut runs = vec![cut.points_mm()];
-        runs.extend(cut.arrows_mm().into_iter().map(|(base, tip)| vec![base, tip]));
+    let mut found: Option<(f64, Hit)> = None;
+    for (_, hit, runs) in stroked(cuts).filter(|(kind, ..)| hit_by(*kind).contains(&HitBy::Stroke)) {
         let Some(near) = cad_geom::vec_geom::nearest_on_polylines(&runs, point_mm) else { continue };
         let distance = near.dist(point_mm);
         if distance <= band_mm && found.is_none_or(|(nearest, _)| distance <= nearest) {
-            found = Some((distance, cut.view));
+            found = Some((distance, hit));
         }
     }
-    found.map(|(_, view)| view)
+    found.map(|(_, hit)| hit)
 }
 
-/// What is under `point_mm` on the sheet: a section's cutting line ([`cut_at`]), picked as its
-/// section view, before the boxes [`hit`] looks in. The page and `drawing.scene.hit` pick through it.
+/// The section view whose cutting line or arrows on the sheet pass within `band_mm` of `point_mm`
+/// (the stroke step of [`hit_sheet`] with only the cuts asked): of two as near, the later.
+pub fn cut_at(cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<u64> {
+    stroke_hit(cuts, point_mm, band_mm).map(|hit| hit.object)
+}
+
+/// What is under `point_mm` on the sheet, the one rule for picking there: each way of [`HIT_ORDER`]
+/// asked in turn, every kind [`hit_by`] names for it at once, and the first found wins. A section's
+/// cutting line is picked as its section view. The page's hover and clicks and `drawing.scene.hit`
+/// pick through it.
 pub fn hit_sheet(objects: &[SheetObject], cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
-    cut_at(cuts, point_mm, band_mm)
-        .map(|view| Hit { object: view, kind: ObjectKind::View, on_edge: true })
-        .or_else(|| hit(objects, point_mm, band_mm))
+    HIT_ORDER.into_iter().find_map(|way| match way {
+        HitBy::Stroke => stroke_hit(cuts, point_mm, band_mm),
+        HitBy::Box => hit(objects, point_mm, band_mm),
+    })
 }
 
 /// The stroke of `items` nearest `point_mm`, within `band_mm`, and how far it is: of two as near, the
