@@ -624,7 +624,11 @@ fn a_skipped_member_of_a_profile_split_by_a_line_names_the_remedy() {
     run(&mut s, "solid.extrude", json!({"distance":-3,"operation":"cut","name":"Slot"}));
     let params = json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","skip_members":[[2,"Slot",0]]});
     let error = s.execute("solid.pattern.rectangular", &params).map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("construction lines"), "{error}");
+    assert!(error.contains("construction lines") && error.contains("`Slot` in copy 2"), "{error}");
+    // A copy past the count is a different mistake.
+    let params = json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","skip_members":[[5,"Slot",0]]});
+    let error = s.execute("solid.pattern.rectangular", &params).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("not a current copy") && !error.contains("construction lines"), "{error}");
 }
 
 #[test]

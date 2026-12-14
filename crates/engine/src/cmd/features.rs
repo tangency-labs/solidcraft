@@ -5261,10 +5261,23 @@ pub(super) fn normalize_pattern_exclusions(
             Some(None) => return Err(bad(command, "`skip_members` matches several nested copies; use the saved placement steps to select one")),
             None if old_members.contains(&selection) => kept_members.push(selection),
             None => {
-                return Err(bad(
-                    command,
-                    "`skip_members` names a placement, source or member that is not a current copy of this pattern. A source whose sketch profile is a region split by other sketch lines has no single members to skip; draw the splitting lines as construction lines, make the region one closed outline, or skip the whole copy with `skip`",
-                ));
+                // A current copy of a source of this pattern that offers no members at all.
+                let number = match &selection.0 {
+                    PatternAddress::Ordinal(number) => by_number.get(number),
+                    PatternAddress::Steps(_) => by_address.get(&selection.0),
+                }
+                .map(|choice| choice.number);
+                let memberless = features.contains(&selection.1) && catalogue.members.iter().all(|c| c.member.1 != selection.1);
+                if let (Some(number), true, Some(source)) = (number, memberless, s.doc.feature(selection.1.0)) {
+                    return Err(bad(
+                        command,
+                        format!(
+                            "`{}` in copy {number} has no single members to skip: its sketch profile is a region split by other sketch lines; draw the splitting lines as construction lines, make the region one closed outline, or skip the whole copy with `skip`",
+                            source.name
+                        ),
+                    ));
+                }
+                return Err(bad(command, "`skip_members` names a placement, source or member that is not a current copy of this pattern"));
             }
         }
     }
