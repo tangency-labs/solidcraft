@@ -1,1 +1,1 @@
-make: an offset regularity proof splits boxes as narrow as the parameters go only where they have width, at most 32 such splits per proof, and past them says not certified where main searched on to its patch budget (solidcore#3447)
+make: an offset regularity proof splits boxes as narrow as the parameters go only where they have width, at most 32 such splits per narrow patch, and past them says not certified where main searched on to its patch budget (solidcore#3447)

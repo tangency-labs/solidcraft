@@ -3497,18 +3497,29 @@ impl FaceRegion for WholeBox {
 }
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms and geometry, its
-/// parameter box, whether it lies on the face whole, and its first box's larger side.
-type RegularityEntry = (f64, RegularityForms, Option<Geometry>, [f64; 4], bool, f64);
+/// parameter box, whether it lies on the face whole, its first box's larger side, and the
+/// narrow patch it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+type RegularityEntry = (
+    f64,
+    RegularityForms,
+    Option<Geometry>,
+    [f64; 4],
+    bool,
+    f64,
+    Option<usize>,
+);
 
-/// How many splits in all one proof of [`certify_regular_on`] makes of boxes that are as narrow as the
-/// parameters go in one direction (#3447). Such a box's middle rounds to an end there, so it is
-/// split in the other direction only, its halves keeping its range in the narrow one: their
-/// forms are true halves of the patch, so a narrow patch that is regular still proves regular,
-/// as it did when every quarter was searched. Next to a point where the normal vanishes none of
-/// them certifies, and the splits would go on until the budget is spent; past this many, a
-/// narrow box is left uncertified. The count is shared by the whole proof, not kept per chain
-/// of splits: each split makes two halves, so a cap per chain would still let the work grow
-/// as two to the power of the cap. Shared, it bounds the halves to twice the cap.
+/// How many splits one narrow patch of [`certify_regular_on`] is given: a box as narrow as the
+/// parameters go in one direction (#3447), and all the halves split from it. Such a box's middle
+/// rounds to an end there, so it is split in the other direction only, its halves keeping its
+/// range in the narrow one: their forms are true halves of the patch, so a narrow patch that is
+/// regular still proves regular, as it did when every quarter was searched. Next to a point where
+/// the normal vanishes none of them certifies, and the splits would go on until the budget is
+/// spent; past this many, a half of that patch is left uncertified. The count is kept per narrow
+/// patch, shared by all its halves (each split makes two, so a count per chain of splits would
+/// let the work grow as two to the power of the cap): each patch searches at most twice this
+/// many halves, and a face with many narrow patches gives each the same room, the proof's
+/// patch budget capping the whole.
 const MAX_COLLAPSED_SPLITS: usize = 32;
 
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
@@ -3574,7 +3585,15 @@ fn certify_regular_counted(
             Place::Inside => true,
             Place::Unknown => false,
         };
-        stack.push((forms.middle(), forms, geometry, patch.range, inside, scale));
+        stack.push((
+            forms.middle(),
+            forms,
+            geometry,
+            patch.range,
+            inside,
+            scale,
+            None,
+        ));
         region.push((patch, inside));
     }
     // the face's net, for the fold witness (none: no fold is proved)
@@ -3583,10 +3602,11 @@ fn certify_regular_counted(
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
     // a patch left uncertified: its box is as small as the parameters go in both directions, or
-    // in one once the proof has made MAX_COLLAPSED_SPLITS such splits
+    // in one once its narrow patch has made MAX_COLLAPSED_SPLITS splits
     let mut unsplittable = false;
-    let mut narrow_splits = 0usize;
-    while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
+    // each narrow patch's count of splits, its halves naming it by index
+    let mut narrow_splits: Vec<usize> = Vec::new();
+    while let Some((middle, forms, geometry, range, inside, scale, patch)) = stack.pop() {
         k.check_cancelled(OP)?;
         examined += 1;
         if forms.certified(&b)? {
@@ -3616,13 +3636,23 @@ fn certify_regular_counted(
             continue;
         }
         let narrow = !(split_u && split_v);
-        if narrow {
-            if narrow_splits >= MAX_COLLAPSED_SPLITS {
-                unsplittable = true;
-                continue;
+        // the narrow patch this box is a half of, or a new one where it first became narrow
+        let patch = if narrow {
+            let at = patch.unwrap_or_else(|| {
+                narrow_splits.push(0);
+                narrow_splits.len() - 1
+            });
+            match narrow_splits.get_mut(at) {
+                Some(n) if *n < MAX_COLLAPSED_SPLITS => *n += 1,
+                _ => {
+                    unsplittable = true;
+                    continue;
+                }
             }
-            narrow_splits += 1;
-        }
+            Some(at)
+        } else {
+            None
+        };
         let parts: Vec<(RegularityForms, Option<Geometry>, [f64; 4])> = if narrow {
             // split where the box still has width, its range kept whole in the other direction
             let ranges = if split_u {
@@ -3671,7 +3701,7 @@ fn certify_regular_counted(
                 if narrow {
                     *narrow_halves += 1;
                 }
-                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
+                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale, patch));
             }
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
@@ -5495,7 +5525,7 @@ mod tests {
     /// issue), the boxes about it shrink until the parameters cannot split them, and such a box
     /// was put back to search as a copy of itself, again and again (on the issue's round,
     /// 59,868 copies of one patch, 12 s a proof). Now such a box is split only where it still has
-    /// width, for at most [`MAX_COLLAPSED_SPLITS`] splits in all: the face stays not certified,
+    /// width, for at most [`MAX_COLLAPSED_SPLITS`] splits per narrow patch: the face stays not certified,
     /// as before, after a few dozen halves. On the old code this test fails with thousands of
     /// copies.
     #[test]
@@ -5528,7 +5558,7 @@ mod tests {
 
     /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
     /// patch above at its corner. Its middle in u rounds to an end, so it is split in v only, and
-    /// the half holding the corner never certifies: after [`MAX_COLLAPSED_SPLITS`] such splits in all it
+    /// the half holding the corner never certifies: after [`MAX_COLLAPSED_SPLITS`] such splits of that patch it
     /// is left, and the face is not proved regular. `main` gives the same answer (`NotCertified`)
     /// only once its 20,000-patch budget is spent, in about 8.6 s in a debug test build.
     #[test]
@@ -5588,6 +5618,38 @@ mod tests {
             certify_regular(&k, &narrow, 11.0, None).unwrap(),
             Regularity::Folds { .. }
         ));
+    }
+
+    /// #3447 review (bherbruck): a face of many narrow patches whose offset is regular proves
+    /// `Regular`, each patch given its own [`MAX_COLLAPSED_SPLITS`] splits. The parabola strip of
+    /// the test above, made of 40 spans one parameter step wide in v: each span is a narrow patch
+    /// whose forms prove positive only once split in u. A cap shared by the whole proof runs out
+    /// over the 40 patches and answers `NotCertified`.
+    #[test]
+    fn a_face_of_many_narrow_patches_still_proves_regular() {
+        let spans = 40;
+        let mut v = vec![1.0];
+        let mut at = 1.0_f64;
+        for _ in 0..=spans {
+            v.push(at);
+            at = at.next_up();
+        }
+        v.push(v.last().copied().unwrap_or(1.0));
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| {
+                (0..=spans)
+                    .map(|j| CPoint::new(x, y, 20.0 * f64::from(j), NOW))
+                    .collect()
+            })
+            .collect();
+        let strip = Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], v).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &strip, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
     }
 
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
