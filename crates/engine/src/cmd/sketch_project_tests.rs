@@ -2809,6 +2809,37 @@ fn project_to_surface_along_the_curves_sketch() {
     assert!(found[0].get("direction").is_none(), "{found:?}");
 }
 
+/// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
+/// middle of a vertical cylinder lands on the side of the wall that was picked. The projecting
+/// lines cross the wall on both sides; the first hit is counted from the circle, not from outside
+/// the body, which used to put the curve on the far side, or drop it when the circle's sketch
+/// lay on a face of the body.
+#[test]
+fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40}));
+    // On XZ the sketch's y runs along world -Z: this circle is centred at x = 0, z = 20, in y = 0.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 3, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    for side in [-1.0, 1.0] {
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 20.0 * side, 20]}));
+        assert_eq!(r["links"][0]["wires"].as_array().unwrap().len(), 1, "{r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "{r}");
+        // On the picked side of the wall: |y| = √(400 − x²) with |x| ≤ 3, so |y| ≥ √391.
+        for p in &sk.wires[0].pts {
+            assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y * side >= 391f64.sqrt() - tol, "side {side}: {p:?}");
+        }
+        drop(st);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+}
+
 #[test]
 fn sweeps_and_pipes_follow_3d_sketch_curves() {
     // A line projected onto a sphere: a 3D arc on its top.
