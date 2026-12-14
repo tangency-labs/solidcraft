@@ -185,6 +185,8 @@ impl Document {
 
         let mut bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
         self.body_components.retain(|_, c| !inside.contains(c));
+        // A part's images and decals go with it: with the component gone they have no place to show.
+        self.canvases.retain(|c| !removed_components.contains(&c.component));
         let surviving: BTreeSet<String> =
             self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
