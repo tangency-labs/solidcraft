@@ -6525,7 +6525,7 @@ fn dimension_window_sheet() -> (Harness, u64, [f32; 2], String) {
     let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
     let (centre, _) = text_of(&mut h, id);
     let at = on_screen(centre.x, centre.y);
-    let title = h.app.tr("ui.drawing_dimension_window.title").to_owned();
+    let title = tr!(h.app, "ui.drawing_dimension_window.title").to_owned();
     (h, id, at, title)
 }
 
@@ -6826,7 +6826,7 @@ fn member_set_sheet(kind: &str) -> (Harness, u64, [f32; 2]) {
 fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() {
     for kind in ["chain", "baseline", "ordinate"] {
         let (mut h, id, at) = member_set_sheet(kind);
-        let members = h.app.tr("ui.drawing_dimension_window.members").to_owned();
+        let members = tr!(h.app, "ui.drawing_dimension_window.members").to_owned();
         h.step(&json!({"click": at, "button": "right"})).unwrap();
         h.frames(3);
         let rows = menu_labels(&h);
@@ -6881,7 +6881,7 @@ fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() 
 fn a_double_click_on_a_chain_or_a_sets_member_opens_the_edit_dimension_window() {
     for kind in ["chain", "baseline", "ordinate"] {
         let (mut h, id, at) = member_set_sheet(kind);
-        let members = h.app.tr("ui.drawing_dimension_window.members").to_owned();
+        let members = tr!(h.app, "ui.drawing_dimension_window.members").to_owned();
         h.step(&json!({"click": at, "double": true})).unwrap();
         h.frames(4);
         assert!(!crate::dim_view::editing(), "{kind}: no text box opens");

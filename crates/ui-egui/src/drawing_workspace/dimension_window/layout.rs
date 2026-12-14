@@ -69,7 +69,7 @@ const PREVIEW_ROWS: f32 = 3.0;
 /// The window's fields for `draft`, beside what `context` shows.
 pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) -> Option<Action> {
     let t = Tokens::get();
-    ui_kit::section_heading(ui, tr("ui.drawing_dimension_window.preview"));
+    ui_kit::section_heading(ui, tr!("ui.drawing_dimension_window.preview"));
     preview(ui, context);
     if let Some(why) = context.refused.or(context.preview.and_then(Result::err)) {
         ui_kit::text(ui, why, ui_kit::Text::Error("drawing_dimension_window_refused"));
@@ -79,11 +79,11 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
         text_fields(ui, draft, context);
     } else {
         // A chain's or a set's members each show their own number: what follows is what they share.
-        ui_kit::text(ui, tr("ui.drawing_dimension_window.members"), ui_kit::Text::Note("drawing_dimension_window_members"));
+        ui_kit::text(ui, tr!("ui.drawing_dimension_window.members"), ui_kit::Text::Note("drawing_dimension_window_members"));
     }
 
     let width = t.form_card_width * 0.5;
-    ui_kit::row(ui, tr("ui.drawing_dimension_window.text_height"), |ui| {
+    ui_kit::row(ui, tr!("ui.drawing_dimension_window.text_height"), |ui| {
         let heights = solidcraft_engine::doc::drawing::TEXT_HEIGHT_MM;
         ui_kit::ValueCombo::new("dimension_window:text_height", &TEXT_HEIGHTS)
             .range(heights)
@@ -94,18 +94,18 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
             .show(ui, &mut draft.text_height);
     });
     if context.text_gap {
-        ui_kit::row(ui, tr("ui.drawing_dimension_window.gap"), |ui| {
+        ui_kit::row(ui, tr!("ui.drawing_dimension_window.gap"), |ui| {
             ui_kit::ValueCombo::new("dimension_window:gap", &GAPS)
                 .range(solidcraft_engine::doc::drawing::TEXT_GAP_MM)
                 .speed(0.05)
                 .suffix(" mm")
                 .decimals(1)
                 .width(width)
-                .hover(tr("ui.drawing_dimension_window.gap_hint"))
+                .hover(tr!("ui.drawing_dimension_window.gap_hint"))
                 .show(ui, &mut draft.gap);
         });
     }
-    ui_kit::row(ui, tr("ui.drawing_dimension_window.precision"), |ui| {
+    ui_kit::row(ui, tr!("ui.drawing_dimension_window.precision"), |ui| {
         ui_kit::ValueCombo::new("dimension_window:decimals", &DECIMALS)
             .range(0.0..=f64::from(MAX_DECIMALS))
             .speed(0.05)
@@ -114,17 +114,17 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
             .show(ui, &mut draft.decimals);
     });
     if let Some(decimals) = context.tolerance_decimals {
-        ui_kit::row(ui, tr("ui.drawing_dimension_window.tolerance_precision"), |ui| {
+        ui_kit::row(ui, tr!("ui.drawing_dimension_window.tolerance_precision"), |ui| {
             ui_kit::text(ui, &decimals.to_string(), ui_kit::Text::Inline);
         });
     }
-    ui_kit::button(ui, tr("ui.revert"), ui_kit::Button::Enabled(context.changed)).clicked().then_some(Action::Revert)
+    ui_kit::button(ui, tr!("ui.revert"), ui_kit::Button::Enabled(context.changed)).clicked().then_some(Action::Revert)
 }
 
 /// The Text section: the three parts of the dimension's own text and the symbols put in at the value
 /// line's caret.
 fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
-    ui_kit::section_heading(ui, tr("ui.drawing_dimension_window.text_tab"));
+    ui_kit::section_heading(ui, tr!("ui.drawing_dimension_window.text_tab"));
     // Each text field, under its label, with a handle for tests and scenarios: `dimension_window:<salt>`.
     let field = |ui: &mut egui::Ui, key: &str, salt: &str, text: &mut ui_kit::TokenText, rows: usize| {
         let label = tr(key);
@@ -136,24 +136,24 @@ fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
     field(ui, "ui.drawing_dimension_window.value", "line", &mut draft.line, 1);
     let line = context.id.with("line");
     ui.horizontal_wrapped(|ui| {
-        ui_kit::text(ui, tr("ui.drawing_dimension_window.symbols"), ui_kit::Text::Inline);
+        ui_kit::text(ui, tr!("ui.drawing_dimension_window.symbols"), ui_kit::Text::Inline);
         for (glyph, name) in SYMBOLS {
             if ui_kit::button(ui, glyph, ui_kit::Button::Small).on_hover_text(tr(name)).clicked() {
                 insert(ui.ctx(), line, &mut draft.line, glyph);
             }
         }
-        if ui_kit::button(ui, tr("ui.drawing_dimension_window.value"), ui_kit::Button::Small).clicked() {
+        if ui_kit::button(ui, tr!("ui.drawing_dimension_window.value"), ui_kit::Button::Small).clicked() {
             insert(ui.ctx(), line, &mut draft.line, VALUE_TOKEN);
         }
-        let quantity = ui_kit::button(ui, tr("ui.drawing_dimension_window.quantity"), ui_kit::Button::Small);
-        if quantity.on_hover_text(tr("ui.drawing_dimension_window.quantity_hint")).clicked() {
+        let quantity = ui_kit::button(ui, tr!("ui.drawing_dimension_window.quantity"), ui_kit::Button::Small);
+        if quantity.on_hover_text(tr!("ui.drawing_dimension_window.quantity_hint")).clicked() {
             insert(ui.ctx(), line, &mut draft.line, QUANTITY_TOKEN);
         }
     });
     // The GD&T symbols (#32090), each drawn as its feature control frame draws it: a click puts in its
     // frame's name (`{position}`), which the sheet draws with the frame's own strokes.
     ui.horizontal_wrapped(|ui| {
-        ui_kit::text(ui, tr("ui.drawing_dimension_window.geometric_characteristics"), ui_kit::Text::Inline);
+        ui_kit::text(ui, tr!("ui.drawing_dimension_window.geometric_characteristics"), ui_kit::Text::Inline);
         for (symbol, laid) in context.symbols {
             let icon = |painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32| super::super::gdt::paint_layout(painter, rect, laid, ink);
             let button = ui_kit::painted_button(ui, super::super::gdt::name(*symbol), &icon, ui_kit::Button::Small);

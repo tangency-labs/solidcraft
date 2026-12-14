@@ -224,9 +224,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         refused,
         symbols: &open.symbols,
     };
-    let title = solidcraft_ui_text::tr("ui.drawing_dimension_window.title");
+    let title = tr!("ui.drawing_dimension_window.title");
     let icon = solidcraft_engine::find_command(EDIT).map_or("", |c| c.icon);
-    let (ok, cancel, apply) = (solidcraft_ui_text::tr("ui.heading_ok"), solidcraft_ui_text::tr("ui.cancel"), solidcraft_ui_text::tr("ui.apply"));
+    let (ok, cancel, apply) = (tr!("ui.heading_ok"), tr!("ui.cancel"), tr!("ui.apply"));
     let mut asked = None;
     let mut draft = open.draft.clone();
     let (closed, action) = ui_kit::Window::new(context.id, icon, title)
@@ -320,7 +320,7 @@ fn send(app: &mut SolveApp, open: &mut DimensionWindow) -> bool {
 /// count on a dimension of no Hole feature's hole.
 fn reason(error: &str) -> String {
     if error.contains("the quantity counts a Hole feature's holes") {
-        return solidcraft_ui_text::tr("ui.drawing_dimension_window.quantity_off_hole").to_owned();
+        return tr!("ui.drawing_dimension_window.quantity_off_hole").to_owned();
     }
     crate::friendly_error(EDIT, error)
 }
