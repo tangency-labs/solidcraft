@@ -625,6 +625,17 @@ pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) 
     line_in(s, sheet, point_mm, band_mm, false)
 }
 
+/// Whether view `view`, as last drawn, has a line a click can pick ([`line_at`]): a stroke a body
+/// drew. A view still drawing or one that failed has none, nor a flat pattern view, nor a view
+/// shaded with no edges, whose picture draws it. What a tool says when a click on a view picks
+/// nothing.
+pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
+    s.drawing_scenes.views.get(&view).is_some_and(|entry| match &entry.drawn {
+        Drawn { group: Some(_), owners: Some(owners), .. } => owners.items.iter().any(Option::is_some),
+        _ => false,
+    })
+}
+
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
 fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();

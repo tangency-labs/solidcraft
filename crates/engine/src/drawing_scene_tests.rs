@@ -1362,6 +1362,20 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
 }
 
+/// A drawn view has lines a click can pick. The same view shaded with no edges has none, as its
+/// picture draws it, and nor has a view the sheet never drew: what a tool says when a click there
+/// picks nothing.
+#[test]
+fn a_view_shaded_with_no_edges_has_no_lines_to_pick() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    assert!(has_pickable_lines(&s, front), "a drawn view's edges can be picked");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "shaded"}}));
+    settled(&mut s, sheet);
+    assert!(!has_pickable_lines(&s, front), "a view shaded with no edges has only its picture");
+    assert!(!has_pickable_lines(&s, u64::MAX), "nor has a view the sheet never drew");
+}
+
 /// A picked line says how far its view is turned on the sheet, as the line is drawn (#27445): a
 /// dimension's direction is read on the view's own axes, so a Dimension tool turns the line back.
 #[test]
