@@ -25,7 +25,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, stored,
+    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -1787,6 +1787,12 @@ struct SelectedConfiguration {
     parameters: Option<&'static LinkParameters>,
 }
 
+/// Why the row a link selected no longer matches its source: the source deleted the row (nothing
+/// has its id), or another row now has that id (a row made again after an undo).
+fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
+    if doc.configs.rows.iter().any(|r| r.id == row) { "was replaced" } else { "was deleted from the source design" }
+}
+
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     let parameters = LinkParameters::intern(&link.parameters);
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
@@ -1955,7 +1961,7 @@ fn read_was_remembered(
 fn import_source_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> u64 {
     match records {
         Some(r) => {
-            let key = r.digest().map_or((0, 0), |d| (d.hash, d.bytes));
+            let key = solidcraft_kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
             digest(&(1u8, step.as_bytes(), key))
         }
         None => digest(&(0u8, step.as_bytes())),
@@ -2851,7 +2857,8 @@ fn evaluate_parsed_design(
         && let Some(row) = selected.row
         && doc.configs.row_identity(row) != selected.identity
     {
-        return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
+        let why = configuration_mismatch(&doc, row);
+        return Err(EngineError::Other(format!("{shown}: configuration `{row}` {why}; select a configuration again")));
     }
     let has_own_links = !doc.links.is_empty();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
@@ -4481,7 +4488,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     .iter()
                     .find(|(_, link)| {
                         selected_configuration(link) == configuration
-                            && link_target(&resolve(s.path.as_deref(), &link.path)) == target
+                            && same_link_target(&link_target(&resolve(s.path.as_deref(), &link.path)), &target)
                             && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                                 == importer.as_ref().map(|i| (&i.id, linked_options(&options)))
                     })
@@ -4829,9 +4836,22 @@ pub(crate) fn kept_occurrence_refusal(s: &Session, occurrence: u64) -> Option<St
     ))
 }
 
+/// What a refused command wanted of a linked subassembly's own joint ([`linked_joint_refusal`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkedJointAsk {
+    /// Its limits or its definition changed.
+    Change,
+    /// The joint gone.
+    Delete,
+}
+
 /// Why joint `joint` can't be deleted or changed here: a flexible occurrence of a linked
 /// subassembly has it from its linked design. `None` for any other joint.
-pub(crate) fn linked_joint_refusal(s: &Session, joint: u64) -> Option<String> {
+///
+/// The way out it names is the one that does what was asked (#31970): a change is made in the
+/// linked design and brought back with Update Links. Making the occurrence rigid takes that
+/// occurrence's joints out of this assembly, so it is offered only to a delete, and says so.
+pub(crate) fn linked_joint_refusal(s: &Session, joint: u64, ask: LinkedJointAsk) -> Option<String> {
     let (top, _) = s
         .doc
         .links
@@ -4839,7 +4859,17 @@ pub(crate) fn linked_joint_refusal(s: &Session, joint: u64) -> Option<String> {
         .find(|(_, link)| link.tree.as_ref().is_some_and(|tree| tree.flexible.values().any(|joints| joints.values().any(|j| *j == joint))))?;
     let top = s.doc.components.iter().find(|c| c.id == *top).map(|c| c.name.clone()).unwrap_or_default();
     let name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.name.clone()).unwrap_or_default();
-    Some(format!("joint {name} is the linked subassembly {top}'s own: change it in that design, or make the occurrence rigid (component.link_mode)"))
+    Some(match ask {
+        LinkedJointAsk::Change => {
+            format!(
+                "joint {name} is the linked subassembly {top}'s own: change it in that design (Open Linked Design), then use Update Links (component.update_links)"
+            )
+        }
+        LinkedJointAsk::Delete => format!(
+            "joint {name} is the linked subassembly {top}'s own: delete it in that design (Open Linked Design), then use Update Links (component.update_links); \
+             or make the occurrence rigid (component.link_mode), which takes that occurrence's joints from the linked design out of this assembly"
+        ),
+    })
 }
 
 /// Why a motion link between joints `a` and `b` can't be made, changed or deleted here: both
@@ -7357,10 +7387,9 @@ fn relink_placement(
     // A link made for it keeps its design's components as this placement's link did; one that
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
-    let there =
-        s.doc.links.values().any(|other| {
-            selected_configuration(other) == configuration && link_target(&resolve(s.path.as_deref(), &other.path)) == link_target(file)
-        });
+    let there = s.doc.links.values().any(|other| {
+        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+    });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
         "configuration": configuration.and_then(|c| c.row), "parameters": parameters_json(configuration),
@@ -14191,6 +14220,41 @@ mod tests {
             assert_eq!(s.doc.body_material("sub"), "Copper", "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.links[&comp].source_names[..2], ["Tube", "Body1"], "structure={structure}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a disk that ignores case and Unicode form (macOS, Windows) one file can be typed several
+    /// ways. Inserting it again with `reuse` finds the link it already has, instead of making a
+    /// second component for the same file. A case-sensitive disk has no such pair: the test skips it.
+    #[test]
+    fn reuse_finds_the_link_to_a_file_typed_in_another_case_or_form() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-reuse-spelling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        for (made, typed) in [("bracket.sc", "Bracket.sc"), ("caf\u{e9}.sc", "cafe\u{301}.sc"), ("\u{e9}tag\u{e8}re.sc", "\u{c9}TAG\u{c8}RE.sc")] {
+            save_box(&dir.join(made), 5.0);
+            if !dir.join(typed).exists() {
+                continue;
+            }
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": dir.join(made)}));
+            let components = s.doc.components.len();
+            run(&mut s, "component.insert_design", json!({"path": dir.join(typed), "reuse": true}));
+            assert_eq!(s.doc.links.len(), 1, "{made} typed as {typed}: {:?}", s.doc.links.values().map(|l| &l.path).collect::<Vec<_>>());
+            assert_eq!(s.doc.components.len(), components, "{typed} reuses the component of {made}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_targets_with_unlike_names_are_not_one_target() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-targets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save_box(&dir.join("a.sc"), 5.0);
+        save_box(&dir.join("b.sc"), 6.0);
+        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

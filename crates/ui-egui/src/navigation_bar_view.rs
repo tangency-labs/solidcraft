@@ -331,6 +331,7 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
     match slot.id {
         "visual_style" => Some(current_style(app)),
         "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
+        crate::navigation_slots::DRAG_SCOPE => Some(app.tr_by_id(crate::drag_scope::label_id(app.ui.drag_scope))),
         _ => None,
     }
 }
