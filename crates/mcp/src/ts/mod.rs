@@ -227,7 +227,7 @@ profiles?: [{point: [x,y]}] (pick the region; a ring needs a point inside it), b
 `solid.chamfer({edges, distance})`; `solid.shell({faces, thickness})`; `parameters.change({name, expression})`; \
 `timeline.edit({feature, set: {field: value}})`. Reads: `inspect.measure({})` -> {bodies: [{name, volume_mm3, closed, bbox}], total}; \
 `inspect.holes({})` -> {holes: [{center, diameter, through, counterbore, source_feature}]}; `model.faces({body})`; \
-`document.inspect({timeline: \"summary\"})`. Anything else: `find_commands {query}` or `skill_reference`.";
+`document.inspect({timeline: \"summary\"})`. Anything else: `find_commands {query}`; one option of a long command: `find_commands {query: \"solid.hole\", params: [\"clearance\", \"head\"]}`.";
 
 pub(crate) const MODEL_AS_CODE_DESCRIPTION: &str = "The current design's timeline as compact TypeScript in run_script's verbs \
 (parameters, named features, references), usually far smaller than inspect_design or timeline.export_script. Feeding it to \

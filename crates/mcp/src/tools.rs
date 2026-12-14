@@ -176,6 +176,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "query": string("Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\""),
                     "limit": {"type": "integer", "minimum": 1, "maximum": crate::find::MAX_LIMIT, "description": "At most this many matches (default 5)"},
                     "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false)"},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "Only these parameters' notes, in full (e.g. [\"clearance\", \"head\"]): the short way to look up one option of a long command. A query that is exactly a command id gives that command alone"},
                 }),
                 &["query"],
             ),
