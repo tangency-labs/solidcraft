@@ -28655,22 +28655,27 @@ fn replay_planned(
             // copy sews into this pattern's copy of the first body as the Stitch found it, and
             // there is nothing to sew into for an instance the pattern made no copy of it for.
             let missing = || DocError::Unknown(format!("the body {} sewed `{first}` into", src.name));
-            let (into, per_instance) = match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
-                Some(result) => (Some(result.name.clone()), instance_targets(st, f.id, std::slice::from_ref(&result.name), mats)),
-                None => {
-                    let seed = before.body(first).ok_or_else(missing)?;
-                    let owners = replayed_face_owners(st, f.id, seed);
-                    if owners.is_empty() {
-                        return Err(missing());
-                    }
-                    let per: Vec<Vec<String>> = mats
-                        .iter()
-                        .map(|p| {
-                            owners.iter().filter(|(n, _)| *n == p.instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect()
-                        })
-                        .collect();
-                    (None, Some(per))
-                }
+            // Each instance's copies of the first body as the Stitch found it (`None`: the
+            // pattern copied it for none).
+            let first_copies = || {
+                let owners = replayed_face_owners(st, f.id, before.body(first)?);
+                let per: Vec<Vec<String>> = mats
+                    .iter()
+                    .map(|p| owners.iter().filter(|(n, _)| *n == p.instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect())
+                    .collect();
+                (!owners.is_empty()).then_some(per)
+            };
+            // A result the Stitch named is a body of its own, which the pattern does not copy: each
+            // copy sews into the pattern's copy of the first body, as an unnamed result's do, and
+            // that copy is then the copy of the result too, so the copies of the features after
+            // the Stitch that name its result find it (removing it, say).
+            let named = src.body_names.first().is_some_and(|n| !n.trim().is_empty());
+            let (into, per_instance, of_first) = match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
+                Some(result) => match instance_targets(st, f.id, std::slice::from_ref(&result.name), mats) {
+                    None if named => (Some(result.name.clone()), first_copies(), true),
+                    own => (Some(result.name.clone()), own, false),
+                },
+                None => (None, Some(first_copies().ok_or_else(missing)?), true),
             };
             let at = kept_in(doc, st, own, src);
             let mut sewn: Vec<String> = Vec::new();
@@ -28694,7 +28699,11 @@ fn replay_planned(
                 let made = kernel::stitch(&refs, tol)?;
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
-                let mut out = mb.remade(Traced::step(made, &operands));
+                let mut sewn_copy = Traced::step(made, &operands);
+                if named && of_first && into.as_ref() != Some(&name) {
+                    sewn_copy = sewn_copy.also_copy_of(src.id, placement.instance);
+                }
+                let mut out = mb.remade(sewn_copy);
                 // Sewn closed, a surface body is a solid, as the Stitch's own result is.
                 out.sheet = false;
                 if let Some(slot) = st.bodies.get_mut(i) {

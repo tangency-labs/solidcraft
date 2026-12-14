@@ -6708,6 +6708,38 @@ fn a_remove_after_a_stitch_onto_a_copied_sheet_removes_the_sewn_copy() {
     }
 }
 
+/// #31010: a Stitch that names its result (`Joined`) makes a body of its own, which the pattern
+/// does not copy: each copy sews the strip into this instance's copy of the sheet, as an unnamed
+/// result's copies do, and that copy is the copy of `Joined` too. So a Remove of `Joined` removes
+/// each sewn copy, and only `Block` is left. Before, the Remove's copies found no copy of `Joined`
+/// and left the mirror's sewn copy, with no error or warning; and without the Remove the copies
+/// sewed their strips into `Joined` itself, leaving the copies of the sheet bare.
+#[test]
+fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
+    for boundary in [false, true] {
+        let mut s = block_and_a_sheet(boundary);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+        let r = run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1", "body_name": "Joined"}));
+        assert!(r["error"].is_null(), "boundary: {boundary}: {r}");
+        assert_eq!(body_names(&s), ["Block", "Joined"], "boundary: {boundary}");
+        let mut kept = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut kept, "solid.mirror", json!({"features": ["F", "Stitch1"], "plane": "YZ"}));
+        assert!(r["error"].is_null() && r["warning"].is_null(), "boundary: {boundary}: {r}");
+        let both = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+        assert!(sheets_match(&sheets(&kept), strip() + 50.0, &both), "boundary: {boundary}: {:?}", sheets(&kept));
+        run(&mut s, "solid.remove", json!({"bodies": ["Joined"], "name": "Remove1"}));
+        for (copy, params) in three_copies(json!(["F", "Stitch1", "Remove1"])) {
+            let mut each = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            copy_leaves(&mut each, copy, &params, &["Block"]);
+        }
+    }
+}
+
 /// #31010: a mirror of the issue's Surface Loft and the Remove of its `Fence` leaves the block
 /// closed at 15820 and no other body.
 #[test]

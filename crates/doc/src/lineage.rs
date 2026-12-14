@@ -441,6 +441,19 @@ impl Traced {
         self
     }
 
+    /// This body, also a copy of what `feature` built, instance `instance` of a pattern or mirror
+    /// of it, though no face of it is named after that body: a copy of a feature that makes its
+    /// result of another body's copy (a Stitch's result of the copy of its first body) is found by
+    /// the copies of the features after it that name that result ([`Operand::CopiedTool`], with no
+    /// faces of its own) (#31010).
+    pub fn also_copy_of(mut self, feature: u64, instance: usize) -> Traced {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.history.operands += 1;
+            lineage.operands.push(Arc::new(Operand::CopiedTool { roles: Vec::new(), feature, instance, source: None }));
+        }
+        self
+    }
+
     /// `result`, made by one kernel operation from this body alone. Where that operation's
     /// history can't be composed with this body's (it blends an edge the same feature made: a
     /// boss's root fillet), or it blends an edge whose name the composed history has no way to
