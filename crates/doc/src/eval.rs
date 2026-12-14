@@ -4096,6 +4096,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // their modelled place rather than where they are shown (#31348): they rebuild once.
         "thicken-cut-join-shown-31348".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Thicken { operation: Operation::NewBody, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved new-body thickens of a sheet in another, moved component made the slab where the
+        // sheet is modelled rather than where it is shown: they rebuild once.
+        "thicken-new-body-shown-frame".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Hole { to: Some(_), .. } | FeatureKind::Hole { to_ref: Some(_), .. }) {
         // Saved holes with a To Object, built before the depth search went on past a body whose
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
@@ -9074,12 +9079,14 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 None => reads.all |= replayed_sources(doc, features).iter().any(|g| component_in(doc, f.component, g.component).is_some()),
             }
         }
-        // A Thicken that cuts or joins also builds its slab where its surfaces are placed.
-        FeatureKind::Thicken { bodies, operation, .. } if *operation != Operation::NewBody => {
+        // A Thicken builds its slab where its surfaces are placed.
+        FeatureKind::Thicken { bodies, operation, .. } => {
             for body in bodies {
                 reads.placed_body(st, body);
             }
-            reads.drawn_targets(st, f);
+            if *operation != Operation::NewBody {
+                reads.drawn_targets(st, f);
+            }
         }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),

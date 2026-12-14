@@ -6782,6 +6782,39 @@ mod tests {
         assert!((volume(&cold, "Block") - 300.0).abs() < 1e-6, "{}", volume(&cold, "Block"));
     }
 
+    /// A Thicken that makes a new body puts its slab on the sheet where the sheet is shown, as a
+    /// cut or join does: the sheet's part is moved, or the active part is, and the slab follows a
+    /// later move and a reopen.
+    #[test]
+    fn a_thickened_new_body_lands_on_its_sheet_in_a_moved_part() {
+        let low = |s: &Session, name: &str| {
+            let st = s.world_state().unwrap();
+            let slab = st.bodies.iter().find(|b| !b.body.is_surface() && b.name == name).unwrap().mesh().bounds();
+            [slab.min.x.round(), slab.min.y.round(), slab.min.z.round()]
+        };
+        // The sheet in a part moved 7 mm along x, the root active.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        let made = run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "new_body"}));
+        let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+        assert_eq!(low(&s, &slab), [7.0, 0.0, 0.0]);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(low(&cold, &slab), [7.0, 0.0, 0.0]);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 5, 0]}));
+        assert_eq!(low(&s, &slab), [7.0, 5.0, 0.0]);
+        // The sheet in the root, and the part the slab is made in moved and active.
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        let made = run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "new_body"}));
+        let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+        assert_eq!(low(&s, &slab), [0.0, 0.0, 0.0]);
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at
