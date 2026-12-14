@@ -670,6 +670,7 @@ fn circles_drawn_twice_are_cut_once() {
     assert_eq!(faces_twice, faces_once);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985: the STEP export of a small enclosure never finished. The export reads its own file
 /// back, and meshing the screw hole's seam cylinder never ended: the boundary walk took
 /// projected angles millions of turns apart. The file is written, reads back cleanly, and holds
@@ -686,6 +687,7 @@ fn step_export_of_an_enclosure_with_a_screw_hole_finishes_and_reads_back() {
     assert_eq!(file_faces, 27);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985, the reporter's second reproduction: the same walk on a standoff of a flanged
 /// enclosure without a screw hole.
 #[test]
@@ -710,6 +712,7 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
 fn read_back(s: &Session, body: &solidcraft_kernel::Body) -> (String, usize) {
@@ -1726,6 +1729,7 @@ fn cut_of_a_whole_face_beside_round_corners_after_a_chamfer() {
     assert!((top - 15.0).abs() < 1e-6, "top at {top}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The display tessellation of loft bodies joined into a bike frame plans at every display
 /// quality and every refinement step. The edge nodes on an intersection of two lofts once
 /// stepped back along the curve (the edge's fit rang where truck's parameter changes speed, and
@@ -3581,6 +3585,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     ]
 }
 
+#[cfg(feature = "solidcore")]
 /// #15701: arches offset to 97 points lofted to arches offset to 193. The loft split the small
 /// section to 200 segments and paired the vertices in turn from the start that lined up best: the
 /// small arch started near its crown, the large ones at a foot, so the side faces ran through each

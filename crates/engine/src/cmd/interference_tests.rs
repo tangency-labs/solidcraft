@@ -1186,6 +1186,7 @@ fn near_whole_overlap_with_protruding_stem_is_measured_not_refused() {
     assert_eq!(super::unchecked_overlap_invalid(&shared_mass, stem_cube, cover), None);
 }
 
+#[cfg(feature = "solidcore")]
 /// A small body with a large tolerance (box diagonal under `1e4 * tol`) must never be silently
 /// accepted when a whole-body overlap is claimed: when a tolerance-sized step still finds material
 /// points, a false whole-body claim against a pocketed housing is refused; when the body is
@@ -1356,11 +1357,13 @@ fn turned_plates(cols: usize, rows: usize) -> Session {
     Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
 }
 
+#[cfg(feature = "solidcore")]
 /// The bodies of the scene that keep a kernel form.
 fn holding_forms(s: &Session) -> Vec<String> {
     s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
 /// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
 /// the forms again.
@@ -1399,6 +1402,7 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+#[cfg(feature = "solidcore")]
 /// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
 /// is over every form is let go, then made again on this thread, and the resident memory that
 /// takes is read (indicative: the allocator does not hand freed memory back, so the release
@@ -2088,4 +2092,35 @@ fn contact_meshes_bench() {
         count("mesh"),
         count("mesh_plan")
     );
+}
+
+/// #32155: two linked tori touching along two circles (where B's seam meets the contact circle)
+/// share no volume: `inspect.interference` must report no overlaps and nothing unchecked, and
+/// `inspect.clearance` must report the pair as touching (`distance_mm == 0`) with no overlaps
+/// and nothing unchecked.
+#[test]
+fn issue_32155_linked_tori_interference_and_clearance_are_zero_and_checked() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"center": [0.0, 0.0, 0.0], "major": 30.0, "minor": 15.0, "operation": "new", "name": "A", "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -1.0, 0.0]}, "name": "sk1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60.0, 0.0], "radius": 15.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "sk1", "axis": {"origin": [30.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}, "angle": "360.0 deg", "operation": "new", "name": "B", "body_name": "B"}),
+    );
+
+    let interf = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(interf["interferences"].as_array().map(Vec::len), Some(0), "expected no interference: {interf}");
+    assert_eq!(interf["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {interf}");
+
+    let clear = run(&mut s, "inspect.clearance", json!({"clearance": 1_000_000}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(0), "expected no clearance overlaps: {clear}");
+    assert_eq!(clear["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {clear}");
+    let near = clear["near"].as_array().unwrap();
+    assert_eq!(near.len(), 1, "expected the linked pair in near: {clear}");
+    let pair = [near[0]["a"].as_str().unwrap_or(""), near[0]["b"].as_str().unwrap_or("")];
+    assert!(pair.contains(&"A") && pair.contains(&"B"), "expected pair (A, B): {clear}");
+    assert!(near[0]["distance_mm"].as_f64().is_some_and(|d| d.abs() <= 1e-6), "expected touching distance 0: {clear}");
 }

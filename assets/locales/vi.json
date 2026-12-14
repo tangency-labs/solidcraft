@@ -7719,8 +7719,6 @@
   "ui.copy_details_tip": "Sao chép toàn bộ thông báo để tra cứu hoặc báo cáo.",
   "ui.corner": "Góc",
   "ui.corners": "Các góc",
-  "ui.cosmetic_thread_markings": "Ký hiệu ren quy ước",
-  "ui.cosmetic_thread_markings_help": "Hiển thị ký hiệu quy ước trên các thành trụ có ren. Chỉ thay đổi cách hiển thị, không ảnh hưởng đến mô hình thiết kế hoặc tệp xuất khẩu.",
   "ui.counterbore": "Lỗ khoét loe (Counterbore)",
   "ui.countersink": "Lỗ vát miệng (Countersink)",
   "ui.crash_card.closed": "SolidCraft đã đóng đột ngột",

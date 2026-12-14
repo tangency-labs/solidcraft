@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use solidcraft_derive::json;
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel::api::DisplayPlan as _;
 
 use super::{run, volume};
@@ -942,6 +943,7 @@ fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
     assert!(ratio > 0.94 && ratio < 1.11, "{reduced} vs {at_039}");
 }
 
+#[cfg(feature = "solidcore")]
 /// [T-4812](https://tickets.solidcraft.io/t/4812): a block with its long top edges rounded, cut
 /// through by a periodic spline that leaves a sliver ("Body1"), and the sliver's rim rounded 2 mm
 /// with Certify geometry off (the design as filed). The rim is one tangent chain of four edges:
@@ -1082,6 +1084,7 @@ fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
     assert!((applied - 1.004).abs() < 1e-9, "{out}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #29960: a slab between two S-shaped spline sides, its four long edges rounded (5, 4, 4 and
 /// 3 mm), then the edges round its flat end rounded 1.75 mm. Where the end's round turns from a
 /// spline side onto an earlier round, the section the two rounds share ends on a corner of the

@@ -1077,6 +1077,35 @@ impl Cone {
         swap_uv: bool,
         inside_out: bool,
     ) -> Result<Self> {
+        Self::create_canonical_over(
+            k,
+            origin,
+            bot_radius,
+            top_radius,
+            height,
+            (0.0, 360.0),
+            swap_uv,
+            inside_out,
+        )
+    }
+
+    /// [`Self::create_canonical`] over the sweep `sweep` (start and end angle, in degrees)
+    /// instead of `[0, 360]`; the infinite cone (`height` not above 0) is a full turn.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_canonical`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_canonical_over(
+        k: &Kernel,
+        origin: &Axis2Placement,
+        bot_radius: f64,
+        top_radius: f64,
+        height: f64,
+        sweep: (f64, f64),
+        swap_uv: bool,
+        inside_out: bool,
+    ) -> Result<Self> {
         // construct parameterized cone: a height not above 0 asks for the infinite cone,
         // `top_radius` then being its semi-angle in degrees (upstream's documented form)
         let cone = if height <= 0.0 {
@@ -1097,8 +1126,8 @@ impl Cone {
                 origin.y_axis(),
                 bot_radius,
                 top_radius,
-                0.0,
-                360.0,
+                sweep.0,
+                sweep.1,
                 height,
                 swap_uv,
                 inside_out,

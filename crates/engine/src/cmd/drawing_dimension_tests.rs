@@ -4375,7 +4375,7 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
         &mut s,
         &[
             (&chain, json!({"text_to_mm": [200, 190]}), "a chain's or a set's texts sit on their members"),
-            (&faces, json!({"line_through_mm": [200, 150]}), "runs beyond their ends"),
+            (&faces, json!({"line_through_mm": [200, 150]}), "the dimension line cannot be placed between the measured ends. Place it past an end."),
             (&set, json!({"line_through_mm": [200, 150]}), "outside what it measures"),
             (&set, json!({"text_to_mm": [200, 120]}), "a chain's or a set's texts sit on their members"),
             (&length, json!({"text_to_mm": [200, 190], "text": "centred"}), "a drag sets `offset_mm` and `text` itself"),
@@ -4710,9 +4710,9 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
 }
 
 /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
-/// between a cylinder's ends on a full section view is refused with `"runs beyond their ends"`,
-/// and drag placement on an undrawn section view (a `"shaded"` full section view) is still refused
-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; a `"half"` section can't be made.
+/// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
+/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
+/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
 #[test]
 fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -4726,24 +4726,24 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
         json!({"view": sec, "kind": {"cylinder": {"face": on_bore}}, "line_through_mm": [260.0, 145.0]}),
     ] {
         let e = refused_alike(&mut s, &p);
-        assert!(e.contains("runs beyond their ends"), "{p}: {e}");
+        assert!(e.contains("the dimension line cannot be placed between the measured ends. Place it past an end."), "{p}: {e}");
     }
     for (id, pt) in [(&sec_boss, [320.0, 145.0]), (&sec_bore, [260.0, 145.0])] {
         let p = json!({"dimension": id, "set": {"line_through_mm": pt}});
         let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
-        assert!(e.contains("runs beyond their ends"), "{p}: {e}");
+        assert!(e.contains("the dimension line cannot be placed between the measured ends. Place it past an end."), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
-    // A "half" section view can't be made yet, so no dimension can be dragged on one.
-    let half = json!({
+    // An "aligned" section view can't be made yet, so no dimension can be dragged on one.
+    let aligned = json!({
         "parent": ids::encode(top),
-        "line": {"kind": "half", "points": [[50.0, 45.0], [50.0, 20.0], [110.0, 20.0]], "arrows": "right"},
+        "line": {"kind": "aligned", "points": [[50.0, 45.0], [50.0, 20.0], [110.0, 20.0]], "arrows": "right"},
         "place": {"at": [280.0, 230.0]}
     });
     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-    let e = s.execute("drawing.view.section", &half).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {half}"));
-    assert!(e.contains("not supported yet: a half section"), "{e}");
+    let e = s.execute("drawing.view.section", &aligned).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {aligned}"));
+    assert!(e.contains("not supported yet: an aligned section"), "{e}");
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
     // A "shaded" full section view is not drawn yet either.

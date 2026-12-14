@@ -4359,8 +4359,6 @@
   "ui.copy": "Másolás",
   "ui.corner": "Sarok",
   "ui.corners": "Sarkok",
-  "ui.cosmetic_thread_markings": "Kozmetikus menetjelölések",
-  "ui.cosmetic_thread_markings_help": "Sematikus jelölések megjelenítése a menetes hengeres falakon. Csak a megjelenítést módosítja, a tervet és az exportokat soha.",
   "ui.counterbore": "Süllyesztett furat",
   "ui.countersink": "Kúpos süllyesztés",
   "ui.create": "Létrehozás",

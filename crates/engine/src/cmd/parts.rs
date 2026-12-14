@@ -3215,6 +3215,7 @@ mod tests {
         (b.min, b.max)
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn bore_seats_choose_the_open_end_and_return_a_reusable_origin() {
         let mut s = Session::default();
@@ -5271,6 +5272,7 @@ mod tests {
         assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #27268: coordinate-only `at` refuses points equidistant from two close or intersecting
     /// bores, while structured `picks` resolve each bore deterministically and still allow flat
     /// face picks.

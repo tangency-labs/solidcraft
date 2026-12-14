@@ -770,6 +770,7 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
     check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn frozen_r6_bore_copy_uses_current_geometry_despite_mesh_measure_bias() {
     use cad_values::Vec3;
@@ -1312,6 +1313,36 @@ fn paste_new_copies_face_features_that_name_no_body() {
         let changed = volume(&mut s, new);
         assert!((changed - built).abs() > 1.0, "{cmd}: {changed}");
     }
+}
+
+/// A Revolve To Object on a face of another body of its component: an XZ ring 5..8 by 4 about
+/// Z, stopped by the x = 0 face of a 2 x 12 x 4 fence, a quarter turn, 39π, plus the fence's
+/// 96. Paste New builds the copy with no failing feature, its target face anchored to the
+/// copy's own fence (component and path), and the same volume.
+#[test]
+fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
+    use solidcraft_doc::{FeatureKind, ObjectRef, construct::GeoRef};
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"corner":[0,0,-2],"length":2,"width":12,"height":4,"body_name":"Fence"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"R"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[8,4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"R","axis":"Z","operation":"new","to":{"face":[0,11,0]},"body_name":"B"}));
+    let want = 96.0 + 39.0 * std::f64::consts::PI;
+    near(volume(&mut s, part), want);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    let occurrence = s.doc.occurrence_of(new).unwrap().id;
+    let revolve = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Revolve { .. })).unwrap();
+    let FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } = &revolve.kind else { panic!("{:?}", revolve.kind) };
+    let anchor = super::super::sketch::face::anchor(plane).unwrap();
+    assert_eq!(anchor.component, new, "{anchor:?}");
+    assert!(anchor.path.last() == Some(&occurrence) || anchor.path.is_empty(), "{anchor:?}");
+    near(volume(&mut s, new), want);
+    near(volume(&mut s, part), want);
 }
 
 fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {

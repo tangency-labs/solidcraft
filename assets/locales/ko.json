@@ -7686,8 +7686,6 @@
   "ui.copy_details_tip": "찾아보거나 보고할 수 있도록 전체 메시지를 복사합니다.",
   "ui.corner": "코너",
   "ui.corners": "코너",
-  "ui.cosmetic_thread_markings": "나사산 약식 표시",
-  "ui.cosmetic_thread_markings_help": "나사산이 있는 원통 면에 약식 표시를 나타냅니다. 표시만 바꾸며 디자인이나 내보내기는 바꾸지 않습니다.",
   "ui.counterbore": "카운터보어",
   "ui.countersink": "카운터싱크",
   "ui.crash_card.closed": "SolidCraft가 예기치 않게 종료되었습니다",

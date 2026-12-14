@@ -43,6 +43,7 @@ pub(super) enum Tool {
     Export,
     /// The Detail View tool, or the card of a placed detail view.
     Detail(Option<u64>),
+    Section,
     Break,
 }
 
@@ -59,7 +60,7 @@ impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Break => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -90,6 +91,7 @@ impl Tool {
             "drawing.image" => Some(Self::Image),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
+            "drawing.view.section" | "drawing.view.section.planned" => Some(Self::Section),
             "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
@@ -113,6 +115,7 @@ impl Tool {
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail(None) => tr!("ui.drawing_detail.title"),
             Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
+            Self::Section => tr!("ui.drawing_section.title"),
             Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
@@ -194,6 +197,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::PartsList(_)
         | Tool::Export
         | Tool::Detail(_)
+        | Tool::Section
         | Tool::Break => {}
     }
 }
