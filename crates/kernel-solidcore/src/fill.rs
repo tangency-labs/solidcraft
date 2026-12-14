@@ -8,7 +8,7 @@
 //! The general fill, which also meets the faces beside the loop with G1 … G4, passes through
 //! given points, and fills loops that bound no height field, is a patch whose boundary rows are
 //! the loop's own edges (`solidcraft_geom::fill_iso`): each edge's pcurve is a straight line in
-//! (u, v), affine in the edge's own parameter. It takes loops of three to sixteen line, spline or
+//! (u, v), affine in the edge's own parameter. It takes loops of one to sixteen line, spline or
 //! rational edges (a circle's arc on the NURBS form SMLib holds it as); the frames across each
 //! edge are read off the neighbouring face's record surface, with its exact derivatives to the
 //! order asked: the neighbour as a height over its tangent plane to that order
@@ -251,7 +251,16 @@ fn general_fill(
             solidcraft_geom::fill_iso::MAX_ISO_EDGES
         )));
     }
-    let pieces = loop_pieces(record, chain)?;
+    // Whole edges: a loop of one or two is cut in four by the fill itself, at quarters of its
+    // length on the edges' own knots, where cuts at quarters of the parameter left slivers of a
+    // span beside a knot, and equations too ill-conditioned to solve (#27981).
+    let pieces: Vec<Piece> = chain
+        .iter()
+        .map(|&(e, forward)| {
+            let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
+            Ok(Piece { edge: e, forward, interval: edge.interval })
+        })
+        .collect::<Result<_>>()?;
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());

@@ -1,0 +1,1 @@
+make: a patch on a loop of fewer than three corners is cut in four at quarters of its length whatever its count of edges, and a stitch splits an edge on its own knot where a vertex lies there (#27981)

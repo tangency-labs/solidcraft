@@ -335,6 +335,105 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
     assert!(top(&crowned) > top(&fill) + 0.5, "{} {}", top(&crowned), top(&fill));
 }
 
+/// The circle of radius `r` about z at height `z` in `n` equal arcs, each with `breaks` more
+/// knots of its own (at places no other arc has them), on its NURBS form.
+fn circle_arcs(z: f64, r: f64, n: usize, breaks: usize) -> Vec<IsoEdge> {
+    let f = frame(Vec3::Z * z, Vec3::X, Vec3::Y);
+    let step = std::f64::consts::TAU / n as f64;
+    (0..n)
+        .map(|k| {
+            let e = arc(f.clone(), r, [k as f64 * step, (k + 1) as f64 * step], false);
+            let from = Space::new(e.degree, e.knots.clone()).unwrap();
+            let [a, b] = from.domain();
+            let extra: Vec<f64> = (0..breaks).map(|i| a + (b - a) * (i as f64 + 0.3 + 0.1 * k as f64) / (breaks as f64 + 1.0)).collect();
+            let to = from.refined(&extra).unwrap();
+            let h = carried(&from, &e.homogeneous(), &to).unwrap();
+            IsoEdge {
+                degree: e.degree,
+                knots: to.knots().to_vec(),
+                points: h.iter().map(|q| q.project().unwrap()).collect(),
+                weights: Some(h.iter().map(|q| q.w).collect()),
+            }
+        })
+        .collect()
+}
+
+/// A loop with no corner is the ring whatever its edges: a whole circle, two, three, five or six
+/// equal arcs of one, or four of 60°, 60°, 120° and 120° (in three orders). Its four sides are cut at
+/// quarters of the loop's length, so the ring's patches are of one size: on the four uneven
+/// arcs as sides, the fit refined until its equations were too ill-conditioned to solve. Each
+/// patch has proper corners, and the wall is held. Before, a loop of four edges only was
+/// filled, and these four not (#27981).
+#[test]
+fn a_loop_with_no_corner_of_any_count_of_edges_is_filled_as_a_ring() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let f = frame(Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let degree = std::f64::consts::PI / 180.0;
+    let uneven = |cuts: [f64; 5]| -> Vec<IsoEdge> { (0..4).map(|k| arc(f.clone(), 10.0, [cuts[k] * degree, cuts[k + 1] * degree], false)).collect() };
+    let loops = [
+        ("a whole circle", circle_arcs(30.0, 10.0, 1, 0)),
+        ("2 arcs", circle_arcs(30.0, 10.0, 2, 0)),
+        ("3 arcs", circle_arcs(30.0, 10.0, 3, 0)),
+        ("5 arcs", circle_arcs(30.0, 10.0, 5, 0)),
+        ("6 arcs", circle_arcs(30.0, 10.0, 6, 0)),
+        ("60, 60, 120, 120", uneven([0.0, 60.0, 120.0, 240.0, 360.0])),
+        ("120, 60, 60, 120", uneven([0.0, 120.0, 180.0, 240.0, 360.0])),
+        ("60, 60, 120, 120 from 30", uneven([30.0, 90.0, 150.0, 270.0, 390.0])),
+    ];
+    for (name, edges) in &loops {
+        let fill = iso_fill(edges, &mut beside_by(edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}: the ring and the inner patch");
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+        for (k, p) in fill.patches.iter().enumerate() {
+            for c in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                let (angle, ..) = corner_angle(p, c);
+                assert!(angle > 0.5 && angle < 179.5, "{name}, patch {k}: a flat corner at {c:?}: {angle}°");
+            }
+        }
+    }
+}
+
+/// Each side's knots stay in its own ring patch: the inner patch holds only the refinement's
+/// breaks, so edges of many knots each (as intersection curves are) give a fill of a few
+/// thousand free points. A whole circle of many knots is cut on its own knots: cut at quarters
+/// of its parameter, slivers of a span beside a knot made the equations singular. In one space round the ring, the inner patch held every side's knots
+/// and their mirror images both ways: 4 × 2 × 40 breaks, the square of that, refused as too
+/// large (#27981).
+#[test]
+fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    for (name, edges) in [("4 arcs", circle_arcs(30.0, 10.0, 4, 40)), ("a whole circle", circle_arcs(30.0, 10.0, 1, 40))] {
+        let fill = iso_fill(&edges, &mut beside_by(&edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}");
+        let inner = &fill.patches[4].surface;
+        assert!(inner.count()[0] < 40 && inner.count()[1] < 40, "{name}: the inner patch holds no side's knots: {:?}", inner.count());
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+    }
+}
+
+/// Knot insertion's coefficients give the same curve: a cubic with uneven knots, refined by
+/// breaks between and on its own, read at points across it.
+#[test]
+fn refinement_gives_the_same_curve_in_the_finer_space() {
+    let from = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0, 1.0]).unwrap();
+    let to = from.refined(&[0.1, 0.3, 0.42, 0.8, 0.97]).unwrap();
+    let points: Vec<Vec3> = (0..from.count()).map(|i| Vec3::new(i as f64, (i * i) as f64 * 0.3 - 1.0, (i as f64).det_sin())).collect();
+    let tie = refinement(&from, &to).unwrap();
+    let carried: Vec<Vec3> = tie.iter().map(|row| row.iter().fold(Vec3::ZERO, |s, &(m, c)| s + points[m] * c)).collect();
+    for i in 0..=50 {
+        let t = i as f64 / 50.0;
+        let (a, b) = (from.eval(&points, t, 0).unwrap(), to.eval(&carried, t, 0).unwrap());
+        assert!(a.dist(b) <= 1e-12, "t {t}: {a:?} {b:?}");
+    }
+    // A space that does not hold the other's knots is refused.
+    let other = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]).unwrap();
+    assert!(refinement(&from, &other).is_err());
+}
+
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
