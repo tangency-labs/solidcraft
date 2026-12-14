@@ -176,3 +176,32 @@ fn hole_picks_schema_requires_a_first_point() {
     assert!(!ok(json!([[1, 2, 3], [1, 2]])));
     assert!(!ok(json!([{"x": 1}])));
 }
+
+/// #30194: a hole drilled into a curved surface takes a fastener from its wall, the head resting
+/// on the outermost points of its mouth; a through hole seats it at the end nearer the pick.
+#[test]
+fn a_fastener_goes_into_a_hole_drilled_into_a_curved_surface() {
+    use solidcraft_engine::geom::prelude::*;
+    for (depth, pick_z, head_up) in [(Some(20.0), 6.0, true), (None, 20.0, true), (None, -20.0, false)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
+        let mut hole = json!({"position": [0, 30, 25], "diameter": 6});
+        match depth {
+            Some(d) => hole["depth"] = json!(d),
+            None => {}
+        }
+        run(&mut s, "solid.hole", hole);
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let face = (0..64)
+            .find(|f| matches!(solidcraft_kernel::face_surface(&body.body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if radius < 4.0))
+            .unwrap();
+        let pick = json!({"body": body.name, "type": "face", "index": face, "point": [3, 30, pick_z]});
+        run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "picks": [pick]}));
+        let world = s.world_state().unwrap();
+        let screw = world.bodies.iter().find(|b| b.name != world.bodies[0].name).unwrap().mesh().bounds();
+        // The head is 5 mm high and the shank 16 mm long, from the mouth at 25 mm from the axis.
+        let want = if head_up { [9.0, 30.0] } else { [-30.0, -9.0] };
+        assert!((screw.min.z - want[0]).abs() < 0.05 && (screw.max.z - want[1]).abs() < 0.05, "{depth:?} {pick_z}: {screw:?}");
+    }
+}
