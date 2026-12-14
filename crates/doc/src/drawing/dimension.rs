@@ -568,6 +568,17 @@ pub fn check_centres(a: &CentreEnd, b: &CentreEnd, direction: LinearDirection, r
     })
 }
 
+/// The rule of an angle at centre annotations beyond each line's own: two lines, and two radii only of
+/// one pitch circle. Checked before the angle is read, so naming one line twice says so rather than
+/// reading as parallel.
+pub fn check_centre_angle(a: &AngleLine, b: &AngleLine) -> Result<()> {
+    require(a != b, || "it names one line twice".into())?;
+    if let (AngleLine::Radius { circle: one, .. }, AngleLine::Radius { circle: other, .. }) = (a, b) {
+        require(one == other, || "an angle between radii is at the centre of one pitch circle".into())?;
+    }
+    Ok(())
+}
+
 impl DimensionKind {
     /// Each model reference it measures, in its order: the one list of them that what reads a
     /// dimension's references goes through.
@@ -717,10 +728,7 @@ impl Drawing {
             DimensionKind::CentreAngle { a, b, .. } => {
                 self.check_angle_line(a, d.view)?;
                 self.check_angle_line(b, d.view)?;
-                require(a != b, || "it names one line twice".into())?;
-                if let (AngleLine::Radius { circle: one, .. }, AngleLine::Radius { circle: other, .. }) = (a, b) {
-                    require(one == other, || "an angle between radii is at the centre of one pitch circle".into())?;
-                }
+                check_centre_angle(a, b)?;
             }
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
