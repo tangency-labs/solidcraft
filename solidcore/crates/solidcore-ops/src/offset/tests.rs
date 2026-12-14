@@ -12782,6 +12782,8 @@ fn a_shell_thicker_than_a_chamfer_round_a_notch_drops_it_from_its_cavity() {
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
+    use solidcore_record::brep::{Curve, Surface};
+
     all_fixes();
     let b = make_box([0.0; 3], [60.0, 36.0, 15.0]).unwrap();
     let round = [[0.0, 36.0, 7.5], [60.0, 36.0, 7.5]].map(|at| edge_at(&b, at));
@@ -12847,7 +12849,6 @@ fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
 
     // At x = 2 the front bevel's inset runs from the inner floor to the first
     // bevel's inset. Both faces beside that new edge are analytic planes.
-    use solidcore_record::brep::{Curve, Surface};
     let z = 2.0 + extra / sqrt2;
     let ends = [
         [2.0, 2.0 + 2.0 * sqrt2 + extra, 2.0],
