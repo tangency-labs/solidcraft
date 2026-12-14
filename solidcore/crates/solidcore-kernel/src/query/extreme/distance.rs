@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 use super::{
     check_tolerance, finite3, inside_tops, ring_meets_face, square_pair, unit_direction, Found,
-    Inside, Support, Touch, OP, PARALLEL,
+    Inside, Parts, Scope, Support, Touch, OP, PARALLEL,
 };
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -69,7 +69,7 @@ use crate::query::api_queries::face_parameters_at_point;
 use crate::query::face::p3::face_top_along;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{Brep, EdgeId, FaceId};
 use crate::{Kernel, Result, SolidError};
 
 /// The most directions one part's search tries before it leaves the answer unsettled.
@@ -161,8 +161,8 @@ impl Measured {
     }
 }
 
-/// Where `b` is farthest from `centre`, and which of its parts reach that distance within
-/// `tol` (module notes): [`Support::level`] is the distance, the touches are as
+/// Where `scope`'s parts of `b` (the whole body for an empty scope) are farthest from
+/// `centre`, and which of them reach that distance within `tol` (module notes): [`Support::level`] is the distance, the touches are as
 /// [`super::support`]'s. `b` is the caller's copy: a point classification may add its UV
 /// trims.
 ///
@@ -173,13 +173,21 @@ impl Measured {
 /// [`QueryFailure::ExtremeUnsettled`] where a part's search does not end, or finds a reach
 /// no point found explains; those of the tight boxes, the curve and surface solves and the
 /// face classification.
-pub fn farthest(k: &mut Kernel, b: &mut Brep, centre: Centre, tol: f64) -> Result<Support> {
+pub fn farthest(
+    k: &mut Kernel,
+    b: &mut Brep,
+    scope: &Scope,
+    centre: Centre,
+    tol: f64,
+) -> Result<Support> {
     check_tolerance(tol)?;
     let c = Measured::new(centre)?;
+    let Parts {
+        faces,
+        edges,
+        vertices,
+    } = Parts::of(b, scope)?;
     let k = &*k;
-    let vertices: Vec<VertexId> = b.vertex_list().to_vec();
-    let edges: Vec<EdgeId> = b.edge_list().to_vec();
-    let faces: Vec<FaceId> = b.face_list().to_vec();
 
     let mut found: Vec<(Touch, f64)> = Vec::new();
     for v in vertices {
@@ -812,8 +820,8 @@ fn follow(
     Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled))
 }
 
-/// Where `b` is nearest to `centre`, and which of its parts reach that distance within
-/// `tol` (module notes, "Nearest"): [`Support::level`] is the distance, the touches are as
+/// Where `scope`'s parts of `b` (the whole body for an empty scope) are nearest to `centre`,
+/// and which of them reach that distance within `tol` (module notes, "Nearest"): [`Support::level`] is the distance, the touches are as
 /// [`super::support`]'s. `b` is the caller's copy: a solve or a point classification may add
 /// its UV trims.
 ///
@@ -823,12 +831,20 @@ fn follow(
 /// line's direction of no length, or a tolerance that is not finite and positive;
 /// [`QueryFailure::ExtremeUnsettled`] for a body with no point; those of the tight boxes,
 /// the line intersections, the closest solves and the face classification.
-pub fn nearest(k: &mut Kernel, b: &mut Brep, centre: Centre, tol: f64) -> Result<Support> {
+pub fn nearest(
+    k: &mut Kernel,
+    b: &mut Brep,
+    scope: &Scope,
+    centre: Centre,
+    tol: f64,
+) -> Result<Support> {
     check_tolerance(tol)?;
     let c = Measured::new(centre)?;
-    let vertices: Vec<VertexId> = b.vertex_list().to_vec();
-    let edges: Vec<EdgeId> = b.edge_list().to_vec();
-    let faces: Vec<FaceId> = b.face_list().to_vec();
+    let Parts {
+        faces,
+        edges,
+        vertices,
+    } = Parts::of(b, scope)?;
 
     let mut found: Vec<(Touch, f64)> = Vec::new();
     for &v in &vertices {
@@ -1307,7 +1323,7 @@ mod tests {
     /// [`farthest`] of a body `make` builds afresh.
     fn far(k: &mut Kernel, make: impl Fn(&mut Kernel) -> Result<Brep>, centre: Centre) -> Support {
         let mut b = make(k).unwrap();
-        farthest(k, &mut b, centre, TOL).unwrap()
+        farthest(k, &mut b, &Scope::default(), centre, TOL).unwrap()
     }
 
     /// [`extreme`] from `centre`'s farthest, then along `then`.
@@ -1318,7 +1334,15 @@ mod tests {
         then: &[Vec3],
     ) -> Extreme {
         let mut b = make(k).unwrap();
-        extreme(k, &mut b, Measure::Farthest(centre), then, TOL).unwrap()
+        extreme(
+            k,
+            &mut b,
+            &Scope::default(),
+            Measure::Farthest(centre),
+            then,
+            TOL,
+        )
+        .unwrap()
     }
 
     fn points(touches: &[Touch]) -> Vec<Point3> {
@@ -1499,7 +1523,7 @@ mod tests {
         centre: Centre,
     ) -> Support {
         let mut b = make(k).unwrap();
-        nearest(k, &mut b, centre, TOL).unwrap()
+        nearest(k, &mut b, &Scope::default(), centre, TOL).unwrap()
     }
 
     /// [`extreme`] from `centre`'s nearest, then along `then`.
@@ -1510,7 +1534,15 @@ mod tests {
         then: &[Vec3],
     ) -> Extreme {
         let mut b = make(k).unwrap();
-        extreme(k, &mut b, Measure::Nearest(centre), then, TOL).unwrap()
+        extreme(
+            k,
+            &mut b,
+            &Scope::default(),
+            Measure::Nearest(centre),
+            then,
+            TOL,
+        )
+        .unwrap()
     }
 
     /// The 10 x 20 x 30 box from the origin.
@@ -1691,7 +1723,7 @@ mod tests {
             axis(p(0.0, 0.0, 0.0), Vec3::new(f64::NAN, 0.0, 1.0)),
         ] {
             let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
-            let e = farthest(&mut k, &mut b, centre, TOL).unwrap_err();
+            let e = farthest(&mut k, &mut b, &Scope::default(), centre, TOL).unwrap_err();
             assert_eq!(
                 e.kind(),
                 crate::error::ErrorKind::InvalidInput,

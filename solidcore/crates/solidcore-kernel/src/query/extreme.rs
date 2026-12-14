@@ -165,8 +165,8 @@ impl Support {
     }
 }
 
-/// Where `b` reaches farthest along `direction`, and which of its parts reach it within `tol`
-/// (module notes). `b` is the caller's copy: it is turned rigidly so `direction` becomes +z,
+/// Where `scope`'s parts of `b` (the whole body for an empty scope) reach farthest along
+/// `direction`, and which of them reach it within `tol` (module notes). `b` is the caller's copy: it is turned rigidly so `direction` becomes +z,
 /// then turned back; the points returned are in the frame `b` was given in, and the ids are
 /// `b`'s.
 ///
@@ -177,18 +177,98 @@ impl Support {
 /// do not reach the proved top, or a face or edge that reaches it holds none of them; those
 /// of the transform, the tight boxes, the curve and surface solves and the face
 /// classification.
-pub fn support(k: &mut Kernel, b: &mut Brep, direction: Vec3, tol: f64) -> Result<Support> {
+pub fn support(
+    k: &mut Kernel,
+    b: &mut Brep,
+    scope: &Scope,
+    direction: Vec3,
+    tol: f64,
+) -> Result<Support> {
     check_tolerance(tol)?;
     let up = unit_direction(direction)?;
-    turned(k, b, up, |k, b, _, back| top_turned(k, b, tol, back))
+    let parts = Parts::of(b, scope)?;
+    turned(k, b, up, |k, b, _, back| {
+        top_turned(k, b, &parts, tol, back)
+    })
+}
+
+/// The parts of a body a query asks about: some of its faces and edges, with the edges and
+/// vertices that bound them; or, both empty, the whole body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// The faces asked about.
+    pub faces: Vec<FaceId>,
+    /// The edges asked about, besides the faces' own.
+    pub edges: Vec<EdgeId>,
+}
+
+/// A [`Scope`]'s parts, each once: its faces; its edges, then its faces' edges; the vertices
+/// of those edges.
+struct Parts {
+    faces: Vec<FaceId>,
+    edges: Vec<EdgeId>,
+    vertices: Vec<VertexId>,
+}
+
+impl Parts {
+    /// `scope`'s parts of `b`; the whole body for an empty scope.
+    fn of(b: &Brep, scope: &Scope) -> Result<Self> {
+        if scope.faces.is_empty() && scope.edges.is_empty() {
+            return Ok(Self {
+                faces: b.face_list().to_vec(),
+                edges: b.edge_list().to_vec(),
+                vertices: b.vertex_list().to_vec(),
+            });
+        }
+        let mut faces: Vec<FaceId> = Vec::new();
+        for &f in &scope.faces {
+            b.face(f)?;
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+        let mut edges: Vec<EdgeId> = Vec::new();
+        for &e in &scope.edges {
+            b.edge(e)?;
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+        for &f in &faces {
+            for e in face_edges(b, f)? {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+        let mut vertices: Vec<VertexId> = Vec::new();
+        for &e in &edges {
+            for &v in &b.edge(e)?.vertices {
+                if !vertices.contains(&v) {
+                    vertices.push(v);
+                }
+            }
+        }
+        Ok(Self {
+            faces,
+            edges,
+            vertices,
+        })
+    }
 }
 
 /// [`support`] in the frame `b` is turned to, its direction +z; the touches are taken back to
 /// the caller's frame by `back`.
-fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Support> {
+fn top_turned(
+    k: &Kernel,
+    b: &mut Brep,
+    parts: &Parts,
+    tol: f64,
+    back: &Transform,
+) -> Result<Support> {
     // The tops and bottoms of the parts, in the turned frame.
-    let faces: Vec<(FaceId, Extent3d)> = b
-        .face_list()
+    let faces: Vec<(FaceId, Extent3d)> = parts
+        .faces
         .iter()
         .map(|&f| {
             Ok((
@@ -197,8 +277,8 @@ fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Su
             ))
         })
         .collect::<Result<_>>()?;
-    let edges: Vec<(EdgeId, Extent3d)> = b
-        .edge_list()
+    let edges: Vec<(EdgeId, Extent3d)> = parts
+        .edges
         .iter()
         .filter_map(
             |&e| match crate::query::edge::calculate_tight_bounding_box(k, b, e) {
@@ -208,8 +288,8 @@ fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Su
             },
         )
         .collect::<Result<_>>()?;
-    let vertices: Vec<(VertexId, Point3)> = b
-        .vertex_list()
+    let vertices: Vec<(VertexId, Point3)> = parts
+        .vertices
         .iter()
         .map(|&v| Ok((v, b.vertex(v)?.point)))
         .collect::<Result<_>>()?;
@@ -350,7 +430,8 @@ pub enum Measure {
     Nearest(Centre),
 }
 
-/// Where `b` reaches the `first` measure's best: its top along a direction ([`support`]), or
+/// Where `scope`'s parts of `b` (the whole body for an empty scope) reach the `first`
+/// measure's best: its top along a direction ([`support`]), or
 /// its greatest or least distance from a point or a line ([`farthest`], [`nearest`]). Then, among the parts that
 /// reach it, farthest along `then[0]`, then `then[1]`, then `then[2]` ([`refine`]). Each
 /// direction must add one the earlier ones do not span, the measure's own direction counted
@@ -367,6 +448,7 @@ pub enum Measure {
 pub fn extreme(
     k: &mut Kernel,
     b: &mut Brep,
+    scope: &Scope,
     first: Measure,
     then: &[Vec3],
     tol: f64,
@@ -378,15 +460,15 @@ pub fn extreme(
             all.extend_from_slice(then);
             let ups = independent(&all)?;
             let rest = ups.get(1..).map(<[Vec3]>::to_vec).unwrap_or_default();
-            (support(k, b, direction, tol)?, rest)
+            (support(k, b, scope, direction, tol)?, rest)
         }
         Measure::Farthest(centre) => {
             let rest = independent(then)?;
-            (farthest(k, b, centre, tol)?, rest)
+            (farthest(k, b, scope, centre, tol)?, rest)
         }
         Measure::Nearest(centre) => {
             let rest = independent(then)?;
-            (nearest(k, b, centre, tol)?, rest)
+            (nearest(k, b, scope, centre, tol)?, rest)
         }
     };
     let mut levels = vec![s.level];
@@ -950,7 +1032,7 @@ mod tests {
         tol: f64,
     ) -> Result<Support> {
         let mut b = make(k).unwrap();
-        support(k, &mut b, d, tol)
+        support(k, &mut b, &Scope::default(), d, tol)
     }
 
     fn near(a: Point3, b: Point3) -> bool {
@@ -1098,7 +1180,14 @@ mod tests {
     ) -> Result<Extreme> {
         let mut b = make(k).unwrap();
         let (&first, then) = directions.split_first().unwrap();
-        extreme(k, &mut b, Measure::Along(first), then, TOL)
+        extreme(
+            k,
+            &mut b,
+            &Scope::default(),
+            Measure::Along(first),
+            then,
+            TOL,
+        )
     }
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -1211,13 +1300,61 @@ mod tests {
             );
             let mut b = body(&mut k).unwrap();
             let centre = Measure::Farthest(Centre::Point(p(0.5, 0.5, 0.5)));
-            let e = extreme(&mut k, &mut b, centre, directions, TOL).unwrap_err();
+            let e =
+                extreme(&mut k, &mut b, &Scope::default(), centre, directions, TOL).unwrap_err();
             assert_eq!(
                 e.kind(),
                 crate::error::ErrorKind::InvalidInput,
                 "{directions:?} after a distance: {e}"
             );
         }
+    }
+
+    /// The 10 x 20 x 30 box's side x = 0 alone: along z its top is its top edge, at 30, which y
+    /// narrows to (0, 20, 30); along x it is level, all at 0; its far corner along (1, 1, 1)
+    /// is (0, 20, 30), as the whole box's is (10, 20, 30).
+    #[test]
+    fn a_scope_asks_about_its_own_parts() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 10.0, 20.0, 30.0).unwrap();
+        let side = b
+            .face_list()
+            .to_vec()
+            .into_iter()
+            .find(|&f| {
+                let x = crate::query::face::p3::calculate_tight_bounding_box(&k, &b, f).unwrap();
+                x.max().x <= 1e-9
+            })
+            .unwrap();
+        let scope = Scope {
+            faces: vec![side],
+            edges: Vec::new(),
+        };
+        let e = extreme(&mut k, &mut b, &scope, Measure::Along(Z), &[], TOL).unwrap();
+        assert!((e.levels[0] - 30.0).abs() <= 1e-9, "{e:?}");
+        assert!(
+            e.touches.iter().any(|t| matches!(t, Touch::Edge { .. })),
+            "{e:?}"
+        );
+        let e = extreme(&mut k, &mut b, &scope, Measure::Along(Z), &[Y], TOL).unwrap();
+        assert!(e.is_one_point(), "{e:?}");
+        let corner = e.touches.iter().find_map(Touch::point).unwrap();
+        assert!(near(corner, p(0.0, 20.0, 30.0)), "{e:?}");
+
+        let s = support(&mut k, &mut b, &scope, X, TOL).unwrap();
+        assert!(s.level.abs() <= 1e-9, "{s:?}");
+        assert!(
+            s.touches
+                .iter()
+                .any(|t| matches!(t, Touch::Face { face } if *face == side)),
+            "{s:?}"
+        );
+
+        let diagonal = Measure::Along(Vec3::new(1.0, 1.0, 1.0));
+        let e = extreme(&mut k, &mut b, &scope, diagonal, &[], TOL).unwrap();
+        assert!(e.is_one_point(), "{e:?}");
+        let corner = e.touches.iter().find_map(Touch::point).unwrap();
+        assert!(near(corner, p(0.0, 20.0, 30.0)), "{e:?}");
     }
 
     /// A direction of no length or not finite, and a tolerance not finite and positive, are
