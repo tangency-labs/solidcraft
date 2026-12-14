@@ -136,6 +136,8 @@ pub mod edit_clipboard;
 pub mod edit_in_place;
 pub mod end_plate_canvas;
 mod end_plate_geom;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod export_held_tests;
 mod feature_edit;
 mod finish_field;
 #[cfg(test)]
