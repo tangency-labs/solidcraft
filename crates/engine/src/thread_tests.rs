@@ -6781,9 +6781,12 @@ fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
     assert_eq!(listed[0]["designation"], "M7", "{threads}");
     assert_eq!(listed[0]["body"], "Shaft", "{threads}");
     let state = s.model.state();
-    assert_eq!(state.threads.len(), 1);
-    assert_eq!(state.threads[0].major_diameter, 7.0);
-    assert_eq!(state.threads[0].pitch, 1.0);
+    // A modelled groove has its own record, with no cosmetic annotation.
+    assert!(state.threads.is_empty());
+    let records: Vec<_> = state.modelled_threads.values().flatten().collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].major_diameter, 7.0);
+    assert_eq!(records[0].pitch, 1.0);
     assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
     // ISO external minor diameter d3 = d - 17H/12, H = sqrt(3) P / 2.
     let minor_radius = (7.0 - 17.0 * 3f64.sqrt() / 24.0) / 2.0;
