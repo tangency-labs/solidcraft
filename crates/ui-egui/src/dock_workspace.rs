@@ -23,7 +23,10 @@
 //! checks and echoes them (`cmd/dock.rs`). FieldCraft draws into textures it shares with this
 //! window's GPU device, and gets the pointer and keys over the area it fills.
 //!
-//! Desktop only: the web has no child processes.
+//! In the browser FieldCraft is its own page in an `iframe` over the viewport (`WebDock`, which
+//! the web app gives), with its own ribbon and no 3D layer (docs/docking-protocol.md, "On the
+//! web"); its session agrees only the presentation, so `app.dock.close` and `app.dock.run`
+//! refuse there.
 
 use serde_json::Value;
 
@@ -48,6 +51,23 @@ pub fn app_info() -> craft_dock::AppInfo {
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
     desktop: desktop::State,
+    #[cfg(target_arch = "wasm32")]
+    web: web::State,
+}
+
+/// The browser's docking, which the web app gives ([`crate::Services::web_dock`]): the other app's
+/// own page in an `iframe` of this page, offered the docking's port when it asks
+/// (docs/docking-protocol.md, "Transport › Web", "Web: the iframe").
+pub trait WebDock {
+    /// Load the other app's page, hidden, ready to hand it the port. Nothing when it is loaded.
+    fn open(&self) -> Result<(), String>;
+    /// Whether its page is loaded.
+    fn is_open(&self) -> bool;
+    /// Place it over a rectangle of this page, in CSS pixels (`[x, y, width, height]`); `scale` is
+    /// the device pixels in a CSS pixel and `dark` the host's theme, for the session's welcome.
+    fn place(&self, rect: [f32; 4], scale: f32, dark: bool);
+    /// Show or hide it; hidden, its page runs on.
+    fn show(&self, shown: bool);
 }
 
 /// Whether the FieldCraft workspace is the one shown.
@@ -58,10 +78,7 @@ pub fn active(app: &SolveApp) -> bool {
         state.shown && state.hosted.is_some()
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
+    web::active(app)
 }
 
 /// Show the Simulation workspace, starting FieldCraft when it is not running.
@@ -71,10 +88,7 @@ pub(crate) fn enter(app: &mut SolveApp) -> Result<(), String> {
         desktop::enter(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Err("FieldCraft opens inside SolidCraft only in the desktop app".to_owned())
-    }
+    web::enter(app)
 }
 
 /// The Workspace menu's Simulation row (`id` and label), when FieldCraft is on this computer.
@@ -84,10 +98,7 @@ pub(crate) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
         desktop::menu_rows(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Vec::new()
-    }
+    web::menu_rows(app)
 }
 
 /// The workspace id shown now ([`WORKSPACE`]), while the Simulation workspace is.
@@ -97,10 +108,7 @@ pub(crate) fn current_id(app: &SolveApp) -> Option<String> {
         desktop::current_id(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        None
-    }
+    web::active(app).then(|| WORKSPACE.to_owned())
 }
 
 /// The workspace's name in the switcher and the menu.
@@ -115,7 +123,7 @@ pub(crate) fn hide(app: &mut SolveApp) {
         app.dock_workspace.desktop.shown = false;
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = app;
+    web::hide(app);
 }
 
 /// The user saved: the app running inside saves its own work too.
@@ -144,10 +152,7 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
         desktop::command(app, command, v)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, v);
-        Err(format!("{command}: another app opens inside SolidCraft only in the desktop app"))
-    }
+    web::command(app, command, v)
 }
 
 /// Delegate control request `req` (`app.dock.run`, `app.dock.commands`, with `params`) to the app
@@ -203,7 +208,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::show(app, ui);
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, ui);
+    web::show(app, ui);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1093,5 +1098,74 @@ mod desktop {
                 assert!(!offered.contains(&left), "{left} is not offered");
             }
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use serde_json::{Value, json};
+
+    use crate::SolveApp;
+
+    #[derive(Default)]
+    pub(super) struct State {
+        /// Whether the workspace is the one shown (the page runs on, hidden, when it is not).
+        shown: bool,
+    }
+
+    pub(super) fn active(app: &SolveApp) -> bool {
+        app.dock_workspace.web.shown && app.services.web_dock.as_ref().is_some_and(|dock| dock.is_open())
+    }
+
+    pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
+        app.run("app.dock.open", json!({})).map(|_| ())
+    }
+
+    pub(super) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
+        if app.services.web_dock.is_some() { vec![(super::WORKSPACE.to_owned(), super::switcher_name())] } else { Vec::new() }
+    }
+
+    pub(super) fn hide(app: &mut SolveApp) {
+        app.dock_workspace.web.shown = false;
+        if let Some(dock) = &app.services.web_dock {
+            dock.show(false);
+        }
+    }
+
+    pub(super) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Value, String> {
+        let dock = app.services.web_dock.as_ref().ok_or_else(|| format!("{command}: this page cannot open FieldCraft"))?;
+        match command {
+            "app.dock.open" => {
+                dock.open().map_err(|e| format!("{command}: {e}"))?;
+                app.dock_workspace.web.shown = true;
+                Ok(v)
+            }
+            // Ending the page without `session.close` would lose the app's unsaved work.
+            other => Err(format!("{other}: the browser has no docking session to end or run commands in")),
+        }
+    }
+
+    /// The page goes over the part of the viewport SolidCraft's cards, panels and bars leave
+    /// uncovered: they are drawn in SolidCraft's canvas, under the `iframe`, so nothing of
+    /// SolidCraft's can lie over it. Menus and dialogs are left out, so opening one does not resize
+    /// the page; where one meets the page, the page covers it.
+    pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        app.viewport.rect = Some(rect);
+        let free = crate::viewport_layout::free_rect(rect, &crate::shell::persistent_rects(app));
+        let t = solidcraft_theme::Tokens::get();
+        solidcraft_viewport_egui::paint_background(ui.painter(), rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        let Some(dock) = &app.services.web_dock else { return };
+        if !free.is_positive() {
+            // The cards cover the whole viewport: nothing of the page would show.
+            dock.show(false);
+            return;
+        }
+        // A point is `zoom_factor` CSS pixels: eframe's web runner takes the device's pixel ratio
+        // as the native scale.
+        let css = ui.ctx().zoom_factor();
+        let device = ui.ctx().pixels_per_point() / css;
+        dock.place([free.left() * css, free.top() * css, free.width() * css, free.height() * css], device, ui.visuals().dark_mode);
+        dock.show(true);
     }
 }

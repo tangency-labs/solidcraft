@@ -52,6 +52,13 @@ pub(crate) fn covered_rects(app: &SolveApp) -> Vec<Rect> {
     occluding_rects(app, false, false, true)
 }
 
+/// The persistent footprints over the view (cards, panels, bars), without menus, dialogs and
+/// other transient overlays: what the browser's docked page is placed clear of.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn persistent_rects(app: &SolveApp) -> Vec<Rect> {
+    occluding_rects(app, true, false, false)
+}
+
 /// Actual persistent workspace footprints for the shared host. Transient menus
 /// remain input shields, without becoming targets for framing or control placement.
 pub(crate) fn host_usable(app: &SolveApp) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {

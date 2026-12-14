@@ -12,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-14 | | Web, as measured: the guest asks for its bootstrap (`Ready`), the host answers once; the `iframe`'s clipboard is allowed at its creation; `frame-ancestors` needs a header GitHub Pages cannot send; an `iframe` over a canvas-drawn host takes only the part its controls leave free |
 | 2026-12-14 | | `commands` version 2 built: catalogues both ways (`commands.list`, `commands.changed`), runs both ways, long commands with `core.progress` and `core.cancel`; `commands.unknown`, `commands.disabled`, `commands.failed` |
 | 2026-12-14 | | `clipboard` built (paste into the guest, its copies to the host); `session.presentation` and `session.ended`; `layer3d` version 1 has no depth texture, version 2 adds it; `look.refused`, `look.replaced` |
 | 2026-12-14 | | Version 2's transport, envelope and session built on the desktop; version 1's messages moved onto their version 2 methods and notes (`commands` at version 1: `commands.run` without the catalogue); the version 2 session is the one the test reads |
@@ -150,23 +151,38 @@ when the other is gone. It does nothing else: it does not look inside a message.
 The host page shows the guest page in an `iframe` and gives it one port of a `MessageChannel`:
 
 1. The host creates the `iframe` with the guest's URL, from an origin it is configured to dock
-   (`https://fieldcraft.example`), and a fresh random token of 32 bytes.
-2. When the `iframe` has loaded, the host posts one bootstrap message to it with
-   `iframe.contentWindow.postMessage({ craftDock: 2, token }, guestOrigin, [port2])`: the exact
-   guest origin as the target, never `"*"`, so no other page receives the token or the port.
-3. The guest accepts a bootstrap only when `event.source === window.parent` and `event.origin` is
-   one of the host origins it is configured to accept, and takes the port from it. It ignores
-   every other message posted to its window.
-4. From then on every message is one `port.postMessage(envelope)`, a JSON value; nothing goes
+   (`https://fieldcraft.example`). The URL comes from the host's build, never from its page's
+   address, so no link can make the host hand its port to another site.
+2. The guest page, once it listens for the bootstrap, asks for it:
+   `window.parent.postMessage({ craftDock: 2 }, hostOrigin)` for each host origin it accepts (the
+   browser drops the ones that are not its parent's). A wasm page listens long after its `iframe`
+   fires `load` (FieldCraft: `load` at 0.3 s, the app running at 12.6 s), so a bootstrap posted at
+   `load` would be lost.
+3. The host answers the first ask whose `event.source` is the `iframe`'s window and whose
+   `event.origin` is the guest's with one bootstrap and a fresh random token of 32 bytes:
+   `iframe.contentWindow.postMessage({ craftDock: 2, token }, guestOrigin, [port2])`, the exact
+   guest origin as the target, never `"*"`, so no other page receives the token or the port. A
+   later ask (the page loaded again) gets nothing; the session sees the old page go
+   ([Liveness](#liveness)).
+4. The guest accepts a bootstrap only when `event.source === window.parent` and `event.origin` is
+   one of the host origins it is configured to accept, with exactly one port beside it, and takes
+   the port. It ignores every other message posted to its window.
+5. From then on every message is one `port.postMessage(envelope)`, a JSON value; nothing goes
    through `window.postMessage` again.
 
 - Handles do not exist on the web: no message may name one.
 - A browser does not tell a port that the other side is gone, so liveness is the session's
   ([Liveness](#liveness)). A guest page that is being unloaded sends `session.goodbye` from its
   `pagehide` handler, as far as the browser lets it.
-- The guest page sends `Content-Security-Policy: frame-ancestors <host origins>`, so no other site
-  can frame it; the host's `iframe` carries `sandbox="allow-scripts allow-same-origin
-  allow-downloads"` and `allow="clipboard-read; clipboard-write"` only when it agreed `clipboard`.
+- The guest page is served with `Content-Security-Policy: frame-ancestors <host origins>`, so no
+  other site can frame it. It must be a header: browsers ignore `frame-ancestors` in a `<meta>`
+  tag, and GitHub Pages, where both apps' web builds are served today, sends no headers of a
+  site's choosing, so a guest served there can be framed by any site (the bootstrap still goes
+  only to an accepted host).
+- The host's `iframe` carries `sandbox="allow-scripts allow-same-origin allow-downloads"` and
+  `allow="clipboard-read; clipboard-write"`. The browser reads an `iframe`'s permissions policy
+  when its page loads, before any session, so the host gives the clipboard to every guest it docks
+  (it chose the guest's origin), and the guest's page uses it itself ([Clipboard](#clipboard)).
 
 ## Envelope
 
@@ -289,6 +305,10 @@ host  request  session.renew  { token: String }      → {}
 - The host sends a fresh token every 5 minutes. The guest answers once it holds it, and the old
   token stops being accepted at that answer. A guest that misses the renewal keeps its session,
   since the port stays theirs; it only cannot resume with the old token.
+- A token is 32 random bytes from `crypto.getRandomValues`, written as 64 lowercase hex digits. The
+  host accepts the token in force and, while a renewal waits for its answer, the fresh one; a
+  renewal unanswered for as long as liveness waits for a quiet peer (20 seconds) fails, and the
+  old token stays.
 - The token never leaves the two pages: it is not written to storage the guest's origin shares
   with other pages, not put in a URL, not logged.
 - The desktop has no token and no renewal: the channel is inherited by the guest process alone.
@@ -301,6 +321,8 @@ either  request  session.ping  {}      → {}
 
 - On the web each side pings every 5 seconds while the other is quiet; three pings unanswered
   mean the other side is gone, as end of stream does on the desktop.
+- A page answers and sends pings from the port's message event and a timer, never from its
+  drawing: a hidden `iframe` may draw no frames.
 - On the desktop end of stream already says it; a side may still ping, for example to measure the
   other's delay.
 
@@ -627,7 +649,13 @@ composites it and gives it its input.
   The host does not see the guest's input and keeps no shortcut from it, except what the browser
   keeps (its own shortcuts).
 - The host's controls that float over the panel are elements of the host's page above the
-  `iframe` (`z-index`), and `clear` tells the guest to keep its overlays out from under them.
+  `iframe` (`z-index`), and `clear` tells the guest to keep its overlays out from under them. A
+  host that draws its whole interface in one canvas (SolidCraft, egui) has no element to put
+  above the `iframe`: it places the `iframe` only over the part of the panel its persistent
+  controls (cards, panels, bars) leave free, and its menus, dialogs and tooltips that reach into
+  that part are under the guest's page.
+- A hidden `iframe` may get no animation frames, so each side answers `session.ping` from the
+  port's own message event, never from its drawing.
 - A guest canvas is transparent where the guest draws nothing, so a host may lay the `iframe` over
   its own view; the browser blends the two, without depth ([On the web](#on-the-web)).
 

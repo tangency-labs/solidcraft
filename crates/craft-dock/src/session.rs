@@ -1,6 +1,7 @@
 //! Layer 3, the session (docs/docking-protocol.md, Session): the handshake that agrees the
 //! features, liveness, and the ways a session ends. The desktop has no token: the channel is
-//! inherited by the guest process alone.
+//! inherited by the guest process alone. On the web binding ([`Binding::Web`]) the session also
+//! proves the guest with a token it renews, and pings a quiet peer ([`web`]).
 //!
 //! [`Peer`] is one side of a session, host or guest: it numbers and tracks the requests each side
 //! sends and answers each it receives once, answers `session.ping` and what cannot be served (an
@@ -12,14 +13,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::envelope::{self, Cancel, Envelope, Expired, Failure, Incoming, Note, Outgoing, Progress, Request, Response};
-use crate::transport::{MessageSender, Received};
+use crate::transport::{Binding, MessageSender, Received};
 use crate::{Error, Result};
+
+pub mod web;
+
+// `std`'s `Instant` has no clock in the browser's wasm; this one reads `performance.now()` there.
+use web_time::Instant;
 
 /// The protocol this crate speaks. A host refuses a guest of another (`session.protocol`).
 pub const PROTOCOL: u32 = 2;
@@ -82,6 +88,10 @@ pub struct Hello {
     pub protocol: u32,
     pub app: AppInfo,
     pub features: Features,
+    /// The web bootstrap's token, sent back to prove the page is the one the host framed; absent
+    /// on the desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<web::Token>,
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -258,14 +268,53 @@ pub struct Peer<S, K> {
     incoming: Incoming,
     /// When `core.progress` was last sent about each request this side works on.
     progress_sent: HashMap<u64, Instant>,
+    /// What the session adds on the web binding; `None` on the desktop's.
+    web: Option<OnTheWeb>,
+}
+
+/// The session's own state on the web binding.
+struct OnTheWeb {
+    liveness: web::Liveness,
+    token: SessionToken,
+    /// The requests the session sent itself, by id, answered to it and never handed on.
+    own: BTreeMap<u64, Own>,
+}
+
+/// The token, as each side holds it.
+enum SessionToken {
+    /// The host's tokens, and where fresh ones come from (`crypto.getRandomValues`). `None`: the
+    /// host was given no token, and refuses every hello.
+    Host(Option<(web::HostTokens, fn() -> Result<web::Token>)>),
+    /// The guest's, renewed by the host.
+    Guest(Option<web::Token>),
+}
+
+/// A request the session sent itself.
+enum Own {
+    Ping,
+    /// `session.renew`, with the token it carried.
+    Renew(web::Token),
 }
 
 /// The shortest time between two `core.progress` notes about one request.
 const PROGRESS_EVERY: Duration = Duration::from_millis(1000 / envelope::PROGRESS_PER_SECOND as u64);
 
 impl<S: MessageSender, K> Peer<S, K> {
-    /// A host's side, waiting for the guest's `session.hello`.
+    /// A host's side, waiting for the guest's `session.hello`. On the web binding it has no token
+    /// and so refuses every guest: use [`Peer::awaiting_hello_with_token`] there.
     pub fn awaiting_hello(tx: S) -> Self {
+        Self::new(tx, SessionToken::Host(None))
+    }
+
+    /// A host's side on the web binding, waiting for the hello of the page it handed `token` in
+    /// the bootstrap; `fresh` makes the tokens of each renewal.
+    pub fn awaiting_hello_with_token(tx: S, token: web::Token, fresh: fn() -> Result<web::Token>) -> Self {
+        let tokens = web::HostTokens::new(token, Instant::now());
+        Self::new(tx, SessionToken::Host(Some((tokens, fresh))))
+    }
+
+    fn new(tx: S, token: SessionToken) -> Self {
+        let web = (S::BINDING == Binding::Web).then(|| OnTheWeb { liveness: web::Liveness::new(Instant::now()), token, own: BTreeMap::new() });
         Self {
             tx,
             agreed: None,
@@ -274,6 +323,7 @@ impl<S: MessageSender, K> Peer<S, K> {
             outgoing: Outgoing::default(),
             incoming: Incoming::default(),
             progress_sent: HashMap::new(),
+            web,
         }
     }
 
@@ -281,27 +331,52 @@ impl<S: MessageSender, K> Peer<S, K> {
     /// `next` delivers. Returns the side, agreed, and the host's welcome; or why the host refused it
     /// or the handshake broke.
     pub fn hello<H>(tx: S, kind: K, hello: &Hello, mut next: impl FnMut() -> Option<Received<Envelope, H>>) -> Result<(Self, Welcome)> {
-        let mut peer = Self::awaiting_hello(tx);
-        let params = serde_json::to_value(hello).map_err(|e| Error(format!("session.hello did not write: {e}")))?;
-        let request = peer.outgoing.request(kind, HELLO, params, None);
-        let req = request.req;
-        peer.tx.send(&Envelope::Request(request), Vec::new())?;
+        let mut peer = Self::new(tx, SessionToken::Guest(hello.token.clone()));
+        let req = peer.say_hello(kind, hello)?;
         // The host sends nothing before its answer.
-        let outcome = match next() {
+        let welcome = peer.welcomed(req, next())?;
+        Ok((peer, welcome))
+    }
+
+    /// A guest's side whose answer comes later (the browser's port, which cannot be waited on):
+    /// say `hello`, remembered as `kind`; pass the host's first message to [`Peer::welcomed`] with
+    /// the returned request id.
+    pub fn saying_hello(tx: S, kind: K, hello: &Hello) -> Result<(Self, u64)> {
+        let mut peer = Self::new(tx, SessionToken::Guest(hello.token.clone()));
+        let req = peer.say_hello(kind, hello)?;
+        Ok((peer, req))
+    }
+
+    fn say_hello(&mut self, kind: K, hello: &Hello) -> Result<u64> {
+        let params = serde_json::to_value(hello).map_err(|e| Error(format!("session.hello did not write: {e}")))?;
+        let request = self.outgoing.request(kind, HELLO, params, None);
+        let req = request.req;
+        self.tx.send(&Envelope::Request(request), Vec::new())?;
+        Ok(req)
+    }
+
+    /// The guest reads the host's first message, `first`, as the answer to its hello `req`: the
+    /// session runs and the host's welcome is returned; or why the host refused it or the handshake
+    /// broke (`None`: the channel's reader stopped).
+    pub fn welcomed<H>(&mut self, req: u64, first: Option<Received<Envelope, H>>) -> Result<Welcome> {
+        let outcome = match first {
             Some(Received::Message(Envelope::Response(Response { res, outcome }), _)) if res == req => outcome,
             Some(Received::Message(..)) => {
-                let _ = peer.protocol_error::<(), (), H>("a message before the answer to session.hello");
+                let _ = self.protocol_error::<(), (), H>("a message before the answer to session.hello");
                 return Err(Error("the host sent something before it answered session.hello".into()));
             }
             Some(Received::Malformed(reason) | Received::Closed(reason)) => return Err(Error(format!("the host is gone: {reason}"))),
             None => return Err(Error("the channel's reader stopped".into())),
         };
-        peer.outgoing.answered(req);
+        self.outgoing.answered(req);
         let welcome = outcome.map_err(|failure| Error(format!("the host refused this guest: {failure}")))?;
         let welcome: Welcome = serde_json::from_value(welcome).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
-        peer.agreed = Some(welcome.features.clone());
-        peer.set_gate(true);
-        Ok((peer, welcome))
+        self.agreed = Some(welcome.features.clone());
+        self.set_gate(true);
+        if let Some(web) = &mut self.web {
+            web.liveness.heard(Instant::now());
+        }
+        Ok(welcome)
     }
 
     /// Whether the session agreed `feature` at its version or a later one.
@@ -325,7 +400,12 @@ impl<S: MessageSender, K> Peer<S, K> {
             return None;
         }
         let (envelope, handles) = match received {
-            Received::Message(envelope, handles) => (envelope, handles),
+            Received::Message(envelope, handles) => {
+                if let Some(web) = &mut self.web {
+                    web.liveness.heard(Instant::now());
+                }
+                (envelope, handles)
+            }
             Received::Malformed(reason) => return Some(self.protocol_error(&reason)),
             Received::Closed(_) => return Some(self.end("the other side closed its end of the channel")),
         };
@@ -341,6 +421,7 @@ impl<S: MessageSender, K> Peer<S, K> {
                     HELLO => Some(self.protocol_error("session.hello came twice")),
                     PING => self.answer_or_end(req, Ok(serde_json::json!({}))),
                     CLOSE => Some(Inbound::Close { req }),
+                    web::RENEW if matches!(self.web, Some(OnTheWeb { token: SessionToken::Guest(_), .. })) => self.take_renewal(req, params),
                     _ => match R::decode(&method, params) {
                         Ok(request) if !self.speaks(request.requires()) => {
                             let (feature, _) = request.requires();
@@ -351,6 +432,10 @@ impl<S: MessageSender, K> Peer<S, K> {
                         Err(Decode::BadParams(e)) => self.answer_or_end(req, Err(Failure::bad_params(&method, e))),
                     },
                 }
+            }
+            Envelope::Response(Response { res, outcome }) if self.web.as_ref().is_some_and(|web| web.own.contains_key(&res)) => {
+                self.own_answered(res, outcome.is_ok());
+                None
             }
             Envelope::Response(Response { res, outcome }) => match self.outgoing.answered(res) {
                 // A request failed by its deadline: its late answer goes to nobody.
@@ -402,12 +487,112 @@ impl<S: MessageSender, K> Peer<S, K> {
             Envelope::Request(Request { req, method, params, .. }) if method == HELLO => {
                 self.incoming.arrived(req);
                 match serde_json::from_value::<Hello>(params) {
-                    Ok(hello) => Inbound::Hello { req, hello },
+                    Ok(hello) if !self.token_accepted(hello.token.as_ref()) => {
+                        self.refuse(req, Failure::refused(web::BAD_TOKEN, "the hello's token is not the one this host handed the page"))
+                    }
+                    // The token stays with the session: the side is handed the rest.
+                    Ok(hello) => Inbound::Hello { req, hello: Hello { token: None, ..hello } },
                     Err(e) => self.refuse(req, Failure::bad_params(HELLO, e)),
                 }
             }
             _ => self.protocol_error("a message before session.hello"),
         }
+    }
+
+    /// Whether a host accepts a hello's token: on the desktop binding always (it has none); on the
+    /// web's, when it is the host's token in force or the one a renewal sent.
+    fn token_accepted(&self, presented: Option<&web::Token>) -> bool {
+        match &self.web {
+            None => true,
+            Some(OnTheWeb { token: SessionToken::Host(Some((tokens, _))), .. }) => tokens.accepts(presented),
+            Some(_) => false,
+        }
+    }
+
+    /// The guest's side of `session.renew`: hold the fresh token, then answer, at which the host
+    /// stops accepting the old one.
+    fn take_renewal<R, N, H>(&mut self, req: u64, params: Value) -> Option<Inbound<R, N, K, H>> {
+        match serde_json::from_value::<web::Renew>(params) {
+            Ok(web::Renew { token }) => {
+                if let Some(OnTheWeb { token: SessionToken::Guest(held), .. }) = &mut self.web {
+                    *held = Some(token);
+                }
+                self.answer_or_end(req, Ok(serde_json::json!({})))
+            }
+            Err(e) => self.answer_or_end(req, Err(Failure::bad_params(web::RENEW, e))),
+        }
+    }
+
+    /// The answer to a request the session sent itself. A renewal answered in time puts its
+    /// token in force; one answered late, or with a failure, leaves the old one.
+    fn own_answered(&mut self, res: u64, ok: bool) {
+        let Some(web) = &mut self.web else { return };
+        if let (Some(Own::Renew(token)), SessionToken::Host(Some((tokens, _)))) = (web.own.remove(&res), &mut web.token) {
+            if ok {
+                tokens.renewed(&token);
+            } else {
+                tokens.renewal_failed();
+            }
+        }
+    }
+
+    /// On the web binding, what the session does by the clock at `now`: ping a quiet peer, end the
+    /// session when the peer stopped answering, and (the host) renew the token. Call it at
+    /// [`Peer::next_beat`], whether or not the page draws frames.
+    pub fn beat<R, N, H>(&mut self, now: Instant) -> Option<Inbound<R, N, K, H>> {
+        if !self.is_running() {
+            return None;
+        }
+        let web = self.web.as_mut()?;
+        match web.liveness.tick(now) {
+            web::Beat::Gone => return Some(self.end("the other side stopped answering session.ping")),
+            web::Beat::Ping => {
+                if let Err(e) = self.own_request(Own::Ping, PING, serde_json::json!({})) {
+                    return Some(self.end(&format!("the other side stopped listening ({e})")));
+                }
+            }
+            web::Beat::Wait => {}
+        }
+        let Some(OnTheWeb { token: SessionToken::Host(Some((tokens, fresh))), .. }) = &mut self.web else { return None };
+        if tokens.renewal_overdue(now) {
+            tokens.renewal_failed();
+        }
+        if tokens.renewal_due(now) {
+            let renew = match fresh() {
+                Ok(token) => tokens.renew(token, now),
+                Err(e) => {
+                    log::warn!("dock: no fresh token for session.renew, the old one stays: {e}");
+                    tokens.postpone(now);
+                    return None;
+                }
+            };
+            let params = serde_json::to_value(&renew).map_err(|e| Error(format!("{}: {e}", web::RENEW)));
+            if let Err(e) = params.and_then(|params| self.own_request(Own::Renew(renew.token), web::RENEW, params)) {
+                return Some(self.end(&format!("the other side stopped listening ({e})")));
+            }
+        }
+        None
+    }
+
+    /// When [`Peer::beat`] next has something to do; `None` on the desktop binding or once the
+    /// session is over.
+    pub fn next_beat(&self) -> Option<Instant> {
+        let web = self.web.as_ref().filter(|_| self.is_running())?;
+        let renewal = match &web.token {
+            SessionToken::Host(Some((tokens, _))) => Some(tokens.next()),
+            _ => None,
+        };
+        Some(renewal.map_or(web.liveness.next(), |at| at.min(web.liveness.next())))
+    }
+
+    /// Send a request the session tracks itself.
+    fn own_request(&mut self, own: Own, method: &str, params: Value) -> Result<()> {
+        let req = self.outgoing.reserve();
+        self.tx.send(&Envelope::Request(Request { req, method: method.to_owned(), params, timeout_ms: None }), Vec::new())?;
+        if let Some(web) = &mut self.web {
+            web.own.insert(req, own);
+        }
+        Ok(())
     }
 
     /// Start the session: answer the guest's hello `req` with `welcome`, the features `agreed`.
@@ -713,7 +898,7 @@ mod tests {
 
     fn hello(protocol: u32, list: &[(&str, u32)]) -> Hello {
         let app = AppInfo { id: "fieldcraft".into(), name: "FieldCraft".into(), version: "0.10.1".into() };
-        Hello { protocol, app, features: features(list), fields: Map::new() }
+        Hello { protocol, app, features: features(list), token: None, fields: Map::new() }
     }
 
     /// Each feature both list, at the lower version; one only one side lists is off.
@@ -741,6 +926,7 @@ mod tests {
 
     impl MessageSender for Broken {
         type Handle = std::convert::Infallible;
+        const BINDING: Binding = Binding::Desktop;
 
         fn send<M: Serialize>(&mut self, _: &M, _: Vec<Self::Handle>) -> std::io::Result<()> {
             Err(std::io::ErrorKind::BrokenPipe.into())
@@ -756,6 +942,195 @@ mod tests {
         assert!(peer.session_request('p', PING, None).is_err());
         let Inbound::<(), (), char, ()>::Ended { unanswered, .. } = peer.end("gone") else { panic!("the session ends") };
         assert!(unanswered.is_empty(), "the request that did not go is not answered again: {unanswered:?}");
+    }
+
+    /// A web-binding transport that keeps what it sent.
+    #[derive(Clone, Default)]
+    struct WebWire(std::rc::Rc<std::cell::RefCell<Vec<Envelope>>>);
+
+    impl MessageSender for WebWire {
+        type Handle = std::convert::Infallible;
+        const BINDING: Binding = Binding::Web;
+
+        fn send<M: Serialize>(&mut self, message: &M, _: Vec<Self::Handle>) -> std::io::Result<()> {
+            let message = serde_json::to_value(message).and_then(serde_json::from_value).map_err(std::io::Error::other)?;
+            self.0.borrow_mut().push(message);
+            Ok(())
+        }
+    }
+
+    impl WebWire {
+        fn take(&self) -> Vec<Envelope> {
+            std::mem::take(&mut self.0.borrow_mut())
+        }
+    }
+
+    /// No feature messages: these tests are the session's own.
+    #[derive(Debug)]
+    enum Nothing {}
+
+    impl Message for Nothing {
+        fn decode(_: &str, _: Value) -> std::result::Result<Self, Decode> {
+            Err(Decode::Unknown)
+        }
+        fn name(&self) -> &'static str {
+            match *self {}
+        }
+        fn requires(&self) -> (&'static str, u32) {
+            match *self {}
+        }
+        fn params(&self) -> Result<Value> {
+            match *self {}
+        }
+    }
+
+    type WebPeer = Peer<WebWire, ()>;
+    type In = Option<Inbound<Nothing, Nothing, (), std::convert::Infallible>>;
+
+    fn token(byte: u8) -> web::Token {
+        web::Token::from_bytes([byte; web::TOKEN_BYTES])
+    }
+
+    fn fresh() -> Result<web::Token> {
+        Ok(token(2))
+    }
+
+    fn deliver(peer: &mut WebPeer, envelope: Envelope) -> In {
+        peer.receive(Received::Message(envelope, Vec::new()))
+    }
+
+    fn request(req: u64, method: &str, params: Value) -> Envelope {
+        Envelope::Request(Request { req, method: method.to_owned(), params, timeout_ms: None })
+    }
+
+    fn hello_with(token: Option<web::Token>) -> Envelope {
+        let mut hello = hello(PROTOCOL, &[("core", 2)]);
+        hello.token = token;
+        request(1, HELLO, serde_json::to_value(hello).expect("a hello"))
+    }
+
+    /// A guest on the web whose hello (with token 1) the host answered.
+    fn welcomed_guest(wire: &WebWire) -> WebPeer {
+        let mut hello = hello(PROTOCOL, &[("core", 2)]);
+        hello.token = Some(token(1));
+        let (mut guest, req) = WebPeer::saying_hello(wire.clone(), (), &hello).expect("the hello is sent");
+        let welcome = Welcome { app: AppInfo::new("Host", "1"), features: features(&[("core", 2)]), fields: Map::new() };
+        let answer = Envelope::response(req, Ok(serde_json::to_value(welcome).expect("a welcome")));
+        guest.welcomed::<std::convert::Infallible>(req, Some(Received::Message(answer, Vec::new()))).expect("welcomed");
+        wire.take();
+        guest
+    }
+
+    /// On the web a host takes only the hello that carries its bootstrap's token; any other is
+    /// refused with `session.bad_token`.
+    #[test]
+    fn a_web_host_refuses_a_hello_without_its_token() {
+        for presented in [None, Some(token(9))] {
+            let wire = WebWire::default();
+            let mut host = WebPeer::awaiting_hello_with_token(wire.clone(), token(1), fresh);
+            assert!(matches!(deliver(&mut host, hello_with(presented)), Some(Inbound::Ended { .. })));
+            let sent = wire.take();
+            assert!(matches!(&sent[..], [Envelope::Response(Response { res: 1, outcome: Err(f) })] if f.code == web::BAD_TOKEN));
+        }
+        let mut host = WebPeer::awaiting_hello_with_token(WebWire::default(), token(1), fresh);
+        assert!(matches!(deliver(&mut host, hello_with(Some(token(1)))), Some(Inbound::Hello { req: 1, .. })));
+        let mut tokenless = WebPeer::awaiting_hello(WebWire::default());
+        assert!(matches!(deliver(&mut tokenless, hello_with(Some(token(1)))), Some(Inbound::Ended { .. })), "no token, no guest");
+    }
+
+    /// The host renews its token every 5 minutes; the old one is accepted until the guest's answer
+    /// and not after. The guest holds the fresh token before it answers.
+    #[test]
+    fn the_old_token_stops_at_the_guests_answer_to_the_renewal() {
+        let wire = WebWire::default();
+        let mut host = WebPeer::awaiting_hello_with_token(wire.clone(), token(1), fresh);
+        let start = Instant::now();
+        assert!(matches!(deliver(&mut host, hello_with(Some(token(1)))), Some(Inbound::Hello { .. })));
+        host.agree(1, features(&[("core", 2)]), &Welcome { app: AppInfo::new("Host", "1"), features: features(&[("core", 2)]), fields: Map::new() })
+            .expect("agreed");
+        wire.take();
+        let _: In = host.beat(start + web::RENEW_EVERY);
+        let renew = wire.take().into_iter().find_map(|e| match e {
+            Envelope::Request(r) if r.method == web::RENEW => Some(r),
+            _ => None,
+        });
+        let renew = renew.expect("a renewal at 5 minutes");
+        assert_eq!(serde_json::from_value::<web::Renew>(renew.params.clone()).expect("renew params").token, token(2));
+        assert!(host.token_accepted(Some(&token(1))) && host.token_accepted(Some(&token(2))));
+
+        let guest_wire = WebWire::default();
+        let mut guest = welcomed_guest(&guest_wire);
+        assert!(deliver(&mut guest, Envelope::Request(renew.clone())).is_none());
+        assert!(matches!(&guest.web, Some(OnTheWeb { token: SessionToken::Guest(Some(held)), .. }) if *held == token(2)));
+        let answer = guest_wire.take().pop().expect("the guest answers");
+        assert_eq!(answer, Envelope::response(renew.req, Ok(serde_json::json!({}))));
+
+        assert!(deliver(&mut host, answer).is_none(), "the session takes its own answer");
+        assert!(!host.token_accepted(Some(&token(1))) && host.token_accepted(Some(&token(2))));
+    }
+
+    /// A renewal the guest refuses, or leaves unanswered past its time, leaves the old token in
+    /// force; its late answer changes nothing.
+    #[test]
+    fn a_failed_or_late_renewal_keeps_the_old_token() {
+        let renewal = |wire: &WebWire| {
+            wire.take().into_iter().find_map(|e| match e {
+                Envelope::Request(r) if r.method == web::RENEW => Some(r.req),
+                _ => None,
+            })
+        };
+        let start_host = |wire: &WebWire| {
+            let mut host = WebPeer::awaiting_hello_with_token(wire.clone(), token(1), fresh);
+            let _: In = deliver(&mut host, hello_with(Some(token(1))));
+            host.agree(
+                1,
+                features(&[("core", 2)]),
+                &Welcome { app: AppInfo::new("Host", "1"), features: features(&[("core", 2)]), fields: Map::new() },
+            )
+            .expect("agreed");
+            (host, Instant::now())
+        };
+
+        let wire = WebWire::default();
+        let (mut host, start) = start_host(&wire);
+        let _: In = host.beat(start + web::RENEW_EVERY);
+        let req = renewal(&wire).expect("a renewal");
+        let refused = Envelope::response(req, Err(Failure::refused("test.refused", "no")));
+        assert!(deliver(&mut host, refused).is_none());
+        assert!(host.token_accepted(Some(&token(1))) && !host.token_accepted(Some(&token(2))));
+
+        let wire = WebWire::default();
+        let (mut host, start) = start_host(&wire);
+        let sent = start + web::RENEW_EVERY;
+        let _: In = host.beat(sent);
+        let req = renewal(&wire).expect("a renewal");
+        let _: In = host.beat(sent + web::RENEW_ANSWER_WITHIN);
+        assert!(!host.token_accepted(Some(&token(2))), "unanswered in time: the fresh token is dropped");
+        assert!(deliver(&mut host, Envelope::response(req, Ok(serde_json::json!({})))).is_none(), "a late answer is the session's own");
+        assert!(host.token_accepted(Some(&token(1))) && !host.token_accepted(Some(&token(2))));
+    }
+
+    /// A quiet peer is pinged every 5 s; three pings unanswered end the session, and any message
+    /// from the peer resets the count.
+    #[test]
+    fn three_unanswered_pings_end_a_web_session() {
+        let wire = WebWire::default();
+        let mut guest = welcomed_guest(&wire);
+        let start = Instant::now();
+        let pings = |wire: &WebWire| wire.take().iter().filter(|e| matches!(e, Envelope::Request(r) if r.method == PING)).count();
+        for s in [5, 10, 15] {
+            assert!(guest.beat::<Nothing, Nothing, std::convert::Infallible>(start + Duration::from_secs(s)).is_none());
+            assert_eq!(pings(&wire), 1, "a ping at {s} s");
+        }
+        assert!(matches!(guest.beat::<Nothing, Nothing, std::convert::Infallible>(start + Duration::from_secs(20)), Some(Inbound::Ended { .. })));
+        assert!(guest.next_beat().is_none());
+
+        let mut guest = welcomed_guest(&wire);
+        let _: In = guest.beat(Instant::now() + Duration::from_secs(5));
+        let ping = wire.take().pop().expect("a ping");
+        let Envelope::Request(Request { req, .. }) = ping else { panic!("a request") };
+        assert!(deliver(&mut guest, Envelope::response(req, Ok(serde_json::json!({})))).is_none());
+        assert!(guest.next_beat().is_some_and(|next| next > Instant::now() + Duration::from_secs(4)), "heard: the next ping is 5 s away");
     }
 
     /// A feature's handshake fields travel beside the session's, untouched by it.

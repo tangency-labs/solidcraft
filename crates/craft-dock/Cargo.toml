@@ -14,9 +14,30 @@ log = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A monotonic clock that the browser's wasm has too (`performance.now()`); `std`'s elsewhere.
+web-time = { workspace = true }
 # The backends whose textures can be shared between processes: Metal on macOS, Vulkan on Linux and
 # the BSDs, Direct3D 12 on Windows (src/surface/). Each backend's hal API is used directly.
 wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
+
+# The web binding, bootstrap and `iframe` (src/transport/web.rs, src/session/web/, src/iframe.rs).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+  "Crypto",
+  "CssStyleDeclaration",
+  "Document",
+  "Element",
+  "Event",
+  "EventTarget",
+  "HtmlElement",
+  "HtmlIFrameElement",
+  "MessageChannel",
+  "MessageEvent",
+  "MessagePort",
+  "Window",
+] }
 
 # The channel is a Unix socket pair; Linux texture handles travel over it with SCM_RIGHTS.
 [target.'cfg(unix)'.dependencies]

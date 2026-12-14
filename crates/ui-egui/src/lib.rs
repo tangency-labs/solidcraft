@@ -831,6 +831,9 @@ pub struct Services {
     /// None: nothing is sent.
     #[cfg(feature = "usage-stats")]
     pub usage_http: Option<tickets::Http>,
+    /// The browser's docking: another Craft app's page in this page (`dock_workspace`); None:
+    /// the host docks apps as processes (the desktop) or not at all.
+    pub web_dock: Option<Box<dyn dock_workspace::WebDock>>,
     /// Linux: the window system this run uses, `wayland` or `x11` (Preferences shows it, #3083).
     pub window_system: Option<&'static str>,
     /// HTTPS GET to workshop.solidcraft.io with the signature headers, for Workshop links

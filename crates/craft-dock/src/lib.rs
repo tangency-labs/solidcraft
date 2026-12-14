@@ -25,26 +25,46 @@
 //! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
 //! - [`stats`]: frame-rate counters in the log.
 //! - [`app`]: a ready-made shell so one `ui` function runs standalone, hosts, or is hosted.
+//!
+//! In the browser (wasm32) only the layers that do not depend on processes and shared textures
+//! build: the transport (its `web` binding), the envelope, the session (with its web token and
+//! liveness), the protocol and its `commands`, and `iframe`, the presentation on the web.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod app;
 pub mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod design;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod document;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod eframe_guest;
 pub mod envelope;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod guest;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host;
+#[cfg(target_arch = "wasm32")]
+pub mod iframe;
 pub mod input;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod locate;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod look;
 pub mod protocol;
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod stats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod surface;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod surfaces;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tool_sets;
 pub mod transport;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod view;
 
 use std::fmt;
@@ -67,6 +87,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<surface::SurfaceError> for Error {
     fn from(e: surface::SurfaceError) -> Self {
         Error(format!("shared texture: {e}"))
@@ -75,8 +96,22 @@ impl From<surface::SurfaceError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A failed browser call as text: `call` and the browser's message.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn js_failure(call: &str, e: &wasm_bindgen::JsValue) -> String {
+    use wasm_bindgen::JsCast as _;
+    let message = match e.dyn_ref::<js_sys::Error>() {
+        Some(error) => String::from(error.message()),
+        None => e.as_string().unwrap_or_else(|| format!("{e:?}")),
+    };
+    format!("{call}: {message}")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub use guest::{Guest, GuestEvent};
+#[cfg(not(target_arch = "wasm32"))]
 pub use host::{Host, HostConfig, HostEvent};
 pub use protocol::ToolSet;
 pub use session::AppInfo;
+#[cfg(not(target_arch = "wasm32"))]
 pub use transport::desktop::is_docked;
