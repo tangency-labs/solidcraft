@@ -541,7 +541,9 @@ fn continues_g1(
 ///   wall sharply at W and Pass 2's orientation-dependent end-face fallback can extend F3
 ///   through the overhang.
 ///
-/// The walk visits each edge of `chain` at most once.
+/// An empty `notch_remnants` has no surviving chain and returns false. The caller omits
+/// fully consumed B2 edges from the second pass. The walk visits each edge of `chain` at most
+/// once.
 ///
 /// # Errors
 /// Those of the topology lookups, closest-point projections and tangency tests.
@@ -555,7 +557,7 @@ pub fn notch_chain_rolls_over(
     chain: &[EdgeId],
 ) -> Result<bool> {
     if notch_remnants.is_empty() {
-        return Ok(true);
+        return Ok(false);
     }
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut ends_of: BTreeMap<EdgeId, (Option<VertexId>, Option<VertexId>)> = BTreeMap::new();

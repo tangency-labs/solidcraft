@@ -2684,8 +2684,9 @@ fn roll_over(
                 continue;
             };
             if !notch_chain_rolls_over(k, b, r, &mut fresh, pieces, &remnants, &chain)? {
+                // Give up this copy; the caller retains the original four-edge refusal.
                 return Ok(Err(Error::Unsupported(
-                    "a notch roll-over whose convex pass did not leave a smooth roll-over end arc",
+                    solidcore::blend::fillet_corner::p3::MIXED_CORNER_OF_FOUR_EDGES,
                 )));
             }
         }
