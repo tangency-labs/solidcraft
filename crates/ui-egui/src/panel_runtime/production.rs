@@ -1273,7 +1273,148 @@ fn sketch_options_destination(integration: &super::AppPanelRuntime, layout: &Lay
     })
 }
 
+fn reposition_closed_sketch_options(integration: &super::AppPanelRuntime, layout: &Layout, target_zone: Zone) -> PanelResult<Option<Layout>> {
+    let instance = InstanceId::new(Product::SketchOptions.id())?;
+    let Ok(existing) = layout.instance(&instance) else {
+        return Ok(None);
+    };
+    if existing.requested_open {
+        return Ok(None);
+    }
+    let mut next = layout.clone();
+    let kind = PanelKind::new(Product::SketchOptions.kind())?;
+    let spec = integration.runtime().layout().registry().get(&kind)?;
+    let reservations = integration.placement_reservations()?;
+    let browser_left_rank = layout
+        .containing(&InstanceId::new(Product::Browser.id())?)
+        .ok()
+        .filter(|section| section.location.zone() == Zone::Left)
+        .and_then(|section| section.column.as_ref())
+        .and_then(|col| layout.columns.iter().filter(|c| c.zone == Zone::Left).position(|c| &c.id == col));
+    let column_index = match target_zone {
+        Zone::Left => browser_left_rank.map_or_else(|| layout.columns.iter().filter(|c| c.zone == Zone::Left).count(), |rank| rank + 1),
+        _ => layout.columns.iter().filter(|c| c.zone == Zone::Right).count(),
+    };
+    let next_section = next_section_id_with_reservations(&next, &reservations.sections)?;
+    let next_col = next_column_id_with_reservations(&next, &reservations.columns)?;
+    let section_count = next.sections.len();
+    let existing_col = next
+        .instances
+        .iter()
+        .find(|panel| panel.id == instance)
+        .and_then(|panel| panel.memory.column.as_ref())
+        .filter(|col| next.column(col).is_err())
+        .cloned();
+    let col_taken =
+        existing_col.as_ref().is_some_and(|col| next.instances.iter().any(|panel| panel.id != instance && panel.memory.column.as_ref() == Some(col)));
+    let col = existing_col.filter(|_| !col_taken).unwrap_or(next_col);
+    let section_occupied = next.instances.iter().find(|panel| panel.id == instance).is_some_and(|panel| next.section(&panel.memory.section).is_ok());
+    let Some(entry) = next.instances.iter_mut().find(|panel| panel.id == instance) else {
+        return Ok(None);
+    };
+    if section_occupied {
+        entry.memory.section = next_section;
+    }
+    let width = entry.memory.size.width.clamp(spec.min_size.width, spec.max_size.width);
+    entry.memory.location = SectionLocation::Dock { zone: target_zone };
+    entry.memory.section_index = section_count;
+    entry.memory.tab_index = 0;
+    entry.memory.column = Some(col);
+    entry.memory.column_index = column_index;
+    entry.memory.column_width = Some(width);
+    entry.memory.preferred_extent = None;
+    entry.memory.extent_priority = 0;
+    Ok(Some(next))
+}
+
+pub(crate) fn remember_sketch_dialog_side(app: &mut crate::SolveApp) {
+    if let Some(state) = app.panel_runtime.as_ref().and_then(|integration| integration.production.clone())
+        && let Ok(mut snapshot) = state.0.try_borrow_mut()
+    {
+        snapshot.sketch_dialog_side = app.preferences.dialog_side;
+        snapshot.sketch_side_attempt = None;
+    }
+}
+
+pub(crate) fn apply_sketch_dialog_side(app: &mut crate::SolveApp, previous: crate::prefs::DialogSide) {
+    if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
+        return;
+    }
+    if super::app::ensure_production(app).is_err() {
+        return;
+    }
+    if let Some(state) = app.panel_runtime.as_ref().and_then(|integration| integration.production.clone())
+        && let Ok(mut snapshot) = state.0.try_borrow_mut()
+    {
+        snapshot.sketch_dialog_side = previous;
+        snapshot.sketch_side_attempt = None;
+    }
+    let _ = sync_sketch_dialog_side(app);
+}
+
+fn sync_sketch_dialog_side(app: &mut crate::SolveApp) -> PanelResult<()> {
+    if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
+        return Ok(());
+    }
+    let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
+    let Some(state) = integration.production.clone() else { return Ok(()) };
+    let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
+    let dialog_side = app.preferences.dialog_side;
+    if snapshot.sketch_dialog_side == dialog_side {
+        return Ok(());
+    }
+    let target_zone = target_sketch_options_zone(dialog_side);
+    let layout = integration.runtime().layout().layout();
+    let revision = integration.runtime().layout().inspect().revision;
+    let instance = InstanceId::new(Product::SketchOptions.id())?;
+    let Some(panel) = layout.instance(&instance).ok() else {
+        snapshot.sketch_dialog_side = dialog_side;
+        snapshot.sketch_side_attempt = None;
+        return Ok(());
+    };
+    if !panel.requested_open {
+        let Some(next) = reposition_closed_sketch_options(integration, layout, target_zone)? else {
+            return Ok(());
+        };
+        drop(snapshot);
+        return match app.dispatch_panel_layout(LayoutAction::Replace { expected_revision: Some(revision), layout: next }) {
+            Ok(_) => {
+                remember_sketch_dialog_side(app);
+                Ok(())
+            }
+            Err(reason) if matches!(reason.rule, Rule::NoSpace | Rule::Availability) => Ok(()),
+            Err(reason) => Err(reason),
+        };
+    }
+    if sketch_options_on_side(layout, target_zone)? {
+        snapshot.sketch_dialog_side = dialog_side;
+        snapshot.sketch_side_attempt = None;
+        return Ok(());
+    }
+    if !Product::SketchOptions.available(app) {
+        return Ok(());
+    }
+    let attempt = app.universal_panel_frame().map(|frame| (revision, frame.layout.capacity, dialog_side));
+    if attempt.is_none() || snapshot.sketch_side_attempt == attempt {
+        return Ok(());
+    }
+    snapshot.sketch_side_attempt = attempt;
+    drop(snapshot);
+    let destination = sketch_options_destination(integration, layout, target_zone)?;
+    match app
+        .dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations: vec![Mutation::Move { instance, destination }] })
+    {
+        Ok(_) => {
+            remember_sketch_dialog_side(app);
+            Ok(())
+        }
+        Err(reason) if matches!(reason.rule, Rule::NoSpace | Rule::Availability) => Ok(()),
+        Err(reason) => Err(reason),
+    }
+}
+
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
+    sync_sketch_dialog_side(app)?;
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
         return Ok(());
     }

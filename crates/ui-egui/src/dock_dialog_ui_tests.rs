@@ -626,3 +626,36 @@ fn default_right_preserves_left_docked_sketch_options_on_sketch_and_image_tool()
         "default DialogSide::Right must keep left-docked Sketch options on the left when starting Canvas"
     );
 }
+
+#[test]
+fn dialog_side_left_persists_sketch_options_across_new_session() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::panels::{InstanceId, Zone};
+
+    // Session 1: change Dialog default position to Left without ever starting a sketch.
+    let mut h1 = Harness::new();
+    h1.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h1.frames(4);
+    assert_eq!(h1.app.preferences.dialog_side, crate::prefs::DialogSide::Right);
+    h1.call("ui.prefs", json!({"dialog_side": "left"}));
+    let saved = h1.app.prefs();
+
+    // Session 2: fresh app state restored from saved preferences & panel layout before any sketch.
+    let mut h2 = Harness::new();
+    h2.app.load_prefs(&saved);
+    h2.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h2.frames(6);
+    assert_eq!(h2.app.preferences.dialog_side, crate::prefs::DialogSide::Left);
+
+    h2.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h2.frames(8);
+
+    let instance = InstanceId::new(crate::sketch_palette::INSTANCE_ID).unwrap();
+    let zone = h2.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone();
+    assert_eq!(zone, Zone::Left, "Sketch options must open on the left in a new session after saving Left");
+
+    let browser = h2.app.shell.browser.unwrap();
+    let palette = h2.app.viewport.palette_rect.expect("sketch palette must be open during active sketch");
+    assert!(palette.left() >= browser.right() - 1.0, "sketch palette {palette:?} must sit right of browser {browser:?} in the new session");
+}

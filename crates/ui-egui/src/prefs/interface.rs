@@ -735,8 +735,11 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         &[tr!(app, "prefs.left"), tr!(app, "ui.right")],
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) && let Some(side) = sides.get(selected)
+                        && app.preferences.dialog_side != *side
                     {
+                        let previous = app.preferences.dialog_side;
                         app.preferences.dialog_side = *side;
+                        crate::panel_runtime::apply_sketch_dialog_side(app, previous);
                     }
                 });
                 let side_row = tr!(app, "prefs.dialog_side");

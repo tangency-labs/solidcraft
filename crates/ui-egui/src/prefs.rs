@@ -2429,6 +2429,7 @@ fn defaults(app: &mut SolveApp, page: usize) {
     }
     let (msaa, window_system, adapter) = (app.preferences.msaa, app.preferences.window_system.clone(), app.preferences.graphics_adapter.clone());
     let units = app.preferences.default_units.clone();
+    let previous_side = app.preferences.dialog_side;
     reset_preferences(&mut app.preferences, page);
     // A setting the organization's policy sets keeps its value, and the person's own choice stays
     // kept for when the policy goes.
@@ -2455,6 +2456,9 @@ fn defaults(app: &mut SolveApp, page: usize) {
         PAGE_LAYOUT => {
             app.ui.layout = app.preferences.layout;
             app.ui.show_navigation_bar = true;
+            if app.preferences.dialog_side != previous_side {
+                crate::panel_runtime::apply_sketch_dialog_side(app, previous_side);
+            }
         }
         PAGE_ASSISTANT => app.ui.agent_cursor = Default::default(),
         PAGE_TOOLS => app.ui.tool_cursor = false,
@@ -3284,6 +3288,7 @@ impl prefs_window::Host for SolveApp {
         }
         let up = self.preferences.up_axis.clone();
         snapshot.clone().restore_other_preferences(self)?;
+        crate::panel_runtime::remember_sketch_dialog_side(self);
         if self.preferences.up_axis != up {
             up_axis_changed(self);
         }
@@ -5471,6 +5476,7 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
     }
     let units_changed = new.default_units != app.preferences.default_units;
     let up_changed = new.up_axis != app.preferences.up_axis;
+    let previous_side = app.preferences.dialog_side;
     let graphics_changed = new.msaa != app.preferences.msaa
         || new.window_system != app.preferences.window_system
         || new.graphics_adapter != app.preferences.graphics_adapter;
@@ -5484,6 +5490,9 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         app.prefs_window.grants_revision += 1;
     }
     app.preferences = new;
+    if app.preferences.dialog_side != previous_side {
+        crate::panel_runtime::apply_sketch_dialog_side(app, previous_side);
+    }
     crate::plugins::sync_policy(app);
     sync_surface_analysis(app);
     crate::render_workspace::apply_memory_policy(app);
