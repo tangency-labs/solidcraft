@@ -1737,18 +1737,24 @@ impl Curve {
             .collect())
     }
 
-    /// Every point of this curve over `interval` that can be its highest (greatest z): its
-    /// ends, the knots where its tangent breaks ([`Self::tangent_break_knots`]), the points
-    /// where its tangent is level (perpendicular to z) and where a coordinate stops changing
-    /// (`curve::curve::turning`). These are the points [`Self::calculate_tight_bounding_box`]
-    /// takes its top from, so the greatest z among them is the top of the curve's tight box;
-    /// a line's are its ends. For [`crate::query::extreme`], which turns a body so the
-    /// direction it asks along is z.
+    /// Every point of this curve over `interval` that can be its highest along the unit
+    /// `dir`: its ends, the knots where its tangent breaks ([`Self::tangent_break_knots`]),
+    /// the points where its tangent is square to `dir`, and, along +z, where a coordinate
+    /// stops changing (`curve::curve::turning`). Along +z these are the points
+    /// [`Self::calculate_tight_bounding_box`] takes its top from, so the greatest z among
+    /// them is the top of the curve's tight box; along another direction they lack only the
+    /// points where the curve stops while turning back, which the turning points find along an
+    /// axis alone. A line's are its ends. For [`crate::query::extreme`].
     ///
     /// # Errors
     ///
     /// Those of [`Self::calculate_tight_bounding_box`]'s queries.
-    pub(crate) fn top_candidates(&self, k: &Kernel, interval: &Extent1d) -> Result<Vec<Point3>> {
+    pub(crate) fn top_candidates(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        dir: Vec3,
+    ) -> Result<Vec<Point3>> {
         let mut found = Vec::new();
         let mut pt = Vec3::UNDEF;
         eval_keep(k, self, interval.min(), &mut pt)?;
@@ -1762,10 +1768,12 @@ impl Curve {
             eval_keep(k, self, knot, &mut pt)?;
             found.push(pt);
         }
-        self.add_perpendicular_points(k, interval, Vec3::new(0.0, 0.0, 1.0), &mut pt, &mut |p| {
+        self.add_perpendicular_points(k, interval, dir, &mut pt, &mut |p| {
             found.push(p);
         })?;
-        self.add_turning_points(k, interval, &mut pt, &mut |p| found.push(p))?;
+        if dir == Vec3::new(0.0, 0.0, 1.0) {
+            self.add_turning_points(k, interval, &mut pt, &mut |p| found.push(p))?;
+        }
         Ok(found)
     }
 

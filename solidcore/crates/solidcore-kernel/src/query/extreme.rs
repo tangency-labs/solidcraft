@@ -25,12 +25,15 @@
 //! left unsettled and the query refuses ([`QueryFailure::ExtremeUnsettled`]), never naming a
 //! point the box does not prove is the top.
 //!
+//! [`farthest`] answers the same of the greatest distance from a point or a line (module
+//! `distance`), its parts and points in the same terms.
+//!
 //! Where several parts reach the top, [`refine`] keeps those that reach farthest along a further
 //! direction, and [`extreme`] asks up to three directions in turn, each one the earlier ones do
 //! not span: after three, the parts left meet in one point. A part that reached a top offers
 //! itself to the next direction as it is: a point its own level, a whole edge the points its
-//! tight box takes its top from, a whole face its boundary edges (a linear function's greatest
-//! on a flat region is on its boundary), a ring its point farthest along the new direction.
+//! tight box takes its top from, a whole face its boundary edges and the places inside it
+//! that may be its top, a ring its point farthest along the new direction.
 //!
 //! Known limit: on a surface that is none of the analytic kinds above, two equal peaks inside
 //! one face are told apart only by the surface solve, which may return one of them (#20438).
@@ -39,7 +42,8 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`support`], [`Support`], [`Touch`], [`refine`], [`extreme`], [`Extreme`] | (none) |
+//! | [`support`], [`Support`], [`Touch`], [`refine`], [`extreme`], [`Extreme`], [`Measure`] | (none) |
+//! | [`farthest`], [`Centre`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -62,6 +66,13 @@ const OP: &str = "query::extreme";
 
 /// How many points of a level ring are tried for lying in its face.
 const RING_TRIES: u32 = 8;
+
+/// The direction a body is turned to: +z.
+const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+mod distance;
+
+pub use distance::{farthest, Centre};
 
 /// A part of the body that reaches its top along the direction, and where.
 #[derive(Clone, Debug, PartialEq)]
@@ -241,7 +252,7 @@ fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Su
         let Some(curve) = edge.curve.as_ref() else {
             continue;
         };
-        for p in Curve::top_candidates(curve, k, &edge.interval)? {
+        for p in Curve::top_candidates(curve, k, &edge.interval, UP)? {
             if finite3(p) && at_top(p.z) {
                 found.point(Touch::EdgePoint { edge: e, point: p });
             }
@@ -264,7 +275,7 @@ fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Su
             continue;
         };
         let uv_domain = face.uv_domain;
-        for inside in inside_tops(k, &surface, &uv_domain)? {
+        for inside in inside_tops(k, &surface, &uv_domain, UP)? {
             match inside {
                 Inside::Point(p) if finite3(p) && at_top(p.z) => {
                     if face_parameters_at_point(k, b, f, p, zone)?.is_some() {
@@ -272,11 +283,11 @@ fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Su
                     }
                 }
                 Inside::Ring { centre, radius } if at_top(centre.z) => {
-                    if ring_meets_face(k, b, f, centre, radius, zone)? {
+                    if ring_meets_face(k, b, f, centre, UP, radius, zone)? {
                         found.touches.push(Touch::Ring {
                             face: f,
                             centre,
-                            axis: Vec3::new(0.0, 0.0, 1.0),
+                            axis: UP,
                             radius,
                         });
                     }
@@ -327,28 +338,54 @@ const PARALLEL: f64 = 1e-6;
 /// The most directions [`extreme`] takes: after three independent ones one point is left.
 const MOST_DIRECTIONS: usize = 3;
 
-/// Where `b` reaches farthest along `directions[0]`, then, among the parts that reach that
-/// top, farthest along `directions[1]`, then `directions[2]` ([`support`], then [`refine`]).
-/// Each direction must add one the earlier ones do not span: the second is not parallel to the
-/// first, and the third does not lie in their plane. After three such directions the parts
-/// left meet in one point.
+/// What [`extreme`] asks first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Measure {
+    /// The top along a direction ([`support`]): a linear extremum.
+    Along(Vec3),
+    /// The greatest distance from a point or a line ([`farthest`]): a spherical or a
+    /// cylindrical extremum.
+    Farthest(Centre),
+}
+
+/// Where `b` reaches the `first` measure's best: its top along a direction ([`support`]) or
+/// its greatest distance from a point or a line ([`farthest`]). Then, among the parts that
+/// reach it, farthest along `then[0]`, then `then[1]`, then `then[2]` ([`refine`]). Each
+/// direction must add one the earlier ones do not span, the measure's own direction counted
+/// first: the second is not parallel to the first, and the third does not lie in their
+/// plane. After three such directions the parts left meet in one point, so a direction
+/// takes at most two more and a distance at most three.
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for no direction or more than three, a direction of no
-/// length or not finite, a second direction parallel to the first or a third in their plane
-/// (within [`PARALLEL`]), or a tolerance that is not finite and positive; those of
-/// [`support`] and [`refine`].
-pub fn extreme(k: &mut Kernel, b: &mut Brep, directions: &[Vec3], tol: f64) -> Result<Extreme> {
+/// [`SolidError::InvalidInput`] for more directions than that, a direction of no length or
+/// not finite, a second direction parallel to the first or a third in their plane (within
+/// [`PARALLEL`]), a centre not finite, or a tolerance that is not finite and positive; those
+/// of [`support`], [`farthest`] and [`refine`].
+pub fn extreme(
+    k: &mut Kernel,
+    b: &mut Brep,
+    first: Measure,
+    then: &[Vec3],
+    tol: f64,
+) -> Result<Extreme> {
     check_tolerance(tol)?;
-    let ups = independent(directions)?;
-    let Some((&first, rest)) = ups.split_first() else {
-        return Err(SolidError::invalid_input(OP, "no direction given"));
+    let (s, rest) = match first {
+        Measure::Along(direction) => {
+            let mut all = vec![direction];
+            all.extend_from_slice(then);
+            let ups = independent(&all)?;
+            let rest = ups.get(1..).map(<[Vec3]>::to_vec).unwrap_or_default();
+            (support(k, b, direction, tol)?, rest)
+        }
+        Measure::Farthest(centre) => {
+            let rest = independent(then)?;
+            (farthest(k, b, centre, tol)?, rest)
+        }
     };
-    let s = support(k, b, first, tol)?;
     let mut levels = vec![s.level];
     let mut touches = s.touches;
-    for &up in rest {
+    for up in rest {
         let s = refine(k, b, &touches, up, tol)?;
         levels.push(s.level);
         touches = s.touches;
@@ -393,9 +430,9 @@ fn independent(directions: &[Vec3]) -> Result<Vec<Vec3>> {
 /// - a point keeps its own level;
 /// - a whole edge offers the points its tight box takes its top from along `direction`, and
 ///   stays whole where it is level along `direction` too;
-/// - a whole face offers its boundary edges as a whole edge does (the top of a level face's
-///   part along another direction is on its boundary), and stays whole only where it is level
-///   along `direction` too;
+/// - a whole face offers its boundary edges as a whole edge does, and the places inside it
+///   that may be its top along `direction` (a sphere's top, say), and stays whole only where
+///   it is level along `direction` too;
 /// - a ring offers its point farthest along `direction` where that lies in its face (the ends
 ///   of a ring's part inside its face lie on the face's edges, which reached the top too).
 ///
@@ -466,6 +503,7 @@ fn refine_turned(
                 for edge in face_edges(b, face)? {
                     offer_edge(k, b, edge, tol, &mut seen_edges, &mut offers)?;
                 }
+                offer_inside(k, b, face, &mut offers)?;
                 let x = crate::query::face::p3::calculate_tight_bounding_box(k, &*b, face)?;
                 if x.max().z - x.min().z <= tol {
                     offers.push(Offer {
@@ -560,7 +598,7 @@ fn offer_edge(
     let Some(curve) = e.curve.as_ref() else {
         return Ok(());
     };
-    for point in Curve::top_candidates(curve, k, &e.interval)? {
+    for point in Curve::top_candidates(curve, k, &e.interval, UP)? {
         if finite3(point) {
             offers.push(Offer {
                 touch: Touch::EdgePoint { edge, point },
@@ -574,6 +612,45 @@ fn offer_edge(
                 touch: Touch::Edge { edge },
                 level: x.max().z,
             });
+        }
+    }
+    Ok(())
+}
+
+/// What a whole face offers [`refine`] inside it, in the turned frame: the places inside its
+/// surface that may be its top ([`inside_tops`]) and lie in the face. A curved face's top
+/// can be inside it, as a sphere's is.
+fn offer_inside(k: &Kernel, b: &mut Brep, face: FaceId, offers: &mut Vec<Offer>) -> Result<()> {
+    let f = b.face(face)?;
+    let zone = f.tolerance.max(EFF_ZERO_SQRT);
+    let uv_domain = f.uv_domain;
+    let Some(surface) = f.surface.clone() else {
+        return Ok(());
+    };
+    for inside in inside_tops(k, &surface, &uv_domain, UP)? {
+        match inside {
+            Inside::Point(point) if finite3(point) => {
+                if face_parameters_at_point(k, b, face, point, zone)?.is_some() {
+                    offers.push(Offer {
+                        touch: Touch::FacePoint { face, point },
+                        level: point.z,
+                    });
+                }
+            }
+            Inside::Ring { centre, radius } => {
+                if ring_meets_face(k, b, face, centre, UP, radius, zone)? {
+                    offers.push(Offer {
+                        touch: Touch::Ring {
+                            face,
+                            centre,
+                            axis: UP,
+                            radius,
+                        },
+                        level: centre.z,
+                    });
+                }
+            }
+            Inside::Point(_) => {}
         }
     }
     Ok(())
@@ -630,7 +707,14 @@ fn turned<T>(
 /// The rigid map that turns the unit `up` into +z, about the origin: a point's z after it is
 /// `p . up`.
 fn frame_up(up: Vec3) -> Result<Transform> {
-    // A unit vector square to `up`: across the axis `up` is least along.
+    let (x, y) = square_pair(up)?;
+    // `into_plane_frame`'s normal is `x × y`, which is `up`.
+    Transform::into_plane_frame(Vec3::ZERO, x, y)
+}
+
+/// Two unit vectors square to the unit `up` and to each other, `x × y = up`: `x` across the
+/// axis `up` is least along.
+fn square_pair(up: Vec3) -> Result<(Vec3, Vec3)> {
     let across = if up.x.abs() <= up.y.abs() && up.x.abs() <= up.z.abs() {
         Vec3::new(1.0, 0.0, 0.0)
     } else if up.y.abs() <= up.z.abs() {
@@ -638,10 +722,8 @@ fn frame_up(up: Vec3) -> Result<Transform> {
     } else {
         Vec3::new(0.0, 0.0, 1.0)
     };
-    let x = up.cross(across);
-    let y = up.cross(x);
-    // `into_plane_frame`'s normal is `unit(x) × y`, which is `up`.
-    Transform::into_plane_frame(Vec3::ZERO, x, y)
+    let x = up.cross(across).unitize()?;
+    Ok((x, up.cross(x)))
 }
 
 /// `t` taken back from the turned frame by `back`.
@@ -740,11 +822,16 @@ enum Inside {
     Ring { centre: Point3, radius: f64 },
 }
 
-/// The places inside `surface` over `uv_domain` that may be its top along +z (module notes):
-/// none for a plane or a cylinder, a cone's apex, a sphere's top, a torus's top point or top
-/// ring, and the points of the surface's directed maximising solve for any other surface.
-fn inside_tops(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Vec<Inside>> {
-    let up = Vec3::new(0.0, 0.0, 1.0);
+/// The places inside `surface` over `uv_domain` that may be its top along the unit `up`
+/// (module notes): none for a plane or a cylinder, a cone's apex, a sphere's top, a torus's
+/// top point or top ring (square to `up`), and the points of the surface's directed
+/// maximising solve for any other surface.
+fn inside_tops(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    up: Vec3,
+) -> Result<Vec<Inside>> {
     match surface.kind() {
         SurfaceKind::Plane(_) => Ok(Vec::new()),
         SurfaceKind::Cone(cone) => {
@@ -764,7 +851,7 @@ fn inside_tops(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Ve
             let across = up - axis * up.dot(axis);
             let reach = across.length();
             if reach <= EFF_ZERO_SQRT {
-                // The axis runs along +z: the top is the ring at the tube's top.
+                // The axis runs along `up`: the top is the ring at the tube's top.
                 Ok(vec![Inside::Ring {
                     centre: centre + up * t.minor_radius,
                     radius: t.major_radius,
@@ -796,20 +883,22 @@ fn inside_tops(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Ve
     }
 }
 
-/// Whether the level ring about `centre` of `radius` (square to +z) lies in face `f` anywhere:
-/// any of [`RING_TRIES`] points spread round it does.
+/// Whether the ring about `centre` of `radius`, square to the unit `axis`, lies in face `f`
+/// anywhere: any of [`RING_TRIES`] points spread round it does.
 fn ring_meets_face(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     centre: Point3,
+    axis: Vec3,
     radius: f64,
     zone: f64,
 ) -> Result<bool> {
+    let (x, y) = square_pair(axis)?;
     let step = std::f64::consts::TAU / f64::from(RING_TRIES);
     for i in 0..RING_TRIES {
         let angle = step * f64::from(i);
-        let p = centre + Vec3::new(det::cos(angle), det::sin(angle), 0.0) * radius;
+        let p = centre + (x * det::cos(angle) + y * det::sin(angle)) * radius;
         if face_parameters_at_point(k, b, f, p, zone)?.is_some() {
             return Ok(true);
         }
@@ -1002,7 +1091,8 @@ mod tests {
         directions: &[Vec3],
     ) -> Result<Extreme> {
         let mut b = make(k).unwrap();
-        extreme(k, &mut b, directions, TOL)
+        let (&first, then) = directions.split_first().unwrap();
+        extreme(k, &mut b, Measure::Along(first), then, TOL)
     }
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -1093,19 +1183,18 @@ mod tests {
     }
 
     /// A second direction parallel to the first (either way round), a third in the plane of the
-    /// first two, four directions and none at all are refused as input: none could leave one
-    /// point the earlier ones did not.
+    /// first two, and four directions are refused as input: none could leave one point the
+    /// earlier ones did not. After a distance the directions count from the first.
     #[test]
     fn directions_that_cannot_separate_a_tie_are_refused() {
         let mut k = kernel();
         let body = |k: &mut Kernel| create_box(k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0);
         let diagonal = Vec3::new(1.0, 1.0, 0.0);
-        let cases: [&[Vec3]; 5] = [
+        let cases: [&[Vec3]; 4] = [
             &[Z, Z * -2.0],
             &[Z, X, X + Z * 2.0],
             &[X, Y, X + Y * 3.0],
             &[Z, X, Y, diagonal],
-            &[],
         ];
         for directions in cases {
             let e = tops(&mut k, body, directions).unwrap_err();
@@ -1113,6 +1202,14 @@ mod tests {
                 e.kind(),
                 crate::error::ErrorKind::InvalidInput,
                 "{directions:?}: {e}"
+            );
+            let mut b = body(&mut k).unwrap();
+            let centre = Measure::Farthest(Centre::Point(p(0.5, 0.5, 0.5)));
+            let e = extreme(&mut k, &mut b, centre, directions, TOL).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "{directions:?} after a distance: {e}"
             );
         }
     }
