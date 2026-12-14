@@ -7,6 +7,6 @@ crates/doc/src/eval_thread.rs
 crates/doc/src/hole_reference.rs
 crates/doc/src/thread_forms.rs
 crates/engine/src/cosmetic_threads.rs
-crates/kernel/src/backend/threads.rs
-crates/kernel/src/helix.rs
-crates/kernel/src/route/threads.rs
+crates/kernel-solidcore/src/backend/threads.rs
+crates/kernel-solidcore/src/helix.rs
+crates/kernel/src/threads.rs

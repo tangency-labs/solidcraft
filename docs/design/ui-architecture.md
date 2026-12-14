@@ -53,7 +53,7 @@ New shared crate `crates/ui-intent`: toolkit-free, wasm, `serde` + `schemars`, d
   - `Canvas { kind: CanvasKind, data, fallback }` (D7)
 - `validate()` and a published JSON Schema.
 
-`panel-layout::form`/`tool` move into `ui-intent` once the adapter (D17) is in place; `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
+Tool forms and completion actions live in `solidcraft_ui_intent::form` and `solidcraft_ui_intent::tool`. The adapter (D17) uses these form types. `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
 
 ### D2. Snapshot + intent, with an explicit interaction contract
 ```rust
@@ -116,7 +116,7 @@ trait Host {
 Modules change the model only through `cx.run(id, params)`. Command *state* (`checked`, `pressed`) becomes a side table in a new engine file keyed by command id, computed from `Session` **plus a toolkit-free UI overlay** (running tool, open window), replacing `PERSISTENT_COMMANDS`/`shows_pressed`/`command_open`. `CommandInfo` carries it. Not new fields on `CommandSpec` (that file is touched by ~67 open PRs).
 
 ### D7. Canvas is the only escape hatch, and it is fenced
-Inherently drawn things (horizontal timeline strip, motion plot, material spheres, view cube/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
+Inherently drawn things (horizontal timeline strip, motion plot, material spheres, navigator/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
 
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
@@ -166,5 +166,5 @@ A `Field → Node` adapter in `tool_form` builds the borrowed `Field`s each fram
 
 ## 5. Owner decisions (2026-12-05)
 1. **Familiar-layout names** use the real product name followed by "style" (e.g. "SolidWorks style", "Onshape style", "Shapr3D style"). Arrangement only; no icons, labels or text are copied (D4).
-2. **#26033 is retargeted** onto `ui-intent`: after PR-01 lands, it moves `panel-layout::form`/`tool` into `ui-intent` together with its semantic-layout work (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
+2. **#26033 is retargeted** onto `ui-intent`: it brings the tool form types into that crate alongside its semantic layouts (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
 3. **VR (#18712) and iPad (#25639) are not paused.** After the M1 gate their authors are asked to build on the intent queue and `HostCaps`.

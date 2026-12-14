@@ -12,6 +12,10 @@ use super::*;
 
 pub(super) const PREFIX: &str = "plugin.";
 const MAX_ACTIONS: usize = 16;
+/// The height a plugin panel opens at when its manifest names none.
+const DEFAULT_HEIGHT: f32 = 320.0;
+/// The tallest opening height a manifest may ask for; a taller request opens at this height.
+pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 
 #[derive(Default)]
 struct Snapshot {
@@ -20,6 +24,11 @@ struct Snapshot {
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
     listener_failures: BTreeMap<String, String>,
+    /// Each plugin's last failed run, as the window keeps it (#30451).
+    run_failures: solidcraft_engine::plugin::run_failures::RunFailures,
+    /// The failure banners the user closed since the last frame's sync: plugin and the `seq` of
+    /// the failure the banner showed, so a later failure stays shown.
+    dismissed: BTreeSet<(String, u64)>,
 }
 struct QueuedAction {
     document: String,
@@ -137,14 +146,15 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
             model::DockZone::Bottom => Zone::Bottom,
         })
         .ok_or_else(|| error(Rule::Placement, "plugin panel requires a dock zone"))?;
+    let min_height = solidcraft_theme::Tokens::get().control_height;
     Ok(PanelSpec {
         kind: PanelKind::new(instance_for(plugin, panel)?.0)?,
         title_key: "ui.plugin_panel_badge".into(),
         icon: crate::plugin_images::GENERIC.into(),
         allowed_zones,
         default_zone,
-        min_size: Size { width: 240.0, height: solidcraft_theme::Tokens::get().control_height },
-        default_size: Size { width: crate::prefs::DEFAULT_BROWSER_WIDTH, height: 320.0 },
+        min_size: Size { width: 240.0, height: min_height },
+        default_size: Size { width: crate::prefs::DEFAULT_BROWSER_WIDTH, height: default_height(panel.default_height, min_height) },
         max_size: Size { width: MAX_LOGICAL, height: MAX_LOGICAL },
         edge_rule: EdgeRule::None,
         surface: PanelSurface::Translucent,
@@ -155,6 +165,16 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
         header_actions: Vec::new(),
         text_heavy: true,
     })
+}
+
+/// The height a panel opens at: the manifest's request kept between the panel's smallest height
+/// and [`MAX_DEFAULT_HEIGHT`], or [`DEFAULT_HEIGHT`] without a usable request.
+fn default_height(requested: Option<f32>, min_height: f32) -> f32 {
+    match requested.filter(|height| height.is_finite()) {
+        // `max`/`min` rather than `clamp`, which panics when the bounds cross.
+        Some(height) => height.max(min_height).min(MAX_DEFAULT_HEIGHT.max(min_height)),
+        None => DEFAULT_HEIGHT,
+    }
 }
 
 /// Merge writes and capture data once per egui frame. No plugin code runs here.
@@ -171,6 +191,10 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
         snapshot.document = app.session.document_id.clone();
         snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
+        for (plugin, seq) in std::mem::take(&mut snapshot.dismissed) {
+            app.session.plugin_state.run_failures.dismiss(&plugin, seq);
+        }
+        snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         std::mem::take(&mut snapshot.actions)
     };
@@ -206,6 +230,24 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Refresh the plugin panel document snapshot when a design tab switch happens
+/// after this frame's `tick_app`, without running plugin callbacks or layout edits.
+pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()> {
+    let Some(integration) = app.panel_runtime.as_ref().filter(|integration| integration.production.is_some()) else {
+        return Ok(());
+    };
+    let stale = integration.plugins.0.try_borrow().is_ok_and(|snapshot| snapshot.document != app.session.document_id);
+    if !stale {
+        return Ok(());
+    }
+    let panels = app.session.plugin_panels();
+    let mut snapshot = integration.plugins.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
+    snapshot.document = app.session.document_id.clone();
+    snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
+    snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
+    Ok(())
 }
 
 fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot) -> PanelResult<()> {
@@ -273,6 +315,30 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
         .map_err(|_| error(Rule::Lifecycle, "plugin panel visibility borrowed"))?
         .visibility
         .insert(visibility_key, panel.visibility_revision);
+    if open {
+        // Best effort: the panel is open either way.
+        let _ = claim_default_height(app, &InstanceId(id), spec.default_size.height);
+    }
+    Ok(())
+}
+
+/// A side section a plugin panel just got for itself asks for its default height, as if the user
+/// had sized it. A column shares out its height to sized sections first, so without this the new
+/// section next to a section the user sized can be left with only its title bar (#26931).
+fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height: f32) -> PanelResult<()> {
+    let integration = app.panel_runtime.as_ref().ok_or_else(|| error(Rule::Lifecycle, "plugin panel host missing"))?;
+    let layout = integration.runtime.layout().layout();
+    let section = layout.containing(instance)?;
+    if !section.location.zone().side() || section.tabs.len() != 1 || section.preferred_extent.is_some() {
+        return Ok(());
+    }
+    let width = match &section.column {
+        Some(column) => layout.column(column)?.width,
+        None => section.size.width,
+    };
+    let mutation = Mutation::SetSize { section: section.id.clone(), size: Size { width, height } };
+    let revision = integration.runtime.layout().inspect().revision;
+    app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations: vec![mutation] })?;
     Ok(())
 }
 
@@ -359,6 +425,15 @@ impl PanelController for PluginController {
         self.availability(&context.owner, services.models).require()?;
         if let Some(failure) = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.listener_failures.get(&panel.plugin).cloned()) {
             ui.label(tr!("prefs.plugin_listener_failed", error = &failure));
+        }
+        let run_failure = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.run_failures.shown(&panel.plugin).cloned());
+        if let Some(failure) = run_failure
+            && crate::plugin_run_failures::banner(ui, &panel.plugin, &panel.panel.id, &failure)
+            && let Ok(mut snapshot) = self.state.0.try_borrow_mut()
+        {
+            // Hidden at once in every panel of the plugin; the window's record follows at the next sync.
+            snapshot.run_failures.dismiss(&panel.plugin, failure.seq);
+            snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
         }
         let units = panel.units.as_str();
         let mut events = Vec::new();
@@ -458,7 +533,7 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let id = ui.scope_id().with("plugin-tabs");
             let mut active = ui.ctx().data_mut(|data| data.get_temp::<usize>(id).filter(|index| *index < tabs.len()).unwrap_or_default());
             let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_str()).collect();
-            crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() });
+            inset(ui, |ui| crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() }));
             ui.ctx().data_mut(|data| data.insert_temp(id, active));
             if let Some(tab) = tabs.get(active) {
                 draw_above(ui, panel, tab.child, actions, units, depth + 1, below);
@@ -483,16 +558,16 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
                 });
             }
         }
-        model::Widget::Toolbar(buttons) => {
+        model::Widget::Toolbar(buttons) => inset(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for spec in buttons {
                     button(ui, panel, spec, actions);
                 }
             });
-        }
-        model::Widget::Button(spec) => button(ui, panel, spec, actions),
+        }),
+        model::Widget::Button(spec) => inset(ui, |ui| button(ui, panel, spec, actions)),
         model::Widget::Table(spec) => above(ui, below, |ui| table(ui, panel, spec, actions, units)),
-        model::Widget::ItemList(spec) => {
+        model::Widget::ItemList(spec) => inset(ui, |ui| {
             let rows = panel.data.rows(&spec.bind);
             if rows.is_empty() {
                 ui.label(tr!("ui.plugin_panel_empty"));
@@ -527,12 +602,13 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
                     data.insert_temp(selected_id, selected);
                 }
             });
-        }
-        model::Widget::Form(spec) => form(ui, panel, spec, actions, units),
-        model::Widget::Text(text) | model::Widget::EmptyState(text) => {
-            ui.label(text);
-        }
-        model::Widget::Progress(path) => {
+        }),
+        model::Widget::Form(spec) => inset(ui, |ui| form(ui, panel, spec, actions, units)),
+        model::Widget::Text(text) | model::Widget::EmptyState(text) => inset(ui, |ui| {
+            let response = ui.label(text);
+            crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:text:{index}", panel.plugin, panel.panel.id), response.rect);
+        }),
+        model::Widget::Progress(path) => inset(ui, |ui| {
             let amount = match panel.data.get(path) {
                 Some(model::UiValue::Number(value)) => *value,
                 Some(model::UiValue::Integer(value)) => *value as f64,
@@ -541,12 +617,20 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let fraction = amount.clamp(0.0, 1.0) as f32;
             crate::ui_kit::progress(ui, &format!("plugin_panel:{}:{}", panel.plugin, panel.panel.id), fraction);
             ui.label(format!("{:.0} %", fraction * 100.0));
-        }
-        model::Widget::Controls(controls) => kit_controls(ui, panel, controls, actions),
-        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => {
+        }),
+        model::Widget::Controls(controls) => inset(ui, |ui| kit_controls(ui, panel, controls, actions)),
+        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
             ui.label(tr!("ui.plugin_panel_newer"));
-        }
+        }),
     });
+}
+
+/// Draws a widget that is not a table as far from the panel's sides as a table's card is
+/// (`ui_kit::table_custom`'s outer margin), so text, buttons and tables share one left and right
+/// edge instead of only the tables being set in (#29501).
+fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let side = solidcraft_theme::Tokens::get().space_12 as i8;
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(side, 0)).show(ui, add).inner
 }
 
 fn height_id(ui: &egui::Ui, child: u32) -> egui::Id {

@@ -9,6 +9,7 @@ use solidcore_record::brep::Curve;
 
 use crate::mesher::edges::bisect;
 use crate::mesher::size::Rules;
+use crate::tolerance::ToleranceRules;
 use crate::vec::VecExt as _;
 use crate::{MeshTolerance, Result, TessError};
 
