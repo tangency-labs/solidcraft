@@ -1210,12 +1210,9 @@ fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
 /// walls meet beside the top their radical plane was not certified and the move was refused.
 /// A cone r 25 to 10 over 50 with two Ø2.4 x 2.4 bosses at (8, ±y); the top moved up 1.2 is
 /// the frustum to 51.2 (r 9.64 there) plus the two bosses now 1.2 tall:
-/// pi 51.2 / 3 (25² + 25 x 9.64 + 9.64²) + 2 x 1.2 x pi 1.2². Bosses 1.2e-5 apart and bosses
-/// touching build that. Bosses closer than the modelling tolerance but apart, or overlapping
-/// by it, are refused: the offset's rail ends there merge into a vertex the body's check does
-/// not accept, and the refusal says so. Bosses exactly 1e-5 apart are left out: their merged
-/// vertex lands on the check's limit, half the vertex tolerance, and which side it falls is
-/// rounding.
+/// pi 51.2 / 3 (25² + 25 x 9.64 + 9.64²) + 2 x 1.2 x pi 1.2², whether the bosses stand a little
+/// over the modelling tolerance apart, at it, closer, touch, or overlap by it (the overlap is
+/// under 1e-7 mm³).
 #[test]
 fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
     let r = 1.2_f64;
@@ -1232,7 +1229,7 @@ fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
         run(&mut s, "solid.cylinder", json!({"radius": r, "height": 2.4, "base": [8, y, 50], "axis": "Z", "operation": "join", "targets": ["Part"]}));
         s
     };
-    for y in [1.200006, 1.2] {
+    for y in [1.200006, 1.200005, 1.200004, 1.2, 1.199995] {
         let mut s = bosses(y);
         run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 50]], "distance": 1.2}));
         s.refresh();
@@ -1241,11 +1238,6 @@ fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
         assert_eq!(state.bodies.len(), 1, "{y}");
         let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
         assert!((v - want).abs() < want * 1e-9, "{y}: {v} vs {want}");
-    }
-    for y in [1.200004, 1.199995] {
-        let mut s = bosses(y);
-        let e = s.execute("solid.offset_face", &json!({"faces": [[0, 0, 50]], "distance": 1.2})).unwrap_err();
-        assert!(e.to_string().contains("not a manifold solid"), "{y}: {e}");
     }
 }
 
