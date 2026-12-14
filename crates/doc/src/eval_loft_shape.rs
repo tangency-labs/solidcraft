@@ -60,7 +60,7 @@ fn on_section_tolerance(segs: &[Seg2]) -> f64 {
 /// section no longer has.
 pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2], sections: &[ShapeSection]) -> Result<kernel::LoftShape> {
     let connectors = connectors.iter().enumerate().map(|(c, connector)| resolved_connector(c, connector, sections)).collect::<Result<Vec<_>>>()?;
-    Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave) })
+    Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave), ..Default::default() })
 }
 
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
@@ -80,7 +80,7 @@ fn kernel_shape_kept(
             Err(e) => problems.push(e.to_string()),
         }
     }
-    (kernel::LoftShape { connectors: kept, leave: kernel_leave(leave) }, places, problems)
+    (kernel::LoftShape { connectors: kept, leave: kernel_leave(leave), ..Default::default() }, places, problems)
 }
 
 /// The ends as the kernel takes them: none is angle 0 and strength 1.
@@ -562,7 +562,7 @@ fn handles_of(
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -599,6 +599,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
+            } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
+                // An end's continuity (#20545) is measured against its section's extrusion, not
+                // against the loft without it.
+                LeaveRefused::both("an end angle or strength needs both ends of the loft at g0")
             } else if holes {
                 LeaveRefused { angle: Some("a loft through sections with holes takes no end angle yet".into()), strength: None }
             } else {

@@ -83,7 +83,14 @@ impl Provenance for Tag {
 
 /// Where `samples` takes points along an edge: its two ends, then three between, evenly in its
 /// parameter.
-const SAMPLES: [f64; 5] = [0.0, 1.0, 0.25, 0.5, 0.75];
+pub(super) const SAMPLES: [f64; 5] = [0.0, 1.0, 0.25, 0.5, 0.75];
+
+#[cfg(test)]
+thread_local! {
+    /// The points [`moved_at`] sent to the closest-point solve on this thread: the tests count
+    /// the solves the samples spare.
+    pub(super) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Whether `p` and `q` are within `tol` (the kernel's distance; a distance it refuses is not).
 fn near(p: [f64; 3], q: [f64; 3], tol: f64) -> bool {
@@ -96,7 +103,21 @@ fn near(p: [f64; 3], q: [f64; 3], tol: f64) -> bool {
 /// itself, whose end some piece still ends on), and every point it ran through must lie on one of
 /// them (within `tol`). One piece is the edge still whole; more, the edge cut by vertices. Pieces
 /// with no record of where the edge lay have not moved.
+#[cfg(test)]
 pub(super) fn moved(body: &Body, order: &Order, adjacency: &Adjacency, pieces: &[(usize, &[[f64; 3]])], tol: f64) -> bool {
+    moved_at(body, order, adjacency, pieces, tol, &|_, _| None)
+}
+
+/// [`moved`], with `lies(edge, i)`: where result edge `edge` runs now at the `i`th of [`SAMPLES`]
+/// (`None` where it is not at hand), which spares the solve for a point still on its edge.
+pub(super) fn moved_at(
+    body: &Body,
+    order: &Order,
+    adjacency: &Adjacency,
+    pieces: &[(usize, &[[f64; 3]])],
+    tol: f64,
+    lies: &dyn Fn(usize, usize) -> Option<[f64; 3]>,
+) -> bool {
     let Some(at) = pieces.iter().map(|(_, at)| *at).find(|at| at.len() >= 2) else { return false };
     let [a, z, ..] = at else { return false };
     let mut ends: BTreeMap<usize, usize> = BTreeMap::new();
@@ -121,7 +142,18 @@ pub(super) fn moved(body: &Body, order: &Order, adjacency: &Adjacency, pieces: &
     if !span {
         return true;
     }
-    for q in at.iter().skip(2) {
+    for (i, q) in at.iter().enumerate().skip(2) {
+        // An edge still whole whose curve, at the same fraction of its parameter as the tag
+        // took `q` ([`SAMPLES`]), passes within `tol` of it: the edge's point nearest `q` is no
+        // farther, so `q` is on the edge without a solve. On a body with modelled threads every
+        // later cut read their edges this way, about 3,500 solves (41 ms) a hole (#11615).
+        if let [(e, _)] = pieces
+            && lies(*e, i).is_some_and(|p| near(p, *q, tol))
+        {
+            continue;
+        }
+        #[cfg(test)]
+        SOLVES.set(SOLVES.get() + 1);
         // `SmApiEdgeClosestPoint` failing, however it fails, counts as off a piece, as a distance
         // above `tol` does: the face is then Modified, and the operation stands.
         if !pieces.iter().any(|(e, _)| body.edge_closest_point(order, *e, *q).is_ok_and(|c| c.is_some_and(|c| c.distance <= tol))) {
@@ -186,6 +218,14 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
     let tags = ops_on(CALL, &[("brep", result)], || result.carried::<Tag>(&order))?;
     let adjacency = ops_on(CALL, &[("brep", result)], || result.adjacency(&order))?;
     let tol = ops(CALL, || result.tolerance())?;
+    // Where each edge runs now, at the fractions the tags took their points at: read once, the
+    // first time a kept face's edge is checked, for every edge in one pass (`None` where the
+    // kernel answers with an error, which leaves every point to its solve).
+    let now_cell: std::cell::OnceCell<Option<Vec<Vec<[f64; 3]>>>> = std::cell::OnceCell::new();
+    let lies = |edge: usize, sample: usize| -> Option<[f64; 3]> {
+        let samples = now_cell.get_or_init(|| result.edge_samples(&order, &SAMPLES).ok()).as_ref()?;
+        samples.get(edge)?.get(sample).copied()
+    };
 
     // Each face's origins and the boundary edges they had; each edge's origins and points.
     let mut fo: Vec<BTreeSet<Origin>> = Vec::with_capacity(tags.faces.len());
@@ -251,7 +291,9 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
                 }
                 let mut now = BTreeSet::new();
                 for (edge, p) in &pieces {
-                    whole = whole && p.len() == edge_uses.get(&(first.0, *edge)).copied().unwrap_or(0) && !moved(result, &order, &adjacency, p, tol);
+                    whole = whole
+                        && p.len() == edge_uses.get(&(first.0, *edge)).copied().unwrap_or(0)
+                        && !moved_at(result, &order, &adjacency, p, tol, &lies);
                     now.insert(*edge);
                 }
                 if whole && now == *own { Change::Kept } else { Change::Modified }

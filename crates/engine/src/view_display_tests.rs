@@ -187,6 +187,28 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
 }
 
 #[test]
+fn an_arcs_virtual_corner_extension_is_one_dashed_polyline() {
+    // A quarter arc from (6, 0) to (0, 6) and a corner 30 degrees past its end, also on a line:
+    // the arc's extension comes as 5 degree pieces, drawn as one polyline so its dashes run on.
+    let mut sk = Sketch::new();
+    let corner = Vec2::new(-3., 27f64.sqrt());
+    let p = sk.add_point(corner, None).unwrap();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(6., 0.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(-3., 10.), Vec2::new(-3., 8.), None, None, None).unwrap();
+    for c in [arc, line] {
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    let lines = sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, _, _| Vec::new());
+    let ext: Vec<&Vec<Vec3>> =
+        lines.iter().filter(|(_, col, construction)| *col == colors::SKETCH_CONSTRUCTION && *construction).map(|(pts, _, _)| pts).collect();
+    assert_eq!(ext.len(), 2, "one polyline round the arc, one along the line: {ext:?}");
+    assert_eq!(ext[0].len(), 7);
+    assert_eq!(ext[0][0], Vec3::new(corner.x, corner.y, 0.));
+    assert!(ext[0].last().unwrap().dist(Vec3::new(0., 6., 0.)) < 1e-9);
+    assert_eq!(*ext[1], vec![Vec3::new(corner.x, corner.y, 0.), Vec3::new(-3., 8., 0.)]);
+}
+
+#[test]
 fn legacy_paths_match_sampler_wrapper_and_placed_wires_are_unchanged() {
     let mut sk = Sketch::new();
     sk.add_circle(Vec2::new(2., 3.), 1., None, None).unwrap();
@@ -305,6 +327,41 @@ fn colored_components_override_appearances_and_restore_them() {
         assert_eq!(a.color, b.color);
         assert_eq!(a.face_colors, b.face_colors);
     }
+}
+
+/// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
+/// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
+#[test]
+fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Rod"], "color": [220, 60, 40]})).unwrap();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    let cam = Camera::default();
+    let original = scene(&s, &cam).unwrap();
+    assert_eq!(original.meshes[0].color, Rgb(220, 60, 40));
+    assert!(!s.surface_types, "off unless asked for");
+    assert_eq!(s.execute("inspect.surface_types", &json!({})).unwrap()["enabled"], true);
+    assert!(s.surface_types);
+    assert!(s.execute("inspect.surface_types", &json!({"enabled": "yes"})).is_err());
+    let debug = scene(&s, &cam).unwrap();
+    let mesh = &debug.meshes[0];
+    assert_eq!(mesh.color, Palette::DEFAULT.body, "a plane keeps the stock grey, not the body's look");
+    let cylinder = KernelKindColors::DEFAULT.of(2).map(|[r, g, b]| Rgb(r, g, b)).unwrap();
+    let faces = s.execute("model.faces", &json!({"body": "Rod"})).unwrap();
+    let wall = faces["faces"].as_array().unwrap().iter().position(|f| f["surface_type"] == "cylinder").unwrap();
+    assert_eq!(mesh.face_colors, vec![(wall as u32, cylinder, None)], "only the wall has a colour of its own");
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    // A view keeps its own setting, as with the component colours.
+    let shown = s.inspect();
+    assert!(shown.surface_types);
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    s.set_inspect(shown);
+    assert!(s.surface_types, "the view's own setting comes back with it");
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    let restored = scene(&s, &cam).unwrap();
+    assert_eq!(restored.meshes[0].color, original.meshes[0].color);
+    assert_eq!(restored.meshes[0].face_colors, original.meshes[0].face_colors);
 }
 
 #[test]

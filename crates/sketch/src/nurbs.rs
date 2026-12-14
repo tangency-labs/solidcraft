@@ -2,9 +2,9 @@
 //! sketch projects, whose knots need not be evenly spaced and whose weights need not be 1. A
 //! control spline without them is the clamped uniform B-spline over its points.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::bspline::{self, HPoint};
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{Result, SketchError};
 
@@ -31,14 +31,9 @@ fn bad<T>(why: &str) -> Result<T> {
 /// them the first span keeps a control point off the curve. A clamped vector's ends already
 /// repeat `d + 1` times, so inserting them there changes nothing. Exact up to rounding.
 fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> Option<Vec<Vec<HPoint>>> {
-    let (mut k, mut c) = (knots.to_vec(), c.to_vec());
     let mut domain: Vec<f64> = knots.iter().copied().filter(|x| *x >= lo && *x <= hi).collect();
     domain.dedup();
-    for u in domain {
-        while k.iter().filter(|x| **x == u).count() < d {
-            (k, c) = bspline::insert_knot(d, &k, &c, u).ok()?;
-        }
-    }
+    let (k, c) = bspline::insert_to_multiplicity(d, knots, c, &domain, d).ok()?;
     let mut spans = Vec::new();
     for i in d..c.len() {
         if k.get(i)? < k.get(i + 1)? {

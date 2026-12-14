@@ -171,6 +171,38 @@ fn cuts(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Vec<Boundar
     Ok(out)
 }
 
+/// Where the other curves of the sketch meet `seg`, an exact piece not (yet) in the sketch (a
+/// spline's extension past its end, [`super::sketch_extend_freeform`]): each point with the curve
+/// that meets it there. Curve `ci` itself, and the guides it owns, are left out.
+pub(super) fn extension_hits(sk: &Sketch, ci: usize, seg: &Seg2, cmd: &str) -> Result<Vec<(Vec2, usize)>> {
+    let own = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
+    let geo = Geometry::Spans(vec![*seg]);
+    let record = recorded(seg, cmd)?;
+    let mut budget = 1_000_000usize;
+    let mut out = Vec::new();
+    for (oi, curve) in sk.curves.iter().enumerate() {
+        if oi == ci || curve.spline_guide_owner() == Some(own.as_str()) || curve.spline_guide_owner().is_some() {
+            continue;
+        }
+        let mut found = match sk.shape(oi) {
+            Some(support) => support_hits(&geo, &support, curve.infinite, &mut budget, cmd)?,
+            None => {
+                let mut hits = Vec::new();
+                for b in Geometry::new(sk, oi, cmd)?.records(cmd)? {
+                    budget = budget.checked_sub(1).ok_or_else(|| bad(cmd, "intersection work limit exceeded"))?;
+                    hits.extend(record_crossings(&record, &b, cmd)?);
+                }
+                hits
+            }
+        };
+        if let Some((a, b)) = curve.kind.ends() {
+            found.extend([a, b].into_iter().filter_map(|p| sk.point(p)).filter(|q| seg.point_at(seg.closest_param(*q)).dist(*q) < 1e-6));
+        }
+        out.extend(found.into_iter().map(|q| (q, oi)));
+    }
+    Ok(out)
+}
+
 pub(super) fn analytic_cut_points(sk: &Sketch, ci: usize, cmd: &str) -> Result<Vec<(Vec2, usize)>> {
     if !sk.curves.iter().any(|c| c.kind.is_freeform()) {
         return Ok(Vec::new());
@@ -291,10 +323,9 @@ fn picked(cuts: &[Boundary], u: f64, closed: bool, n: f64) -> ([Option<Boundary>
 /// without changing the geometry, including the weights of rational quadratic spans.
 fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<usize>, construction: bool, cmd: &str) -> Result<usize> {
     let first = segs.first().ok_or_else(|| bad(cmd, "empty spline piece"))?;
-    let mut pts = vec![match start {
-        Some(p) => p,
-        None => sk.add_point(first.start(), None)?,
-    }];
+    // The spans' control points, joined at knots held as many times as the degree (a Bézier
+    // spline): the curve exactly.
+    let mut at = vec![first.start()];
     let mut weights = vec![1.0];
     let mut knots = vec![0.0];
     let mut degree = 0;
@@ -311,14 +342,10 @@ fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
         }
         degree = inner.len() + 1;
         for q in inner {
-            pts.push(sk.add_point(q, None)?);
+            at.push(q);
             weights.push(w);
         }
-        let to = if k + 1 == segs.len() { end } else { None };
-        pts.push(match to {
-            Some(p) => p,
-            None => sk.add_point(seg.end(), None)?,
-        });
+        at.push(seg.end());
         weights.push(1.0);
         knots.extend(std::iter::repeat_n(k as f64, degree));
     }
@@ -326,15 +353,53 @@ fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
     if weights.iter().all(|w| *w == 1.0) {
         weights.clear();
     }
+    // Where the spans run on smoothly (a fit spline's pieces, a control spline's spans), their
+    // joints come out: the same curve on as few control points as its smoothness allows, within
+    // rounding of the size of the sketch ([`compact`]).
+    if weights.is_empty() && segs.len() > 1 {
+        (at, knots) = compact(&at, degree, knots);
+    }
+    let last = at.len().saturating_sub(1);
+    let mut pts = Vec::with_capacity(at.len());
+    for (i, q) in at.iter().enumerate() {
+        let given = if i == 0 {
+            start
+        } else if i == last {
+            end
+        } else {
+            None
+        };
+        pts.push(match given {
+            Some(p) => p,
+            None => sk.add_point(*q, None)?,
+        });
+    }
     let degree = degree as u8;
     let nurbs = Nurbs { knots, weights };
     nurbs.check(pts.len(), degree)?;
-    let nurbs = (segs.len() > 1 || !nurbs.weights.is_empty()).then_some(nurbs);
+    let spans = nurbs.knots.windows(2).filter(|w| matches!(w, [a, b] if a < b)).count();
+    let nurbs = (spans > 1 || !nurbs.weights.is_empty()).then_some(nurbs);
     let c = sk.add_curve(CurveKind::Spline { pts, degree, control: true, periodic: false, handles: Vec::new(), nurbs }, None)?;
     if let Some(curve) = sk.curves.get_mut(c) {
         curve.construction = construction;
     }
     Ok(c)
+}
+
+/// The unweighted Bézier spline of control points `at` (each span `degree + 1` of them, sharing
+/// its ends) joined by the kernel with its smooth joints taken out
+/// ([`solidcraft_kernel::curves::join_bezier_pieces`]), the moves' certified bounds within 1e-9 of
+/// the sketch's size: exact but for rounding. As it was (on `knots`) where the kernel refuses.
+fn compact(at: &[Vec2], degree: usize, knots: Vec<f64>) -> (Vec<Vec2>, Vec<f64>) {
+    let size = at.iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
+    let pieces: Vec<Vec<[f64; 2]>> =
+        if degree == 0 { Vec::new() } else { at.windows(degree + 1).step_by(degree).map(|w| w.iter().map(|q| [q.x, q.y]).collect()).collect() };
+    match solidcraft_kernel::curves::join_bezier_pieces(&pieces, 1e-9 * size) {
+        Ok(RecordCurve::Spline { knots, points }) if !pieces.is_empty() && points.len() <= at.len() => {
+            (points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), knots)
+        }
+        _ => (at.to_vec(), knots),
+    }
 }
 
 /// What Trim's hover keeps of a free-form curve while the sketch is unchanged: the cuts are the
@@ -380,6 +445,16 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let closed = geo.closed(sk, ci);
     let mut removed_interval = None;
     let cs: Vec<Boundary> = if let Some(points) = points {
+        // A cut on a point held on the curve (a Divide Curve point) ends both pieces on that
+        // point, as the same cut given `at` does (#30180). A held point the curve cannot place,
+        // or one at an open curve's end, is no cut place: the break goes on without it.
+        let mut held = Vec::new();
+        for (point, at) in boundary_points(sk, ci) {
+            let Ok((u, on)) = geo.project(at, cmd) else { continue };
+            if u.is_finite() && on.dist(at) <= 1e-6 && (closed || (u > 1e-9 && u < n - 1e-9)) {
+                held.push((point, if closed && u >= n - 1e-9 { 0.0 } else { u }, on));
+            }
+        }
         let mut positions = Vec::new();
         for q in points {
             let (u, position) = geo.project(*q, cmd)?;
@@ -387,11 +462,21 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
                 return Err(bad(cmd, "break points must project inside the curve, away from its ends"));
             }
             let parameter = if closed && u >= n - 1e-9 { 0.0 } else { u };
-            positions.push(Boundary { parameter, position, point: None, cutter: None });
+            positions.push(match held.iter().find(|(_, _, at)| at.dist(position) <= 1e-6) {
+                Some(&(point, parameter, position)) => Boundary { parameter, position, point: Some(point), cutter: None },
+                None => Boundary { parameter, position, point: None, cutter: None },
+            });
         }
-        positions.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
-        positions.dedup_by(|a, b| (a.parameter - b.parameter).abs() <= 1e-9);
-        positions
+        // Entries on a held point go first, so a free entry a hair from one gives way to it.
+        positions.sort_by_key(|b| b.point.is_none());
+        let mut kept: Vec<Boundary> = Vec::new();
+        for b in positions {
+            if !kept.iter().any(|k| (k.parameter - b.parameter).abs() <= 1e-9) {
+                kept.push(b);
+            }
+        }
+        kept.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
+        kept
     } else {
         let cuts = trim_cuts(sk, ci, &geo, closed, cmd)?;
         let (pair, interval) = picked(&cuts, geo.project(at, cmd)?.0, closed, n);

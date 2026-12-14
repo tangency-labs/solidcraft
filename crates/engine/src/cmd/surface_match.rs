@@ -72,6 +72,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Session;
+    use cad_geom::det::DetMath;
     use serde_json::json;
     use solidcraft_kernel::api::record::Vec3;
 
@@ -88,7 +89,7 @@ mod tests {
             .edges(boss.size() * 1e-2)
             .unwrap()
             .into_iter()
-            .find(|e| e.length > 25.0 && (e.mid.x.hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
+            .find(|e| e.length > 25.0 && (e.mid.x.det_hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
             .expect("the cylinder has a straight vertical wall seam");
         let (a, b) = (e.points.first().copied(), e.points.last().copied());
         let (a, b) = (a.unwrap_or(e.mid), b.unwrap_or(e.mid));
@@ -103,8 +104,8 @@ mod tests {
         run(s, "sketch.finish", json!({}));
         run(s, "solid.extrude", json!({"sketch": "Round", "distance": 30, "body_name": "Boss"}));
         let seam = picks(s)[0];
-        let a = seam.y.atan2(seam.x);
-        let at = |t: f64| json!([11.0 * t.cos(), 11.0 * t.sin()]);
+        let a = seam.y.det_atan2(seam.x);
+        let at = |t: f64| json!([11.0 * t.det_cos(), 11.0 * t.det_sin()]);
         run(s, "sketch.create", json!({"plane": "XY", "name": "Skirt sketch"}));
         let arc = run(s, "sketch.arc.three_point", json!({"start": at(a), "end": at(a + 60f64.to_radians()), "through": at(a + 30f64.to_radians())}))
             ["created"]["curves"][0]
@@ -115,6 +116,7 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": "Skirt sketch", "curves": [arc], "distance": 30, "body_name": "Skirt"}));
     }
 
+    #[cfg(feature = "solidcore")]
     /// The seam of a matched skirt, measured back off the two bodies: how far the rebuilt boundary
     /// is from the picked seam line, the angle between the two surfaces' normals across it, and
     /// the continuity it holds.
@@ -125,6 +127,7 @@ mod tests {
         solidcraft_kernel::seam_continuity(&made, &target, &picks(s)).unwrap()
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.match`: a skirt meets a cylinder's wall seam at g2; the body keeps its name, undo
     /// and redo move it back and forth, a cold reopen gives the same seam, and what cannot be
     /// matched is refused.

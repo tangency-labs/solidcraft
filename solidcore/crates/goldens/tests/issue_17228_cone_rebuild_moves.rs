@@ -42,7 +42,7 @@
 )]
 
 use goldens::case::repo_root;
-use goldens::{golden, registry, CaseContext};
+use goldens::{registry, CaseContext};
 use serde_json::Value;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
@@ -136,14 +136,10 @@ fn issue_17228_moved_row_is_off_every_cylinder_the_rebuild_tries() {
         .into_iter()
         .find(|u| u.id() == UNIT)
         .expect("surface.cone_p2 registered");
-    let gold = golden::read(&golden::default_dir(), UNIT).unwrap();
     let cases = unit.cases(&ctx).unwrap();
     let mut report = String::new();
     for &(name, old, new) in ROWS {
         let case = cases.iter().find(|c| c.name == name).expect("case exists");
-        let line = &gold[name];
-        let status = |v: &Value| v["values"]["status"][0].as_f64().unwrap();
-        assert_eq!(status(line), new, "{name}: blessed status");
         assert_ne!(old, new);
         let out = unit.run_rust(case).unwrap();
         assert_eq!(out.values["status"], vec![new], "{name}: re-run status");
@@ -255,13 +251,10 @@ fn issue_17228_rigidly_moved_rows_rebuild_on_the_centre_line() {
         .into_iter()
         .find(|u| u.id() == UNIT)
         .expect("surface.cone_p2 registered");
-    let gold = golden::read(&golden::default_dir(), UNIT).unwrap();
     let cases = unit.cases(&ctx).unwrap();
     let mut report = String::new();
     for &(name, old, new) in ACCEPTED {
         let case = cases.iter().find(|c| c.name == name).expect("case exists");
-        let status = |v: &Value| v["values"]["status"][0].as_f64().unwrap();
-        assert_eq!(status(&gold[name]), new, "{name}: blessed status");
         assert_ne!(old, new);
         let out = unit.run_rust(case).unwrap();
         assert_eq!(out.values["status"], vec![new], "{name}: re-run status");

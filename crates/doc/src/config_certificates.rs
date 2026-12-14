@@ -788,7 +788,7 @@ impl Document {
 /// ([`crate::FaceAnchor::moved_frame`]).
 pub fn lineage_frame(body: &ModelBody, plane: &cad_values::Plane, moved: bool) -> Option<cad_values::Plane> {
     let n = plane.normal();
-    let frame = if moved { body.support_frame() } else { body.source_transform };
+    let frame = if moved { body.support_frame() } else { *body.source_transform };
     let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;
@@ -1079,6 +1079,7 @@ mod tests {
     use crate::points::FacePick;
     use crate::{Document, FeatureKind, Model, ModelBody, Operation};
     use Vec3;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
@@ -1140,7 +1141,7 @@ mod tests {
         use Vec2;
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
-        let piece = span.part(0.5 + 2_f64.powi(-30), 0.875);
+        let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
         let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
