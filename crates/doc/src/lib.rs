@@ -312,7 +312,6 @@ pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
-pub use eval::pattern_member_catalogue;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
@@ -355,6 +354,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
+pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use name_lookup::pick_reach;

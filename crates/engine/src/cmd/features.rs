@@ -4976,7 +4976,7 @@ fn finish_pattern(
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { .. }, .. } => CIRCULAR_PATTERN,
             _ => PATH_PATTERN,
         };
-        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true)?;
+        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true, None)?;
         let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);
@@ -5170,7 +5170,9 @@ const PATH_PATTERN: &str = "solid.pattern.path";
 type PatternInput = (Vec<solidcraft_doc::FeatureId>, solidcraft_doc::PatternKind, ResolvedBodies);
 
 /// Resolve command selectors against the unskipped source catalogue. Existing dormant
-/// identities survive an edit, but a new selection must identify a current copy.
+/// identities survive an edit, but a new selection must identify a current copy. `copier` is the
+/// edited Pattern's timeline index (`None` for a new one), which bounds the Moves its seed follows.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn normalize_pattern_exclusions(
     s: &Session,
     kind: &mut FeatureKind,
@@ -5179,6 +5181,7 @@ pub(super) fn normalize_pattern_exclusions(
     previous: Option<&FeatureKind>,
     command: &str,
     world: bool,
+    copier: Option<usize>,
 ) -> Result<()> {
     use solidcraft_doc::{PatternAddress, PatternKind, PatternMember, PatternMemberKey};
     fn exclusions(pattern: &PatternKind) -> (&[PatternAddress], &[PatternMember]) {
@@ -5214,7 +5217,7 @@ pub(super) fn normalize_pattern_exclusions(
     let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &local else {
         return Err(bad(command, "the selection is not a pattern"));
     };
-    let catalogue = solidcraft_doc::pattern_member_catalogue(&s.doc, state, component, pattern, features, bodies, placements)?;
+    let catalogue = solidcraft_doc::pattern_member_catalogue_at(&s.doc, state, component, pattern, features, bodies, placements, copier)?;
     use std::collections::{BTreeMap, BTreeSet};
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Placement<'a> {

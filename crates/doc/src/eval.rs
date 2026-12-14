@@ -25847,7 +25847,7 @@ fn warn_inactive_pattern_skips(doc: &Document, st: &ModelState, f: &Feature, war
     if pattern.skips().is_empty() && skipped_members(pattern).is_empty() {
         return Ok(());
     }
-    let catalogue = pattern_member_catalogue(doc, st, f.component, pattern, features, bodies, placements)?;
+    let catalogue = pattern_member_catalogue_at(doc, st, f.component, pattern, features, bodies, placements, doc.feature_index(f.id))?;
     let groups: std::collections::BTreeSet<_> = catalogue.groups.iter().map(|group| &group.address).collect();
     let members: std::collections::BTreeSet<_> = catalogue.members.iter().map(|choice| &choice.member).collect();
     let inactive = pattern.skips().iter().filter(|address| !groups.contains(address)).count()
@@ -26721,7 +26721,7 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
-pub use pattern_members::pattern_member_catalogue;
+pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
 
 fn pattern_source_at_faces(
     doc: &Document,
@@ -27514,8 +27514,16 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     } else {
         Vec::new()
     };
+    // A Fillet or Chamfer that names its body acts on that body alone, though it has no
+    // targets and keeps the body's producer (#32379 review).
+    let named = match &src.kind {
+        FeatureKind::Fillet { body: Some(b), .. } | FeatureKind::Chamfer { body: Some(b), .. } => Some(b.to_string()),
+        _ => None,
+    };
     let scope = if !made.is_empty() {
         made
+    } else if let Some(b) = named {
+        vec![b]
     } else if !targets.is_empty() {
         targets
     } else {

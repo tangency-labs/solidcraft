@@ -524,3 +524,25 @@ fn a_new_body_keeping_targets_is_mirrored_where_it_is() {
     let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     assert!((min_x(&s, &image) + 25.0).abs() < 1e-6, "{}", min_x(&s, &image));
 }
+
+/// #32379 review: a Fillet that names its body follows that body's Moves alone. The plate's
+/// edge at x = 0 is filleted by name, a second box beside it stays, and the plate alone is moved
+/// by +20, so the filleted edge is at x = 20. Mirrored over x = 70, the copy rounds the plate's
+/// other edge, at x = 120: the plate loses two fillets' worth, 2 (4 - pi) 40 mm^3. Before, the
+/// Fillet's scope was every body made before it, whose Moves differ, so the carry was dropped
+/// and the copy was the image of the drawn edge, at x = 140, off the plate.
+#[test]
+fn a_fillet_naming_its_body_is_mirrored_where_that_body_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"body": "Plate", "radius": 2, "edges": [[0, 20, 10]]}));
+    let fillet = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [20, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [fillet], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}}));
+    let b = s.model.state().body("Plate").map(|b| b.body.clone()).unwrap();
+    let m = solidcraft_kernel::measure(&b).unwrap();
+    let expected = 40_000.0 - 2.0 * (4.0 - std::f64::consts::PI) * 40.0;
+    assert!((m.volume - expected).abs() < 1e-3, "{} vs {expected}", m.volume);
+    assert!((m.bbox.min.x - 20.0).abs() < 1e-6 && (m.bbox.max.x - 120.0).abs() < 1e-6, "{:?}", m.bbox);
+}
