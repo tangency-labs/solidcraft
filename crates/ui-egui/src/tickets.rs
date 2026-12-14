@@ -148,8 +148,8 @@ pub struct Tickets {
     /// The queue folder; None: no queue (reports made offline wait in memory for this run).
     pub queue_dir: Option<PathBuf>,
     memory_queue: Vec<payload::Outgoing>,
-    /// The queue folders this run's dialogs left their reports in, by the dialog's id: going back
-    /// to a form drops its own copies and no others (#26540).
+    /// The queue folders this run's dialogs left their reports in, by the dialog's id: a form sent
+    /// again replaces its own copy and no others (#26540).
     form_kept: Vec<(u64, PathBuf)>,
     /// Queue folders done with that could not be deleted: never sent again in this run.
     dropped: Vec<PathBuf>,
@@ -218,21 +218,30 @@ pub fn send_for(app: &mut SolveApp, mut report: payload::Outgoing, owner: u64) {
     start(app, report, None);
 }
 
-/// Back to the form of dialog `owner` after its report failed to send (#26540). What was typed
-/// is still in the form and goes again from there, so the copy kept for Retry goes: a later Retry
-/// never sends the old text, and sending again never leaves two. Reports kept from other
-/// dialogs or earlier runs stay, even with the same text.
+/// Back to the form of dialog `owner` after its report failed to send (#26540), with what was
+/// typed. The copy kept to send later stays, so closing the form then loses nothing; sending the
+/// form again replaces it ([`drop_kept`]).
 pub fn back_to_form(app: &mut SolveApp, owner: u64) {
     if app.tickets.owner != owner || app.tickets.sending.is_some() {
         return;
     }
     app.tickets.outcome = None;
-    app.tickets.last.take_if(|r| r.form == owner);
-    app.tickets.memory_queue.retain(|r| r.form != owner);
-    let (own, others) = std::mem::take(&mut app.tickets.form_kept).into_iter().partition::<Vec<_>, _>(|(form, _)| *form == owner);
-    app.tickets.form_kept = others;
-    log(app, "back to the form: its copy kept to send later is dropped");
-    for (_, folder) in own {
+    log(app, "back to the form");
+}
+
+/// The queue folders holding copies of form `form`'s report (0: not a form's, so none).
+fn kept_folders(app: &SolveApp, form: u64) -> Vec<PathBuf> {
+    app.tickets.form_kept.iter().filter(|(f, _)| form != 0 && *f == form).map(|(_, folder)| folder.clone()).collect()
+}
+
+/// Form `form`'s report reached the server or is kept anew: its earlier copies go. Reports kept
+/// from other forms or earlier runs stay, even with the same text.
+fn drop_kept(app: &mut SolveApp, form: u64) {
+    if form == 0 {
+        return;
+    }
+    app.tickets.memory_queue.retain(|r| r.form != form);
+    for folder in kept_folders(app, form) {
         forget(app, &folder);
     }
 }
@@ -240,6 +249,7 @@ pub fn back_to_form(app: &mut SolveApp, owner: u64) {
 /// Delete a queue folder that is done with. One that cannot be deleted is logged and never sent
 /// again in this run.
 fn forget(app: &mut SolveApp, folder: &std::path::Path) {
+    app.tickets.form_kept.retain(|(_, f)| f != folder);
     if let Err(e) = queue::remove(folder) {
         // The folder's name only: the log can go with a report, and the path names the account.
         let name = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -262,6 +272,16 @@ pub fn retry(app: &mut SolveApp, owner: u64) {
     }
     app.tickets.owner = owner;
     app.tickets.outcome = None;
+    // This form was sent again and neither arrived nor was kept: what it says now goes, not its
+    // earlier copy still in the queue.
+    let has_older = !kept_folders(app, owner).is_empty() || app.tickets.memory_queue.iter().any(|r| r.form == owner);
+    if owner != 0
+        && has_older
+        && let Some(report) = app.tickets.last.clone().filter(|r| r.form == owner)
+    {
+        start(app, report, None);
+        return;
+    }
     if !app.tickets.memory_queue.is_empty() {
         let report = app.tickets.memory_queue.remove(0);
         start(app, report, None);
@@ -331,12 +351,18 @@ fn keep_for_later(app: &mut SolveApp, s: Sending, why: String) {
     log(app, format!("could not reach the server ({why}); the report is kept"));
     let Sending { report, folder, .. } = s;
     match (folder, app.tickets.queue_dir.clone()) {
-        // It came from the queue: it is still there.
-        (Some(_), _) => {}
+        // It came from the queue: it is still there, and Retry sends it from there.
+        (Some(_), _) => app.tickets.last = None,
         (None, Some(dir)) => {
-            match queue::put(&dir, &report) {
-                Ok(folder) if report.form != 0 => app.tickets.form_kept.push((report.form, folder)),
-                Ok(_) => {}
+            let older = kept_folders(app, report.form);
+            match queue::put(&dir, &report, &older) {
+                // Only now that the new copy is safe does the form's earlier one go.
+                Ok(folder) => {
+                    drop_kept(app, report.form);
+                    if report.form != 0 {
+                        app.tickets.form_kept.push((report.form, folder));
+                    }
+                }
                 Err(e) => {
                     app.tickets.outcome = Some(Outcome::Failed(format!("{why}; and the report could not be kept to send later: {e}")));
                     return;
@@ -346,6 +372,7 @@ fn keep_for_later(app: &mut SolveApp, s: Sending, why: String) {
             app.tickets.last = None;
         }
         (None, None) => {
+            drop_kept(app, report.form);
             app.tickets.memory_queue.push(report);
             app.tickets.last = None;
         }
@@ -368,6 +395,7 @@ fn finish(app: &mut SolveApp, s: Sending) {
     }
     match s.draft {
         Some(draft) => {
+            drop_kept(app, s.report.form);
             log(app, "opened in the browser");
             app.tickets.sent.push(Sent { same: same_report(&s.report), url: draft.url.clone(), at_ms: crate::now_ms() });
             app.tickets.open_url = Some(draft.url.clone());

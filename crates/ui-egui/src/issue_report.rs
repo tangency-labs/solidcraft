@@ -3410,8 +3410,8 @@ mod tests {
     #[test]
     fn ticket_report_that_could_not_be_sent_goes_back_to_its_form_with_what_was_typed() {
         // #26540: after a failed send the window offered only Retry and Copy details. Back to the
-        // form shows what was typed again, and the copy kept for Retry goes, so sending again
-        // keeps one copy, never two. Both ways of keeping it: in memory (the web) and the folder.
+        // form shows what was typed again and the kept copy stays, so closing loses nothing;
+        // sending again replaces it, so there are never two. Both ways of keeping it: in memory (the web) and the folder.
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let frame = |app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| show(app, ui.ctx()));
@@ -3440,7 +3440,7 @@ mod tests {
             if folder {
                 app.tickets.queue_dir = Some(dir.clone());
             }
-            // A report kept earlier, from another window, is not this form's to drop.
+            // A report kept earlier, from another window, is not this form's to replace.
             let other = payload::build(
                 &payload::Form { app: "solidcraft".into(), title: "Shell fails".into(), description: "Too thin".into(), ..Default::default() },
                 payload::Ticks::default(),
@@ -3484,25 +3484,40 @@ mod tests {
             assert_eq!(app.tickets.outcome, None, "the form shows again");
             let ticket = app.issue_report.draft.as_ref().and_then(|d| d.ticket.as_ref()).expect("the window is still open");
             assert_eq!((ticket.form.title.as_str(), ticket.form.description.as_str()), ("Fillet fails", "It refused"));
-            assert_eq!(tickets::queued(&app), 1, "this form's copy went, the other report stays");
-            assert!(app.tickets.last.is_none());
+            assert_eq!(tickets::queued(&app), 2, "both reports still wait");
             if !folder {
                 picture(&mut app, "3-back-to-the-form-1280x720.png", egui::vec2(1280.0, 720.0));
             }
+
+            // Changed, sent again and failed again: one copy of it, the new one.
+            let mut changed = report;
+            changed.ticket["title"] = json!("Fillet fails on a cone");
+            send(&mut app, changed);
             if folder {
-                let kept = tickets::queue::load(&tickets::queue::list(&dir)[0]).unwrap();
-                assert_eq!(kept.ticket["title"], json!("Shell fails"));
+                let mut titles: Vec<_> =
+                    tickets::queue::list(&dir).iter().map(|f| tickets::queue::load(f).unwrap().ticket["title"].clone()).collect();
+                titles.sort_by_key(|t| t.to_string());
+                assert_eq!(titles, [json!("Fillet fails on a cone"), json!("Shell fails")]);
             }
 
-            // Sent again and failed again: still one copy of it.
-            send(&mut app, report);
+            // Back, then Close: the report still waits.
+            tickets::back_to_form(&mut app, id);
+            frame(&mut app, &ctx, Vec::new());
+            let at = crate::scenario::handle_at("dialog:cancel").expect("the form has Close");
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, vec![button(true)]);
+            frame(&mut app, &ctx, vec![button(false)]);
+            frame(&mut app, &ctx, Vec::new());
+            assert!(app.issue_report.draft.is_none(), "the window is closed");
+            assert_eq!(tickets::queued(&app), 2, "closing after going back loses nothing");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
-    /// A report with one picture, sent from form `owner` to a server that cannot be reached.
-    fn keep_report_of(app: &mut SolveApp, ctx: &egui::Context, owner: u64, picture: &[u8]) {
-        let form = payload::Form { app: "solidcraft".into(), title: "Fillet fails".into(), description: "It refused".into(), ..Default::default() };
+    fn report_with_picture(title: &str, picture: &[u8]) -> payload::Outgoing {
+        let form = payload::Form { app: "solidcraft".into(), title: title.into(), description: "It refused".into(), ..Default::default() };
         let mut report = payload::build(&form, payload::Ticks::default(), &evidence_with_design(), "t");
         report.files = vec![payload::File {
             name: "picture.png".into(),
@@ -3512,15 +3527,26 @@ mod tests {
             upload: None,
             done: false,
         }];
-        tickets::send_for(app, report, owner);
+        report
+    }
+
+    /// A report with one picture, sent from form `owner` to a server that cannot be reached.
+    fn keep_report_of(app: &mut SolveApp, ctx: &egui::Context, owner: u64, picture: &[u8]) {
+        tickets::send_for(app, report_with_picture("Fillet fails", picture), owner);
         frames_until(app, ctx, |a| a.tickets.sending.is_none());
         assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Queued(_))), "{:?}", app.tickets.outcome);
     }
 
+    /// The picture of the report Retry sends from form `owner`; sending it stops again.
+    fn retried_picture(app: &mut SolveApp, owner: u64) -> Vec<u8> {
+        tickets::retry(app, owner);
+        app.tickets.sending.take().expect("a report to send").report.files.remove(0).bytes
+    }
+
     #[test]
-    fn ticket_report_back_to_the_form_keeps_another_windows_report_with_the_same_text() {
-        // #26540: two windows sent the same words with different pictures. Back in one drops its
-        // own copy only, also after Retry took a turn; the other keeps its report and picture.
+    fn ticket_report_sent_again_from_its_form_replaces_only_its_own_kept_copy() {
+        // #26540: two windows sent the same words with different pictures. Sending again from one
+        // replaces its own copy, also after Retry took a turn; the other keeps its report.
         for folder in [false, true] {
             let dir = temp_dir("back-same-text");
             let (mut app, _, _, _) = ticket_app(false, None);
@@ -3536,19 +3562,72 @@ mod tests {
             assert_eq!(tickets::queued(&app), 2);
 
             tickets::back_to_form(&mut app, second);
-            assert_eq!(tickets::queued(&app), 1, "only this window's copy went");
-            tickets::retry(&mut app, first);
-            let left = app.tickets.sending.as_ref().expect("the other report is still there to send");
-            assert_eq!(left.report.files[0].bytes, b"first");
+            assert_eq!(tickets::queued(&app), 2, "going back drops nothing");
+            keep_report_of(&mut app, &ctx, second, b"changed");
+            assert_eq!(tickets::queued(&app), 2, "this window's copy was replaced");
+            let mut left = Vec::new();
+            for _ in 0..2 {
+                // Other windows: what is in the queue, one after the other.
+                left.push(retried_picture(&mut app, 0));
+                if folder {
+                    std::fs::remove_dir_all(&tickets::queue::list(&dir)[0]).unwrap();
+                }
+            }
+            left.sort();
+            assert_eq!(left, [b"changed".to_vec(), b"first".to_vec()]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ticket_report_sent_again_keeps_the_old_copy_until_the_new_one_is_safe() {
+        // #26540: sending again from the form and cancelling, or being refused, leaves the copy
+        // kept before; Retry then sends what the form says now. A full queue still takes the new
+        // copy, as it replaces the old one.
+        for folder in [false, true] {
+            let dir = temp_dir("back-until-safe");
+            let (mut app, online, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            let ctx = crate::fonts::test_context();
+            let owner = tickets::new_owner(&mut app);
+            keep_report_of(&mut app, &ctx, owner, b"old");
+            tickets::back_to_form(&mut app, owner);
+
+            tickets::send_for(&mut app, report_with_picture("Fillet fails", b"cancelled"), owner);
+            tickets::cancel(&mut app);
+            assert_eq!(tickets::queued(&app), 1, "cancelled: the old copy stays");
+
+            online.store(true, std::sync::atomic::Ordering::SeqCst);
+            tickets::send_for(&mut app, report_with_picture("REFUSE-ME", b"refused"), owner);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Failed(_))), "{:?}", app.tickets.outcome);
+            assert_eq!(tickets::queued(&app), 1, "refused: the old copy stays");
+            assert_eq!(retried_picture(&mut app, owner), b"refused", "Retry sends what the form says now");
+
+            if folder {
+                online.store(false, std::sync::atomic::Ordering::SeqCst);
+                for _ in 1..tickets::queue::MAX_QUEUED {
+                    tickets::queue::put(&dir, &report_with_picture("Shell fails", b"other"), &[]).unwrap();
+                }
+                keep_report_of(&mut app, &ctx, owner, b"new");
+                assert_eq!(tickets::queued(&app), tickets::queue::MAX_QUEUED);
+                online.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            tickets::send_for(&mut app, report_with_picture("Fillet fails", b"sent"), owner);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(app.tickets.outcome, Some(tickets::Outcome::Opened(draft_page())));
+            assert_eq!(tickets::queued(&app), if folder { tickets::queue::MAX_QUEUED - 1 } else { 0 }, "sent: its kept copy goes");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn ticket_report_back_to_the_form_never_sends_a_copy_it_could_not_delete() {
-        // #26540: the kept copy's folder cannot be changed, so it stays on the disk. Retry must not
-        // send the text the person went back to change, and the log says what was left.
+    fn ticket_report_sent_again_never_sends_an_old_copy_it_could_not_delete() {
+        // #26540: the old copy's folder cannot be changed, so it stays on the disk. Retry must send
+        // the new text only, also after a restart.
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("back-undeletable");
         let (mut app, _, _, _) = ticket_app(false, None);
@@ -3561,13 +3640,16 @@ mod tests {
         allow(0o555);
         let root = std::fs::write(kept.join("probe"), b"").is_ok();
         tickets::back_to_form(&mut app, owner);
+        keep_report_of(&mut app, &ctx, owner, b"new");
         // Root may delete anything: nothing is left to check there.
         if !root {
-            assert_eq!(tickets::queue::list(&dir).len(), 1, "the copy is still on the disk");
-            assert_eq!(app.tickets.outcome, None, "the form shows again");
-            assert_eq!(tickets::queued(&app), 0, "it no longer waits");
-            tickets::retry(&mut app, owner);
-            assert!(app.tickets.sending.is_none(), "the old text is never sent");
+            assert!(kept.join("report.json").is_file(), "the old copy is still on the disk");
+            assert_eq!(tickets::queued(&app), 1, "it no longer waits");
+            let (mut restarted, _, _, _) = ticket_app(false, None);
+            restarted.tickets.queue_dir = Some(dir.clone());
+            assert_eq!(tickets::queued(&restarted), 1, "nor after a restart");
+            assert_eq!(retried_picture(&mut app, 0), b"new");
+            assert!(app.session.log.iter().any(|l| l.contains("could not be deleted")), "{:?}", app.session.log);
             allow(0o755);
         }
         let _ = std::fs::remove_dir_all(&dir);
