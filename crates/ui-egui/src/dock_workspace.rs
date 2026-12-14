@@ -38,6 +38,12 @@ pub const WORKSPACE: &str = "simulation";
 /// Its icon in the switcher and the menu.
 pub const ICON: &str = "display";
 
+/// Who SolidCraft is to an app docked in it, or to the app it is docked in.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_info() -> craft_dock::AppInfo {
+    craft_dock::AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Default)]
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
@@ -183,7 +189,6 @@ mod desktop {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use craft_dock::AppInfo;
     use craft_dock::host::{Host, HostConfig, HostEvent};
     use craft_dock::locate::Known;
     use craft_dock::protocol::{Grid, GridPlane, Look, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
@@ -224,6 +229,8 @@ mod desktop {
         view: Option<ViewState>,
         /// The colours and darkness last given to the app (feature `look`).
         look_key: Option<(u64, bool)>,
+        /// What the user last copied in the app, for this window's clipboard.
+        copied: Option<String>,
         /// A design changed while the app's workspace is hidden, and since when it has held still:
         /// it goes to the app once the user pauses ([`DESIGN_SETTLE`]).
         design_pending: Option<(DesignKey, std::time::Instant)>,
@@ -314,7 +321,7 @@ mod desktop {
         })?;
         close(app);
         let config = HostConfig {
-            app: AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION")),
+            app: super::app_info(),
             // A first guess; the panel tells the app its real size on the first frame it shows.
             width: 800,
             height: 600,
@@ -339,6 +346,7 @@ mod desktop {
             design: None,
             view: None,
             look_key: None,
+            copied: None,
             design_pending: None,
         });
         state.shown = true;
@@ -360,7 +368,7 @@ mod desktop {
         }
     }
 
-    /// How long `app.dock.run` waits for the inside app's reply.
+    /// How long `app.dock.run` waits for the inside app's reply; past it the app is told to stop.
     const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
     /// Run `command` inside the app open in this window and wait for its reply (feature `commands`).
@@ -372,21 +380,15 @@ mod desktop {
             return Err("app.dock.run: no app is open inside SolidCraft (app.dock.open first)".to_owned());
         };
         let label = hosted.known.label;
-        let serial = hosted.host.run(command, params).map_err(|e| format!("app.dock.run: {label}: {e}"))?;
-        let started = std::time::Instant::now();
+        let req = hosted.host.run(command, params, Some(RUN_WAIT)).map_err(|e| format!("app.dock.run: {label}: {e}"))?;
         let mut said = Vec::new();
         let result = loop {
             // The app answers in a pass of its own: while it is shown it waits for the frame it asked
             // for, and this window draws none while it waits here, so grant it.
             hosted.host.begin_frame();
-            if let Some(result) = take_events_until(hosted, &mut said, serial) {
+            // Its answer, its timeout's failure, or the failure of the session ending.
+            if let Some(result) = take_events_until(hosted, &mut said, Some(req)) {
                 break result;
-            }
-            if let Some(reason) = &hosted.stopped {
-                break Err(format!("{label} stopped: {reason}"));
-            }
-            if started.elapsed() > RUN_WAIT {
-                break Err(format!("{label} did not answer within {} s", RUN_WAIT.as_secs()));
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
@@ -412,6 +414,10 @@ mod desktop {
         // layer.
         let shown = state.shown;
         if let Some(hosted) = &mut state.hosted {
+            // What the user copied in the app is on this window's clipboard, as its own copies are.
+            if let Some(text) = hosted.copied.take() {
+                ctx.copy_text(text);
+            }
             hosted.host.set_shown(shown);
             // With its panel hidden the app still runs its passes when it asks, drawing nothing,
             // so it keeps up with the design and the view; on show its first frame is current.
@@ -570,21 +576,20 @@ mod desktop {
 
     fn take_events(hosted: &mut Hosted) -> Said {
         let mut said = Vec::new();
-        let _ = take_events_until(hosted, &mut said, 0);
+        let _ = take_events_until(hosted, &mut said, None);
         said
     }
 
     /// Take in everything the app sent, adding what it says for the status line to `said`; the
-    /// reply to command request `serial` (0: none awaited), once it came, is returned.
-    fn take_events_until(hosted: &mut Hosted, said: &mut Said, serial: u64) -> Option<Result<Value, String>> {
+    /// reply to command request `awaited`, once it came, is returned.
+    fn take_events_until(hosted: &mut Hosted, said: &mut Said, awaited: Option<u64>) -> Option<Result<Value, String>> {
         let events = hosted.host.poll();
-        handle_events(hosted, said, events, serial)
+        handle_events(hosted, said, events, awaited)
     }
 
     /// Handle what the app sent ([`Host::poll`]'s events), adding what it says for the status line
-    /// to `said`; the reply to command request `serial` (0: none awaited), when among them, is
-    /// returned.
-    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, serial: u64) -> Option<Result<Value, String>> {
+    /// to `said`; the reply to command request `awaited`, when among them, is returned.
+    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, awaited: Option<u64>) -> Option<Result<Value, String>> {
         let label = hosted.known.label;
         let mut answer = None;
         for event in events {
@@ -619,10 +624,11 @@ mod desktop {
                     said.push((tr!("ui.dock_design_refused", app = label, reason = &failure.to_string()).to_string(), true));
                 }
                 HostEvent::Design { result: Ok(()), .. } => log::info!("dock: {label} opened the design"),
-                HostEvent::Ran { serial: answered, result } if answered == serial && serial != 0 => {
+                HostEvent::Ran { req, result } if Some(req) == awaited => {
                     answer = Some(result.map_err(|failure| failure.to_string()));
                 }
-                HostEvent::Ran { serial: answered, .. } => log::warn!("dock: {label} answered command {answered}, which nobody waits for"),
+                HostEvent::Ran { req, .. } => log::warn!("dock: {label} answered command request {req}, which nobody waits for"),
+                HostEvent::Copied(text) => hosted.copied = Some(text),
                 // The app's unsaved work and progress are not shown yet: its own panel shows both.
                 HostEvent::Frame | HostEvent::ToolSetsChanged(_) | HostEvent::Modified(_) | HostEvent::Progress(_) => {}
             }
@@ -756,7 +762,7 @@ mod desktop {
         if let Some(serial) = moved {
             let events = hosted.host.wait_for_frame(craft_dock::protocol::Surface::Part(Role::Layer3d), serial, LOCKSTEP_WAIT);
             let mut said = Vec::new();
-            let _ = handle_events(hosted, &mut said, events, 0);
+            let _ = handle_events(hosted, &mut said, events, None);
             tell_later(&mut app.dock_workspace.desktop, said);
         }
         let state = &mut app.dock_workspace.desktop;
