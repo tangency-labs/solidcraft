@@ -74,7 +74,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | kind | what the code builds | class | file |
 |---|---|---|---|
 | plane | the plane moved by d along its normal | exact | `surface/plane/p2.rs` |
-| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex; both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
+| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex, over its own sweep (a face that is part of a turn takes its own cone moved along the axis instead, which holds the edge past the apex, where its neighbours' offsets cut it at every arc, and is refused where an arc past the apex borders a face that does not: `part_cone_past_its_apex`, `offset/offset_executive/p2.rs`; between two plane faces it is tangent to, where its new apex does not reach the floor's offset, it ends there and the two planes meet in a straight mitre below: `cone_mitre`, `offset/offset_executive/step_gaps.rs`); both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
 | sphere | radius r ± d, the net scaled about the centre; below the tolerance: no surface | exact | `surface/sphere.rs` |
 | torus | minor radius ± d, the net scaled and moved back to keep the major radius; below the tolerance: no surface | exact | `surface/torus.rs` |
 | ball patch | the net scaled about the sphere's centre | exact | `surface/ball_patch.rs` |
@@ -789,6 +789,26 @@ break out through it, where the local operation's offset faces would cross loops
 resolve (`LoopCrossing::Unmerged`, `offset_executive/crossing_loops.rs`). Only the static entry
 point (`local_operation_simple`) takes this path; a partial wall, a plane, or a draft that moves a
 wall outward still goes through the local operation.
+
+**A face the drafted faces close off** (#32349). A shelled box's outer sides drafted to lean in as
+far as its inner walls at the top: the top of the walls, trimmed by the drafted planes, shrinks
+until its outer loop meets its inner loop (the local operation refuses the walls as touching,
+`OffsetFailure::WallsTouch`) and, past the inner walls, crosses to the inside of it (the face comes
+out inside out, the check's loop nesting test). The right body has no top there: the walls end
+where the drafted sides cut them, below it, a change of topology the local operation, which only
+extends and trims the faces around the drafted ones, does not make. The part as modelled, drafted
+before the cavity was cut, is built instead: the pocket filled (its faces taken off and the face
+it opens on run on across its mouth), the faces drafted, and the pocket cut again by the prism of
+its floor's loop along the face's normal, from the floor up past the face's plane
+(`offset_faces/pockets.rs`). With O the filled body, P the pocket and W what the draft takes away
+or adds (bounded by the drafted faces and their neighbours, which B and O share but for the face
+P opens on, whose plane is the same), (O − W) − P = B − W, and (O ∪ W) − P = B ∪ W since W lies
+outside O. Only a plain pocket (walls that are planes or cylinders along the face's normal to the
+tolerance over the depth, one flat floor parallel to the face, the pocket touching no other face,
+not even at a vertex, and no face of the body over its mouth within the prism's reach), and only
+after the draft as it stands refuses; the cut must take material and no more than the pocket
+holds. That failing too, the first refusal stands. A wall left within twice the tolerance of the
+drafted side at the top is still refused: the cut's merge fails there.
 
 **A draft into another shell.** A cone or cylinder drafted about the pull sweeps, at each height h
 above its hinge circle, the points whose ψ = atan t − atan((ρ − r0) / h) lies between 0 and the
