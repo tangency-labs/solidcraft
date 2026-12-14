@@ -2916,6 +2916,7 @@ fn a_planar_face_moves_past_the_middle_of_a_block() {
         [6, 12, 8],
     );
     let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
     assert_offset_plane(&b, &o, &record, [15.0, 10.0, 2.0], [0.0, 0.0, 1.0]);
 }
 
