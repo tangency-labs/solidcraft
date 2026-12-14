@@ -376,6 +376,90 @@ fn older_sketch_references_capture_the_saved_assembly_pose() {
     }
 }
 
+/// `Route`, a sketch in the grounded Harness part, projects a circle of a sketch in the hinged Arm.
+fn route_linked_to_a_hinged_arm() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Base", "grounded":true}));
+    run(&mut s, "solid.box", json!({"length":2, "width":2, "height":2, "body_name":"BaseBody"}));
+    run(&mut s, "component.create", json!({"name":"Arm", "parent":"root", "grounded":false}));
+    run(&mut s, "solid.box", json!({"length":2, "width":2, "height":2, "body_name":"ArmBody"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Source"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[10,0], "radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name":"Harness", "parent":"root", "grounded":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Route"}));
+    run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1"}], "projection_link":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type":"revolute", "name":"Hinge", "a":"Base", "b":"Arm",
+        "at":{"occurrence":"Base", "point":[0,0,0], "z":[0,0,1]}}),
+    );
+    s
+}
+
+/// The world centre of the projected circle of sketch `id`, and how many source placements its links keep.
+fn route_circle(s: &Session, id: u64) -> (Vec3, usize) {
+    let state = s.model.state();
+    let ss = state.sketch(id).unwrap();
+    let solidcraft_sketch::CurveKind::Circle { c, .. } = ss.sketch.curves[0].kind else { panic!("expected circle") };
+    let center = ss.plane.to_world(ss.sketch.points[c].pos);
+    let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("expected sketch") };
+    (center, sketch.links.iter().map(|link| link.sketch_placements.len()).sum())
+}
+
+fn check_route_follows_the_hinge(mut s: Session, id: u64) {
+    assert_eq!(s.doc.feature(id).unwrap().component, 0);
+    assert_eq!(route_circle(&s, id).1, 0, "a root sketch keeps no source placement");
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":90}));
+    let (center, _) = route_circle(&s, id);
+    assert!(near(center, Vec3::new(0., 10., 0.)), "{center:?}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "joint.drive", json!({"joint":"Hinge", "value":180}));
+    let (center, pins) = route_circle(&reopened, id);
+    assert!(near(center, Vec3::new(-10., 0., 0.)), "{center:?}");
+    assert_eq!(pins, 0);
+}
+
+#[test]
+fn linked_sketch_moved_into_the_root_follows_the_joint() {
+    let mut s = route_linked_to_a_hinged_arm();
+    let id = s.doc.features.iter().find(|f| f.name == "Route").unwrap().id;
+    // In its part the sketch keeps the Arm where it was when the link was made.
+    assert_eq!(route_circle(&s, id).1, 1);
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":30}));
+    assert!(near(route_circle(&s, id).0, Vec3::new(10., 0., 0.)));
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":0}));
+    run(&mut s, "component.move_features", json!({"features":["Route"], "component":"root"}));
+    check_route_follows_the_hinge(s, id);
+}
+
+#[test]
+fn linked_sketch_pasted_into_the_root_follows_the_joint() {
+    let mut s = route_linked_to_a_hinged_arm();
+    run(&mut s, "timeline.copy", json!({"features":["Route"]}));
+    run(&mut s, "timeline.paste", json!({"component":"root"}));
+    let id = s.doc.features.last().unwrap().id;
+    check_route_follows_the_hinge(s, id);
+}
+
+#[test]
+fn saved_root_sketch_with_a_source_placement_builds_as_saved() {
+    // Designs saved before #27441 can hold a root sketch that kept its source placement.
+    // Opening one changes nothing: the sketch reads its source where the placement says.
+    let s = route_linked_to_a_hinged_arm();
+    let id = s.doc.features.iter().find(|f| f.name == "Route").unwrap().id;
+    let mut doc = (*s.doc).clone();
+    doc.feature_mut(id).unwrap().component = 0;
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert_eq!(route_circle(&reopened, id).1, 1);
+    run(&mut reopened, "joint.drive", json!({"joint":"Hinge", "value":90}));
+    let (center, pins) = route_circle(&reopened, id);
+    assert!(near(center, Vec3::new(10., 0., 0.)), "{center:?}");
+    assert_eq!(pins, 1);
+}
+
 #[test]
 fn pasting_a_captured_plane_and_its_sketch_applies_the_paste_transform_once() {
     let mut s = knob_from_linked_sketch(true);

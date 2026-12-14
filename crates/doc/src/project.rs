@@ -160,6 +160,14 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
     Ok(())
 }
 
+/// A sketch in the root reads every source at its live placement. A sketch that is moved or pasted
+/// there gives up the relationships captured in the part it came from.
+pub fn release_link_sketch_placements(sketch: &mut Sketch) {
+    for link in &mut sketch.links {
+        link.sketch_placements.clear();
+    }
+}
+
 /// `st` is already in the author's current frame. Correct only the source planes read by this
 /// link, from their current relative placement to the one captured with the link. Their solved
 /// curves and points remain live. Each link starts from `st`, so separately picked contexts do
