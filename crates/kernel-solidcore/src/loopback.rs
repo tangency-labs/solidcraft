@@ -637,6 +637,22 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
     }
 
+    fn offset_surface(&self, body: &dyn HeldBody, faces: &[u64], distance: f64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::offset_faces(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
+    }
+
+    fn mutual_trim(
+        &self,
+        a: &dyn HeldBody,
+        b: &dyn HeldBody,
+        keep_a: solidcraft_kernel_api::TrimKeep<'_>,
+        keep_b: solidcraft_kernel_api::TrimKeep<'_>,
+        extend: bool,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Arc<dyn HeldBody>), BackendError>> {
+        let made = crate::mutual_trim(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend);
+        Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
+    }
+
     fn revolve_curves(
         &self,
         profile: &[solidcraft_kernel_api::ProfileCurve],
@@ -741,6 +757,27 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
                 .map(|bodies| bodies.into_iter().map(Self::hold_made).collect())
                 .map_err(BackendError::from),
         )
+    }
+
+    fn sweep_points(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        path: &solidcraft_kernel_api::PointPath,
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep_points(plane, region, path, options))
+    }
+
+    fn mirror_symmetric(
+        &self,
+        parts: &[&dyn HeldBody],
+        origin: solidcore_record::Vec3,
+        normal: solidcore_record::Vec3,
+    ) -> Option<Result<bool, BackendError>> {
+        let own: Vec<&Body> = parts.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Some(crate::ops::mirror_symmetric(&own, origin, normal).map_err(BackendError::from))
     }
 
     fn sweep_helix(

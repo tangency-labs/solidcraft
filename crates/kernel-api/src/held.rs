@@ -1186,6 +1186,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
+    /// onto its surface's offset by `distance` along its outward normal and stitched where the
+    /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
+    /// edge they come apart); a distance of zero copies the faces. Held by this kernel, with its
+    /// history over `[body]` (each face the offset of the face it came from). `None`: the router
+    /// runs solidcore's.
+    fn offset_surface(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[u64],
+        _distance: f64,
+        _tolerance: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces of `body` nearest `at` moved `distance` along their normals, held by this kernel
     /// with its history over `[body]`. `None`: the router runs solidcore's.
     fn offset_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -1244,6 +1260,26 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _region: &crate::Region2,
         _helix: &crate::Helix<'_>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `region` on `plane` swept along `path`, a path through 3D sketch curves (each spline
+    /// exactly, each polyline as its lines), as `options` say, held by this kernel, with its
+    /// history over no operands. `None`: the router runs solidcore's.
+    fn sweep_points(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _path: &crate::PointPath,
+        _options: &crate::SweepOptions,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Whether the material of `parts`, bodies this kernel holds placed in one frame, is its own
+    /// mirror image in the plane through `origin` square to `normal`, decided on their faces and
+    /// edges ([`crate::Modelling::mirror_symmetric`]). `None`: the router asks solidcore.
+    fn mirror_symmetric(&self, _parts: &[&dyn HeldBody], _origin: crate::Vec3, _normal: crate::Vec3) -> Option<Result<bool, BackendError>> {
         None
     }
 
@@ -1473,6 +1509,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _tool: &HeldSplitTool<'_>,
         _keep: crate::TrimKeep<'_>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
+    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
+    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
+    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
+    /// router runs solidcore's.
+    fn mutual_trim(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
         None
     }
 
