@@ -9019,6 +9019,255 @@ fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() 
     opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-before-31891.sc");
 }
 
+/// #21347: emboss on a face that reaches a pole, and on other freeform faces.
+mod dome_emboss {
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
+    use serde_json::json;
+    use solidcraft_kernel::PointClass;
+
+    use super::{run, volume};
+    use crate::Session;
+
+    fn dome() -> Session {
+        dome_of(json!({"points": [[20, 0], [20, 20], [10, 30], [0, 30]]}))
+    }
+
+    /// The solid turned from a control point spline of `spline`, closed along the axis.
+    fn dome_of(spline: serde_json::Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+        run(&mut s, "sketch.spline.control_point", spline);
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "y", "operation": "new", "body_name": "Dome"}));
+        s
+    }
+
+    /// The dome's surface where its profile is at `t`, turned `turn` radians about the axis: the
+    /// profile's cubic Bezier, exactly.
+    fn on_dome(t: f64, turn: f64) -> Vec3 {
+        let (a, b) = (1.0 - t, t);
+        let w = [a * a * a, 3.0 * a * a * b, 3.0 * a * b * b, b * b * b];
+        let (r, z) =
+            [[20.0, 0.0], [20.0, 20.0], [10.0, 30.0], [0.0, 30.0]].iter().zip(w).fold((0.0, 0.0), |(r, z), (p, w)| (r + w * p[0], z + w * p[1]));
+        Vec3::new(r * turn.det_cos(), r * turn.det_sin(), z)
+    }
+
+    /// The point of `body`'s faces nearest `near`.
+    fn nearest_on(s: &Session, body: &str, near: Vec3) -> Vec3 {
+        let b = s.model.state().body(body).unwrap().body.clone();
+        let faces: Vec<usize> = (0..b.face_count()).collect();
+        solidcraft_kernel::point_closest(near, &b, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().to
+    }
+
+    /// Rectangles between each pair of `corners` on the plane `plane`, embossed 1 mm onto the face
+    /// of `body` picked at `at`: what they add to the volume, or the refusal.
+    fn emboss_mark(s: &mut Session, plane: serde_json::Value, corners: &[[f64; 2]], body: &str, at: Vec3) -> Result<f64, String> {
+        let before = volume(s);
+        run(s, "sketch.create", json!({"plane": plane, "name": "Mark"}));
+        for c in corners.chunks(2) {
+            run(s, "sketch.rectangle.two_point", json!({"p0": c[0], "p1": c[1]}));
+        }
+        run(s, "sketch.finish", json!({}));
+        s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [at.x, at.y, at.z], "targets": body})).map_err(|e| e.to_string())?;
+        Ok(volume(s) - before)
+    }
+
+    /// #21347: a dome whose revolved face reaches its axis takes an emboss far from the pole, on the
+    /// side picked.
+    #[test]
+    fn an_emboss_on_a_dome_reaching_its_axis_is_built() {
+        let mut s = dome();
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, 8], "p1": [3, 12]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.emboss",
+            json!({"sketch": "Mark", "depth": 1, "face": [14.634538880876073, 13.56013895018432, 0.7603539285228216], "targets": "Dome"}),
+        );
+        let added = volume(&mut s) - before;
+        assert!((added - 24.5941).abs() < 1e-3, "{added}");
+        // The dome's radius at z = 10 is 19.05: half the raise out on the picked side, none on the other.
+        let points = [Vec3::new(0.0, 19.55, 10.0), Vec3::new(0.0, -19.55, 10.0)];
+        let classes = s.model.state().body("Dome").unwrap().body.classify_points(&points).unwrap();
+        assert_eq!(classes, [PointClass::Inside, PointClass::Outside]);
+    }
+
+    /// Over the pole, the dome's emboss is refused by name.
+    #[test]
+    fn an_emboss_over_a_dome_s_pole_is_refused_by_name() {
+        let mut s = dome();
+        let top = json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let refused = emboss_mark(&mut s, top, &[[-3.0, -2.0], [3.0, 2.0]], "Dome", on_dome(1.0, 0.0)).unwrap_err();
+        assert!(refused.contains("the profiles cover a pole of the selected face"), "{refused}");
+    }
+
+    /// A mark whose box's edge runs through the pole: the pole is a vertex of the piece under it,
+    /// so it is refused by name.
+    #[test]
+    fn a_mark_whose_box_edge_runs_through_the_pole_is_refused_by_name() {
+        let top = json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let refused = emboss_mark(&mut dome(), top, &[[1.2, -2.0], [6.0, 2.0]], "Dome", on_dome(0.05, 2.5)).unwrap_err();
+        assert!(refused.contains("the profiles cover a pole of the selected face"), "{refused}");
+    }
+
+    /// Marks either side of the pole, clear of it, are built: each takes what it takes alone.
+    #[test]
+    fn marks_either_side_of_a_dome_s_pole_are_built() {
+        let top = || json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let at = on_dome(0.05, 2.5);
+        let one = emboss_mark(&mut dome(), top(), &[[-12.0, -2.0], [-6.0, 2.0]], "Dome", at).unwrap();
+        let both = emboss_mark(&mut dome(), top(), &[[-12.0, -2.0], [-6.0, 2.0], [6.0, -2.0], [12.0, 2.0]], "Dome", at).unwrap();
+        assert!((one - 29.2067).abs() < 1e-3, "{one}");
+        assert!((both - 2.0 * one).abs() < 1e-3, "{one} {both}");
+    }
+
+    /// A loft between two spline rings has a freeform side: the emboss on it is cut down to the part
+    /// under the profile, and adds what it added when the whole side was offset.
+    #[test]
+    fn an_emboss_on_a_lofted_side_is_built() {
+        let mut s = loft();
+        let top = json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let at = nearest_on(&s, "Loft", Vec3::new(0.0, 0.0, 40.0));
+        let added = emboss_mark(&mut s, top, &[[-3.0, -2.0], [3.0, 2.0]], "Loft", at).unwrap();
+        assert!((added - 24.0676).abs() < 1e-3, "{added}");
+    }
+
+    /// Two marks whose boxes overlap are cut as one outline: the side is picked for the two
+    /// together, and the far side stays as it was. A slot under the overlap splits the far side so
+    /// that each far piece lies under one box only.
+    #[test]
+    fn two_close_marks_on_a_lofted_side_leave_the_far_side_alone() {
+        let slotted = || {
+            let mut s = loft();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2.5, -30], "p1": [-0.5, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 35, "operation": "cut", "targets": "Loft"}));
+            s
+        };
+        let top = || json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let at = nearest_on(&slotted(), "Loft", Vec3::new(0.0, 0.0, 40.0));
+        let (a, b) = ([[-8.0, -2.0], [-2.0, 2.0]], [[-1.0, -2.0], [1.0, 2.0]]);
+        let one_a = emboss_mark(&mut slotted(), top(), &a, "Loft", at).unwrap();
+        let one_b = emboss_mark(&mut slotted(), top(), &b, "Loft", at).unwrap();
+        let mut s = slotted();
+        // The side slopes, so the point nearest from below lies some 1.5 toward -x: 2.5 lands clear of the slot.
+        let far = [-5.0, 2.5].map(|x| nearest_on(&s, "Loft", Vec3::new(x, 0.0, -40.0)));
+        let both = emboss_mark(&mut s, top(), &[a[0], a[1], b[0], b[1]], "Loft", at).unwrap();
+        assert!((both - (one_a + one_b)).abs() < 1e-3, "{both} {one_a} {one_b}");
+        let state = s.model.state();
+        let body = &state.body("Loft").unwrap().body;
+        for p in far {
+            let classes = body.classify_points(&[Vec3::new(p.x, p.y, p.z - 0.5), Vec3::new(p.x, p.y, p.z + 0.5)]).unwrap();
+            assert_eq!(classes, [PointClass::Outside, PointClass::Inside], "{p:?}");
+        }
+    }
+
+    /// Two marks whose boxes (widened by the slab's thickness, 1.2) touch only at a corner cannot
+    /// be cut out as one outline, so the whole side is offset: they add what each adds alone.
+    #[test]
+    fn marks_whose_boxes_touch_at_a_corner_on_a_lofted_side_are_built() {
+        let top = || json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let at = nearest_on(&loft(), "Loft", Vec3::new(0.0, 0.0, 40.0));
+        let (a, b) = ([[-7.2, -5.2], [-1.2, -1.2]], [[1.2, 1.2], [7.2, 5.2]]);
+        let both = emboss_mark(&mut loft(), top(), &[a[0], a[1], b[0], b[1]], "Loft", at).unwrap();
+        // Two 6 x 4 marks raised 1 on the leaning side: each one's own volume, added.
+        assert!((both - 48.517105).abs() < 1e-3, "{both}");
+        let one_a = emboss_mark(&mut loft(), top(), &a, "Loft", at).unwrap();
+        let one_b = emboss_mark(&mut loft(), top(), &b, "Loft", at).unwrap();
+        assert!((both - (one_a + one_b)).abs() < 1e-3, "{both} {one_a} {one_b}");
+    }
+
+    /// The dome's radius at height `z`, found by classifying points out from its axis.
+    fn radius_at(s: &Session, z: f64) -> f64 {
+        let body = s.model.state().body("Dome").unwrap().body.clone();
+        let (mut inside, mut outside) = (0.0, 40.0);
+        for _ in 0..24 {
+            let mid = (inside + outside) / 2.0;
+            let class = body.classify_points(&[Vec3::new(0.0, mid, z)]).unwrap()[0];
+            if class == PointClass::Outside { outside = mid } else { inside = mid }
+        }
+        (inside + outside) / 2.0
+    }
+
+    /// The issue's mark on a dome turned from `spline`, on the side picked: what it adds, raising
+    /// that side only.
+    fn marked_dome(spline: serde_json::Value) -> f64 {
+        let mut s = dome_of(spline);
+        let at = nearest_on(&s, "Dome", Vec3::new(3.0, 30.0, 10.0));
+        // Half the raise out from the face at the mark's centre (x 0, height 10), along the face
+        // normal there, and the same place on the far side.
+        let slope = (radius_at(&s, 10.1) - radius_at(&s, 9.9)) / 0.2;
+        let step = 0.5 / (1.0 + slope * slope).sqrt();
+        let (r, up) = (radius_at(&s, 10.0) + step, 10.0 - step * slope);
+        let side = at.y.signum();
+        let points = [Vec3::new(0.0, side * r, up), Vec3::new(0.0, -side * r, up)];
+        let classes = |s: &Session| s.model.state().body("Dome").unwrap().body.classify_points(&points).unwrap();
+        assert_eq!(classes(&s), [PointClass::Outside; 2]);
+        let front = json!({"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let added = emboss_mark(&mut s, front, &[[-3.0, 8.0], [3.0, 12.0]], "Dome", at).unwrap();
+        assert_eq!(classes(&s), [PointClass::Inside, PointClass::Outside]);
+        added
+    }
+
+    /// #21347: the same on a degree 5 dome.
+    #[test]
+    fn a_degree_5_dome_takes_an_emboss_off_its_pole() {
+        let added = marked_dome(json!({"points": [[20, 0], [20, 12], [18, 22], [12, 28], [5, 30], [0, 30]], "degree": 5}));
+        // The 6 x 4 mark raised 1: 24 mm3 on a flat face, a little more where the dome curves away.
+        assert!((added - 24.0).abs() < 1.0, "{added}");
+    }
+
+    /// #21347: the same on a dome that meets its axis at a slant, in a tip.
+    #[test]
+    fn a_pointed_dome_takes_an_emboss_off_its_tip() {
+        let added = marked_dome(json!({"points": [[20, 0], [20, 20], [10, 25], [0, 30]]}));
+        // The 6 x 4 mark raised 1: 24 mm3 on a flat face, a little more where the dome curves away.
+        assert!((added - 24.0).abs() < 1.0, "{added}");
+    }
+
+    /// A loft between two spline rings: its side is freeform.
+    fn loft() -> Session {
+        let mut s = Session::default();
+        let ring = |r: f64| {
+            (0..8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4).map(|t| [r * t.det_cos(), 0.75 * r * t.det_sin()]).collect::<Vec<_>>()
+        };
+        for (name, x, r) in [("Low", -30, 20.0), ("High", 30, 15.0)] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": ring(r), "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "body_name": "Loft", "operation": "new"}));
+        s
+    }
+
+    /// A circle swept along a spline has a freeform wall: the emboss on it is built (offsetting the
+    /// whole wall ran past an hour).
+    #[test]
+    fn an_emboss_on_a_swept_wall_is_built() {
+        let mut s = Session::default();
+        let profile = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        let path =
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}))["sketch"].as_u64().unwrap();
+        let wire = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [0, 20], [15, 35], [40, 40]]}))["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.sweep", json!({"sketch": profile, "path_sketch": path, "path": [wire], "operation": "new", "body_name": "Pipe"}));
+        let front = json!({"origin": [0, -40, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let at = nearest_on(&s, "Pipe", Vec3::new(0.0, -40.0, 7.0));
+        let added = emboss_mark(&mut s, front, &[[-1.5, 5.0], [1.5, 9.0]], "Pipe", at).unwrap();
+        assert!((added - 12.402).abs() < 1e-3, "{added}");
+    }
+}
+
 /// A rib's curves are one chain however each was drawn and whatever order they are listed in: a
 /// spline drawn from either end, listed before or after the line it joins, and three lines
 /// listed out of order all make the same wall.

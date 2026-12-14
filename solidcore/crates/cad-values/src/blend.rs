@@ -1,5 +1,5 @@
-//! A blend by its definition, as plain data: what a face's [`Surface::Blend`](super::Surface)
-//! holds. A procedural blend's definition S (docs/definitions-and-certificates.md: its supports,
+//! A blend by its definition, as plain data: what a record face's `Surface::Blend` holds.
+//! A procedural blend's definition S (docs/definitions-and-certificates.md: its supports,
 //! ball, section, leader and seeds, its certified bound ε and the map from the net's parameters to
 //! S's), or a round of an exact class's (its supports, ball, section, leader and what its class is
 //! read with). The face's `nurbs` is the net B, certified within ε of S (an exact round's net is S,
