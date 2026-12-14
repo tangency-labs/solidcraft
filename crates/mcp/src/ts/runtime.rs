@@ -32,45 +32,25 @@ pub(crate) struct Outcome {
     pub calls: Vec<CallRec>,
 }
 
-/// One call site in the script: line and column (1-based, as QuickJS reports them) and the name
-/// of the function it called (`box`, `standoff`; empty for an anonymous command wrapper).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Frame {
-    pub line: u32,
-    pub col: u32,
-    pub callee: String,
-}
-
-/// A command the script ran: its id, its parameters, a compact result, and the script frames
-/// that led to it, innermost first.
+/// A command the script ran: its id, its parameters (kept for a few), a compact result, the
+/// script's calls it went through (call indices into the code's [`super::codemap::Index`],
+/// innermost first, recorded exactly by the site markers the runtime puts round every call),
+/// and, when it made a feature, that feature's site key and id.
 #[derive(Clone, Debug)]
 pub(crate) struct CallRec {
     pub id: String,
     pub params: Value,
     pub result: Value,
-    pub frames: Vec<Frame>,
+    pub sites: Vec<usize>,
+    pub made: Option<(String, u64)>,
 }
 
-/// The frames of `stack` that are in the script, innermost first, each with the function it called.
-pub(crate) fn script_frames(stack: &str) -> Vec<Frame> {
-    let tag = format!("{SCRIPT_FILE}:");
-    let mut out = Vec::new();
-    let mut prev_fn = String::new();
-    for line in stack.lines() {
-        let t = line.trim_start();
-        let t = t.strip_prefix("at ").unwrap_or(t);
-        let func = t.split(" (").next().unwrap_or("").trim().to_string();
-        if let Some(at) = t.find(&tag) {
-            let rest = &t[at + tag.len()..];
-            let mut nums = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
-            if let (Some(l), Some(c)) = (nums.next().and_then(|x| x.parse().ok()), nums.next().and_then(|x| x.parse().ok())) {
-                let callee = if prev_fn.starts_with('<') || prev_fn.starts_with("__") { String::new() } else { prev_fn.clone() };
-                out.push(Frame { line: l, col: c, callee });
-            }
-        }
-        prev_fn = func;
-    }
-    out
+/// Whether a command may make a feature (it gets the planned id of its site key).
+fn may_make(id: &str) -> bool {
+    let area = id.split('.').next().unwrap_or("");
+    !matches!(area, "inspect" | "model" | "parameters" | "expr" | "edit" | "view" | "document")
+        && !(area == "sketch" && id != "sketch.create")
+        && id != "timeline.export_script"
 }
 
 /// The parts of a command's result a code map needs.
@@ -97,7 +77,11 @@ fn binding() -> String {
     format!(
         "{}\n__bindAll({});\n",
         r#"'use strict';
-function __run(id, p) { var st = new Error().stack; var r = JSON.parse(__sc_call(id, JSON.stringify(p === undefined ? {} : p), st || ''));
+var __sites = [];
+function __s(i) { __sites.push(i); }
+function __e(i, v) { for (var k = __sites.length - 1; k >= 0; k--) if (__sites[k] === i) { __sites.length = k; break; } return v; }
+function __run(id, p) { if (globalThis.__resolve) p = globalThis.__resolve(id, p === undefined ? {} : p);
+  var r = JSON.parse(__sc_call(id, JSON.stringify(p === undefined ? {} : p), JSON.stringify(__sites)));
   if (r.error !== undefined) { var e = new Error(id + ': ' + r.error); e.name = 'CommandError'; e.command = id; throw e; }
   return r.ok; }
 function __named(id) { return function (p) {
@@ -135,13 +119,30 @@ fn script_position(stack: &str) -> Option<(u64, u64)> {
 
 /// Run `code` (TypeScript) with every command going to `run`. `stop` ends it early.
 pub(crate) fn run(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>) -> Result<Outcome, Failure> {
+    run_planned(code, exec_cmd, stop, std::collections::BTreeMap::new())
+}
+
+/// [`run`], with each feature the code makes taking the id `plan` gives its site key (a
+/// code-backed design's rerun keeps its features' ids and persistent names).
+pub(crate) fn run_planned(
+    code: &str,
+    exec_cmd: RunCommand,
+    stop: Arc<AtomicBool>,
+    plan: std::collections::BTreeMap<String, u64>,
+) -> Result<Outcome, Failure> {
     use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime};
+    let ix = super::codemap::Index::build(code).ok();
     let js = strip::strip(code).map_err(|e| {
         let mut parts = e.splitn(3, ':');
         let (l, c, m) = (parts.next(), parts.next(), parts.next());
         json!({"name": "SyntaxError", "message": m.unwrap_or(&e).trim(), "line": l.and_then(|l| l.parse::<u64>().ok()),
                "column": c.and_then(|c| c.parse::<u64>().ok())})
     })?;
+    let js = match &ix {
+        Some(ix) => ix.wrap_calls(&js),
+        None => js,
+    };
+    let keys: Vec<String> = ix.map(|ix| ix.keys).unwrap_or_default();
     let verbs = strip::strip(VERBS).map_err(|e| json!({"name": "Internal", "message": format!("verbs.ts: {e}")}))?;
     let host = |m: String| json!({"name": "Internal", "message": m});
     let rt = Runtime::new().map_err(|e| host(e.to_string()))?;
@@ -155,14 +156,38 @@ pub(crate) fn run(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>) -> Re
     let calls = Arc::new(std::sync::Mutex::new(Vec::<CallRec>::new()));
     let log = calls.clone();
     ctx.with(|ctx| {
-        let call = Function::new(ctx.clone(), move |id: String, params: String, stack: String| -> String {
+        let made_at: std::sync::Mutex<std::collections::HashMap<String, usize>> = Default::default();
+        let call = Function::new(ctx.clone(), move |id: String, params: String, sites: String| -> String {
             let p: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
             let keep = matches!(id.as_str(), "parameters.add" | "timeline.add" | "sketch.dimension" | "sketch.create");
             let kept = if keep { p.clone() } else { Value::Null };
+            // Outermost first in the marker stack; innermost first here.
+            let mut sites: Vec<usize> = serde_json::from_str(&sites).unwrap_or_default();
+            let path = sites.iter().map(|&i| keys.get(i).map_or("?", String::as_str)).collect::<Vec<_>>().join(" > ");
+            sites.reverse();
+            let key = (!path.is_empty() && may_make(&id))
+                .then(|| format!("{path} #{}", made_at.lock().map(|m| m.get(&path).copied().unwrap_or(0)).unwrap_or(0) + 1));
+            let by_name = || p.get("name").and_then(Value::as_str).and_then(|n| plan.get(&format!("name:{n}")));
+            if let Some(planned) = key.as_ref().and_then(|k| plan.get(k).or_else(by_name)) {
+                let _ = exec_cmd("__plan_id", json!({"id": planned}));
+            }
             match exec_cmd(&id, p) {
                 Ok(v) => {
+                    let fid = v
+                        .get("feature")
+                        .and_then(Value::as_u64)
+                        .or_else(|| if id == "sketch.create" { v.get("sketch").and_then(Value::as_u64) } else { None });
+                    let made = match (key, fid) {
+                        (Some(k), Some(f)) => {
+                            if let Ok(mut m) = made_at.lock() {
+                                *m.entry(path.clone()).or_default() += 1;
+                            }
+                            Some((k, f))
+                        }
+                        _ => None,
+                    };
                     if let Ok(mut l) = log.lock() {
-                        l.push(CallRec { id: id.clone(), params: kept, result: compact_result(&v), frames: script_frames(&stack) });
+                        l.push(CallRec { id: id.clone(), params: kept, result: compact_result(&v), sites, made });
                     }
                     json!({"ok": v}).to_string()
                 }

@@ -19,6 +19,19 @@ pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
 
+/// SPIKE (code-backed designs, RFC #32260, not for merge): the id the next new feature takes,
+/// set by a code-backed design's run so a feature made by the same call site of the code keeps
+/// its id (and its faces' and edges' persistent names) across reruns. One-shot: the next
+/// feature takes it if nothing has it; the host clears it after each command.
+static PLANNED_FEATURE_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// SPIKE: plan (or, with `None`, clear) the id the next new feature takes.
+pub fn plan_feature_id(id: Option<u64>) {
+    if let Ok(mut p) = PLANNED_FEATURE_ID.lock() {
+        *p = id;
+    }
+}
+
 /// How far (rad) a Plane at Angle may turn from the angle typed before it warns: a point 1 m
 /// (1000 mm) from the axis then moves less than the same-point tolerance `LINEAR_TOL` (1e-6 mm).
 pub const AT_ANGLE_TURN_TOL: f64 = solidcraft_geom::LINEAR_TOL / 1000.0;
@@ -7460,7 +7473,20 @@ impl Document {
     /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
     /// ids, which gives the same id in a healthy design, where the counter is past every id.
     pub fn allocate_model_id(&mut self) -> Result<u64> {
+        if let Some(id) = self.take_planned_feature_id() {
+            return Ok(id);
+        }
         Self::take_id(&mut self.next_id, 1)
+    }
+
+    /// SPIKE: the planned feature id, when it is set and free; the counter stays past it.
+    fn take_planned_feature_id(&mut self) -> Option<u64> {
+        let id = PLANNED_FEATURE_ID.lock().ok()?.take()?;
+        if id == 0 || id > MAX_FEATURE_ID || self.feature(id).is_some() || self.components.iter().any(|c| c.id == id) {
+            return None;
+        }
+        self.next_id = self.next_id.max(id.saturating_add(1));
+        Some(id)
     }
 
     /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
@@ -8867,7 +8893,7 @@ impl Document {
         crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
             // Reserved below, with a kept id, once nothing refuses the feature.
-            f.id = self.next_model_id();
+            f.id = self.take_planned_feature_id().unwrap_or_else(|| self.next_model_id());
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() {

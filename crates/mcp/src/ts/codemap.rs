@@ -39,6 +39,11 @@ pub(crate) struct Call {
     pub callee: (u32, u32),
     pub name: String,
     pub args: Vec<(u32, u32)>,
+    /// The call can carry a site marker (not `super(...)`, not inside an optional chain).
+    pub wrap: bool,
+    /// A string literal naming what the call makes: its `name:` property, or a first argument
+    /// that is a string literal (`box("Plate", ...)`).
+    pub named: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +59,8 @@ pub(crate) struct Param {
 pub(crate) struct Func {
     pub span: (u32, u32),
     pub params: Vec<Param>,
+    /// `function name`, or the name a `const name = (...) =>` gives it.
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +77,8 @@ pub(crate) struct Index {
     pub funcs: Vec<Func>,
     pub decls: Vec<Decl>,
     pub refs: std::collections::HashMap<String, usize>,
+    /// Each call's site key (by call index): stable across edits elsewhere in the code.
+    pub keys: Vec<String>,
     line_starts: Vec<u32>,
     pub len: u32,
 }
@@ -80,6 +89,7 @@ fn sp(s: Span) -> (u32, u32) {
 
 struct Collect<'x> {
     ix: &'x mut Index,
+    chain: usize,
     keys: std::collections::HashMap<(u32, u32), String>,
     args: std::collections::HashMap<(u32, u32), (usize, usize)>,
 }
@@ -121,8 +131,25 @@ impl<'a, 'x> Visit<'a> for Collect<'x> {
         for (i, a) in args.iter().enumerate() {
             self.args.insert(*a, (ci, i));
         }
-        self.ix.calls.push(Call { span: sp(it.span), callee: sp(it.callee.span()), name, args });
+        let wrap = self.chain == 0 && !matches!(it.callee, Expression::Super(_)) && !it.optional;
+        let named = it.arguments.iter().find_map(|a| match a {
+            Argument::StringLiteral(s) => Some(s.value.display().to_string()),
+            Argument::ObjectExpression(o) => o.properties.iter().find_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|k| k.display().to_string() == "name") => match &p.value {
+                    Expression::StringLiteral(s) => Some(s.value.display().to_string()),
+                    _ => None,
+                },
+                _ => None,
+            }),
+            _ => None,
+        });
+        self.ix.calls.push(Call { span: sp(it.span), callee: sp(it.callee.span()), name, args, wrap, named });
         walk::walk_call_expression(self, it);
+    }
+    fn visit_chain_expression(&mut self, it: &ChainExpression<'a>) {
+        self.chain += 1;
+        walk::walk_chain_expression(self, it);
+        self.chain -= 1;
     }
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
         if let Some(k) = it.key.static_name() {
@@ -153,11 +180,11 @@ impl<'a, 'x> Visit<'a> for Collect<'x> {
         *self.ix.refs.entry(it.name.to_string()).or_default() += 1;
     }
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        self.ix.funcs.push(Func { span: sp(it.span), params: params_of(&it.params) });
+        self.ix.funcs.push(Func { span: sp(it.span), params: params_of(&it.params), name: it.id.as_ref().map(|i| i.name.to_string()) });
         walk::walk_function(self, it, flags);
     }
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        self.ix.funcs.push(Func { span: sp(it.span), params: params_of(&it.params) });
+        self.ix.funcs.push(Func { span: sp(it.span), params: params_of(&it.params), name: None });
         walk::walk_arrow_function_expression(self, it);
     }
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
@@ -182,15 +209,38 @@ impl Index {
                 ix.line_starts.push(i as u32 + 1);
             }
         }
-        let mut c = Collect { ix: &mut ix, keys: Default::default(), args: Default::default() };
+        let mut c = Collect { ix: &mut ix, chain: 0, keys: Default::default(), args: Default::default() };
         c.visit_program(&ret.program);
+        // `const name = () => ...` / `= function () {...}`: the function takes the name.
+        for d in ix.decls.clone() {
+            if let Some(init) = d.init
+                && let Some(f) = ix.funcs.iter_mut().find(|f| f.span == init && f.name.is_none())
+            {
+                f.name = Some(d.name.clone());
+            }
+        }
+        // Each call's site key: what it names, else the function it is in, what it calls and
+        // which such call it is there, so an edit elsewhere in the code doesn't change it.
+        let mut seen: std::collections::HashMap<String, usize> = Default::default();
+        for i in 0..ix.calls.len() {
+            let c = &ix.calls[i];
+            let key = match &c.named {
+                Some(n) => format!("\"{n}\""),
+                None => {
+                    let within = ix
+                        .func_at(c.span.0)
+                        .map(|f| f.name.clone().unwrap_or_else(|| format!("fn@{}", ix.line_of(f.span.0))))
+                        .unwrap_or_else(|| "top".into());
+                    let callee = src.get(c.callee.0 as usize..c.callee.1 as usize).unwrap_or("").split_whitespace().collect::<String>();
+                    let base = format!("{within}/{callee}");
+                    let k = seen.entry(base.clone()).or_default();
+                    *k += 1;
+                    format!("{base}#{}", *k)
+                }
+            };
+            ix.keys.push(key);
+        }
         Ok(ix)
-    }
-
-    /// The byte offset of a 1-based (line, column).
-    pub(crate) fn offset(&self, line: u32, col: u32) -> u32 {
-        let start = self.line_starts.get(line.saturating_sub(1) as usize).copied().unwrap_or(self.len);
-        (start + col.saturating_sub(1)).min(self.len)
     }
 
     /// The 1-based line of a byte offset.
@@ -199,30 +249,6 @@ impl Index {
             Ok(i) => i as u32 + 1,
             Err(i) => i as u32,
         }
-    }
-
-    /// The call a frame stands at: QuickJS gives the position of the call's callee (no
-    /// arguments) or of an argument, so the call whose argument list or callee holds it; the
-    /// called function's name settles nesting; else the innermost.
-    pub(crate) fn call_at(&self, line: u32, col: u32, callee: &str) -> Option<usize> {
-        let pos = self.offset(line, col);
-        // QuickJS points at the callee's start, at the method name, or at the last argument.
-        let mut found: Vec<usize> = (0..self.calls.len()).filter(|&i| self.calls[i].span.0 <= pos && pos < self.calls[i].span.1).collect();
-        found.sort_by_key(|&i| self.calls[i].span.1 - self.calls[i].span.0);
-        if !callee.is_empty()
-            && let Some(&i) = found.iter().find(|&&i| self.calls[i].name == callee)
-        {
-            return Some(i);
-        }
-        // A call whose callee starts or ends (method name) here, else whose arguments hold it.
-        let at_callee = |c: &Call| pos == c.callee.0 || (pos >= c.callee.0 && pos < c.callee.1 && !self.calls.iter().any(|d| d.span.0 <= pos && pos < d.span.1 && d.span.0 >= c.callee.0 && d.span.1 <= c.callee.1));
-        if let Some(&i) = found.iter().find(|&&i| at_callee(&self.calls[i])) {
-            return Some(i);
-        }
-        if let Some(&i) = found.iter().find(|&&i| pos >= self.calls[i].callee.1) {
-            return Some(i);
-        }
-        found.first().copied()
     }
 
     /// Value nodes inside a call (its arguments and those of the calls chained into its callee).
@@ -257,5 +283,31 @@ impl Index {
                 None => true,
             })
             .max_by_key(|d| (self.func_at(d.span.0).map_or(0, |f| f.span.0), d.span.0))
+    }
+
+    /// `js` (the source with its types blanked, same offsets) with every call that can carry one
+    /// wrapped in a site marker: `(__s(i), __e(i, call))`, so each command knows exactly which
+    /// calls of the code it came through. No newline is added: lines stay as they are.
+    pub(crate) fn wrap_calls(&self, js: &str) -> String {
+        let mut ins: Vec<(u32, u8, usize, String)> = Vec::new();
+        for (i, c) in self.calls.iter().enumerate() {
+            if !c.wrap {
+                continue;
+            }
+            // At one offset: closings first, then openings outer to inner.
+            ins.push((c.span.0, 1, usize::MAX - (c.span.1 - c.span.0) as usize, format!("(__s({i}),__e({i},")));
+            ins.push((c.span.1, 0, (c.span.1 - c.span.0) as usize, "))".into()));
+        }
+        ins.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let mut out = String::with_capacity(js.len() + ins.len() * 16);
+        let mut at = 0usize;
+        for (pos, _, _, t) in ins {
+            let pos = (pos as usize).min(js.len());
+            out.push_str(&js[at..pos]);
+            out.push_str(&t);
+            at = pos;
+        }
+        out.push_str(&js[at..]);
+        out
     }
 }

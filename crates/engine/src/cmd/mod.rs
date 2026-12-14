@@ -301,6 +301,7 @@ mod measure_shape;
 mod mesh;
 mod metadata;
 pub mod mode;
+mod model_select;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -979,6 +980,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());

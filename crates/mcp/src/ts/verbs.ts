@@ -123,6 +123,74 @@
       return new Face(this.name, f.name, f.point);
     }
     measure(): any { return g.inspect.measure({ bodies: [this.name] }).bodies[0]; }
+    /** This body's edges by a query: `.edges({ furthest: [0, 0, 1] })`. */
+    edges(q?: any): Select { return new Select("edge", { ...(q instanceof Select ? q.q : q ?? {}), body: this.name }); }
+    faces(q?: any): Select { return new Select("face", { ...(q instanceof Select ? q.q : q ?? {}), body: this.name }); }
+  }
+
+  // ------------------------------------------------------------------ selectors
+  /** Faces or edges by what they are and where they lie (model.select), not by a point: resolved
+   *  each time a command takes it, so the code picks the same faces and edges again after a
+   *  parameter moves them. `edges: select({ furthest: [0, 0, 1] })`, `edgesOf("Pocket", { type:
+   *  "line", axis: [0, 0, 1] })`, `plane: face("+z")`. Filters: type, normal, axis, furthest,
+   *  feature, area, length, adjacent_to, body (all must hold). None matching throws. */
+  class Select {
+    kind: string | undefined;
+    q: any;
+    constructor(kind: string | undefined, q: any) { this.kind = kind; this.q = q; }
+    toString() { return `select(${JSON.stringify(this.q)})`; }
+    toJSON() { throw new Error(`${this.toString()} is a selector: give it to a command's edges, faces or plane`); }
+  }
+  function select(q: any): Select { const { kind, ...rest } = q ?? {}; return new Select(kind, rest); }
+  function edgesOf(feature: string, q?: any): Select { return new Select("edge", { ...(q ?? {}), feature }); }
+  function facesOf(feature: string, q?: any): Select { return new Select("face", { ...(q ?? {}), feature }); }
+  /** The one flat face facing `dir` that lies furthest along it ("+z", or [x, y, z]). */
+  function face(dir: string | V3, q?: any): Select {
+    const n = typeof dir === "string" ? DIRS[dir] : dir;
+    if (!n) throw new Error(`face("${dir}"): give "+x", "-x", "+y", "-y", "+z", "-z" or a direction [x, y, z]`);
+    return new Select("face", { type: "plane", normal: n, furthest: n, ...(q ?? {}), mode: "one" });
+  }
+  function resolveSelect(s: Select, key: string): any {
+    const kind = s.kind ?? (/edge/i.test(key) ? "edge" : "face");
+    const r = g.model.select({ ...s.q, kind });
+    const pts = r.matches.map((m: any) => m.point.map(fmt));
+    if (!pts.length) throw new Error(`${s.toString()} matched no ${kind}s`);
+    if (key === "plane") {
+      if (pts.length !== 1) throw new Error(`${s.toString()}: a plane needs one face, ${pts.length} match`);
+      return { face: pts[0] };
+    }
+    if (key === "edges" || key === "faces") return pts;
+    return pts.length === 1 ? pts[0] : pts;
+  }
+  /** Every selector in a command's parameters, resolved (the binding calls this before each command). */
+  function resolveParams(id: string, p: any, key = ""): any {
+    if (p instanceof Select) return resolveSelect(p, key);
+    if (Array.isArray(p)) {
+      // `edges: [select(...), [x, y, z]]`: a selector's matches join the list.
+      if (p.some((x) => x instanceof Select)) {
+        const many = key === "edges" || key === "faces";
+        const out: any[] = [];
+        for (const x of p) {
+          if (!(x instanceof Select)) { out.push(x); continue; }
+          const r = resolveSelect(x, many ? key : "");
+          if (many) out.push(...r); else out.push(r);
+        }
+        return out;
+      }
+      return p;
+    }
+    if (p && typeof p === "object" && !(p instanceof Param)) {
+      let out: any = null;
+      for (const k of Object.keys(p)) {
+        const v = p[k];
+        if (v instanceof Select || (v && typeof v === "object")) {
+          const r = resolveParams(id, v, k);
+          if (r !== v) { out = out ?? { ...p }; out[k] = r; }
+        }
+      }
+      return out ?? p;
+    }
+    return p;
   }
 
   function box(body: string, o: { length: Len; width: Len; height: Len; corner?: V3; center?: V3; feature?: string }): Body {
@@ -246,7 +314,7 @@
     used.add(k);
     return k;
   };
-  const RESERVED = new Set(["box", "body", "param", "check", "feature", "expect", "face", "cmd", "asCode", "solid", "sketch", "model", "inspect",
+  const RESERVED = new Set(["box", "body", "param", "check", "feature", "expect", "face", "cmd", "asCode", "solid", "sketch", "model", "inspect", "select", "edgesOf", "facesOf",
     "extrude", "featureCode", "parameters", "timeline", "document", "edit", "file", "view", "new", "delete", "default", "function", "class", "const", "let", "var"]);
   const lit = (v: any): string => JSON.stringify(v);
   const dirName = (n: number[]) => Object.keys(DIRS).find((k) => dot(DIRS[k], n) > 0.999999);
@@ -305,7 +373,7 @@
         continue;
       }
       const code = f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
-        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : f.type === "pattern" ? patternCode(f, val, names) : null;
+        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val, i) : f.type === "chamfer" ? chamferCode(f, val, i) : f.type === "pattern" ? patternCode(f, val, names) : null;
       out.push(code ?? raw(f));
     }
     const m = g.inspect.measure({});
@@ -320,7 +388,8 @@
     const feats: any[] = ex.filter((c: any) => c.command === "timeline.add").map((c: any) => Object.assign({}, c.params.feature, { __params: c.params.params }));
     const names: Record<number, string> = {};
     for (const f of feats) names[f.id] = f.name;
-    const f = feats.find((x: any) => x.name === name);
+    const at = feats.findIndex((x: any) => x.name === name);
+    const f = feats[at];
     if (!f) throw new Error(`featureCode: no feature ${name}`);
     const val = (e: any) => (typeof e === "string" && /^-?[0-9.]+$/.test(e.trim()) ? String(+e) : lit(fmt(e)));
     if (f.type === "box" && f.operation === "new_body" && f.body_names?.length === 1 && !f.suppressed) {
@@ -328,7 +397,7 @@
       return `box(${lit(f.body_names[0])}, { length: ${val(f.length)}, width: ${val(f.width)}, height: ${val(f.height)}, ${where}, feature: ${lit(f.name)} });`;
     }
     const code = f.suppressed ? null : f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
-      : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : f.type === "pattern" ? patternCode(f, val, names) : null;
+      : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val, at) : f.type === "chamfer" ? chamferCode(f, val, at) : f.type === "pattern" ? patternCode(f, val, names) : null;
     return code ?? raw(f);
   }
 
@@ -449,10 +518,65 @@
     return `solid.mirror({ name: ${lit(f.name)}, features: ${lit(f.features.map((id: number) => names[id]))}, plane: ${lit(f.plane.name)} });`;
   }
 
-  function filletCode(f: any, val: (e: any) => string): string | null {
+  /** A fillet's or chamfer's picks as a selector that picks exactly those edges again, read on
+   *  the model as it was just before the feature (the marker is rolled back to it and forward
+   *  again; model_as_code puts the design back from a checkpoint). Null when none does. */
+  function pickQuery(f: any, at: number): string | null {
+    const want: string[] = f.edge_names ?? [];
+    if (!want.length || at < 0) return null;
+    try { g.timeline.roll_to({ position: at }); } catch (_e) { return null; }
+    try {
+      const base: any = { kind: "edge" };
+      if (f.body) base.body = f.body;
+      const wanted = new Set(want);
+      const rows = g.model.select(base).matches.filter((m: any) => wanted.has(m.name));
+      if (rows.length !== wanted.size) return null;
+      const canon = (a: number[]) => {
+        const k = a.findIndex((x) => Math.abs(x) > 1e-9);
+        const v = a.map((x) => +(x * (a[k] < 0 ? -1 : 1)).toFixed(6) + 0);
+        return v;
+      };
+      const sameDir = (a: number[], b: number[]) => Math.abs(Math.abs(dot(a, b)) - 1) < 1e-6;
+      let feats: string[] | null = null;
+      for (const m of rows) {
+        const mine = (m.made_by ?? []).map((x: any) => x.name).filter((x: any) => x);
+        feats = feats === null ? mine : feats.filter((x) => mine.includes(x));
+      }
+      const types = rows.every((m: any) => m.type === rows[0].type) ? [rows[0].type] : [];
+      const axes = rows.every((m: any) => m.axis && rows[0].axis && sameDir(m.axis, rows[0].axis)) ? [canon(rows[0].axis)] : [];
+      const FUR: V3[] = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+      const combos: any[] = [];
+      for (const feature of [...(feats ?? []), undefined]) for (const type of [...types, undefined]) for (const axis of [...axes, undefined]) for (const furthest of [undefined, ...FUR]) {
+        const q: any = {};
+        if (feature) q.feature = feature;
+        if (type) q.type = type;
+        if (axis) q.axis = axis;
+        if (furthest) q.furthest = furthest;
+        const n = Object.keys(q).length;
+        if (n) combos.push({ q, n, rank: n * 2 + (feature ? 0 : 1) });
+      }
+      combos.sort((a, b) => a.rank - b.rank);
+      for (const c of combos) {
+        let got: any[];
+        try { got = g.model.select({ ...base, ...c.q }).matches; } catch (_e) { continue; }
+        if (got.length !== wanted.size || !got.every((m: any) => wanted.has(m.name))) continue;
+        const { feature, ...rest } = c.q;
+        if (f.body) rest.body = f.body;
+        const obj = Object.keys(rest).length ? `{ ${Object.keys(rest).map((k) => `${k}: ${lit(rest[k])}`).join(", ")} }` : "";
+        return feature ? `edgesOf(${lit(feature)}${obj ? ", " + obj : ""})` : `select(${obj})`;
+      }
+      return null;
+    } finally {
+      try { g.timeline.roll_to_end({}); } catch (_e) { /* the caller puts the design back */ }
+    }
+  }
+
+  function filletCode(f: any, val: (e: any) => string, at = -1): string | null {
     if (!only(f, [...COMMON, "body", "edge_names", "edge_refs", "edges", "overflow", "radius", "turn"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
     const b = f.body ? `, body: ${lit(f.body)}` : "";
-    const by = f.edge_names?.length ? ` // picks as first made; the fillet follows ${f.edge_names.length} edges by name` : "";
+    const sel = pickQuery(f, at);
+    if (sel) return `solid.fillet({ name: ${lit(f.name)}, edges: ${sel}, radius: ${val(f.radius)}${b} });`;
+    const by = f.edge_names?.length ? ` // picks as points: no selector picks exactly these ${f.edge_names.length} edges; the fillet follows them by name` : "";
     return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)}${b} });${by}`;
   }
 
@@ -468,9 +592,11 @@
     return `solid.pattern.circular({ name: ${lit(f.name)}, features: ${lit(f.features.map((id: number) => names[id]))}, axis: ${axis}, count: ${val(pt.count)}${ang} });`;
   }
 
-  function chamferCode(f: any, val: (e: any) => string): string | null {
+  function chamferCode(f: any, val: (e: any) => string, at = -1): string | null {
     if (!only(f, [...COMMON, "body", "distance", "edge_names", "edge_refs", "edges"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
     const b = f.body ? `, body: ${lit(f.body)}` : "";
+    const sel = pickQuery(f, at);
+    if (sel) return `solid.chamfer({ name: ${lit(f.name)}, edges: ${sel}, distance: ${val(f.distance)}${b} });`;
     return `solid.chamfer({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, distance: ${val(f.distance)}${b} }); // picks as first made`;
   }
 
@@ -514,7 +640,8 @@
   }
 
   // A verb whose name is also a command namespace (`body.*`, say) keeps that namespace's commands.
-  const verbs: Record<string, any> = { check, param, box, body, feature, expect, sketch, extrude, asCode, featureCode, Param, Body, Face, Holes };
+  const verbs: Record<string, any> = { check, param, box, body, feature, expect, sketch, extrude, asCode, featureCode, select, edgesOf, facesOf, face, Select, Param, Body, Face, Holes };
+  g.__resolve = resolveParams;
   for (const k of Object.keys(verbs)) {
     const prev = g[k];
     if (prev != null && (typeof prev === "object" || typeof prev === "function")) for (const m of Object.keys(prev)) if (!(m in verbs[k])) verbs[k][m] = prev[m];
