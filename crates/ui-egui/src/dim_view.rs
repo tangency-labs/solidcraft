@@ -382,8 +382,10 @@ std::thread_local! {
     static MENU_OVER_PLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn consumed_outside_press() -> bool {
-    CONSUMED_OUTSIDE_PRESS.get().is_some()
+/// Whether the press held in window `viewport` is the one that accepted the value editor there.
+/// A press of another window is not (#29997 review).
+pub(crate) fn consumed_outside_press(viewport: egui::ViewportId) -> bool {
+    CONSUMED_OUTSIDE_PRESS.get() == Some(viewport)
 }
 
 /// Primary is up in `viewport` with no new press: the accepting press made there has ended.
@@ -395,8 +397,11 @@ pub(crate) fn clear_consumed_outside_press(viewport: egui::ViewportId) {
 
 /// Accept the open dimension editor on a left-click outside in the viewport (`e.live.is_none()`).
 /// Returns true if the click was consumed by accepting (or releasing a press that accepted).
-pub fn accept_outside_click(app: &mut SolveApp) -> bool {
-    if CONSUMED_OUTSIDE_PRESS.take().is_some() {
+/// The release that ends the accepting press is consumed only in the window of that press: a
+/// click in another window is a click of its own (#29997 review).
+pub fn accept_outside_click(app: &mut SolveApp, viewport: egui::ViewportId) -> bool {
+    if consumed_outside_press(viewport) {
+        CONSUMED_OUTSIDE_PRESS.set(None);
         return true;
     }
     // The name prompt answers with its own buttons and keys: a click in the view does nothing.
@@ -3872,9 +3877,26 @@ mod tests {
         let (first, second) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("second window"));
         CONSUMED_OUTSIDE_PRESS.set(Some(first));
         clear_consumed_outside_press(second);
-        assert!(consumed_outside_press(), "another window's idle frame leaves it");
+        assert!(consumed_outside_press(first), "another window's idle frame leaves it");
         clear_consumed_outside_press(first);
-        assert!(!consumed_outside_press(), "its own window's idle frame clears it");
+        assert!(!consumed_outside_press(first), "its own window's idle frame clears it");
+    }
+
+    /// #29997 review: the press that accepted the value editor in one window is that window's
+    /// alone. Another window does not see it as consumed, and a click there is a click of its
+    /// own (`accept_outside_click` leaves the first window's press in place); the release in its
+    /// own window is consumed. Before, the flag was global: a click in the second window took it
+    /// and was swallowed, and the first window's release then went on to the view.
+    #[test]
+    fn an_accepting_press_is_consumed_only_in_its_own_window() {
+        let mut h = crate::scenario::Harness::new();
+        let (first, second) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("second window"));
+        CONSUMED_OUTSIDE_PRESS.set(Some(first));
+        assert!(!consumed_outside_press(second), "another window's press is not the editor's");
+        accept_outside_click(&mut h.app, second);
+        assert!(consumed_outside_press(first), "a click in another window leaves it");
+        assert!(accept_outside_click(&mut h.app, first), "its own release is consumed");
+        assert!(!consumed_outside_press(first));
     }
 
     /// #29997 review: a press in a view whose canvas just moved, before the new canvas is drawn,

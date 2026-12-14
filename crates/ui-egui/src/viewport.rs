@@ -5773,6 +5773,19 @@ fn agent_chip_rect_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("sc_agent_chip_rect", viewport))
 }
 
+/// Keep the chip's rect drawn in window `viewport`. The id is made before the data lock:
+/// `viewport_id` locks the context too, and inside `data_mut` it waited on the write lock.
+fn remember_agent_chip(ctx: &egui::Context, viewport: egui::ViewportId, r: Rect) {
+    let id = agent_chip_rect_id(viewport);
+    ctx.data_mut(|d| d.insert_temp(id, r));
+}
+
+/// Whether `p` lies on the chip as it was last drawn in window `viewport`.
+fn agent_chip_at(ctx: &egui::Context, viewport: egui::ViewportId, p: Pos2) -> bool {
+    let id = agent_chip_rect_id(viewport);
+    ctx.data(|d| d.get_temp::<Rect>(id)).is_some_and(|r| r.contains(p))
+}
+
 /// Whether this frame's last Primary press began on the canvas `resp` when Primary is up again
 /// by the frame's end (the press and its release batched in one frame): inside its rect, with
 /// its layer the top one there and no workspace panel, card or dialog covering it
@@ -5817,11 +5830,7 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
             && !readout.is_some_and(|r| r.contains(p))
             // And the agent's chip with its Stop button, where it was drawn last frame (#29997
             // review).
-            && !(app.agent_computing().is_some() && {
-                // the id is read before the data lock: `viewport_id` locks the context too
-                let id = agent_chip_rect_id(ui.ctx().viewport_id());
-                ui.ctx().data(|d| d.get_temp::<Rect>(id)).is_some_and(|r| r.contains(p))
-            })
+            && !(app.agent_computing().is_some() && agent_chip_at(ui.ctx(), ui.ctx().viewport_id(), p))
     })
 }
 
@@ -12230,7 +12239,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && primary_nav.is_none()
         && mode.is_none()
         && !app.viewport.touch.owned()
-        && !crate::dim_view::consumed_outside_press()
+        && !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
         && !crate::sketch3d::active(app)
         && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line").cloned()
     {
@@ -12318,19 +12327,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // closed since. The flag stays until Primary is up with no new press, so a fresh press whose
     // release and press came batched in one frame is told apart here, and stays free to drag in
     // the frames after (#29997 review).
-    let consumed = crate::dim_view::consumed_outside_press();
+    let consumed = crate::dim_view::consumed_outside_press(ui.ctx().viewport_id());
+    // The window whose fresh press came after the accepting one: like that press, it is the
+    // accepting window's alone (#29997 review).
     std::thread_local! {
-        static FRESH_AFTER_ACCEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FRESH_AFTER_ACCEPT: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
     }
+    let here = ui.ctx().viewport_id();
+    let fresh = FRESH_AFTER_ACCEPT.get() == Some(here);
     // whether the press held when this frame began is such a fresh press: its release, in this
     // frame, ends a gesture of its own, not the accepting one
-    let held_was_fresh = consumed && FRESH_AFTER_ACCEPT.get();
+    let held_was_fresh = consumed && fresh;
     if !consumed {
-        FRESH_AFTER_ACCEPT.set(false);
+        if fresh {
+            FRESH_AFTER_ACCEPT.set(None);
+        }
     } else if pressed_in_frame && primary_first_event_is_release(ui) {
-        FRESH_AFTER_ACCEPT.set(true);
+        FRESH_AFTER_ACCEPT.set(Some(here));
     }
-    let editor_press = consumed && !FRESH_AFTER_ACCEPT.get();
+    let editor_press = consumed && FRESH_AFTER_ACCEPT.get() != Some(here);
     if pressed_in_frame {
         crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
     }
@@ -12422,7 +12437,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
-        if !crate::dim_view::consumed_outside_press()
+        if !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
             && let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))
             && app.tool.is_some()
         {
@@ -12612,7 +12627,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.viewport.touch.owned()
         && primary_nav.is_none()
         && mode.is_none()
-        && !crate::dim_view::consumed_outside_press()
+        && !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
         && resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(a) = ui.input(|i| i.pointer.press_origin()).filter(|a| rect.contains(*a))
     {
@@ -12666,7 +12681,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.trim_drag
             && !app.viewport.menu_press
             && !crate::sketch_line_arc::dragging(app)
-            && !crate::dim_view::consumed_outside_press()
+            && !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
             && !held
             && !finger_navigates
             && primary_nav.is_none()
@@ -12709,7 +12724,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !reference_pick
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
-            && crate::dim_view::accept_outside_click(app);
+            && crate::dim_view::accept_outside_click(app, ui.ctx().viewport_id());
         if resp.clicked()
             && !menu_click
             && !left_chord
@@ -13839,8 +13854,7 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
         // For the batched press gate, which runs before the chip is drawn.
         // The id is read before the data lock: `viewport_id` locks the context too, and inside
         // `data_mut` it waited on the write lock forever whenever the agent was computing.
-        let id = agent_chip_rect_id(ui.ctx().viewport_id());
-        ui.ctx().data_mut(|d| d.insert_temp(id, r));
+        remember_agent_chip(ui.ctx(), ui.ctx().viewport_id(), r);
         painter.rect_filled(r, t.radius_sm, t.overlay);
         painter.rect_stroke(r, t.radius_sm, Stroke::new(1.0, solidcraft_look::pointer::agent()), egui::StrokeKind::Inside);
         egui::Spinner::new()
