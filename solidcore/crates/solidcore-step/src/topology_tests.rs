@@ -7231,16 +7231,30 @@ fn a_measured_gap_smaller_than_source_uncertainty_keeps_its_pcurve_allowance() {
 /// its middle, so the loop has five uses and the proof of a whole patch (three or four sides,
 /// `measure_boundary_edges`) is not asked: every gap is the kernel's.
 fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, usize) {
-    trims_patch(|knots, points| Curve2::Spline { knots: knots.to_vec(), points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect() })
+    trims_patch(UNTURNED, |knots, points| Curve2::Spline {
+        knots: knots.to_vec(),
+        points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect(),
+    })
 }
 
-/// The patch of [`shifted_trims_patch`], with the kernel's pcurve of each side made by `pcurve`
-/// from the side's knots and points; the second value counts the pcurves made.
-fn trims_patch(pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate::assembly::Solid, String>, usize) {
+/// The identity, for [`trims_patch`] in its own axes.
+const UNTURNED: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The rotation of the unit quaternion (1, 2, 3, 4) / sqrt(30): every entry a multiple of 1/30, no
+/// axis on a coordinate axis.
+const TURNED: [[f64; 3]; 3] =
+    [[-20.0 / 30.0, 4.0 / 30.0, 22.0 / 30.0], [20.0 / 30.0, -10.0 / 30.0, 20.0 / 30.0], [10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0]];
+
+/// The patch of [`shifted_trims_patch`] turned by `rotation` (orthonormal rows), with the kernel's
+/// pcurve of each side made by `pcurve` from the side's knots and its points turned back; the
+/// second value counts the pcurves made.
+fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Made<F>(AtomicUsize, F);
-    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2> Trims for Made<F> {
+    let turn = move |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[i][j] * p[j]).sum()) };
+    let back = move |p: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[j][i] * p[j]).sum()) };
+    struct Made<F, B>(AtomicUsize, F, B);
+    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2, B: Fn(&[f64; 3]) -> [f64; 3]> Trims for Made<F, B> {
         fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
             let mut out = Vec::new();
             for l in &face.loops {
@@ -7253,29 +7267,30 @@ fn trims_patch(pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate:
                     self.0.fetch_add(1, Ordering::Relaxed);
                     let e = face.edges.get(u.edge as usize).ok_or("edge")?;
                     let BCurve::Spline { knots, points } = e.curve else { return Err(format!("{:?}", e.curve)) };
-                    pcs.push((self.1)(knots, points));
+                    let points: Vec<[f64; 3]> = points.iter().map(&self.2).collect();
+                    pcs.push((self.1)(knots, &points));
                 }
                 out.push(pcs);
             }
             Ok(out)
         }
     }
-    let trims = Made(AtomicUsize::new(0), pcurve);
+    let trims = Made(AtomicUsize::new(0), pcurve, back);
     let mut a = Assembly::new(1e-5, Some(&trims));
     let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
-    let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(p).unwrap()).collect();
+    let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(turn(p)).unwrap()).collect();
     let mut edges = Vec::new();
     for k in 0..5 {
         let next = (k + 1) % 5;
         let [p, q] = [points[k], points[next]];
         let quarter = std::array::from_fn(|i| p[i] + 0.25 * (q[i] - p[i]));
-        let side = BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![p, quarter, q] };
+        let side = BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![turn(p), turn(quarter), turn(q)] };
         edges.push(a.add_edge(k as u64, side, [0.0, 1.0], [vs[k], vs[next]]).unwrap());
     }
     let patch = BSurface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![vec![points[0], points[4]], vec![points[2], points[3]]],
+        points: vec![vec![turn(points[0]), turn(points[4])], vec![turn(points[2]), turn(points[3])]],
     };
     let f = a.add_face(1, patch, vec![Bound::Edges(edges)], Some(0), true).unwrap();
     let s = a.finish(1, "shifted trims".into(), vec![vec![(f, true)]], Kind::Model);
@@ -7329,10 +7344,16 @@ fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
 /// 1e-4 along u. That point's basis function is 0 outside (0, 3/64), so the pcurve is exact at
 /// every sample, and 3/4 at 1.5/64 = 24/1024. The patch is linear in u with dS/du = (10, 0, v), so
 /// there the pcurve's image is 7.5e-4 sqrt(1 + v^2 / 100) >= 7.5e-4 mm off its edge, 75 times the
-/// 1e-5 mm the file states.
+/// 1e-5 mm the file states. The same holds with the patch turned off the coordinate axes.
 #[test]
 fn an_edge_tolerance_covers_a_pcurve_gap_between_its_samples() {
-    let (s, made) = trims_patch(|knots, points| {
+    for rotation in [UNTURNED, TURNED] {
+        pcurve_gap_between_samples_is_covered(rotation);
+    }
+}
+
+fn pcurve_gap_between_samples_is_covered(rotation: [[f64; 3]; 3]) {
+    let (s, made) = trims_patch(rotation, |knots, points| {
         let mut side = BCurve::Spline { knots: knots.to_vec(), points: points.to_vec() };
         for t in [1.0, 2.0, 3.0] {
             side = solidcore_ops::curve_knots::insert_knot(&side, t / 64.0).unwrap();
