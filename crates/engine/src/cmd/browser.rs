@@ -1002,8 +1002,9 @@ enum Swapped {
 
 /// `browser.swap_visibility`: Swap Shown and Hidden. Everything Show All covers ends in the
 /// other state from the one it is seen in now: a body in a hidden placement or folder counts as
-/// hidden, so it is shown. The new view hides folders nowhere; it hides a placement whole where
-/// everything drawn in it is to be hidden, and items one by one elsewhere.
+/// hidden, so it is shown. The new view hides a placement whole where everything drawn in it is
+/// to be hidden, and items one by one elsewhere; the only folders it hides are a placement's
+/// Sketches folder, for sketch copies there to hide while another copy of the sketch shows.
 fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.swap_visibility";
     let origin_preference = match p.get("origin_shown") {
@@ -1019,7 +1020,17 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         s.visibility = before;
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(cmd, BrowserVisibilityResult { visible: true, changed: None, isolated: None, visibility, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            BrowserVisibilityResult {
+                visible: true,
+                changed: None,
+                isolated: None,
+                hidden_by_folder: Vec::new(),
+                visibility,
+                param_warnings: Vec::new(),
+            },
+        );
     }
     let before = s.visibility.clone();
 
@@ -1097,17 +1108,34 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, show) in &sketch_shows {
         (if *show { &mut to_show } else { &mut to_hide }).push(Shown::Sketch(*id));
     }
+    // A copy to hide whose sketch stays shown for another copy, at a placement not hidden whole:
+    // that placement's own Sketches folder hides it, where every sketch copy there is to hide.
+    let mut sketches_at: BTreeMap<&[u64], (bool, bool)> = BTreeMap::new();
+    for (item, path, shown) in &drawn {
+        if let Swapped::Sketch(id) = item
+            && !path.is_empty()
+            && !covered(&hidden, path)
+        {
+            let (all_shown, eye_stays) = sketches_at.entry(path.as_slice()).or_insert((true, false));
+            *all_shown &= *shown;
+            *eye_stays |= sketch_shows.get(id).copied().unwrap_or(false);
+        }
+    }
+    let sketch_folders: Vec<String> = sketches_at
+        .into_iter()
+        .filter(|(_, (all_shown, eye_stays))| *all_shown && *eye_stays)
+        .map(|(path, _)| format!("{}/sketches", Session::folder_scope(path)))
+        .collect();
     for (name, shown) in &origin {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Origin(name.clone()));
     }
     for (id, shown) in &joints {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Joint(*id));
     }
-    let changed = drawn.len() + origin.len() + joints.len();
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 
     let v = &mut s.visibility;
-    v.hidden_folders.clear();
+    v.hidden_folders = sketch_folders;
     v.before_isolate = None;
     v.hidden_occurrences = hidden_occurrences;
     v.hidden_bodies = hidden_bodies;
@@ -1119,9 +1147,20 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     set_items_visible(s, &to_hide, false);
     set_items_visible(s, &to_show, true);
     s.refresh_display();
+    let changed = OwnStates::of(&before).changed(&s.visibility);
     s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone() }));
     let visibility = VisibilityState::from(&s.visibility);
-    reply(cmd, BrowserVisibilityResult { visible: true, changed: Some(changed), isolated: None, visibility, param_warnings: Vec::new() })
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: Some(changed),
+            isolated: None,
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
@@ -8374,5 +8413,33 @@ mod tests {
         assert_eq!(s.visibility.origin_hidden, Some(false), "the folder opens");
         assert!(crate::origins::ITEMS.iter().all(|o| !s.visibility.hidden_origin.iter().any(|h| h == o)), "and its items show");
         assert!(s.execute("browser.swap_visibility", &json!({"origin_shown": 1})).is_err());
+    }
+
+    /// A part with a body and a sketch, placed twice: in the first the body is hidden and the
+    /// sketch shows, the second is hidden whole. A swap shows both bodies and the second copy of
+    /// the sketch, and hides the first copy, though the sketch has one eye for both.
+    #[test]
+    fn swap_visibility_flips_sketch_copies_beside_bodies() {
+        let mut s = Session::default();
+        let own = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "P"}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": own, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let bodies = shown_bodies(&s);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let first_body = s.occurrence_bodies(&[own], true).unwrap()[0].clone();
+        run(&mut s, "browser.visibility", json!({"items": [first_body.clone()], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"paths": [[copy]], "visible": false}));
+        assert!(shown_bodies(&s).is_empty());
+        assert!(crate::view::sketch_shown(&s, sketch) && !crate::view::sketch_shown_at(&s, sketch, &[copy]));
+        let before = s.visibility.clone();
+        let r = run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), bodies, "both bodies show");
+        assert!(!crate::view::sketch_shown(&s, sketch), "the copy that showed is hidden");
+        assert!(crate::view::sketch_shown_at(&s, sketch, &[copy]), "the hidden copy shows");
+        assert_eq!(r["changed"].as_u64(), Some(OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
     }
 }

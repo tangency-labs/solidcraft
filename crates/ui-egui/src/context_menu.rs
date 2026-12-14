@@ -4242,6 +4242,32 @@ mod tests {
         }
     }
 
+    /// Swap Shown and Hidden from the viewport's menu and from its key, with Show All's key beside
+    /// it; started by the key, it counts an Origin the preference hides as hidden.
+    #[test]
+    fn swap_shown_and_hidden_from_the_menu_and_its_key() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "B"})).unwrap();
+        h.app.run("browser.visibility", json!({"items": ["A"], "visible": false})).unwrap();
+        assert!(!h.app.origin_shown());
+        let menu = items(&h.app, &Target::Viewport);
+        let show_all = menu.iter().find(|i| i.id == "ui.showAll").expect("Show All");
+        assert_eq!(show_all.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+U"));
+        let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
+        assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
+        run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
+        assert!(h.app.origin_shown(), "the Origin the preference hid shows");
+        // The key starts the same command: swapped back, exactly as before.
+        h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+        assert!(!h.app.origin_shown());
+        h.app.start("browser.show_all");
+        assert!(h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+    }
+
     #[test]
     fn view_family_handles_its_menu_items() {
         let mut h = crate::scenario::Harness::new();
