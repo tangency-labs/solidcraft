@@ -212,17 +212,23 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
 /// its own: with its R or diameter sign, in the drawing's units, with the dimension's decimals.
 pub const VALUE_TOKEN: &str = "{value}";
 
-/// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, or the
-/// measured number.
+/// The token of a dimension's text that stands for how many holes alike it measures (#32090): the
+/// count [`super::hole_callout::resolve`] gives the hole, the number alone, so the text says where
+/// it goes (`{qty}× {value}`, `{value} ({qty}X)`).
+pub const QUANTITY_TOKEN: &str = "{qty}";
+
+/// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, the measured
+/// number, or the hole's count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TextPiece {
     Words(String),
     Value,
+    Quantity,
 }
 
-/// A dimension's text read as a template: `{value}` is the measured number, `{{` and `}}` are a
-/// brace each, everything else is itself. A brace on its own, or a name in braces other than
-/// `value`, is refused, saying which.
+/// A dimension's text read as a template: `{value}` is the measured number, `{qty}` the count of
+/// the hole it measures, `{{` and `}}` are a brace each, everything else is itself. A brace on its
+/// own, or a name in braces other than `value` and `qty`, is refused, saying which.
 fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
     let mut pieces = Vec::new();
     let mut words = String::new();
@@ -237,14 +243,19 @@ fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
             return Err("a `}` on its own: write `}}` for a brace".into());
         } else {
             let end = tail.find('}').ok_or("a `{` on its own: write `{{` for a brace, or `{value}` for the measured number")?;
-            let name = &tail[1..end];
-            if name != "value" {
-                return Err(format!("`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number"));
-            }
+            let piece = match &tail[1..end] {
+                "value" => TextPiece::Value,
+                "qty" => TextPiece::Quantity,
+                name => {
+                    return Err(format!(
+                        "`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number, `{{qty}}` its hole's count"
+                    ));
+                }
+            };
             if !words.is_empty() {
                 pieces.push(TextPiece::Words(std::mem::take(&mut words)));
             }
-            pieces.push(TextPiece::Value);
+            pieces.push(piece);
             rest = &tail[end + 1..];
         }
     }
@@ -262,7 +273,8 @@ pub fn text_shows_value(text: &str) -> bool {
 }
 
 /// `text` as a dimension shows it, with `number` where it says `{value}` (a question mark while
-/// there is nothing measured to show). A text that can't be read as a template is shown as typed.
+/// there is nothing measured to show), and a question mark where it says `{qty}` and no count was
+/// written in ([`text_with_quantity`]). A text that can't be read as a template is shown as typed.
 pub fn text_shown(text: &str, number: Option<&str>) -> String {
     let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
     pieces
@@ -270,6 +282,28 @@ pub fn text_shown(text: &str, number: Option<&str>) -> String {
         .map(|piece| match piece {
             TextPiece::Words(words) => words.as_str(),
             TextPiece::Value => number.unwrap_or("?"),
+            TextPiece::Quantity => "?",
+        })
+        .collect()
+}
+
+/// Whether `text` shows the count of the hole it measures somewhere ([`QUANTITY_TOKEN`]).
+pub fn text_shows_quantity(text: &str) -> bool {
+    text_pieces(text).is_ok_and(|pieces| pieces.contains(&TextPiece::Quantity))
+}
+
+/// `text` with `count` written where it says `{qty}` (a question mark when it can't be counted),
+/// the rest kept as a template, so the measured number still fills `{value}`. A text that can't be
+/// read as a template is kept as it is.
+pub fn text_with_quantity(text: &str, count: Option<usize>) -> String {
+    let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
+    let count = count.map_or_else(|| "?".to_owned(), |n| n.to_string());
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            TextPiece::Words(words) => text_literal(words),
+            TextPiece::Value => VALUE_TOKEN.to_owned(),
+            TextPiece::Quantity => count.clone(),
         })
         .collect()
 }
@@ -1509,6 +1543,9 @@ pub(super) struct Lookup<'a> {
     curved: BTreeMap<usize, Vec<Option<Curved>>>,
     /// Each body a lost reference names: its leads, read on its first miss.
     leads: BTreeMap<usize, Leads>,
+    /// Each hole a text's `{qty}` counts, by its feature and point: its count, or why it has none,
+    /// worked out once however many dimensions show it.
+    quantities: BTreeMap<(u64, Option<String>), std::result::Result<usize, String>>,
 }
 
 /// A curved surface a face lies on, in its body's own frame: the kinds a dimension reads by a face
@@ -1817,7 +1854,34 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
 
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
-        Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
+        Lookup {
+            doc,
+            model,
+            state: model.state(),
+            named: BTreeMap::new(),
+            curved: BTreeMap::new(),
+            leads: BTreeMap::new(),
+            quantities: BTreeMap::new(),
+        }
+    }
+
+    /// How many holes alike the hole `d` measures is ([`super::hole_callout::resolve`]'s count), or
+    /// why it can't say: it measures no Hole feature's hole, or the callout fails (a copied body,
+    /// sheet metal).
+    fn quantity(&mut self, d: &Dimension) -> std::result::Result<usize, String> {
+        let hole = super::hole_callout::hole_measured(self.doc, &d.kind.references())?;
+        let key = (hole.feature, hole.point.clone());
+        if let Some(known) = self.quantities.get(&key) {
+            return known.clone();
+        }
+        let counted = match super::hole_callout::resolve(self.doc, self.model, &hole) {
+            Ok(super::hole_callout::Resolution::Resolved { callout }) => Ok(callout.count),
+            Ok(super::hole_callout::Resolution::Suppressed) => Err("its hole is suppressed".to_owned()),
+            Ok(super::hole_callout::Resolution::Failed { reason } | super::hole_callout::Resolution::Lost { reason }) => Err(reason),
+            Err(e) => Err(e.to_string()),
+        };
+        self.quantities.insert(key, counted.clone());
+        counted
     }
 
     fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
@@ -1829,12 +1893,21 @@ impl<'a> Lookup<'a> {
             }
             Err(status) => (status, None),
         };
+        // `{qty}` is counted only for a text that shows it; one that can't be counted reads `?` and
+        // says why, as a number that can't be measured does.
+        let quantity = d.override_text.as_deref().filter(|text| text_shows_quantity(text)).map(|_| self.quantity(d));
+        let status = match (status, &quantity) {
+            (Status::Ok | Status::Overridden, Some(Err(why))) => Status::Failed(format!("its quantity can't be counted: {why}")),
+            (status, _) => status,
+        };
+        let filled = quantity.as_ref().zip(d.override_text.as_deref()).map(|(count, text)| text_with_quantity(text, count.as_ref().ok().copied()));
+        let template = filled.as_deref().or(d.override_text.as_deref());
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (text, tolerance, warnings) = resolve_display(d, template, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
             text,
@@ -2814,28 +2887,32 @@ fn split_single_value_template(text: &str) -> Option<(String, String)> {
             .filter_map(|p| match p {
                 TextPiece::Words(w) => Some(w.as_str()),
                 TextPiece::Value => None,
+                // A count not written in ([`text_with_quantity`]) reads as `text_shown` reads it.
+                TextPiece::Quantity => Some("?"),
             })
             .collect()
     };
     Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
 }
 
-/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// Formats `d`'s displayed text from `template` (its text with its hole's count written in,
+/// [`text_with_quantity`]), optional structured ISO 129-1 tolerance layout, and any warnings from
+/// `measured` and `label` in `units`.
 fn resolve_display(
     d: &Dimension,
+    template: Option<&str>,
     measured: Option<Measured>,
     label: Option<LabelKind>,
     number: Option<&str>,
     units: &str,
     format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
-    let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
+    let plain_fallback = || template.map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
         return (plain_fallback(), None, Vec::new());
     };
-    if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
-        return (d.override_text.clone(), None, Vec::new());
+    if template.is_some_and(|t| !text_shows_value(t)) {
+        return (plain_fallback(), None, Vec::new());
     }
     let is_angle = kind == LabelKind::Angle;
     let unit = if is_angle { "deg" } else { units };
@@ -2843,7 +2920,7 @@ fn resolve_display(
     let display_scale = if is_angle { 180.0 / PI } else { unit_scale(units).0 };
     let prefix = label_prefix(kind);
     let suffix = if is_angle { "°" } else { "" };
-    let wrap_override = |core: &str| match d.override_text.as_deref() {
+    let wrap_override = |core: &str| match template {
         Some(tpl) => text_shown(tpl, Some(core)),
         None => core.to_string(),
     };
@@ -2900,7 +2977,7 @@ fn resolve_display(
                     let upper = if upper == "0" { upper } else { format!("{upper}{suffix}") };
                     let lower = if lower == "0" { lower } else { format!("{lower}{suffix}") };
                     let core = format!("{num_str} {upper}/{lower}");
-                    match d.override_text.as_deref() {
+                    match template {
                         Some(tpl) => match split_single_value_template(tpl) {
                             Some((pre, post)) => (
                                 Some(format!("{pre}{core}{post}")),
@@ -2934,7 +3011,7 @@ fn resolve_display(
             let upper_s = format!("{upper_str}{suffix}");
             let lower_s = format!("{lower_str}{suffix}");
             let core = format!("{prefix}{upper_s}/{prefix}{lower_s}");
-            match d.override_text.as_deref() {
+            match template {
                 Some(tpl) => match split_single_value_template(tpl) {
                     Some((pre, post)) => (
                         Some(format!("{pre}{core}{post}")),

@@ -371,16 +371,60 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
 }
 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
-/// stacked ISO 129-1 deviations or limits when present.
+/// stacked ISO 129-1 deviations or limits when present on the value's line, with the text's lines
+/// above and below it as lines of their own.
 fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     if resolved.text.is_none() {
         return Text::set(None, cap_mm, lettering, &TextStyle::default());
     }
-    match &resolved.tolerance {
-        None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), cap_mm, lettering, &TextStyle::default()),
-        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering, cap_mm),
-        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering, cap_mm),
+    let (before, upper, lower, after, right_align_stack) = match &resolved.tolerance {
+        None | Some(ResolvedTolerance::Inline(_)) => return Text::set(resolved.text.as_deref(), cap_mm, lettering, &TextStyle::default()),
+        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => (before, upper, lower, after, false),
+        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => (before, upper, lower, after, true),
+    };
+    // Notes above and below the value's line (#32090) are lines of their own: only the value's line
+    // stacks its tolerance.
+    let (above, before) = before.rsplit_once('\n').map_or((None, before.as_str()), |(above, before)| (Some(above), before));
+    let (after, below) = after.split_once('\n').map_or((after.as_str(), None), |(after, below)| (after, Some(below)));
+    let line = set_stacked(before, upper, lower, after, right_align_stack, lettering, cap_mm);
+    if above.is_none() && below.is_none() {
+        return line;
     }
+    let note = |text: Option<&str>| text.map(|text| Text::set(Some(text), cap_mm, lettering, &TextStyle::default()));
+    let (above, below) = (note(above), note(below));
+    let parts: Vec<Text> = above.into_iter().chain([line]).chain(below).collect();
+    let unset = |why, pending| Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, cap_mm * 0.5), why, pending };
+    if parts.iter().any(|part| part.pending) {
+        return unset(None, true);
+    }
+    if let Some(why) = parts.iter().find_map(|part| part.why.clone()) {
+        return unset(Some(why), false);
+    }
+    // A line's pitch apart, as the text's own lines stand: the space from a line's baseline to the
+    // next one's capitals. Its parts were set in these fonts, so they measure it.
+    let text = resolved.text.as_deref().unwrap_or_default();
+    let gap = lettering.lines(text, cap_mm, None, &TextStyle::default()).map_or(0.0, |lines| (lines.pitch - cap_mm).max(0.0));
+    lines_below_each_other(parts, gap)
+}
+
+/// `parts`, each set as [`Text::set`] sets a text (its box's top at its capitals' height above its
+/// first baseline), one below the other `gap` apart, each starting at 0 along the baseline: one text
+/// whose first baseline is the first part's.
+fn lines_below_each_other(parts: Vec<Text>, gap: f64) -> Text {
+    let (mut runs, mut fonts, mut down, mut width) = (Vec::new(), Vec::new(), 0.0, 0.0_f64);
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            down += gap;
+        }
+        runs.extend(part.runs.into_iter().map(|mut run| {
+            run.origin.y -= down;
+            run
+        }));
+        fonts.push(part.fonts);
+        down += part.half.y * 2.0;
+        width = width.max(part.half.x * 2.0);
+    }
+    Text { runs, fonts: merge_fonts(fonts), half: Vec2::new(width, down) * 0.5, why: None, pending: false }
 }
 
 fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts, cap_mm: f64) -> Text {
