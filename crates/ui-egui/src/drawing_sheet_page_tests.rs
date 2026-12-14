@@ -2499,6 +2499,26 @@ fn dimension_tool_measures_the_angle_between_two_radii_of_a_pitch_circle() {
     assert_eq!(added["record"]["kind"]["centre_angle"]["b"]["radius"]["circle"], solidcraft_engine::doc::ids::encode(circle), "{added}");
     assert!((added["value"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{added}");
 }
+/// With two radii of a pitch circle picked, the pointer on the far side of the centre from the holes
+/// places the reflex angle round the other side, 270° for holes a quarter turn apart (#32487).
+#[test]
+fn dimension_tool_places_the_reflex_angle_at_a_pitch_circles_centre() {
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    click_paper(&mut h, 145.5, 180.0);
+    click_paper(&mut h, 140.0, 185.5);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 132.0, 172.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centre_angle"]["other_side"], true, "{added}");
+    assert!((added["value"].as_f64().unwrap() - 270.0).abs() < 1e-6, "{added}");
+}
 
 /// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
 /// hole picked it does nothing; with four it adds the pitch circle in one undo step, and the tool

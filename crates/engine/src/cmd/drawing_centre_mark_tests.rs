@@ -909,8 +909,9 @@ fn centre_angle(view: u64, a: Value, b: Value) -> Value {
 /// An angle between two radii of a pitch circle reads at its centre from one hole to the next, 120°
 /// for three holes and not the 60° between their lines; between centre lines, or a radius and a
 /// line, it reads the smaller angle between lines. It is lost while the circle is deleted, and an
-/// undo finds it again; a view copied with it copies it onto the copies. The other side of two
-/// radii and a hole the circle doesn't have are refused.
+/// undo finds it again; a view copied with it copies it onto the copies. Round the other side of
+/// two radii it reads the reflex angle, 240°; one radius twice and a hole the circle doesn't have
+/// are refused.
 #[test]
 fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
     use solidcraft_doc::drawing::dimension::{AngleLine, DimensionKind};
@@ -929,15 +930,18 @@ fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
     let at_centre = run(&mut s, DIMENSION_ADD, centre_angle(view, radius(0), radius(1)));
     assert_eq!(at_centre["status"], "ok", "{at_centre}");
     assert!((value(&at_centre) - 120.0).abs() < 1e-6, "from one hole to the next: {at_centre}");
+    let mut round = centre_angle(view, radius(0), radius(1));
+    round["kind"]["centre_angle"]["other_side"] = json!(true);
+    let reflex = run(&mut s, DIMENSION_ADD, round);
+    assert!((value(&reflex) - 240.0).abs() < 1e-6, "round the other side of the centre: {reflex}");
     let lines = run(&mut s, DIMENSION_ADD, centre_angle(view, json!({"line": across}), json!({"line": slanted})));
     assert!((value(&lines) - 60.0).abs() < 1e-6, "{lines}");
     let square = run(&mut s, DIMENSION_ADD, centre_angle(view, radius(0), json!({"line": across})));
     assert!((value(&square) - 90.0).abs() < 1e-6, "{square}");
 
     let before = s.drawing("test").unwrap().to_json().unwrap();
-    let mut round = centre_angle(view, radius(0), radius(2));
-    round["kind"]["centre_angle"]["other_side"] = json!(true);
-    assert!(s.execute(DIMENSION_ADD, &round).is_err(), "no other side at the centre yet");
+    let twice = s.execute(DIMENSION_ADD, &centre_angle(view, radius(0), radius(0))).unwrap_err().to_string();
+    assert!(twice.contains("it names one line twice"), "no angle between a radius and itself: {twice}");
     let why = s.execute(DIMENSION_ADD, &centre_angle(view, radius(0), radius(5))).unwrap_err().to_string();
     assert!(why.contains("has no hole 5"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
