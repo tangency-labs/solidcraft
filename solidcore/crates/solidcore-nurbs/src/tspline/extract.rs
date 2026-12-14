@@ -3,11 +3,141 @@
 //! patches over the rectangles where every blending function is one polynomial.
 
 use super::mesh::{Grid, TMesh};
-use super::{Blend, TSpline, frame};
-use crate::bspline::{BezierPatch, HPoint, NurbsSurface, SplineError, SplineResult, basis_bezier, invalid};
+use super::{frame, invalid, Blend, SplineError, SplineResult, TSpline};
+use crate::parameter_line::{basis_bezier, check_knots};
+use cad_geom::bezier::{bezier_point, HPoint};
+use cad_values::Vec3;
 
 /// Most unit-edge marks and coefficient products in one Bézier extraction.
 const MAX_EXTRACT_WORK: usize = 1 << 26;
+
+/// A rational tensor-product B-spline surface on plain numbers, the form a T-spline without
+/// T-junctions takes: control point `(i, j)` (i along s, j along t) at `ctrl[j·count_s + i]`,
+/// where `count_s` is the number of s knots less `degree[0] + 1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tensor {
+    pub degree: [usize; 2],
+    pub knots: [Vec<f64>; 2],
+    pub ctrl: Vec<HPoint>,
+}
+
+impl Tensor {
+    /// The control-point counts along s and t, once the knots, the degrees and the controls are
+    /// checked to agree, and every control is finite with a positive weight.
+    pub fn count(&self) -> SplineResult<[usize; 2]> {
+        for k in &self.knots {
+            check_knots(k)?;
+        }
+        if self.ctrl.iter().any(|h| !h.is_finite() || !(h.w > 0.0)) {
+            return invalid("a tensor surface's controls must be finite with positive weights");
+        }
+        crate::tensor::dimensions(self.degree, &self.knots, self.ctrl.len()).map_err(|_| {
+            SplineError::Invalid(
+                "the knots, degrees and control points of a tensor surface do not agree".into(),
+            )
+        })
+    }
+
+    /// The same surface on the same domain with clamped knot vectors: each row of control points
+    /// cut to the domain by Boehm insertion ([`crate::knot_cut::segment_guide_data`], NURBS Book
+    /// §5.3), each blend factor from its own knot difference so a large weight keeps its digits.
+    pub fn clamped(&self) -> SplineResult<Tensor> {
+        let mut out = self.clone();
+        for d in 0..2 {
+            let [nu, nv] = out.count()?;
+            let p = out.degree.get(d).copied().unwrap_or(0);
+            let (along, lines) = if d == 0 { (nu, nv) } else { (nv, nu) };
+            let knots = out.knots.get(d).cloned().unwrap_or_default();
+            let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(along)) else {
+                return invalid("a tensor surface's knots do not cover its degree");
+            };
+            let at = |i: usize, j: usize| out.ctrl.get(j * nu + i).copied().unwrap_or(HPoint::ZERO);
+            let mut cut_knots = Vec::new();
+            let mut rows = Vec::with_capacity(lines);
+            for line in 0..lines {
+                let row: Vec<[f64; 4]> = (0..along)
+                    .map(|k| if d == 0 { at(k, line) } else { at(line, k) })
+                    .map(|h| [h.x, h.y, h.z, h.w])
+                    .collect();
+                let (k, r) = crate::knot_cut::segment_guide_data(p, &knots, &row, lo, hi)
+                    .map_err(|e| SplineError::Invalid(e.to_string()))?;
+                cut_knots = k;
+                rows.push(r);
+            }
+            let point = |c: [f64; 4]| HPoint {
+                x: c[0],
+                y: c[1],
+                z: c[2],
+                w: c[3],
+            };
+            let len = rows.first().map_or(0, Vec::len);
+            let mut ctrl = Vec::with_capacity(lines * len);
+            if d == 0 {
+                for r in &rows {
+                    ctrl.extend(r.iter().copied().map(point));
+                }
+            } else {
+                for j in 0..len {
+                    ctrl.extend(
+                        rows.iter()
+                            .map(|r| r.get(j).copied().map_or(HPoint::ZERO, point)),
+                    );
+                }
+            }
+            if let Some(k) = out.knots.get_mut(d) {
+                *k = cut_knots;
+            }
+            out.ctrl = ctrl;
+        }
+        out.count()?;
+        Ok(out)
+    }
+}
+
+/// A rational tensor Bézier patch over the parameter rectangle `s × t`: control point `(i, j)`
+/// (i along s, j along t) at `ctrl[j·(degree[0]+1) + i]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierPatch {
+    pub s: [f64; 2],
+    pub t: [f64; 2],
+    pub degree: [usize; 2],
+    pub ctrl: Vec<HPoint>,
+}
+
+impl BezierPatch {
+    /// Control point `(i, j)`.
+    pub fn point(&self, i: usize, j: usize) -> HPoint {
+        self.ctrl
+            .get(j * (self.degree[0] + 1) + i)
+            .copied()
+            .unwrap_or(HPoint::ZERO)
+    }
+    /// Homogeneous point at global parameters `(s, t)` (de Casteljau along s, then along t).
+    pub fn eval_h(&self, s: f64, t: f64) -> HPoint {
+        let x = (s - self.s[0]) / (self.s[1] - self.s[0]);
+        let y = (t - self.t[0]) / (self.t[1] - self.t[0]);
+        let [ps, pt] = self.degree;
+        let column: Vec<HPoint> = (0..=pt)
+            .map(|j| bezier_point(&(0..=ps).map(|i| self.point(i, j)).collect::<Vec<_>>(), x))
+            .collect();
+        bezier_point(&column, y)
+    }
+    /// Point at global parameters `(s, t)`.
+    pub fn eval(&self, s: f64, t: f64) -> Option<Vec3> {
+        self.eval_h(s, t).project()
+    }
+    /// The control points of one side as a Bézier curve: `0` t = t₀ (s rising), `1` s = s₁
+    /// (t rising), `2` t = t₁ (s rising), `3` s = s₀ (t rising).
+    pub fn side(&self, side: usize) -> Vec<HPoint> {
+        let [ps, pt] = self.degree;
+        match side {
+            0 => (0..=ps).map(|i| self.point(i, 0)).collect(),
+            1 => (0..=pt).map(|j| self.point(ps, j)).collect(),
+            2 => (0..=ps).map(|i| self.point(i, pt)).collect(),
+            _ => (0..=pt).map(|j| self.point(0, j)).collect(),
+        }
+    }
+}
 
 impl TSpline {
     /// A tensor NURBS surface of odd bi-degree as a T-spline on the full grid: column `i` of the
@@ -15,38 +145,63 @@ impl TSpline {
     /// the B-spline basis function of that control point (rays that leave the mesh repeat the
     /// boundary line, 2003 §3). Knot vectors whose first and last `(p+1)/2 + 1` knots are not
     /// equal are clamped first (same surface on the same domain).
-    pub fn from_nurbs(n: &NurbsSurface) -> SplineResult<TSpline> {
-        let degree = n.degree();
+    pub fn from_tensor(n: &Tensor) -> SplineResult<TSpline> {
+        n.count()?;
+        let degree = n.degree;
         if degree.iter().any(|p| p % 2 == 0) {
-            return Err(SplineError::Unsupported("a NURBS surface of even degree as a T-spline".into()));
+            return Err(SplineError::Unsupported(
+                "a NURBS surface of even degree as a T-spline".into(),
+            ));
         }
         let ends_ok = |k: &[f64], p: usize| {
             let h = p.div_ceil(2);
-            let same = |w: Option<&[f64]>| w.is_some_and(|w| w.windows(2).all(|x| matches!(x, [a, b] if a == b)));
+            let same = |w: Option<&[f64]>| {
+                w.is_some_and(|w| w.windows(2).all(|x| matches!(x, [a, b] if a == b)))
+            };
             same(k.get(..=h)) && same(k.len().checked_sub(h + 1).and_then(|s| k.get(s..)))
         };
-        let n = if (0..2).all(|d| ends_ok(&n.knots()[d], degree[d])) { n.clone() } else { n.clamped()? };
-        let lines = |d: usize| -> Vec<f64> {
-            let h = degree[d].div_ceil(2);
-            let k = &n.knots()[d];
-            k.get(h..k.len().saturating_sub(h)).map(<[f64]>::to_vec).unwrap_or_default()
+        let n = if n.knots.iter().zip(degree).all(|(k, p)| ends_ok(k, p)) {
+            n.clone()
+        } else {
+            n.clamped()?
         };
-        let mesh = TMesh::tensor(lines(0), lines(1))?;
-        TSpline::from_homogeneous(mesh, degree, n.homogeneous().to_vec())
+        let lines = |k: &[f64], p: usize| -> Vec<f64> {
+            let h = p.div_ceil(2);
+            k.get(h..k.len().saturating_sub(h))
+                .map(<[f64]>::to_vec)
+                .unwrap_or_default()
+        };
+        let [ps, pt] = degree;
+        let mesh = TMesh::tensor(lines(&n.knots[0], ps), lines(&n.knots[1], pt))?;
+        TSpline::from_homogeneous(mesh, degree, n.ctrl)
     }
 
     /// The T-spline as a tensor NURBS surface, when its mesh has no T-junctions.
-    pub fn to_nurbs(&self) -> SplineResult<NurbsSurface> {
+    pub fn to_tensor(&self) -> SplineResult<Tensor> {
         if !self.mesh.is_regular() {
-            return Err(SplineError::Unsupported("a T-mesh with T-junctions as one tensor surface".into()));
+            return Err(SplineError::Unsupported(
+                "a T-mesh with T-junctions as one tensor surface".into(),
+            ));
         }
         let pad = |k: &[f64], p: usize| -> Vec<f64> {
             let h = p.div_ceil(2);
-            let (first, last) = (k.first().copied().unwrap_or(0.0), k.last().copied().unwrap_or(0.0));
-            std::iter::repeat_n(first, h).chain(k.iter().copied()).chain(std::iter::repeat_n(last, h)).collect()
+            let (first, last) = (
+                k.first().copied().unwrap_or(0.0),
+                k.last().copied().unwrap_or(0.0),
+            );
+            std::iter::repeat_n(first, h)
+                .chain(k.iter().copied())
+                .chain(std::iter::repeat_n(last, h))
+                .collect()
         };
         let g = &self.mesh.grid;
-        NurbsSurface::from_homogeneous(self.degree, [pad(&g.s, self.degree[0]), pad(&g.t, self.degree[1])], self.ctrl.clone())
+        let out = Tensor {
+            degree: self.degree,
+            knots: [pad(&g.s, self.degree[0]), pad(&g.t, self.degree[1])],
+            ctrl: self.ctrl.clone(),
+        };
+        out.count()?;
+        Ok(out)
     }
 
     /// The surface as rational Bézier patches over rectangles of the domain, inside each of
@@ -63,7 +218,8 @@ impl TSpline {
         let (ns, nt) = (g.ns(), g.nt());
         let (ci_end, cj_end) = (ns - 1 - cs, nt - 1 - ct);
         let mut taken = vec![false; ns * nt];
-        let is_taken = |taken: &[bool], i: usize, j: usize| taken.get(j * ns + i).copied().unwrap_or(true);
+        let is_taken =
+            |taken: &[bool], i: usize, j: usize| taken.get(j * ns + i).copied().unwrap_or(true);
         let mut rects = Vec::new();
         for cj in ct..cj_end {
             for ci in cs..ci_end {
@@ -75,7 +231,10 @@ impl TSpline {
                     i1 += 1;
                 }
                 let mut j1 = cj + 1;
-                while j1 < cj_end && (ci..i1).all(|x| !is_taken(&taken, x, j1) && !marks.h(x, j1)) && (ci + 1..i1).all(|x| !marks.v(x, j1)) {
+                while j1 < cj_end
+                    && (ci..i1).all(|x| !is_taken(&taken, x, j1) && !marks.h(x, j1))
+                    && (ci + 1..i1).all(|x| !marks.v(x, j1))
+                {
                     j1 += 1;
                 }
                 for y in cj..j1 {
@@ -105,7 +264,9 @@ impl TSpline {
                 }
                 work += ctrl.len();
                 if work > MAX_EXTRACT_WORK {
-                    return Err(SplineError::TooLarge("Bézier extraction needs too much work".into()));
+                    return Err(SplineError::TooLarge(
+                        "Bézier extraction needs too much work".into(),
+                    ));
                 }
                 let cs = basis_bezier(&b.sv, s0, s1)?;
                 let ct = basis_bezier(&b.tv, t0, t1)?;
@@ -120,7 +281,12 @@ impl TSpline {
             if ctrl.iter().any(|h| !h.is_finite() || !(h.w > 0.0)) {
                 return invalid("a Bézier patch has a non-positive weight");
             }
-            out.push(BezierPatch { s: [s0, s1], t: [t0, t1], degree: self.degree, ctrl });
+            out.push(BezierPatch {
+                s: [s0, s1],
+                t: [t0, t1],
+                degree: self.degree,
+                ctrl,
+            });
         }
         Ok(out)
     }
@@ -132,10 +298,16 @@ fn knot_lines(g: &Grid, blends: &[Blend]) -> SplineResult<Grid> {
     let mut m = Grid::empty(g.s.clone(), g.t.clone())?;
     let mut work = 0usize;
     for b in blends {
-        let (Some(&s0), Some(&s1), Some(&t0), Some(&t1)) = (b.s.first(), b.s.last(), b.t.first(), b.t.last()) else { continue };
+        let (Some(&s0), Some(&s1), Some(&t0), Some(&t1)) =
+            (b.s.first(), b.s.last(), b.t.first(), b.t.last())
+        else {
+            continue;
+        };
         work += (b.s.len() * (t1 - t0)) + (b.t.len() * (s1 - s0));
         if work > MAX_EXTRACT_WORK {
-            return Err(SplineError::TooLarge("Bézier extraction needs too much work".into()));
+            return Err(SplineError::TooLarge(
+                "Bézier extraction needs too much work".into(),
+            ));
         }
         for &x in &b.s {
             (t0..t1).for_each(|y| m.set_v(x, y));
