@@ -751,7 +751,7 @@ fn update_dialog_with_schema(
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let result = {
+    let (messages, result) = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
@@ -774,7 +774,7 @@ fn update_dialog_with_schema(
             usage: None,
             user_data: None,
         };
-        let (_, result) = craft_plugin_wasm::dialog_fields(
+        let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
             &package.manifest,
             &package.component,
@@ -782,13 +782,14 @@ fn update_dialog_with_schema(
             &baseline,
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
-        result
+        (host.messages, result)
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
+    let (messages, result): (Vec<_>, craft_plugin::Result<String>) =
+        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }));
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
-        Err(error) if complete => Err(error.into()),
+        Err(error) if complete => Err(messages::with_log(error, messages)),
         Err(error) => {
             let mut update = dialog::apply(schema, &baseline, protected, None, false)?;
             update.warning = Some(error.to_string());
@@ -1035,7 +1036,11 @@ fn run_package(
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
-        let value = result?;
+        // Keep what the plugin logged before it failed: after a panic it is all its author gets.
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Err(messages::with_log(error, host.messages)),
+        };
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
         accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
