@@ -14101,3 +14101,57 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
 }
+
+/// The holes of a perforation field are not in the body, so `solid.scale` cannot scale them
+/// there: what is measured takes them off at the scaled size and place.
+#[test]
+fn scaling_a_perforated_sheet_scales_its_holes() {
+    // A 20 x 10 x 0.8 panel with two radius-1 holes at (2, 2) and (12, 2).
+    let panel = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+        run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+        s
+    };
+    let mut s = panel();
+    let removed = 2.0 * PI * 0.8;
+    let plain = 160.0 - removed;
+    let centre = [(160.0 * 10.0 - removed * 7.0) / plain, (160.0 * 5.0 - removed * 2.0) / plain, 0.4];
+    let check = |s: &mut Session, k: f64, mirrored: f64, what: &str| {
+        let got = volume(s);
+        assert!(rel(got, plain * k * k * k) < 1e-9, "{what}: {got}, not {}", plain * k * k * k);
+        let com = run(s, "inspect.center_of_mass", json!({}))["center"].clone();
+        for (i, want) in centre.iter().enumerate() {
+            let want = want * k * if i == 0 { mirrored } else { 1.0 };
+            assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{what}: {com}, axis {i} not {want}");
+        }
+    };
+    check(&mut s, 1.0, 1.0, "as made");
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 2}));
+    check(&mut s, 2.0, 1.0, "doubled");
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 1.5}));
+    check(&mut s, 3.0, 1.0, "scaled twice");
+    // A mirrored copy keeps its holes where the copy is.
+    run(&mut s, "solid.mirror", json!({"bodies": ["Panel"], "plane": "YZ"}));
+    let copy = run(&mut s, "inspect.measure", json!({}))["bodies"][1]["name"].clone();
+    let com = run(&mut s, "inspect.center_of_mass", json!({"bodies": [copy]}))["center"].clone();
+    for (i, want) in [-centre[0] * 3.0, centre[1] * 3.0, centre[2] * 3.0].into_iter().enumerate() {
+        assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "mirrored: {com}, axis {i} not {want}");
+    }
+    // Factors that differ give a hole no exact area: said, never a wrong number.
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
+    // A sheet feature that builds the body from the sheet again drops the scale, and the holes
+    // with it.
+    let mut s = panel();
+    run(&mut s, "sheet.unfold", json!({}));
+    let before_unfold = s.doc.features.len() - 1;
+    run(&mut s, "timeline.rollback", json!({"position": before_unfold}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 2}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let got = volume(&mut s);
+    assert!(rel(got, plain) < 1e-9, "built again: {got}, not {plain}");
+}
