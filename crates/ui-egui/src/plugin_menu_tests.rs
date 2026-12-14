@@ -5944,7 +5944,7 @@ fn ribbon_group_tab_suppresses_entry_slot_buttons_after_discovery() {
             "id":"gears", "name":"Gears", "version":"1", "capabilities":["commands@0.1"],
             "runtime": {"module":"entry.wasm", "commands":[],
                 "entries":[
-                    {"name":"spur", "slots":[{"kind":"ribbon","name":"Assemble"}]},
+                    {"name":"spur", "slots":[{"kind":"ribbon","name":"Assemble"}, {"kind":"ribbon","name":"Inspect"}]},
                     {"name":"bevel", "slots":[{"kind":"ribbon","name":"Assemble"}]},
                     {"name":"rack", "slots":[{"kind":"ribbon","name":"Assemble"}]}
                 ],
@@ -5963,6 +5963,10 @@ fn ribbon_group_tab_suppresses_entry_slot_buttons_after_discovery() {
     assert!(ribbon_buttons(&h.app).is_empty());
     crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
         assert!(crate::plugin_slots::ribbon_groups(&h.app, ui, "ASSEMBLE").is_empty());
+        let inspect = crate::plugin_slots::ribbon_groups(&h.app, ui, "INSPECT");
+        assert_eq!(inspect.len(), 1);
+        assert_eq!(inspect[0].entries.len(), 1);
+        assert_eq!(inspect[0].entries[0].command, "gears.spur");
     });
 }
 
