@@ -1160,7 +1160,7 @@ fn build_to(
         if let Some(info) = brought.get(&f.id) {
             external::prepare_brought_kind(&mut kind, info, None);
         }
-        transfer_into_copy(&mut kind, &components)?;
+        transfer_into_copy(&mut kind, &components, &occurrences)?;
         let src_comp = brought.get(&f.id).map_or(f.component, |b| b.target_comp);
         let into = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
@@ -1333,7 +1333,7 @@ fn build_to(
         }) {
             pending_anchor_rebinds.push((f.id, feat_index));
         }
-        transfer_into_copy(&mut f.kind, &components)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -1373,6 +1373,21 @@ fn build_to(
             if bodies.contains_key(&original.target.body) {
                 anchor.component =
                     *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+            }
+            remap_anchor_author(anchor, original, feature_comp)?;
+        }
+        // A revolve To a planar face: the face's anchor moves to the copy with its body, as a
+        // sketch's on that face does; a face the copy does not take stays where it is.
+        if let (
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. },
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane: old_plane })), .. },
+        ) = (&mut f.kind, &old.kind)
+            && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
+        {
+            if bodies.contains_key(&original.target.body) {
+                anchor.component =
+                    *components.get(&original.component).ok_or_else(|| bad(CMD, "revolve's target face is outside the copied graph"))?;
                 anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
             }
             remap_anchor_author(anchor, original, feature_comp)?;
@@ -1615,6 +1630,9 @@ fn build_to(
     };
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    if !origin.other_design {
+        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
@@ -1697,6 +1715,9 @@ fn build_to(
         }
         let (sketch_plane, gusset_supports) = match &feature.kind {
             FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
+                (Some(plane), &[][..])
+            }
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), &[][..])
             }
             FeatureKind::FrameGusset { supports, .. } => (None, supports.as_slice()),
@@ -2120,7 +2141,7 @@ fn seed_cloned_capture_bases(
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -> Result<()> {
+fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {
@@ -2130,12 +2151,16 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -
             *transform = solidcraft_doc::IDENTITY;
         }
     }
-    if let FeatureKind::Pattern { components: patterned, occurrences, .. } = kind {
+    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, .. } = kind {
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
-        // Occurrence ids are of the source design; the copy's reconcile makes its own.
-        occurrences.clear();
+        // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
+        // the copies of the placements it copied from.
+        copies.clear();
+        for seed in seeds.iter_mut() {
+            *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
+        }
     }
     Ok(())
 }

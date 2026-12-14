@@ -23,9 +23,9 @@
   "de": {
     "cmd.form.prototype.make_symmetric": "Form symmetrisch machen",
     "forms.symmetry.current": "Aktuelle",
-    "forms.symmetry.detach_match": "Löse die Randanpassung, bevor du dieses Werkzeug nutzt.",
+    "forms.symmetry.detach_match": "Lösen Sie die Randanpassung, bevor Sie dieses Werkzeug nutzen.",
     "forms.symmetry.face_picked": "Fläche {face} von {body}",
-    "forms.symmetry.face_required": "Wähle in der Ansicht eine ebene Fläche.",
+    "forms.symmetry.face_required": "Wählen Sie in der Ansicht eine ebene Fläche.",
     "forms.symmetry.help": "Punkte werden über den Aufbau des Käfigs gepaart. Die behaltene Seite wird auf die andere gespiegelt, Punkte ohne Partner wandern auf die Ebene, und die Symmetrie bleibt für spätere Änderungen an. Positiv ist die Seite, in die die Normale der Ebene zeigt: +X, +Y oder +Z bei den Ebenen der Form.",
     "forms.symmetry.keep": "Behalten",
     "forms.symmetry.keep_average": "Mittel aus beiden",
@@ -39,7 +39,7 @@
     "forms.symmetry.pick_face": "Fläche wählen",
     "forms.symmetry.picked_face": "Ebene Fläche",
     "forms.symmetry.picking_face": "Wählen beenden",
-    "forms.symmetry.unrefined_required": "Dieses Werkzeug braucht eine nicht verfeinerte Form; nutze es vor dem Verfeinern."
+    "forms.symmetry.unrefined_required": "Dieses Werkzeug braucht eine nicht verfeinerte Form; nutzen Sie es vor dem Verfeinern."
   },
   "ar": {
     "cmd.form.prototype.make_symmetric": "جعل الشكل الحر متناظرًا",
