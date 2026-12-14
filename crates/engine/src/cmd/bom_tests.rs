@@ -562,6 +562,59 @@ fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #32620: the linked design's active row switches the pin off in every placement of the link.
+/// A genuinely empty component is still a part, even though neither it nor the pin has a body.
+#[test]
+fn a_linked_assembly_counts_only_the_parts_its_configuration_leaves_on() {
+    let dir = scratch("linked-suppression");
+    let (unit, parent) = (dir.join("unit.sc"), dir.join("parent.sc"));
+    let mut source = assembly();
+    run(&mut source, "component.create", json!({"name": "Empty", "activate": false}));
+    run(&mut source, "component.metadata.set", json!({"component": "Empty", "part_number": "EM-1"}));
+    let pin = source.doc.find_component("Pin").unwrap();
+    let cylinder = source.doc.features.iter().find(|f| f.component == pin).map(|f| f.name.clone()).unwrap();
+    run(&mut source, "config.configure", json!({"features": [cylinder]}));
+    run(&mut source, "config.row", json!({"name": "No pins", "values": {format!("suppress:{cylinder}"): true}}));
+    run(&mut source, "config.activate", json!({"row": "No pins"}));
+    run(&mut source, "file.save", json!({"path": unit}));
+
+    let counts = |s: &mut Session, levels: &str, show: bool| {
+        let bom = run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show}));
+        summary(&bom).into_iter().map(|(part, _, count)| (part, count)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert!(!counts(&mut source, "all", false).contains_key("PN-040"));
+    let mut host = Session::default();
+    let link = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true}));
+    for x in [200, 400, 600] {
+        run(&mut host, "occurrence.copy", json!({"component": link["component"], "translate": [x, 0, 0]}));
+    }
+    let all = counts(&mut host, "all", false);
+    assert!(!all.contains_key("PN-040"), "{all:?}");
+    assert!(all.contains_key("EM-1"));
+    assert!(counts(&mut host, "all", true).contains_key("PN-040"));
+    // Four units, with three plates, two hinges holding one pin each and one empty part per unit.
+    let flat = counts(&mut host, "flat", false);
+    assert_eq!((flat["PL-100"], flat["EM-1"]), (12, 4));
+    assert!(!flat.contains_key("PN-040"));
+    assert_eq!(counts(&mut host, "flat", true)["PN-040"], 8);
+
+    // Reopening, and linking the parent one level deeper, both preserve the choice.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(counts(&mut back, "flat", false), flat);
+    let mut outer = Session::default();
+    run(&mut outer, "component.insert_design", json!({"path": parent, "structure": true}));
+    assert_eq!(counts(&mut outer, "flat", false), flat);
+    assert_eq!(counts(&mut outer, "flat", true)["PN-040"], 8);
+
+    run(&mut source, "config.activate", json!({"row": "Default"}));
+    run(&mut source, "file.save", json!({}));
+    run(&mut back, "component.update_links", json!({}));
+    assert_eq!(counts(&mut back, "flat", false)["PN-040"], 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     let mut s = Session::default();

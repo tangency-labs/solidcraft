@@ -6781,6 +6781,10 @@ pub struct LinkTree {
     /// The component here, by the linked design's component id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub components: std::collections::BTreeMap<u64, u64>,
+    /// Components with a suppressed feature, by their ids in the linked design. Its timeline
+    /// stays there, but the bill of materials here still needs to recognize switched-off parts.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub suppressing: std::collections::BTreeSet<u64>,
     /// The occurrence here, by the linked design's occurrence id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub occurrences: std::collections::BTreeMap<u64, u64>,
