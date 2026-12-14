@@ -7,7 +7,7 @@
 //! navigation takes them with 3DxWare's object-mode mapping, as the Linux app does without a
 //! profile.
 
-use solidcraft_ui_egui::space_mouse::{Axes, Calibration, FULL_SCALE, calibrated};
+use solidcraft_ui_egui::space_mouse::{Axes, Calibration, FULL_SCALE, calibrated, reading_dead_zone};
 
 /// Logitech's vendor id, which older 3Dconnexion devices carry, and those devices' product ids
 /// (usb.ids). Logitech's own gamepads and wheels carry the same vendor id.
@@ -72,10 +72,12 @@ pub fn choose<T>(found: impl IntoIterator<Item = (Source, T)>) -> Option<T> {
 }
 
 /// Whether the cap is moving as the next frame will see it: through the device's calibration
-/// (as of the last frame) when it has one. The idle page wakes for a short-range device's push,
-/// and not for a device resting off zero; the wheel filter goes by the same.
+/// (as of the last frame) when it has one, with the dead zone navigation reads it with
+/// (`reading_dead_zone`: only the calibration's own, for a calibrated device). The idle page wakes
+/// for a short-range device's push and for a gentle push past a calibrated dead zone, and not for a
+/// device resting off zero; the wheel filter goes by the same.
 pub fn moving(axes: Axes, calibration: Option<Calibration>) -> bool {
-    calibrated(axes, calibration).moving()
+    calibrated(axes, calibration).moving_past(reading_dead_zone(calibration, None))
 }
 
 /// The calibration as of the last frame, and the device it was for.
@@ -255,6 +257,11 @@ mod tests {
         assert!(resting.moving() && !moving(resting, Some(offset)));
         // Without a calibration, as read.
         assert!(!moving(push, None) && moving(resting, None));
+        // A gentle push just past a calibrated dead zone moves the view, so it wakes the page too:
+        // the calibration took the dead zone off, and no second one is taken (#32226).
+        let full = Calibration { dead_zone_share: 0.0, kind: Default::default(), axes: std::array::from_fn(|r| axis(r, 0, 350)) };
+        let gentle = Axes { translation: [3, 0, 0], rotation: [0; 3] };
+        assert!(!gentle.moving() && moving(gentle, Some(full)));
         // Kept from the last frame: only for the device it was for.
         let (a, b) = (Some("web 256f:c63a".to_string()), Some("web 1234:5678".to_string()));
         assert_eq!(moving_as_cached(&b, push, &(b.clone(), Some(short))), Some(true));

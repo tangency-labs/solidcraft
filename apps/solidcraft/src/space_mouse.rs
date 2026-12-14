@@ -35,7 +35,9 @@ use solidcraft_ui_egui::SolveApp;
 use solidcraft_ui_egui::prefs::SpaceMouseDriver;
 #[cfg(target_os = "linux")]
 use solidcraft_ui_egui::space_mouse::DriversPresent;
-use solidcraft_ui_egui::space_mouse::{Axes, AxisRule, Calibration, DriverMapping, WheelGuard, calibrated, calibration, navigate_frame};
+use solidcraft_ui_egui::space_mouse::{
+    Axes, AxisRule, Calibration, DriverMapping, WheelGuard, calibrated, calibration, navigate_frame, reading_dead_zone,
+};
 
 /// The fastest the window repaints for the device's reports: a device sends them faster than anyone
 /// sees, and each one used to be a frame of its own.
@@ -1658,7 +1660,9 @@ impl SpaceMouse {
             .map(|reading| {
                 // Only the calibration of the device being read: another's would misjudge it.
                 let calibration = self.calibration.filter(|(source, _)| Some(*source) == reading.device).map(|(_, calibration)| calibration);
-                calibrated(reading.current_with(now, at_rest(calibration), settle_band(calibration)), calibration).moving()
+                // Moving as navigation reads it, with its dead zone (#32226).
+                calibrated(reading.current_with(now, at_rest(calibration), settle_band(calibration)), calibration)
+                    .moving_past(reading_dead_zone(calibration, None))
             })
             .unwrap_or(false);
         self.wheel.filter(moving, now.duration_since(self.started).as_secs_f64(), &mut raw.events);
