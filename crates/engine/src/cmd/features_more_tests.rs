@@ -2,7 +2,6 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
 use cad_values::Vec3;
 use solidcraft_doc::kernel::{Body, EdgeInfo};
@@ -2946,6 +2945,51 @@ fn a_loft_to_a_point_takes_a_tangent_tip() {
 /// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
 /// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:
 /// `Low` 14 high leaves 16 between them, 16/3 · 700.
+/// #32220: a loft redefined to end at a point of a sketch made after it is refused for the order,
+/// in the words a profile section from that sketch is, and not as a point the sketch lacks (the
+/// point is there; the sketch is not built yet where the loft stands). A point the sketch does
+/// lack is still named, and the same redefine with the sketch made before the loft builds.
+#[test]
+fn a_loft_redefined_to_a_point_of_a_later_sketch_says_the_sketch_must_come_earlier() {
+    let build = |apex_first: bool| {
+        let mut s = Session::default();
+        let apex = |s: &mut Session| {
+            run(s, "sketch.create", json!({"name": "S3", "plane": "XY", "offset": 50}));
+            run(s, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+            run(s, "sketch.finish", json!({}));
+        };
+        run(&mut s, "sketch.create", json!({"name": "S1", "plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 30}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        if apex_first {
+            apex(&mut s);
+        }
+        run(&mut s, "solid.loft", json!({"name": "L1", "sections": [{"sketch": "S1"}, {"sketch": "S2"}]}));
+        if !apex_first {
+            apex(&mut s);
+        }
+        s
+    };
+    let redefine = |s: &mut Session, point: &str| {
+        let to = json!({"name": "L1", "sections": [{"sketch": "S1"}, {"sketch": "S3", "point": point, "tip": "tangent"}]});
+        s.execute("timeline.redefine", &json!({"feature": "L1", "command": "solid.loft", "params": to}))
+    };
+    let mut later = build(false);
+    let before = later.doc.to_json();
+    let e = redefine(&mut later, "p1").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("unknown sketch `S3` (it must come earlier in the timeline)"), "{e}");
+    assert!(!e.contains("no point"), "{e}");
+    assert_eq!(later.doc.to_json(), before, "the refusal leaves the design as it was");
+
+    let mut earlier = build(true);
+    let e = redefine(&mut earlier, "nope").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("no point `nope` in the section's sketch"), "{e}");
+    redefine(&mut earlier, "p1").unwrap();
+}
+
 #[test]
 fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
     let mut s = Session::default();
@@ -4295,7 +4339,12 @@ fn planned(s: &Session) -> f64 {
         .state()
         .bodies
         .iter()
-        .map(|b| b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap().evaluate_mesh().measure().volume)
+        .map(|b| {
+            solidcraft_kernel::evaluate::plan_mesh(&b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap())
+                .unwrap()
+                .measure()
+                .volume
+        })
         .sum()
 }
 
@@ -9148,5 +9197,54 @@ mod dome_emboss {
         let at = nearest_on(&s, "Pipe", Vec3::new(0.0, -40.0, 7.0));
         let added = emboss_mark(&mut s, front, &[[-1.5, 5.0], [1.5, 9.0]], "Pipe", at).unwrap();
         assert!((added - 12.402).abs() < 1e-3, "{added}");
+    }
+}
+
+/// A rib's curves are one chain however each was drawn and whatever order they are listed in: a
+/// spline drawn from either end, listed before or after the line it joins, and three lines
+/// listed out of order all make the same wall.
+#[test]
+fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
+    // A floor and a wall 10 wide (1360 mm³), and a rib `curves` of the XZ sketch `R`, 2 thick,
+    // whose curves all lie on the line from (2, 22) up the wall to (22, 2) on the floor.
+    let rib = |draw: &[(&str, Value)], curves: &[usize], extra: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XZ","name":"L"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[40,0],[40,-2],[2,-2],[2,-30],[0,-30]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"L","distance":10,"direction":"symmetric"}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ","name":"R"}));
+        let drawn: Vec<Value> = draw.iter().map(|(command, p)| run(&mut s, command, p.clone())["curves"][0].clone()).collect();
+        run(&mut s, "sketch.finish", json!({}));
+        let ids: Vec<&Value> = curves.iter().map(|&i| &drawn[i]).collect();
+        let mut params = json!({"sketch":"R","curves":ids,"thickness":2});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.rib", params);
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        solidcraft_kernel::measure(&body).unwrap().volume
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| ("sketch.line", json!({"points":[a, b]}));
+    let spline = |p: [[f64; 2]; 3]| ("sketch.spline.fit_point", json!({ "points": p }));
+    let lower = line([2., -22.], [12., -12.]);
+    let out = spline([[12., -12.], [17., -7.], [22., -2.]]);
+    let back = spline([[22., -2.], [17., -7.], [12., -12.]]);
+    // The triangle between the rib, the wall and the floor is 200 mm²: 400 mm³ of rib.
+    let along = json!({});
+    // Along the sketch normal, the same curve as one line is the reference.
+    let across = json!({"direction":"normal","depth":3});
+    let one_line = rib(&[line([2., -22.], [22., -2.])], &[0], across.clone());
+    for upper in [out, back] {
+        let draw = [lower.clone(), upper];
+        for curves in [[0, 1], [1, 0]] {
+            let v = rib(&draw, &curves, along.clone());
+            assert!((v - 1760.).abs() < 1e-3, "{draw:?} {curves:?}: {v}");
+            let v = rib(&draw, &curves, across.clone());
+            assert!((v - one_line).abs() < 1e-3, "{draw:?} {curves:?} across: {v} vs {one_line}");
+        }
+    }
+    let three = [line([2., -22.], [8., -16.]), line([8., -16.], [14., -10.]), line([22., -2.], [14., -10.])];
+    for curves in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 1, 0]] {
+        let v = rib(&three, &curves, along.clone());
+        assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
