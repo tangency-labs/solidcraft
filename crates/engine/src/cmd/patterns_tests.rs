@@ -624,6 +624,35 @@ fn circular_pattern_can_skip_a_closed_cut_profile_crossed_by_an_open_line() {
 }
 
 #[test]
+fn a_skipped_member_of_a_profile_split_by_a_line_names_the_remedy() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[40,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-3],"p1":[10,3]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-3],[0,3]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":-3,"operation":"cut","name":"Slot"}));
+    let params = json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","skip_members":[[2,"Slot",0]]});
+    let error = s.execute("solid.pattern.rectangular", &params).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("construction lines") && error.contains("`Slot` in copy 2"), "{error}");
+    // A copy past the count is a different mistake.
+    let params = json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","skip_members":[[5,"Slot",0]]});
+    let error = s.execute("solid.pattern.rectangular", &params).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("not a current copy") && !error.contains("construction lines"), "{error}");
+    // A thin extrude has no members either, and no profile to redraw.
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}));
+    run(&mut s, "sketch.line", json!({"points":[[-30,0],[-20,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":-2,"operation":"cut","thin":true,"thickness":1,"name":"Groove"}));
+    let params = json!({"features":["Groove"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","skip_members":[[2,"Groove",0]]});
+    let error = s.execute("solid.pattern.rectangular", &params).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("`Groove` in copy 2 has no single members to skip; skip the whole copy"), "{error}");
+}
+
+#[test]
 fn circular_pattern_leaves_out_one_cut_profile_at_one_angle() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":56, "height":8, "axis":"Z", "body_name":"Plate"}));
