@@ -59,6 +59,12 @@ pub fn is_separator(c: char) -> bool {
     matches!(c, '-' | '_' | ' ' | '/' | '.')
 }
 
+/// Normalize a code or template prefix for prefix matching: drop separators and uppercase ASCII,
+/// bounded to [`MAX_CODE_CHARS`] input characters so hostile strings stay cheap.
+pub fn normalize_code_prefix(s: &str) -> String {
+    s.trim().chars().take(MAX_CODE_CHARS).filter(|c| !is_separator(*c)).map(|c| c.to_ascii_uppercase()).collect()
+}
+
 /// A plain name: letters, digits and underscores, not starting with a digit.
 pub fn is_name(s: &str) -> bool {
     let mut chars = s.chars();
