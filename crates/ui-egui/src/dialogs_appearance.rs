@@ -223,6 +223,9 @@ pub struct Ap {
     pub touched: bool,
     /// The preview that failed last: it is not tried again until the look or the targets change.
     failed_preview: Option<Value>,
+    /// The undo step the live preview made ([`solidcraft_engine::Snapshot::serial`]): taking the
+    /// preview back undoes only while that step is still the last one.
+    preview_step: Option<u64>,
     /// What the last drop or Apply did.
     pub note: Option<String>,
 }
@@ -269,6 +272,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 live: false,
                 touched: false,
                 failed_preview: None,
+                preview_step: None,
                 note: None,
             }),
             vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
@@ -464,9 +468,22 @@ fn look_state(k: &Ap) -> LookState {
     (hex(k.color), k.opacity, k.pbr, k.look.clone(), k.preset_id.clone())
 }
 
+/// The last undo step's identity.
+fn last_step(app: &SolveApp) -> Option<u64> {
+    app.session.undo.last().map(|step| step.serial)
+}
+
+/// Takes the live preview back, by undoing its step while that step is still the last one. With
+/// another step above it (a body renamed in the Browser, an Undo), undoing would take back the
+/// user's step instead: the preview is then forgotten and stays in the design.
 fn revert_live(app: &mut SolveApp, k: &mut Ap) {
+    let step = k.preview_step.take();
     if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
+        if step.is_some() && last_step(app) == step {
+            let _ = app.run("edit.undo", json!({}));
+        } else {
+            history_moved(k);
+        }
     }
     k.applied = None;
 }
@@ -479,10 +496,13 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
         return;
     }
     revert_live(app, k);
+    let below = last_step(app);
     k.note = Some(match app.run("appearance.assign", p.clone()) {
         Ok(_) => {
             k.applied = Some(p);
-            k.live = true;
+            // Only a step of its own is taken back later.
+            k.preview_step = last_step(app).filter(|step| Some(*step) != below);
+            k.live = k.preview_step.is_some();
             k.failed_preview = None;
             "Appearance applied".into()
         }
@@ -498,6 +518,7 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
 /// after it is edited.
 pub(crate) fn history_moved(k: &mut Ap) {
     k.live = false;
+    k.preview_step = None;
     k.applied = None;
     k.failed_preview = None;
     k.touched = false;
@@ -1662,6 +1683,65 @@ mod tests {
         crate::dialogs::cancel(&mut h.app);
         h.frames(8);
         assert!(kept(&h, before));
+    }
+
+    /// A step the user takes while the preview is live (a body renamed in the Browser, which runs
+    /// through `run_heavy` and moves no history marker) sits above the preview's step: neither
+    /// Cancel nor a target change may undo it to take the preview back.
+    #[test]
+    fn a_rename_above_a_live_preview_is_kept_by_cancel_and_target_changes() {
+        // Body1 and Body2 are the user's steps; Body1 is previewed red, then Body2 is renamed.
+        fn previewed_then_renamed() -> (crate::scenario::Harness, usize) {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Body2"})).unwrap();
+            let before = h.app.session.undo.len();
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let mut d = h.app.dialog.take().unwrap();
+            d.pick(&h.app.session, Sel::Body { name: "Body1".into() });
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            k.color = [200, 30, 30];
+            k.touched = true;
+            h.app.dialog = Some(d);
+            h.frames(2);
+            assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([200, 30, 30]));
+            assert_eq!(h.app.session.undo.len(), before + 1);
+            // As the Browser's inline rename commits it (context_menu::commit_rename).
+            h.app.run_heavy("body.rename", json!({"bodies": ["Body2"], "name": "Renamed"})).unwrap();
+            h.frames(8);
+            assert!(h.app.dialog.is_some(), "the rename leaves the Appearance dialog open");
+            assert!(h.app.session.model.state().body("Renamed").is_some(), "Body2 renamed");
+            assert_eq!(h.app.session.undo.len(), before + 2);
+            (h, before)
+        }
+        let renamed = |h: &crate::scenario::Harness| {
+            let state = h.app.session.model.state();
+            state.body("Renamed").is_some() && state.body("Body2").is_none()
+        };
+
+        // Cancel after the rename: the rename stays, and so does the preview below it.
+        let (mut h, before) = previewed_then_renamed();
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(8);
+        assert!(renamed(&h), "Cancel undid the user's rename");
+        assert_eq!(h.app.session.undo.len(), before + 2);
+
+        // A target change after the rename previews on the new targets without undoing the rename,
+        // and Cancel then takes back only that new preview.
+        let (mut h, before) = previewed_then_renamed();
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Renamed".into() });
+        h.app.dialog = Some(d);
+        h.frames(8);
+        assert!(renamed(&h), "a target change undid the user's rename");
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Renamed").map(|l| l.color), Some([200, 30, 30]));
+        assert_eq!(h.app.session.undo.len(), before + 3);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(8);
+        assert!(renamed(&h), "Cancel undid the user's rename");
+        assert_eq!(h.app.session.undo.len(), before + 2);
     }
 
     #[test]

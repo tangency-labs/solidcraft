@@ -948,6 +948,10 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// This step's identity: each step taken gets a new number, and a copy of it keeps it. Unlike
+    /// the history's depth it never comes back after an undo and a new step, so the app can tell
+    /// whether the last step is still the one it ran (#25482).
+    pub serial: u64,
     pub label: String,
     /// How many commands this one step takes back: 1, or more for a step that grouped several (an
     /// agent chat message's changes, Move/Copy).
@@ -987,6 +991,7 @@ impl Snapshot {
     /// taken.
     pub fn of(s: &Session, label: &str) -> Snapshot {
         Snapshot {
+            serial: next_step_serial(),
             label: label.to_string(),
             steps: 1,
             doc: s.doc.clone(),
@@ -1009,6 +1014,7 @@ impl Snapshot {
     /// Empty snapshot of `doc` (used by callers/tests that construct synthetic undo entries).
     pub fn with_doc(doc: Arc<Document>) -> Snapshot {
         Snapshot {
+            serial: next_step_serial(),
             label: String::new(),
             steps: 1,
             doc,
@@ -1032,6 +1038,7 @@ impl Snapshot {
     /// retain evaluated body geometry.
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
         Snapshot {
+            serial: self.serial,
             label: self.label.clone(),
             steps: self.steps,
             doc: self.doc.clone(),
@@ -1257,6 +1264,12 @@ impl WorldCache {
 
 /// Source of [`Session::uid`].
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new [`Snapshot::serial`].
+fn next_step_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Commands evaluated in isolation, ready for an atomic handoff to their source session.
 pub struct ComputedCommands {
