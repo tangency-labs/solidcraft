@@ -409,7 +409,8 @@ pub struct EdgeEdited {
     pub moved_at_most: f64,
 }
 
-/// What an edit did: each edited face and each edge of one, in record order.
+/// What an edit did: each edited face in the order the edit asked for them, and each edge of one
+/// in record order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetEdited {
     pub faces: Vec<FaceEdited>,
@@ -442,6 +443,12 @@ pub enum NetEditRefused {
     /// Edit the neighbour too (if it is a B-spline face), or pick spans that hold the edge.
     #[error("edge {edge} leaves face {neighbour}, which is not edited, and the new net cannot hold it where it is")]
     HeldEdge { edge: usize, neighbour: usize },
+    /// An edge between two edited faces (or a closed face's seam, the face twice) one of whose ends
+    /// two held edges put at different points: the edge's row cannot be one curve of both faces
+    /// with each held edge exactly where it was. Pick spans that move those held edges, or edit
+    /// one face.
+    #[error("edge {edge} between faces {} and {} ends where two held edges put its end at different points", faces[0], faces[1])]
+    CornerHeld { edge: usize, faces: [usize; 2] },
     /// A side of the face holds more than one edge, and the new net cannot hold that side where it
     /// was, so a vertex in the middle of the side would move off the faces beside it.
     #[error("a side of face {face} holds several edges (edge {edge} among them), and the new net cannot hold that side where it is")]
@@ -478,6 +485,7 @@ impl NetEditRefused {
             NetEditRefused::PastTolerance { .. } => "past_tolerance",
             NetEditRefused::SpansDiffer { .. } => "spans_differ",
             NetEditRefused::HeldEdge { .. } => "held_edge",
+            NetEditRefused::CornerHeld { .. } => "corner_held",
             NetEditRefused::SideSplit { .. } => "side_split",
             NetEditRefused::ContinuityLost { .. } => "continuity_lost",
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
@@ -580,6 +588,7 @@ mod tests {
             NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
             NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
             NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
+            NetEditRefused::CornerHeld { edge: 1, faces: [0, 2] },
             NetEditRefused::SideSplit { face: 0, edge: 1 },
             NetEditRefused::ContinuityLost { edge: 1, before: 2, after: 0, angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },

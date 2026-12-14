@@ -297,14 +297,27 @@ fn inner(knots: &[f64]) -> Vec<(f64, usize)> {
     out
 }
 
+/// A boundary row of a surface in a refit's space ([`held_row`]): its control points and the
+/// knots they are on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldRow {
+    /// The control points, in the order of the other parameter.
+    pub points: Vec<CPoint>,
+    /// The knots along the row: the space's, with each of the surface's own knots at its own
+    /// value (within eight units in the last place of the domain's largest end of the space's).
+    pub knots: Vec<f64>,
+}
+
 /// The boundary row of `s` along `side` (its control points, in the order of the other
 /// parameter) in the space of `degree` on `knots` (a clamped knot vector along that side, on the
 /// same domain), when that space holds it: `s` raised to `degree` and refined to `knots`
 /// exactly. A knot of `s` counts as one of `knots` within the rounding of placing it
 /// ([`uniform_on`]: eight units in the last place of the domain's largest end); its own value is
-/// kept, so the row is `s`'s boundary exactly. `None` when the space does not hold the row: a
-/// degree of `s` above `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once
-/// raised than in `knots`.
+/// kept, so the row is `s`'s boundary exactly on the knots returned with it, which are `knots`
+/// with those values in place of the ones they matched. A caller installs the row on those
+/// knots, never on `knots`. `None` when the space does not hold the row: a degree of `s` above
+/// `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once raised than in
+/// `knots`.
 ///
 /// # Errors
 /// `InvalidInput` for a rational surface or knots not clamped; those of the elevation and the
@@ -314,7 +327,7 @@ pub fn held_row(
     side: Boundary,
     degree: usize,
     knots: &[f64],
-) -> Result<Option<Vec<CPoint>>> {
+) -> Result<Option<HeldRow>> {
     if s.is_rational() {
         return Err(SolidError::invalid_input(OP, "a rational surface"));
     }
@@ -381,13 +394,20 @@ pub fn held_row(
             .map(|i| refined.cpt(i, refined.m()))
             .collect::<Result<_>>()?,
     };
-    if row.len() != count {
+    let refined_knots = match dir {
+        Direction::V => refined.v_knots(),
+        _ => refined.u_knots(),
+    };
+    if row.len() != count || refined_knots.len() != knots.len() {
         return Err(SolidError::invalid_input(
             OP,
             "a refined row of another length than its knots",
         ));
     }
-    Ok(Some(row))
+    Ok(Some(HeldRow {
+        points: row,
+        knots: refined_knots.to_vec(),
+    }))
 }
 
 #[cfg(test)]
@@ -548,13 +568,16 @@ mod tests {
     fn a_row_is_held_where_the_space_contains_it() {
         let s = bent();
         let knots = uniform_on(5, 3, [1.0, 4.0]).unwrap();
-        let row = held_row(&s, Boundary::Left, 3, &knots)
+        let held = held_row(&s, Boundary::Left, 3, &knots)
             .unwrap()
             .expect("a Bézier row in a cubic spline space");
+        let row = &held.points;
         assert_eq!(row.len(), 5);
         // the row is the boundary: its ends are the corners
         assert_eq!(row.first().copied(), Some(s.cpt(0, 0).unwrap()));
         assert_eq!(row.last().copied(), Some(s.cpt(0, 3).unwrap()));
+        // a Bézier row has no knot of its own: its knots are the space's
+        assert_eq!(held.knots, knots);
         let raised = uniform_on(7, 5, [1.0, 4.0]).unwrap();
         assert!(held_row(&s, Boundary::Left, 5, &raised).unwrap().is_some());
         let quadratic = uniform_on(4, 2, [1.0, 4.0]).unwrap();
@@ -566,9 +589,32 @@ mod tests {
         assert_eq!(
             held_row(&s, Boundary::Bottom, 3, &along_u)
                 .unwrap()
-                .map(|r| r.len()),
+                .map(|r| r.points.len()),
             Some(4)
         );
+    }
+
+    /// A row whose own knot is the space's within the rounding of placing it comes back on its
+    /// own knot, not the space's: the row and the knots it is installed on are one curve.
+    #[test]
+    fn a_held_row_comes_with_the_knots_it_is_on() {
+        let s = bent();
+        // the space's middle knot 2.5, the surface's one unit in the last place above it
+        let own = 2.5_f64.next_up();
+        let with_knot = insert_knots(&s, &[own], Direction::V).unwrap();
+        let four = uniform_on(7, 3, [1.0, 4.0]).unwrap();
+        assert_eq!(four[5], 2.5);
+        let held = held_row(&with_knot, Boundary::Left, 3, &four)
+            .unwrap()
+            .expect("a knot within rounding of the space's");
+        let mut want = four.clone();
+        want[5] = own;
+        assert_eq!(held.knots, want);
+        assert_eq!(held.points.len(), 7);
+        // the row is the boundary refined on those knots, exactly
+        let refined = insert_knots(&with_knot, &[1.75, 3.25], Direction::V).unwrap();
+        assert_eq!(refined.v_knots(), held.knots.as_slice());
+        assert_eq!(refined.row(0).unwrap(), held.points.as_slice());
     }
 
     /// A row with an inner knot the space lacks is not held; one whose knot the space has is.

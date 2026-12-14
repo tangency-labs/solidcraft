@@ -88,7 +88,12 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
     let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();
     if larger > 0 {
-        *warning = Some(format!("the rebuilt net is larger than its input on {larger} of {} face(s)", report.faces.len()));
+        let note = format!("the rebuilt net is larger than its input on {larger} of {} face(s)", report.faces.len());
+        // after any note the picks left (a face found by its geometry), as other features join theirs
+        *warning = Some(match warning.take() {
+            Some(prior) => format!("{prior}; {note}"),
+            None => note,
+        });
     }
     // The kernel's history maps every face and edge to the one it was, so the body keeps its
     // names.

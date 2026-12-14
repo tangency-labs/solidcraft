@@ -313,44 +313,80 @@ fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
     assert_eq!(s.doc.features.len(), features);
 }
 
-/// T13: the rebuild is one feature that replays: picked by the wall's name, the net comes back
-/// after undo and redo and after a cold reopen, with every face keeping its name.
+/// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8
+/// spans, whose knots hold the lens's 4 exactly (8 + 3 = 11 control points round), the net is
+/// the extrusion's own again after undo (13 x 2, the periodic section as the extrusion clamps
+/// it) and 11 x 2 after redo and after a cold reopen, every face keeping its name and the solid
+/// its volume.
 #[test]
 fn a_rebuild_replays_with_its_face_names() {
     let mut s = Session::default();
     lens(&mut s);
     let named = names(&mut s, "Lens");
+    let own = count(&mut s, "Lens", LENS_WALL);
+    assert_eq!(own, (13, 2), "the extrusion's own net");
     let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
     let r = run(
         &mut s,
         "surface.rebuild",
-        json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6, "name": "Even wall"}),
+        json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6, "name": "Even wall"}),
     );
     assert_eq!(r["faces"][0]["face_name"], json!(wall), "{r}");
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{r}");
     run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), own);
     run(&mut s, "edit.redo", json!({}));
-    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (11, 2));
     assert_eq!(names(&mut s, "Lens"), named);
     let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (7, 2));
+    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (11, 2));
     assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6);
     assert_eq!(names(&mut cold, "Lens"), named);
 }
 
-/// T14: the lens in a component placed 10 mm along X: picked where it is shown, the wall is
-/// rebuilt in the component, and the solid keeps its volume.
+/// T14: the lens in a component moved 10 mm along X and turned 30 degrees about Z, rebuilt to 8
+/// spans with the component or the root active: picked where it is shown, the wall goes into
+/// the component's frame as every face command's pick does, and the net is 11 x 2 there, the
+/// extrusion's own 13 x 2 after undo, 11 x 2 after redo and after a cold reopen, the solid
+/// keeping its volume.
 #[test]
 fn a_face_of_a_moved_component_is_rebuilt_where_it_is_shown() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "LensPart"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
+        let shown = [at.x, at.y, at.z];
+        let r = run(&mut s, "surface.rebuild", json!({"faces": [shown], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+        assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "root active {root}: {r}");
+        assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(&s, "Lens"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (13, 2), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (11, 2), "root active {root}");
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(count(&mut cold, "Lens", shown), (11, 2), "root active {root}");
+        assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6);
+    }
+}
+
+/// T15: a point picks a face of a shown body only. A second lens made on the first's place
+/// shares its wall; with the first hidden, the wall picked without a body is the shown lens's.
+#[test]
+fn a_hidden_body_does_not_take_a_pick() {
     let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
     lens(&mut s);
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0]}));
-    run(&mut s, "component.activate", json!({"component": "LensPart"}));
-    let shown = [LENS_WALL[0] + 10.0, LENS_WALL[1], LENS_WALL[2]];
-    let r = run(&mut s, "surface.rebuild", json!({"faces": [shown], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
-    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
-    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
-    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Lens"], "visible": false}));
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    assert_eq!(r["body"], json!("Shadow"), "{r}");
 }

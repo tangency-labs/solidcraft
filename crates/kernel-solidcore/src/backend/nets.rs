@@ -141,6 +141,7 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
         EditRefusal::PastTolerance { face, bound } => NetEditRefused::PastTolerance { face, bound },
         EditRefusal::SpansDiffer { edge, faces } => NetEditRefused::SpansDiffer { edge, faces },
         EditRefusal::HeldEdge { edge, neighbour } => NetEditRefused::HeldEdge { edge, neighbour },
+        EditRefusal::CornerHeld { edge, faces } => NetEditRefused::CornerHeld { edge, faces },
         EditRefusal::SideSplit { face, edge } => NetEditRefused::SideSplit { face, edge },
         // not even G0 at a station after reads as G0: the edge is one curve of both faces
         EditRefusal::ContinuityLost { edge, before, after, angle_before_deg, angle_after_deg } => {

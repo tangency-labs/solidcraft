@@ -961,14 +961,20 @@ fn sides_holding(points: &[(usize, usize)], rows: usize, cols: usize) -> Vec<Bou
 /// - **Planar:** it takes the edge while the edge stays in its plane (within the body's
 ///   tolerance). A line between two planar faces that a moved vertex ends (a box's edge at a
 ///   corner moved along it) runs on to the vertex.
-/// - **On another surface:** it takes the edge while the edge stays on it (within the body's
-///   tolerance), its pcurves made again there, as a planar one does.
+/// - **On another curved surface:** not rebuilt yet.
+///
+/// A body that was a closed solid facing out must be one after
+/// ([`Body::check_solid_allowing_kinks`]: a kink at a knot of the net, as moving one point of a
+/// circle's net makes at its joints, is allowed): a point moved through another face turns the
+/// solid inside out there, and that is refused, not returned.
 ///
 /// # Errors
 /// As [`face_sheet`] and [`move_cvs`]; [`Error::SeamMismatch`] for a moved point on a seam whose
-/// rows are not one curve's; [`Error::Unsupported`] for a moved edge that leaves the plane or
-/// the surface of a face it bounds, or a face with holes; [`Error::EdgeLeftBehind`] for an edge a moved vertex ends that cannot follow
-/// it; [`Error::Record`] for a result the kernel refuses; the kernel's status.
+/// rows are not one curve's; [`Error::Unsupported`] for a moved edge that leaves the plane of a
+/// face it bounds, a moved edge on a face that is not planar or a spline face with a net, or a
+/// face with holes; [`Error::EdgeLeftBehind`] for an edge a moved vertex ends that cannot follow
+/// it; [`Error::NotSolidBecause`] for a closed solid that is no longer one; [`Error::Record`]
+/// for a result the kernel refuses; the kernel's status.
 pub fn move_face_cvs(
     body: &Brep,
     face: usize,
@@ -1135,7 +1141,7 @@ fn follow_and_splice(
             dims,
         ));
     }
-    splice(body, &edits)
+    splice(body, &edits, false)
 }
 
 /// Whether `f` lies on a plane as the record holds it (no separate NURBS form).
@@ -1150,7 +1156,12 @@ fn planar(f: &Face) -> bool {
 /// one-face sheet (its edges on the same sides of the box), the edges on the sides `changed` says
 /// moved taken from the first edit's sheet that has them, each line between planar faces that a
 /// moved vertex ends run on to it, and every face such an edge bounds given its pcurves again.
-fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
+///
+/// A face no edit gave that a moved edge bounds must be planar, unless the caller proves each
+/// moved edge on its surface after the splice (`proved`: [`edit::edit_faces`]'s followed edges);
+/// there the moved edges' pcurves are made at the body's tolerance, not the edges' own. A body
+/// that was a closed solid facing out must be one after ([`stays_solid`]).
+fn splice(body: &Brep, edits: &[Edit], proved: bool) -> Result<Brep> {
     let tol = body.tolerance;
     let mut out = body.clone();
     // the moved edges, by their record index, with whether their direction turns over and the
@@ -1330,6 +1341,11 @@ fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
         for r in out.edges.get(e).map(|x| x.uses.clone()).unwrap_or_default() {
             let n = usize::try_from(r.face).map_err(|_| Error::Argument)?;
             if !refit.contains(&n) {
+                if !proved && !out.faces.get(n).is_some_and(planar) {
+                    return Err(Error::Unsupported(
+                        "a moved edge bounds a face that is not planar, which is not rebuilt yet",
+                    ));
+                }
                 refit.push(n);
             }
         }
@@ -1337,7 +1353,7 @@ fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
     for &n in &refit {
         let at = edited.iter().position(|&f| f == n);
         let kept = at.and_then(|x| exact.get(x)).map_or(&[][..], Vec::as_slice);
-        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), kept)?;
+        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), kept, proved)?;
         let f = out.faces.get_mut(n).ok_or(Error::Argument)?;
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
@@ -1368,9 +1384,29 @@ fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
             }
         }
     }
-    // the result as the kernel takes it
+    // the result as the kernel takes it, a solid still one
     Body::from_record(&out, false)?;
+    stays_solid(body, &out)?;
     Ok(out)
+}
+
+/// Refuses `out` where `body` was a closed solid facing out and `out` is not one
+/// ([`Body::check_solid_allowing_kinks`], naming the test it fails): an edit's result
+/// contract, as an operation's ([`crate::body::finish`]) is, with the kinks a control-point
+/// edit makes at its net's knots allowed. A body that was not one (a sheet, or a solid that
+/// already failed the test) is not judged.
+fn stays_solid(body: &Brep, out: &Brep) -> Result<()> {
+    let (before, _) = Body::from_record(body, true)?;
+    if !before.is_manifold_solid()? {
+        return Ok(());
+    }
+    match before.check_solid_allowing_kinks() {
+        Ok(()) => {}
+        Err(e) if e.not_solid_test().is_some() => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let (after, _) = Body::from_record(out, true)?;
+    after.check_solid_allowing_kinks()
 }
 
 /// The use at `(face, loop, position)` of `b`.
@@ -1386,7 +1422,8 @@ fn use_mut(b: &mut Brep, face: u32, l: u32, position: u32) -> Option<&mut Orient
 /// an edge not in `moved` keeps its given pcurve; on the edited face (`edited`), whose surface
 /// changed, only the uses of its first loop at the positions `kept` (the moved sheet's own) do,
 /// the rest made again. A moved edge that is not on the surface within `tol` is refused as
-/// leaving the face's plane.
+/// leaving the face's plane. With `proved`, a moved edge's use on a face no edit gave is made
+/// within `tol` alone, not its edge's own tolerance, as its proof is held to it.
 fn face_pcurves(
     b: &Brep,
     n: usize,
@@ -1394,6 +1431,7 @@ fn face_pcurves(
     tol: f64,
     edited: bool,
     kept: &[usize],
+    proved: bool,
 ) -> Result<Vec<Vec<Curve2>>> {
     let f = b.faces.get(n).ok_or(Error::Argument)?;
     let mut loops = Vec::new();
@@ -1411,7 +1449,11 @@ fn face_pcurves(
                 curve: e.nurbs.as_ref().unwrap_or(&e.curve),
                 interval: e.interval,
                 forward: u.forward,
-                tolerance: e.tolerance,
+                tolerance: if proved && !edited && moved.contains(&i) {
+                    tol
+                } else {
+                    e.tolerance
+                },
                 given: if edited {
                     (li == 0 && kept.contains(&p)).then_some(&u.pcurve)
                 } else {

@@ -103,17 +103,11 @@ fn holds_its_record(before: &Brep, after: &Brep, edited: usize) -> Body {
         assert_eq!(uses(a), uses(b), "edge {i}");
     }
     let (body, _) = Body::from_record(after, false).unwrap();
-    // every check but the kinks a CV edit makes: a circle's net is G1 at its joints only while
-    // the points around each joint stay in line, which moving one row's points breaks at the
-    // next joints (the same edit of a one-face sheet kinks it the same way)
-    let report = body.check(CheckLevel::Geometry).unwrap();
-    let kinks = |l: &str| l.contains("Bad Surf Discontinuity") || l.contains("Bad CurveKink");
-    assert!(
-        report.text.lines().all(|l| l.trim().is_empty() || kinks(l)),
-        "{}",
-        report.text
-    );
-    assert!(body.is_manifold_solid().unwrap());
+    // every test of a closed solid facing out but the kinks a CV edit makes, the rule the edit
+    // itself is held to: a circle's net is G1 at its joints only while the points around each
+    // joint stay in line, which moving one row's points breaks at the next joints (the same
+    // edit of a one-face sheet kinks it the same way)
+    body.check_solid_allowing_kinks().unwrap();
     body
 }
 
@@ -282,6 +276,28 @@ fn a_box_corner_raised_takes_its_vertical_edge_along() {
     assert!(report.is_valid(), "{}", report.text);
     let v = body.volume(1e-9).unwrap();
     assert!((v - (24.0 + 1.5)).abs() < 1e-6, "{v}");
+}
+
+/// A 2 x 3 x 1 box's top corner CV moved down to z = -3, through the bottom: the top's bilinear
+/// patch crosses the bottom face there, so the body would no longer bound a solid (it measured no
+/// volume and failed the kernel's pointer test before moves were gated). The move is refused
+/// with the test it fails, as a rebuild that turns a solid inside out is (one rule in the splice
+/// both take).
+#[test]
+fn a_box_corner_pushed_through_its_bottom_is_refused() {
+    let b = make_box([0.0, 0.0, 0.0], [2.0, 3.0, 1.0]).unwrap();
+    let before = record(&b);
+    let top = face_at_height(&before, 1.0);
+    let net = face_net(&before, top).unwrap();
+    let corner = index_of(&net, [0.0, 0.0, 1.0]);
+    match move_face_cvs(&before, top, &[(corner, [0.0, 0.0, -3.0])]) {
+        Err(e) => assert!(e.not_solid_test().is_some(), "{e:?}"),
+        Ok(_) => panic!("a corner pushed through the bottom was kept"),
+    }
+    // moved down to z = 0.5, within the box, it is kept, and the box stays a solid
+    let after = move_face_cvs(&before, top, &[(corner, [0.0, 0.0, 0.5])]).unwrap();
+    let (body, _) = Body::from_record(&after, false).unwrap();
+    body.check_solid().unwrap();
 }
 
 /// Whether `p` is within `tol` of `q` in each coordinate.
@@ -851,6 +867,37 @@ fn sewn_panels_rebuilt_together_share_their_seam() {
     Body::from_record(&after, false).unwrap();
 }
 
+/// solidcraft#32569's review: an edge follows a neighbour no edit gave only where the kernel
+/// proves it on that neighbour's surface within the body's tolerance, not within the edge's own
+/// stored tolerance. The seam of two sewn panels given a loose tolerance of 1 mm, one panel
+/// rebuilt as a quadratic along it (which cannot hold the cubic seam, so the seam moves off the
+/// other panel by more than the body's tolerance), is still refused naming the seam.
+#[test]
+fn a_loose_edge_tolerance_does_not_let_an_edge_leave_its_neighbour() {
+    let (mut r, _, seam) = sewn_panels(seam_curve());
+    r.edges[seam].tolerance = 1.0;
+    let net = face_net(&r, 0).unwrap();
+    let k = usize::from(net.degree[0] != 3);
+    let mut degree = net.degree;
+    degree[k] = 2;
+    let limits = EditLimits {
+        tolerance: 1.0,
+        keep: None,
+    };
+    let quadratic = FaceRebuild {
+        face: 0,
+        degree,
+        spans: [2, 2],
+    };
+    assert_eq!(
+        edit_faces(&r, &[quadratic], &limits).map(|_| ()),
+        Err(EditRefusal::HeldEdge {
+            edge: seam,
+            neighbour: 1
+        })
+    );
+}
+
 /// One sewn panel rebuilt alone: a target that refines its seam's cubic holds the seam exactly
 /// (the edge untouched, its neighbour's surface too); a quadratic target, which cannot, is
 /// refused naming the seam and the panel it would leave; two panels with other span counts along
@@ -957,6 +1004,93 @@ fn wall_face(r: &Brep) -> usize {
         .iter()
         .position(|f| matches!(f.surface, Surface::Spline { .. }))
         .expect("a spline wall")
+}
+
+/// Two cubic waves from (0, 0) to (4, 0), one arching to y = 1.5 and one to y = -1.5, extruded 2
+/// up and capped: two spline walls meeting at two vertical edges, each wall's bottom and top on
+/// a cap's plane.
+fn two_waves() -> Brep {
+    let wave = |y: f64, from: f64, to: f64| Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [from, 0.0, 0.0, 1.0],
+            [from + (to - from) / 4.0, 2.0 * y, 0.0, 1.0],
+            [to - (to - from) / 4.0, 2.0 * y, 0.0, 1.0],
+            [to, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    record(
+        &extrude(
+            &[wave(1.5, 0.0, 4.0), wave(-1.5, 4.0, 0.0)],
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap(),
+    )
+}
+
+/// solidcraft#32569's review: two walls rebuilt together into their own spaces hold every cap
+/// edge exactly and share each vertical edge, whose ends are the held rows' corners: the two
+/// walls' rows there are one curve's, every point the same. With one wall's corner at (4, 0, 0)
+/// moved a nanometre (within the body's tolerance), the held rows of the two walls put that
+/// vertical edge's end at two points, and the edit is refused naming the edge and the walls
+/// rather than giving the walls two rows there.
+#[test]
+fn walls_rebuilt_together_share_their_held_corners_or_name_the_edge() {
+    let r = two_waves();
+    let walls: Vec<usize> = (0..r.faces.len())
+        .filter(|&f| matches!(r.faces[f].surface, Surface::Spline { .. }))
+        .collect();
+    assert_eq!(walls.len(), 2);
+    let both =
+        |r: &Brep| -> Vec<FaceRebuild> { walls.iter().map(|&f| rebuild_as(r, f, own)).collect() };
+    let limits = EditLimits {
+        tolerance: 1e-9,
+        keep: None,
+    };
+    let (after, report) = edit_faces(&r, &both(&r), &limits).unwrap();
+    let k = kinds(&report);
+    let inner: Vec<usize> = k
+        .iter()
+        .filter(|(_, kind)| *kind == EdgeKind::Inner)
+        .map(|&(e, _)| e)
+        .collect();
+    assert_eq!(inner.len(), 2, "{report:?}");
+    assert_eq!(
+        k.iter().filter(|(_, kind)| *kind == EdgeKind::Held).count(),
+        4,
+        "{report:?}"
+    );
+    let tied = tied_points(&after).unwrap();
+    for e in &inner {
+        assert!(
+            tied.iter().any(|t| t.edge == *e && t.ties.is_ok()),
+            "{e}: {tied:?}"
+        );
+    }
+    Body::from_record(&after, false).unwrap();
+    // one wall's corner at (4, 0, 0) a nanometre along x
+    let mut moved = r.clone();
+    let Surface::Spline { points, .. } = &mut moved.faces[walls[1]].surface else {
+        panic!("a spline wall")
+    };
+    let corner = points
+        .iter_mut()
+        .flatten()
+        .find(|p| near(**p, [4.0, 0.0, 0.0], 1e-12))
+        .expect("a corner at (4, 0, 0)");
+    corner[0] += 1e-9;
+    match edit_faces(&moved, &both(&moved), &limits) {
+        Err(EditRefusal::CornerHeld { edge, faces }) => {
+            assert!(inner.contains(&edge), "{edge}");
+            assert_eq!(faces, [walls[0], walls[1]]);
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }
 
 /// The wavy wall rebuilt as a quadratic: its edges on the caps cannot be held (a cubic is no

@@ -16,11 +16,20 @@
 //!   one degree and one span count along it on both, or it is refused ([`EditRefusal::SpansDiffer`]);
 //! - **held** (a neighbour not picked, and the face's own boundary row a curve of the refit's
 //!   space along that side: the kernel's [`held_row`]): the row is the old one, raised and refined
-//!   exactly, and the edge does not move at all;
-//! - **followed** (a neighbour not picked, the edge not held): the moved edge is kept where it
-//!   stays on the neighbour's surface within the body's tolerance (the neighbour's pcurves made
-//!   again there, as the kernel finds them), refused naming the edge and the neighbour otherwise
-//!   ([`EditRefusal::HeldEdge`]): an edit never changes a face it was not given.
+//!   exactly on the knots it comes with, and the edge does not move at all;
+//! - **followed** (a neighbour not picked, the edge not held): the moved edge is kept where the
+//!   kernel proves it on the neighbour's surface within the body's tolerance (the neighbour's
+//!   pcurve made again there at that tolerance, and its image's distance from the edge bounded
+//!   at every parameter: [`trim_deviation_bound`]), refused naming the edge and the neighbour
+//!   otherwise ([`EditRefusal::HeldEdge`]): an edit never changes a face it was not given. The
+//!   edge's stored tolerance is its own (the larger of the old edge's and the refit's), not the
+//!   one it is proved to.
+//!
+//! The rows are set held first, then each seam's and inner edge's second row made its first
+//! (from the face whose held rows reach that edge's ends, so they are the held corners); a held
+//! row an inner or seam row then changes (two held corners at one end of it, at different
+//! points) is refused ([`EditRefusal::CornerHeld`]): the shared rows stay one curve and the held
+//! ones exact.
 //!
 //! Every face is certified after its rows are set, and the result is spliced into the record by
 //! the move edits' [`splice`]: the faces, edges and vertices stay where they are in the record, so
@@ -28,8 +37,9 @@
 //! before ([`crate::continuity`], up to G2) that measures less after is refused
 //! ([`EditRefusal::ContinuityLost`]); a closed face's own seam is measured between the halves of
 //! its surface ([`closed_seam_report`]). A body that was a closed solid facing out must be one
-//! after ([`Body::check_solid`]): a refit within its tolerance can still pass through another
-//! face of a thin solid, and that is refused, not returned.
+//! after ([`Body::check_solid_allowing_kinks`], in the splice the moves share): a refit within
+//! its tolerance can still pass through another face of a thin solid, and that is refused, not
+//! returned.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +48,8 @@ use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::math::CPoint;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::nurbs::srf_deviation::certified_distance_in;
-use solidcore::nurbs::srf_rebuild::{held_row, refit, refit_budget, refit_certificate};
+use solidcore::nurbs::srf_rebuild::{held_row, refit, refit_budget, refit_certificate, HeldRow};
+use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
 use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
 
@@ -47,7 +58,7 @@ use crate::body::Body;
 use crate::continuity::{closed_seam_report, ContinuityTolerances, SeamReport};
 use crate::error::status;
 use crate::pcurve::EdgeUse;
-use crate::session::run;
+use crate::session::{read_body, run};
 use crate::surface::{record, sheet_starting};
 use crate::Error;
 
@@ -191,6 +202,15 @@ pub enum EditRefusal {
         /// The face not picked.
         neighbour: usize,
     },
+    /// An edge between two picked faces (or a closed face's seam: the face twice) one of whose
+    /// ends two held rows put at different points: the row shared there cannot be one curve of
+    /// both faces with each held row exact.
+    CornerHeld {
+        /// The edge.
+        edge: usize,
+        /// Its faces: the one its row is taken from, then the one it is given to.
+        faces: [usize; 2],
+    },
     /// A side of a face's box holding more than one edge, which the refit does not hold
     /// exactly (one row cannot be shared by several edges).
     SideSplit {
@@ -259,9 +279,11 @@ enum Meets {
 /// [`EditRefusal`]: arguments (no faces, a face twice, a degree of 0 or past the record's most,
 /// no spans, past 4096 control points, a tolerance not finite or negative) and sample budgets
 /// before anything is read; then each face's net (all of them before any fit) and the
-/// certificates' budgets, before any fit; each edge's kind (a held or followed edge decided
-/// before any bound, since no tolerance makes it so), each bound, a solid that is no longer one
-/// ([`Error::NotSolidBecause`]) and the continuity kept, in that order; a cancellation.
+/// certificates' budgets, before any fit; each edge's kind (a held or followed edge screened
+/// before any bound, since no tolerance makes it so) and the rows shared at held corners
+/// ([`EditRefusal::CornerHeld`]), each bound, a solid that is no longer one
+/// ([`Error::NotSolidBecause`]), each followed edge's proof on its neighbour
+/// ([`EditRefusal::HeldEdge`]) and the continuity kept, in that order; a cancellation.
 pub fn edit_faces(
     body: &Brep,
     edits: &[FaceRebuild],
@@ -284,7 +306,7 @@ pub fn edit_faces(
     // each edge's kind, and the rows it sets
     let mut kinds: BTreeMap<usize, EdgeKind> = BTreeMap::new();
     let mut changed: BTreeMap<usize, Vec<Boundary>> = BTreeMap::new();
-    let mut held: Vec<(usize, Boundary, Vec<CPoint>)> = Vec::new();
+    let mut held: Vec<(usize, Boundary, HeldRow)> = Vec::new();
     let mut seams: Vec<(usize, usize, Boundary, Boundary)> = Vec::new();
     let mut inner: BTreeMap<usize, Vec<(usize, Boundary, Option<bool>)>> = BTreeMap::new();
     let mut outer: Vec<(usize, usize, Boundary, usize)> = Vec::new();
@@ -355,9 +377,15 @@ pub fn edit_faces(
             }
         }
     }
-    // the rows: a seam's second row its first, an inner edge's second face's row the first's,
-    // then each held row (exact, its corners the face's own)
-    for &(_, f, s1, s2) in &seams {
+    // the rows: each held row first (exact, on the knots it comes with), then a seam's second
+    // row its first and an inner edge's second face's row the first's, taken from the face whose
+    // held rows reach the edge; a held row such a copy changes is refused
+    for (f, side, row) in &held {
+        let p = picked.get_mut(f).ok_or(Error::Argument)?;
+        set_row(&mut p.fit, *side, &row.points).map_err(status)?;
+        set_knots(&mut p.fit, *side, &row.knots).map_err(status)?;
+    }
+    for &(e, f, s1, s2) in &seams {
         let across = matches!(
             (s1, s2),
             (Boundary::Left, Boundary::Right)
@@ -371,6 +399,12 @@ pub fn edit_faces(
         let p = picked.get_mut(&f).ok_or(Error::Argument)?;
         let row = row_of(&p.fit, s1).map_err(status)?;
         set_row(&mut p.fit, s2, &row).map_err(status)?;
+        if !held_kept(&held, f, &p.fit)? {
+            return Err(EditRefusal::CornerHeld {
+                edge: e,
+                faces: [f, f],
+            });
+        }
     }
     for (&e, sharing) in &inner {
         let &[(f, sf, rf), (g, sg, rg)] = sharing.as_slice() else {
@@ -394,16 +428,26 @@ pub fn edit_faces(
                 faces: [f, g],
             });
         }
-        let mut row = row_of(&pf.fit, sf).map_err(status)?;
+        // the row from the face a held row reaches it on (the first face where both or neither)
+        let ((from, side_from), (to, side_to)) = if !reaches(&held, f, sf) && reaches(&held, g, sg)
+        {
+            ((g, sg), (f, sf))
+        } else {
+            ((f, sf), (g, sg))
+        };
+        let source = picked.get(&from).ok_or(Error::Argument)?;
+        let mut row = row_of(&source.fit, side_from).map_err(status)?;
         if rf != rg {
             row.reverse();
         }
-        let pg = picked.get_mut(&g).ok_or(Error::Argument)?;
-        set_row(&mut pg.fit, sg, &row).map_err(status)?;
-    }
-    for (f, side, row) in &held {
-        let p = picked.get_mut(f).ok_or(Error::Argument)?;
-        set_row(&mut p.fit, *side, row).map_err(status)?;
+        let target = picked.get_mut(&to).ok_or(Error::Argument)?;
+        set_row(&mut target.fit, side_to, &row).map_err(status)?;
+        if !held_kept(&held, to, &target.fit)? {
+            return Err(EditRefusal::CornerHeld {
+                edge: e,
+                faces: [from, to],
+            });
+        }
     }
     // each face's one-face sheet, its edges the refit's boundary curves
     let mut sheets: BTreeMap<usize, Brep> = BTreeMap::new();
@@ -458,8 +502,12 @@ pub fn edit_faces(
             dims: (p.fit.n().saturating_add(1), p.fit.m().saturating_add(1)),
         });
     }
-    let out = splice(body, &list)?;
-    stays_solid(body, &out)?;
+    let out = splice(body, &list, true)?;
+    // each followed edge proved on its neighbour's surface, as the splice made its pcurve there
+    let followed: Vec<(usize, usize)> = outer.iter().map(|&(e, _, _, n)| (e, n)).collect();
+    if let Some(&(edge, neighbour)) = unproved(&out, &followed)?.first() {
+        return Err(EditRefusal::HeldEdge { edge, neighbour });
+    }
     // the continuity after
     if let (Some(t), Some((edges_before, seams_before))) = (limits.keep, before) {
         let edges_after = edge_orders(&out, &two_faced, t)?;
@@ -595,25 +643,6 @@ fn certificates(
     Ok(())
 }
 
-/// Refuses `out` where `body` was a closed solid facing out and `out` is not one
-/// ([`Body::check_solid`], naming the test it fails): an edit's result contract, as an
-/// operation's ([`crate::body::finish`]) is. A body that was not one (a sheet, or a solid that
-/// already failed the test) is not judged.
-fn stays_solid(body: &Brep, out: &Brep) -> Result<(), EditRefusal> {
-    let (before, _) = Body::from_record(body, true)?;
-    if !before.is_manifold_solid()? {
-        return Ok(());
-    }
-    match before.check_solid() {
-        Ok(()) => {}
-        Err(e) if e.not_solid_test().is_some() => return Ok(()),
-        Err(e) => return Err(e.into()),
-    }
-    let (after, _) = Body::from_record(out, true)?;
-    after.check_solid()?;
-    Ok(())
-}
-
 /// Face `face` of `body` read ([`face_spline`]: a B-spline face of its own, untrimmed, clamped,
 /// not rational), its fit for now the surface itself.
 fn read(body: &Brep, face: usize) -> Result<Picked, EditRefusal> {
@@ -721,9 +750,94 @@ fn set_row(s: &mut NurbSurface, side: Boundary, row: &[CPoint]) -> solidcore::Re
     Ok(())
 }
 
+/// `s`'s knots along `side` made `knots` (a held row's: [`HeldRow::knots`]).
+fn set_knots(s: &mut NurbSurface, side: Boundary, knots: &[f64]) -> solidcore::Result<()> {
+    let own = match side {
+        Boundary::Left | Boundary::Right => s.v_knots_mut(),
+        Boundary::Bottom | Boundary::Top => s.u_knots_mut(),
+    };
+    if own.len() != knots.len() {
+        return Err(SolidError::invalid_input(CALL, "knots of another length"));
+    }
+    own.copy_from_slice(knots);
+    Ok(())
+}
+
+/// Whether a held row of face `face` meets side `side` at a corner of its box (runs across it).
+fn reaches(held: &[(usize, Boundary, HeldRow)], face: usize, side: Boundary) -> bool {
+    let across = |a: Boundary, b: Boundary| {
+        matches!(a, Boundary::Left | Boundary::Right)
+            != matches!(b, Boundary::Left | Boundary::Right)
+    };
+    held.iter().any(|&(f, s, _)| f == face && across(s, side))
+}
+
+/// Whether each held row of face `face` is still its row in `fit`, exactly.
+fn held_kept(
+    held: &[(usize, Boundary, HeldRow)],
+    face: usize,
+    fit: &NurbSurface,
+) -> Result<bool, EditRefusal> {
+    for (f, side, row) in held {
+        if *f == face && row_of(fit, *side).map_err(status)? != row.points {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The pairs of `followed` (an edge, and a face it bounds that no edit gave) the kernel does not
+/// prove in `out`: the edge's use on that face has no pcurve whose image on the face's surface is
+/// within the body's tolerance of the edge at every parameter ([`trim_deviation_bound`], at that
+/// tolerance), in the order given.
+fn unproved(out: &Brep, followed: &[(usize, usize)]) -> Result<Vec<(usize, usize)>, EditRefusal> {
+    if followed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tol = out.tolerance;
+    let (kb, order) = Body::from_record(out, true)?;
+    let mut ids = Vec::new();
+    for &(e, n) in followed {
+        ids.push((
+            crate::order::edge(&order, e)?,
+            crate::order::face(&order, n)?,
+        ));
+    }
+    let failed = read_body(CALL, &kb, |k, b| {
+        use solidcore::topology::edgeuse::p1 as eu1;
+        let mut failed: Vec<usize> = Vec::new();
+        for (x, &(e, f)) in ids.iter().enumerate() {
+            let mut proved = false;
+            for u in solidcore::topology::edge::edgeuses(b, e, None, None)? {
+                if eu1::face(b, u)? != Some(f) {
+                    continue;
+                }
+                // its own trim, or its mate's (the face's other side holds it)
+                let Some(trim) = eu1::uv_trim_curve(b, u)?.0.cloned() else {
+                    proved = false;
+                    break;
+                };
+                let bound = trim_deviation_bound(k, b, u, &trim, tol, [tol, tol], None)?;
+                proved = bound.is_some_and(|g| g <= tol);
+                if !proved {
+                    break;
+                }
+            }
+            if !proved {
+                failed.push(x);
+            }
+        }
+        Ok(failed)
+    })?;
+    Ok(failed
+        .into_iter()
+        .filter_map(|x| followed.get(x).copied())
+        .collect())
+}
+
 /// The picked face's own boundary row along `side` in its refit's space there, when that space
 /// holds it (the kernel's [`held_row`]).
-fn hold(p: &Picked, side: Boundary) -> Result<Option<Vec<CPoint>>, EditRefusal> {
+fn hold(p: &Picked, side: Boundary) -> Result<Option<HeldRow>, EditRefusal> {
     let (degree, knots) = along(&p.fit, side);
     let original = &p.original;
     let row = run(CALL, |_| {
@@ -733,9 +847,11 @@ fn hold(p: &Picked, side: Boundary) -> Result<Option<Vec<CPoint>>, EditRefusal> 
 }
 
 /// Whether edge `edge` of face `face` of `body`, moved to the edge on side `side` of the face's
-/// refitted sheet `sheet`, stays on the surface of its other face `neighbour` within the body's
-/// tolerance: the neighbour's pcurves found again with only that edge's made anew
-/// ([`crate::pcurve::pcurves_within`]), the rest as they are.
+/// refitted sheet `sheet`, can stay on the surface of its other face `neighbour` within the body's
+/// tolerance: the neighbour's pcurves found again with only that edge's made anew at that
+/// tolerance ([`crate::pcurve::pcurves_within`], which samples), the rest as they are. Only a
+/// screen, so an edge that cannot follow is named before any bound is worked out: an edge that
+/// passes is proved after the splice ([`unproved`]).
 fn follows(
     body: &Brep,
     sheet: &Brep,
@@ -783,7 +899,8 @@ fn follows(
                     curve: src.nurbs.as_ref().unwrap_or(&src.curve),
                     interval: src.interval,
                     forward: u.forward != turned,
-                    tolerance: e.tolerance.max(src.tolerance),
+                    // made at the body's tolerance, as the splice makes it for the proof
+                    tolerance: body.tolerance,
                     given: None,
                 }
             } else {

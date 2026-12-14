@@ -2,10 +2,15 @@
 //! to a degree and a number of spans along u and v (`kernel::nets::edit_nets`). The body keeps its
 //! name, its faces, edges and their names; the edit is one feature and one undo step.
 //!
-//! The handler runs the kernel's edit once on the body before the feature, so a refusal leaves the
+//! The feature's own evaluation is the one edit: a refusal is the feature's error, which leaves the
 //! design as it was and says why (the kernel's message and its stable code), and the reply carries
-//! each face's net before and after with the kernel's certified bound. The feature then makes the
-//! same edit as the design rebuilds.
+//! each face's net before and after with the kernel's certified bound, read back from the
+//! evaluated state.
+//!
+//! Picks go into the frame of the body under them as every face command's do (`frames`'s table:
+//! Offset Faces, Split Face, Delete Face), so a face of a moved component is found whichever
+//! component is active. Which body a point picks is decided where the bodies are shown, among the
+//! shown ones, as Control Net Analysis decides it.
 
 use serde_json::Value;
 use solidcraft_doc::{BodyName, FacePick, FeatureKind, NetContinuity, NetCounts};
@@ -49,7 +54,7 @@ fn net(shape: NetShape) -> RebuiltNet {
     RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count) }
 }
 
-/// The body and the face at `at` among `bodies`, within each body's pick tolerance.
+/// The body with a face at `at` among `bodies`, within each body's pick tolerance: the nearest.
 fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<&'a solidcraft_doc::ModelBody> {
     bodies
         .filter_map(|b| {
@@ -74,35 +79,42 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
-    // The faces, found where the caller sees them; all on one body.
+    // The faces, all on one body. A point was taken into the frame of the body under it
+    // (`frames`); the body is the shown one nearest where it was picked, so a hidden body never
+    // takes the pick. A name is looked up in the model, where `model.faces` lists it.
     let world = s.world_state()?;
+    let model = s.model.state();
+    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
     if let Some(name) = body
-        && world.body(name).is_none()
+        && !world.bodies.iter().any(&scoped)
     {
         return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
     }
     let mut owner: Option<(String, String)> = None;
     let mut picks: Vec<Vec3> = Vec::with_capacity(faces.len());
-    for face in &faces {
-        let (b, at) = match face {
+    for (i, face) in faces.iter().enumerate() {
+        let (shown, model_name, at) = match face {
             RebuildFace::Point(at) => {
-                let b = face_near(world.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n)), *at)
-                    .ok_or_else(|| bad(cmd, format!("no face at [{}, {}, {}]", at.x, at.y, at.z)))?;
-                (b, *at)
+                // the same point given earlier in this call was another pick seen there
+                let nth = faces.iter().take(i).filter(|f| matches!(f, RebuildFace::Point(p) if p == at)).count();
+                let seen = crate::frames::picked_world(*at, nth).unwrap_or(*at);
+                let b = face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
+                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                (b.name.clone(), b.definition_name().to_owned(), *at)
             }
             RebuildFace::Name(name) => {
-                let hit = solidcraft_doc::naming::locate_one(&world, body, name).map_err(|why| bad(cmd, why))?;
-                let b = world.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
-                let at = solidcraft_doc::naming::named_face_point(&world, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
-                (b, at)
+                let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
+                let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
+                let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
+                (b.name.clone(), b.name.clone(), at)
             }
         };
         match &owner {
-            Some((shown, _)) if *shown != b.name => {
-                return Err(bad(cmd, format!("all the faces must be on one body: `{shown}` and `{}`; rebuild each body on its own", b.name)));
+            Some((first, own)) if *own != model_name => {
+                return Err(bad(cmd, format!("all the faces must be on one body: `{first}` and `{shown}`; rebuild each body on its own")));
             }
             Some(_) => {}
-            None => owner = Some((b.name.clone(), b.definition_name().to_owned())),
+            None => owner = Some((shown, model_name)),
         }
         picks.push(at);
     }
@@ -130,7 +142,6 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     if !tolerance_in_range(tolerance_mm) {
         return Err(bad(cmd, TOLERANCE));
     }
-    let model = s.model.state();
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
     // every pick on a face of the body, named in the command's own words before the feature runs
     for pick in local {
