@@ -64,6 +64,20 @@ pub fn active(app: &SolveApp) -> bool {
     }
 }
 
+/// The workspace's options while it is shown: open FieldCraft in a window of its own, or dock it
+/// back (feature `undock`).
+pub(crate) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::options_items(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
 /// Show the Simulation workspace, starting FieldCraft when it is not running.
 pub(crate) fn enter(app: &mut SolveApp) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -267,6 +281,22 @@ mod desktop {
         /// A design changed while the app's workspace is hidden, and since when it has held still:
         /// it goes to the app once the user pauses ([`DESIGN_SETTLE`]).
         design_pending: Option<(DesignKey, std::time::Instant)>,
+        /// Where the app's panel was last shown, in screen points: its own window opens there.
+        panel_at: Option<egui::Rect>,
+    }
+
+    impl Hosted {
+        /// Move the app into a window of its own, where its panel was, or back into this window
+        /// (feature `undock`). Its answer comes as an event.
+        fn place(&mut self, docked: bool) -> Result<(), String> {
+            let label = self.known.label;
+            let moved = if docked {
+                self.host.dock()
+            } else {
+                self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()]))
+            };
+            moved.map(|_| ()).map_err(|e| format!("{label}: {e}"))
+        }
     }
 
     /// A design as given to the app: its session, revision, file and whether it had unsaved changes.
@@ -306,6 +336,19 @@ mod desktop {
         }
     }
 
+    pub(super) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+        let Some(hosted) = &app.dock_workspace.desktop.hosted else { return Vec::new() };
+        if !super::active(app) || !hosted.host.is_connected() || !hosted.host.speaks(craft_dock::protocol::UNDOCK) {
+            return Vec::new();
+        }
+        let item = if hosted.host.is_undocked() {
+            crate::context_menu::cmd(app, "app.dock.dock", "Dock FieldCraft")
+        } else {
+            crate::context_menu::cmd(app, "app.dock.undock", "Open FieldCraft in its own window")
+        };
+        vec![item.with(json!({})), crate::ui_kit::Item::sep()]
+    }
+
     pub(super) fn current_id(app: &SolveApp) -> Option<String> {
         let state = &app.dock_workspace.desktop;
         (state.shown && state.hosted.is_some()).then(|| super::WORKSPACE.to_owned())
@@ -325,6 +368,14 @@ mod desktop {
             }
             "app.dock.close" => {
                 close(app);
+                Ok(v)
+            }
+            "app.dock.undock" | "app.dock.dock" => {
+                let docked = command == "app.dock.dock";
+                let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
+                    return Err(format!("{command}: no app is open inside SolidCraft (app.dock.open first)"));
+                };
+                hosted.place(docked).map_err(|e| format!("{command}: {e}"))?;
                 Ok(v)
             }
             // Answered when the app answers, so the window does not wait for it
@@ -380,6 +431,7 @@ mod desktop {
             asking: Vec::new(),
             offered_enabled: None,
             design_pending: None,
+            panel_at: None,
         });
         state.shown = true;
         Ok(program)
@@ -576,7 +628,10 @@ mod desktop {
             if let Some(text) = hosted.copied.take() {
                 ctx.copy_text(text);
             }
-            hosted.host.set_shown(shown);
+            // Undocked, it shows in its own window: the host says nothing about its surfaces.
+            if !hosted.host.is_undocked() {
+                hosted.host.set_shown(shown);
+            }
             // With its panel hidden the app still runs its passes when it asks, drawing nothing,
             // so it keeps up with the design and the view; on show its first frame is current.
             if !shown && ctx.input(|input| input.viewport().visible()) != Some(false) {
@@ -789,6 +844,23 @@ mod desktop {
                     }
                 }
                 HostEvent::Copied(text) => hosted.copied = Some(text),
+                // The user's ask from inside the app, or its own window closed: SolidCraft agrees.
+                HostEvent::UndockWanted { docked } => {
+                    if let Err(reason) = hosted.place(docked) {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
+                    }
+                }
+                HostEvent::UndockClosed => {
+                    if let Err(reason) = hosted.place(true) {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
+                    }
+                }
+                HostEvent::Undocked { result: Err(failure), .. } | HostEvent::Docked { result: Err(failure), .. } => {
+                    log::warn!("dock: {label} did not move: {failure}");
+                    said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+                }
+                HostEvent::Undocked { result: Ok(()), .. } => log::info!("dock: {label} is in its own window"),
+                HostEvent::Docked { result: Ok(()), .. } => log::info!("dock: {label} is back inside SolidCraft"),
                 HostEvent::Catalogue { req, result } => {
                     if !answer_asking(delegated, hosted, req, result.map(|catalogue| ("commands", json!(catalogue.commands)))) {
                         log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
@@ -824,23 +896,27 @@ mod desktop {
         let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-workspace-ribbon").max_rect(rect));
         child.set_clip_rect(child.clip_rect().intersect(rect));
-        if hosted.host.offered_parts().iter().any(|part| part.role == Role::Ribbon) {
+        let undocked = hosted.host.is_undocked();
+        if !undocked && hosted.host.offered_parts().iter().any(|part| part.role == Role::Ribbon) {
             // FieldCraft's ribbon, drawn there by FieldCraft: its tabs and buttons.
             hosted.ribbon.show(&mut child, &mut hosted.host, render_state);
             return;
         }
-        // A FieldCraft that cannot draw its ribbon on its own keeps it in its window; this card only
-        // gives the way out.
+        // A FieldCraft that cannot draw its ribbon on its own, or that is in its own window, keeps
+        // its ribbon there; this card only gives the ways back and out.
         let label = hosted.known.label;
         let t = solidcraft_theme::Tokens::get();
-        let mut close_it = false;
+        let mut chosen = None;
         let mut inner = child.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(t.space_8, 0.0))));
         inner.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close_it = crate::ui_kit::button(ui, tr!("ui.dock_close", app = label), crate::ui_kit::Button::Small).clicked();
+            if crate::ui_kit::button(ui, tr!("ui.dock_close", app = label), crate::ui_kit::Button::Small).clicked() {
+                chosen = Some(("app.dock.close", json!({})));
+            }
+            if undocked && crate::ui_kit::button(ui, tr!("ui.dock_dock", app = label), crate::ui_kit::Button::Small).clicked() {
+                chosen = Some(("app.dock.dock", json!({})));
+            }
         });
-        if close_it {
-            run_chosen(app, Some(("app.dock.close", json!({}))));
-        }
+        run_chosen(app, chosen);
     }
 
     /// Name the design open in SolidCraft to the app as its geometry, when it changed since it was
@@ -929,7 +1005,7 @@ mod desktop {
         let shown = app.session.uid;
         let state = &mut app.dock_workspace.desktop;
         let (Some(hosted), Some(_)) = (&mut state.hosted, &state.render_state) else { return };
-        if hosted.stopped.is_some() || !hosted.host.offered_parts().iter().any(|part| part.role == Role::Layer3d) {
+        if hosted.stopped.is_some() || hosted.host.is_undocked() || !hosted.host.offered_parts().iter().any(|part| part.role == Role::Layer3d) {
             return;
         }
         // The app's results belong to the design it was given: laid over another tab's design they
@@ -968,6 +1044,14 @@ mod desktop {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-workspace").max_rect(rect));
         let ui = &mut child;
         let Some(reason) = hosted.stopped.clone() else {
+            if hosted.host.is_undocked() {
+                // The app is in its own window: SolidCraft's own view shows here meanwhile.
+                tell(app, said);
+                crate::viewport::show(app, ui);
+                return;
+            }
+            let window = ui.ctx().input(|input| input.viewport().inner_rect);
+            hosted.panel_at = window.map(|window| rect.translate(window.min.to_vec2()));
             if hosted.host.panel_current() {
                 hosted.panel.show(ui, &mut hosted.host, render_state);
             } else {
