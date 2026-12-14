@@ -39,7 +39,8 @@ pub struct DrawingCreateParams {
     /// Starts the first sheet without a title block when true.
     #[serde(default)]
     pub omit_first_sheet_title_block: bool,
-    /// Place front, top, right and isometric views on the first sheet at a fitted scale.
+    /// Place front, top, right and isometric views on the first sheet at a fitted scale. Refused
+    /// for an empty design, which gets a drawing with no views otherwise.
     #[serde(default)]
     pub standard_views: bool,
     /// Its content language, a BCP 47 tag (the template's when not given).
@@ -69,8 +70,8 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<f64>,
-    /// Another design file to draw instead of this design, which may then be empty: a design
-    /// file's path, at most 4096 bytes. A template with a parts list requires the current design.
+    /// Another design file to draw instead of this design: a design file's path, at most 4096
+    /// bytes. A template with a parts list requires the current design.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub source: Option<String>,

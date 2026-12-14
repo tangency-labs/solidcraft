@@ -53,8 +53,14 @@ fn tr(key: &str) -> &str {
     solidcraft_ui_text::tr_by_id(key)
 }
 
-fn can_create(app: &SolveApp) -> bool {
-    app.session.open_drawing.is_none() && !app.session.doc.features.is_empty() && !app.file_picker_busy()
+/// Why `choice` can't start a drawing of this design, as its card says, or None when it can. A
+/// blank sheet or a template needs nothing in the design; standard views need something to show.
+fn why_off(app: &SolveApp, choice: Choice) -> Option<&'static str> {
+    (matches!(choice, Choice::Standard) && !app.session.doc.has_something_to_draw()).then(|| tr!("ui.drawing_first.standard_needs_part"))
+}
+
+fn can_create(app: &SolveApp, choice: Choice) -> bool {
+    app.session.open_drawing.is_none() && !app.file_picker_busy() && why_off(app, choice).is_none()
 }
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
@@ -78,11 +84,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
                 ui.set_width(row);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(tr!("ui.drawing_first.title")).size(t.font_page_heading).semibold().color(t.form_ink));
-                    let subtitle = if app.session.doc.features.is_empty() {
-                        tr!("ui.drawing_first.empty_model").to_owned()
-                    } else {
-                        tr!("ui.drawing_first.subtitle", name = &app.session.doc.name)
-                    };
+                    let subtitle = tr!("ui.drawing_first.subtitle", name = &app.session.doc.name);
                     ui.label(RichText::new(subtitle).size(t.font_heading).color(t.form_dim));
                 });
                 if let Some(left) = super::left_for_new(app).map(|drawing| (drawing.id, drawing.name.clone())) {
@@ -95,16 +97,23 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
                     }
                 }
                 ui.add_space(t.space_16);
-                let enabled = can_create(app);
                 let picker = app.services.pick_open.is_some();
-                let options = Choice::ALL;
+                let cards = Choice::ALL.map(|choice| (choice, can_create(app, choice), why_off(app, choice)));
+                let whys = cards.map(|(_, _, why)| why);
                 let chosen = if columns {
-                    ui.columns(3, |uis| options.into_iter().zip(uis).fold(None, |chosen, (option, ui)| card(ui, option, enabled, picker).or(chosen)))
+                    ui.columns(3, |uis| {
+                        cards
+                            .into_iter()
+                            .zip(uis)
+                            .fold(None, |chosen, ((option, enabled, why), ui)| card(ui, option, enabled, picker, why, &whys).or(chosen))
+                    })
                 } else {
-                    options.into_iter().fold(None, |chosen, option| card(ui, option, enabled, picker).or(chosen))
+                    cards.into_iter().fold(None, |chosen, (option, enabled, why)| card(ui, option, enabled, picker, why, &whys).or(chosen))
                 };
                 let blank = BlankSheet::new(app);
-                if enabled && let Some(Sheet { size: SheetSize::Standard(size), .. }) = blank.paper.selected() {
+                if can_create(app, Choice::Blank)
+                    && let Some(Sheet { size: SheetSize::Standard(size), .. }) = blank.paper.selected()
+                {
                     ui.add_space(t.space_12);
                     let paper = super::panels::size_caption(size);
                     let defaults = tr!("ui.drawing_first.defaults", paper = &paper);
@@ -165,7 +174,9 @@ fn card_frame(ctx: &egui::Context) -> (Container, egui::Frame) {
     (container, frame)
 }
 
-fn card(ui: &mut egui::Ui, choice: Choice, enabled: bool, picker: bool) -> Option<Choice> {
+/// A choice's card. `why` says why it is off, under its button; every card keeps room for the
+/// tallest of `whys`, so the cards stay one size.
+fn card(ui: &mut egui::Ui, choice: Choice, enabled: bool, picker: bool, why: Option<&str>, whys: &[Option<&str>; 3]) -> Option<Choice> {
     let t = Tokens::get();
     let (title, description, action, target) = choice.text();
     let enabled = enabled && (picker || !matches!(choice, Choice::Template));
@@ -184,7 +195,13 @@ fn card(ui: &mut egui::Ui, choice: Choice, enabled: bool, picker: bool) -> Optio
         let id = format!("drawing:first:{target}");
         let button = ui_kit::wide_form_button(ui, tr(action), matches!(choice, Choice::Standard), enabled);
         crate::scenario::publish_target(&id, button.rect);
-        button.backing_on_disabled_hover_text(tr!("ui.drawing_first.unavailable")).clicked().then_some(choice)
+        if whys.iter().any(Option::is_some) {
+            let note_text = |text: &str| RichText::new(text).size(t.font_caption).color(t.form_dim);
+            ui.add_space(t.space_8);
+            let height = tallest(ui, whys.iter().flatten().copied().map(&note_text));
+            text_block(ui, note_text(why.unwrap_or_default()), height);
+        }
+        button.backing_on_disabled_hover_text(why.unwrap_or(tr!("ui.drawing_first.unavailable"))).clicked().then_some(choice)
     });
     crate::scenario::publish_rect(&format!("drawing:first:card:{target}"), shown.response.rect);
     shown.inner
@@ -236,7 +253,7 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(2.5)
         .fields()
         .actions(tr!("cmd.drawing_create"), tr!("ui.cancel"), None)
-        .show(ctx, can_create(app) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
+        .show(ctx, can_create(app, Choice::Blank) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
             panels::sheet_columns(ui, &mut form.paper, |fields, paper| {
                 panels::paper_preview(fields, paper, true, form.title_block == 0);
                 ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, "Sheet 1");
@@ -254,7 +271,7 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if action == ui_kit::Action::Ok
-        && can_create(app)
+        && can_create(app, Choice::Blank)
         && panels::valid_sheet_name(&form.name)
         && let Some(paper) = form.paper.selected()
     {
