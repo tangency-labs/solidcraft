@@ -93,12 +93,14 @@ use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::brep::local_operation::Meridian;
@@ -106,7 +108,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
-use solidcore_kernel::eval::ray_tensor::Interval;
+use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
 
 const OP: &str = "offset::eliminated_strip";
 
@@ -164,12 +166,15 @@ fn coords(p: Point3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
-fn point_box(p: Point3, error: f64) -> [Interval; 3] {
-    let rounding = Interval {
+fn coordinate_box(x: f64, error: f64) -> Interval {
+    Interval::point(x).add(Interval {
         lo: -error,
         hi: error,
-    };
-    coords(p).map(|x| Interval::point(x).add(rounding))
+    })
+}
+
+fn point_box(p: Point3, error: f64) -> [Interval; 3] {
+    coords(p).map(|x| coordinate_box(x, error))
 }
 
 fn position_box(extent: Extent3d) -> [Interval; 3] {
@@ -364,29 +369,59 @@ impl EndTrim {
 
 fn end_trim(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EndTrim>> {
     if let Some(curve) = edge::curve(b, e)? {
-        let straight = match curve.kind() {
-            CurveKind::Line(_) => true,
-            // The offset can store a straight trim as a single linear spline span.
-            CurveKind::BSpline(spline) => {
-                spline.degree()? == 1 && spline.number_control_points()? == 2
+        match curve.kind() {
+            CurveKind::Line(line) => {
+                let interval = edge::interval(b, e)?;
+                let at = |t| {
+                    let [x, y, z] = coords(line.evaluate_point(t));
+                    let [dx, dy, dz] = line.point_coordinate_errors(t)?;
+                    Some([(x, dx), (y, dy), (z, dz)].map(|(p, err)| coordinate_box(p, err)))
+                };
+                return Ok(at(interval.min())
+                    .zip(at(interval.max()))
+                    .map(|(a, b)| EndTrim::Segment([a, b])));
             }
-            _ => false,
-        };
-        if straight {
-            let Some(hull) = curve.piece_hull_points(&edge::interval(b, e)?) else {
-                return Ok(None);
-            };
-            let [from, to] = hull.as_slice() else {
-                return Ok(None);
-            };
-            return Ok(Some(EndTrim::Segment(
-                [*from, *to].map(|(point, error)| point_box(point, error)),
-            )));
+            // The offset can store a straight trim as a single linear spline span.
+            CurveKind::BSpline(spline)
+                if spline.degree()? == 1 && spline.number_control_points()? == 2 =>
+            {
+                return Ok(linear_spline_ends(spline, edge::interval(b, e)?)?.map(EndTrim::Segment));
+            }
+            _ => {}
         }
     }
     Ok(Some(EndTrim::CurveBox(position_box(edge_bounding_box(
         k, b, e, false,
     )?))))
+}
+
+/// A degree-one spline with two controls is one rational Bézier segment over its
+/// active knot span, including with unclamped outer knots. Enclose each coordinate
+/// separately so a large coordinate along the plane need not widen the other two.
+fn linear_spline_ends(spline: &BSplineCurve, trim: Extent1d) -> Result<Option<[[Interval; 3]; 2]>> {
+    let nurbs = spline.nurb_ref()?;
+    let (&[a, b], &[_, start, end, _]) = (nurbs.cpts(), nurbs.knots()) else {
+        return Ok(None);
+    };
+    if !(start <= trim.min() && trim.max() <= end && start < end) {
+        return Ok(None);
+    }
+    let weight = |w| if w == NOW { 1.0 } else { w };
+    if !(weight(a.w) > 0.0 && weight(b.w) > 0.0) {
+        return Ok(None);
+    }
+    let controls = [a, b]
+        .map(|p| [p.x, p.y, if p.z == NOZ { 0.0 } else { p.z }, weight(p.w)].map(Interval::point));
+    let start = Interval::point(start);
+    let span = Interval::point(end).sub(start);
+    let at = |parameter| {
+        let t = Interval::point(parameter).sub(start).div(span);
+        // Two controls, one interpolation over at most two parameter bounds.
+        let mut work = 64;
+        let [x, y, z, w] = curve_value(&controls, t, &mut work).ok()?;
+        Some([x.div(w), y.div(w), z.div(w)])
+    };
+    Ok(at(trim.min()).zip(at(trim.max())).map(|(a, b)| [a, b]))
 }
 
 impl OffsetExecutive {
