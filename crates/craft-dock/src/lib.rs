@@ -37,6 +37,7 @@ pub mod host;
 pub mod input;
 pub mod locate;
 pub mod look;
+pub mod mcp;
 pub mod protocol;
 pub mod session;
 pub mod stats;

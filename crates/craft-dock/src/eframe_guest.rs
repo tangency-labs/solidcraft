@@ -45,6 +45,10 @@ pub struct Options {
     /// The app takes the host's look as its own (feature `look`): it takes it with
     /// [`crate::look::take`] and answers with [`crate::look::answer`].
     pub look: bool,
+    /// The app serves its MCP tools to the host's agents (feature `mcp`): it installs them with
+    /// [`crate::mcp::serve`] when it is made, and says when they change with
+    /// [`crate::mcp::tools_changed`].
+    pub mcp: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -74,6 +78,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     if options.look {
         features.push(crate::protocol::LOOK);
     }
+    if options.mcp {
+        features.push(crate::mcp::MCP);
+    }
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);
     }
@@ -86,6 +93,8 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
     let render_state = offscreen.render_state(&guest);
+    // The app's other threads ask for a pass with it ([`waker`]): a tool call that waits for the window.
+    offscreen.ctx.data_mut(|data| data.insert_temp(waker_id(), guest.waker()));
 
     let mut creation = eframe::CreationContext::_new_kittest(offscreen.ctx.clone());
     creation.wgpu_render_state = Some(render_state.clone());
@@ -96,6 +105,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
             return Err(Error(format!("the app could not start: {e}")));
         }
     };
+    if let Some(tools) = crate::mcp::installed(&offscreen.ctx) {
+        guest.serve_mcp(tools);
+    }
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(render_state);
     // The last `document.modified` sent: it is sent when that changes.
@@ -122,6 +134,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
                 app.ui(ui, &mut frame);
             })
         })?;
+        if crate::mcp::take_changed(&offscreen.ctx) {
+            guest.mcp_tools_changed()?;
+        }
         for (req, outcome) in crate::document::answers(&offscreen.ctx) {
             guest.saved(req, outcome)?;
         }
@@ -162,6 +177,17 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         guest.goodbye(Reason::Crashed);
     }
     result
+}
+
+fn waker_id() -> egui::Id {
+    egui::Id::unique("craft_dock::eframe_guest::waker")
+}
+
+/// For an app run by [`run`]: what its other threads call to have the app run a pass, also while
+/// the host shows no frames of it (a tool call that waits for the window's work). `None` outside
+/// a guest.
+pub fn waker(ctx: &egui::Context) -> Option<crate::guest::Waker> {
+    ctx.data(|data| data.get_temp::<crate::guest::Waker>(waker_id()))
 }
 
 /// What the host asked for since the last frame, handed to the frame that answers it.
@@ -208,6 +234,8 @@ pub(crate) fn pace(
     let mut runs = Vec::new();
     let mut designs = Vec::new();
     let mut changed = true;
+    // Another thread asked for a pass: it runs even when no frame can be drawn.
+    let mut woken = false;
     let mut may_draw = true;
     let mut requested = false;
     let mut closing = false;
@@ -314,6 +342,10 @@ pub(crate) fn pace(
                         guest.cancelled(req)?;
                     }
                 }
+                GuestEvent::Wake => {
+                    woken = true;
+                    changed = true;
+                }
             }
         }
         if closing {
@@ -328,10 +360,12 @@ pub(crate) fn pace(
             guest.closed();
             return Ok(());
         }
-        // A save or a command is due even while the panel is hidden, when no `frame.next` comes: a
-        // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
-        // panel waits until the panel shows.)
-        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && drawable(guest)) {
+        // A save, a command or another thread's work is due even while the panel is hidden, when no
+        // `frame.next` comes: a pass that draws nothing hands it to the app. (A save that needs a
+        // file chosen in the panel waits until the panel shows.)
+        let woke = std::mem::take(&mut woken);
+        let due = woke || !saves.is_empty() || !runs.is_empty() || !designs.is_empty();
+        if due && !(changed && may_draw && drawable(guest)) {
             let step = Step {
                 closing: false,
                 tool_sets: tool_sets.take(),

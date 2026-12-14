@@ -4,16 +4,16 @@
 //! (`core.progress`) and stops on `core.cancel`.
 //!
 //! This module is the feature's wire ([`Request`], [`Note`] and their types) and the state a side
-//! keeps of it ([`Side`]: its catalogue, the other side's runs of it, their progress), which the
+//! keeps of it ([`Side`]: its catalogue and the other side's runs of it), which the
 //! host and the guest each hold. An app run by [`crate::eframe_guest::run`] reaches it through its
 //! egui context ([`context`], whose functions are re-exported here).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::envelope::{Class, Failure, Progress};
+use crate::envelope::{Class, Failure};
 use crate::protocol::codes;
 use crate::session::{Empty, messages};
 
@@ -172,13 +172,12 @@ pub enum Taken {
     Run(Run),
 }
 
-/// One side's state of the feature: its catalogue, the other side's runs of its commands still
-/// open, and the newest progress of each not sent yet.
+/// One side's state of the feature: its catalogue and the other side's runs of its commands
+/// still open.
 #[derive(Debug, Default)]
 pub struct Side {
     catalogue: Catalogue,
     runs: HashSet<u64>,
-    progress: HashMap<u64, Progress>,
 }
 
 impl Side {
@@ -210,27 +209,9 @@ impl Side {
         self.runs.contains(&req)
     }
 
-    /// Request `req` was answered: it is no longer a run, nor has progress to send.
+    /// Request `req` was answered: it is no longer a run.
     pub fn answered(&mut self, req: u64) {
         self.runs.remove(&req);
-        self.progress.remove(&req);
-    }
-
-    /// The newest progress on run `progress.req`, to send when the session's pace allows.
-    pub fn progress(&mut self, progress: Progress) {
-        if self.runs(progress.req) {
-            self.progress.insert(progress.req, progress);
-        }
-    }
-
-    /// The progress waiting to be sent.
-    pub fn pending_progress(&self) -> Vec<Progress> {
-        self.progress.values().cloned().collect()
-    }
-
-    /// Progress on `req` was sent.
-    pub fn progress_sent(&mut self, req: u64) {
-        self.progress.remove(&req);
     }
 }
 
@@ -271,7 +252,7 @@ mod tests {
 
     /// A side answers a list from its catalogue, refuses a run of a command it lacks, and holds one
     /// it has as a run until answered, disabled in the catalogue or not (the app admits it when it
-    /// runs); progress is kept only for an open run.
+    /// runs).
     #[test]
     fn a_side_lists_refuses_and_holds_runs() {
         let mut side = Side::default();
@@ -283,10 +264,7 @@ mod tests {
         let asked = Run { name: "a".into(), params: Value::Null, origin: Some(Origin::Agent), roots: Some(vec!["/work".into()]) };
         assert_eq!(side.take(3, Request::Run(asked.clone())), Taken::Run(asked));
         assert!(side.runs(3));
-        side.progress(Progress { req: 3, done: 1.0, total: None, message: None });
-        side.progress(Progress { req: 9, done: 1.0, total: None, message: None });
-        assert_eq!(side.pending_progress().len(), 1, "progress only on an open run");
         side.answered(3);
-        assert!(!side.runs(3) && side.pending_progress().is_empty());
+        assert!(!side.runs(3));
     }
 }
