@@ -10339,9 +10339,10 @@ fn chamfer_pattern_requires_matching_edges() {
     run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
     let before = volume(&mut s);
     let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
-    assert!(result.is_err() || result.as_ref().is_ok_and(|v| !v["warning"].is_null() || !v["error"].is_null()), "{result:?}");
+    let result = result.expect("mismatched copies must be skipped successfully");
+    assert!(result["error"].is_null(), "{result}");
+    let warning = result["warning"].as_str().expect("skipped copies must produce a warning");
     assert!((volume(&mut s) - before).abs() < 1e-8);
-    let warning = result.unwrap()["warning"].as_str().unwrap().to_owned();
     assert!(warning.contains("Lip copy 2 skipped") && warning.contains("Lip copy 3 skipped"), "{warning}");
 }
 
