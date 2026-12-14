@@ -10193,6 +10193,39 @@ fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() 
     );
 }
 
+/// A half section's cutting line carries an arrow and its letter at its first end only (#13046). Its
+/// last part turns square away from the arrows, so it runs along their way: an arrow there would lie
+/// on the line, and its letter on the section beyond.
+#[test]
+fn a_half_sections_cutting_line_has_its_arrow_and_letter_at_its_first_end_only() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Across at y 10 to x 50, then down to y -10, its arrows left (up): on the front's paper (1:2
+    // about (150, 150)) from (120, 150) to (150, 150), then down to (150, 140).
+    let line = json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, -10.0]], "arrows": "left"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let fills: Vec<Vec<Vec2>> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { region } => Some(region.outer.segs.iter().flat_map(|seg| [seg.start(), seg.end()]).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1, "one arrow: {fills:?}");
+    let tip = Vec2::new(120.0, 153.0);
+    assert!(fills[0].iter().any(|p| (*p - tip).len() < 1e-9), "at the first end, pointing up: {fills:?}");
+    let letters = cut.items.iter().filter(|i| matches!(i, Item::Text(_))).count();
+    assert_eq!(letters, 1, "the letter at that arrow alone");
+}
+
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
 /// same view; what isn't a region and a detail of a detail are refused.
 #[test]

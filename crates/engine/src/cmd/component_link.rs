@@ -11339,6 +11339,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// #21375: `component.insert_design` of a saved `.sc` part built on a STEP import keeps its
     /// evaluated bodies as native B-rep records directly — no STEP export/re-import round-trip
     /// and no serial reference meshing in `carried_face_names` — while preserving exact geometry,
@@ -13945,6 +13946,7 @@ mod tests {
         assert_eq!(norm_weak.strong_count(), 0, "READS must not retain mesh corner normals");
     }
 
+    #[cfg(feature = "solidcore")]
     /// Linked `.sc` designs keep unresolved `needs_repair` import defects (and clean healthy
     /// sibling bodies defect-free) across `component.insert_design`, cold JSON / `.sc` reopen,
     /// and `component.update_links` (including upgrading a stale pre-fix link and clearing
@@ -14109,6 +14111,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Partially repaired bodies in a linked `.sc` design keep their `needs_repair` defect and
     /// `BaseFeature` warning across `component.insert_design`, `.sc` save/reopen (both with and
     /// without cached linked bodies), cold JSON reload, and `component.update_links`, while
