@@ -445,3 +445,80 @@ fn a_block_rounded_by_a_ball_shells_with_one_vertex_at_each_corner() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// SolidCraft #32413: moving a top face down beside a bore's round torus groove whose top
+/// circle touches the top face must trim the moved top face at the groove's outer
+/// intersection circle (`R + sqrt(r^2 - (r - d)^2)`), not the inner circle inside the bore.
+#[test]
+fn issue_32413_offset_face_beside_tangent_torus_groove() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_torus, offset_faces, pick, BooleanOp, CheckLevel};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    // Exact closed-form volume of the 40 x 40 x (14 - d) block minus bore of radius `big_r`
+    // minus the outer half of the torus `(major = big_r, minor = small_r)` centred at
+    // `z = 14 - small_r` below `z = 14 - d`.
+    let exact_vol = |big_r: f64, small_r: f64, d: f64| -> f64 {
+        let h_top = 14.0 - d;
+        let v_box = 40.0 * 40.0 * h_top;
+        let v_bore = PI * big_r * big_r * h_top;
+        let u_hi = small_r - d;
+        let theta = (u_hi / small_r).asin();
+        let int_sqrt = 0.5 * small_r * small_r * (theta + 0.5 * PI)
+            + 0.5 * u_hi * (small_r * small_r - u_hi * u_hi).sqrt();
+        let int_quad = small_r * small_r * (u_hi + small_r)
+            - (u_hi * u_hi * u_hi + small_r * small_r * small_r) / 3.0;
+        let v_groove = PI * (2.0 * big_r * int_sqrt + int_quad);
+        v_box - v_bore - v_groove
+    };
+
+    let cases: &[(&str, f64, f64, f64)] = &[
+        ("R=4.5 r=1 d=0.5", 4.5, 1.0, 0.5),
+        ("R=6 r=1 d=0.5", 6.0, 1.0, 0.5),
+        ("R=6 r=2 d=1.0", 6.0, 2.0, 1.0),
+        ("R=6 r=2 d=0.5", 6.0, 2.0, 0.5),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, big_r, small_r, d) in cases {
+        let want = exact_vol(big_r, small_r, d);
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0]).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], big_r, 40.0).unwrap();
+        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let groove = make_torus([0.0, 0.0, 14.0 - small_r], big_r, small_r).unwrap();
+        let body = boolean(body, groove, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+
+        let top = pick::faces(&body, &[[18.0, 18.0, 14.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &top, -d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32413 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
