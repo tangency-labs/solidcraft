@@ -1512,6 +1512,42 @@ mod tests {
         assert_eq!(body.vertex_point(0), None);
     }
 
+    /// A body whose kernel gives this planar-edge tolerance answer.
+    #[derive(Debug)]
+    struct Tolerance(fn() -> Option<std::result::Result<f64, BackendError>>);
+
+    impl HeldBody for Tolerance {
+        fn backend(&self) -> BackendId {
+            BackendId("test")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Unsupported("export".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn planar_edges_tolerance(&self) -> Option<std::result::Result<f64, BackendError>> {
+            (self.0)()
+        }
+    }
+
+    /// The planar-edge tolerance is the kernel's own where it gives a finite, non-negative one,
+    /// and 0 (no piece on an edge past rounding) where it gives none, fails, or gives one that is
+    /// not finite or is negative.
+    #[test]
+    fn the_planar_edge_tolerance_is_the_kernels_or_zero() {
+        let of = |answer: fn() -> Option<std::result::Result<f64, BackendError>>| {
+            Body::held(std::sync::Arc::new(Tolerance(answer))).planar_edges_tolerance()
+        };
+        assert_eq!(of(|| Some(Ok(0.25))), 0.25);
+        assert_eq!(of(|| Some(Ok(0.0))), 0.0);
+        assert_eq!(of(|| None), 0.0);
+        assert_eq!(of(|| Some(Err(BackendError::Failed("no tolerance".into())))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::NAN))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::INFINITY))), 0.0);
+        assert_eq!(of(|| Some(Ok(-1.0))), 0.0);
+    }
+
     /// The plastic features' calls: refused in the stub's words, a lone piece passed through, and
     /// a feature's panic caught as the internal error.
     #[test]
