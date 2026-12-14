@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 81;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -351,6 +351,7 @@ pub struct WorkCounters {
     rational_surface_approximation_rounds: Cell<u64>,
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
+    face_trim_domains: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1014,6 +1015,14 @@ impl WorkCounters {
         self.derived_cache_tree_builds.get()
     }
 
+    /// Face trim domains a fillet's split worked out from the face's trim curves, to classify
+    /// points on the two faces of a split (#6478): a split keeps each face's domain for all
+    /// its classifications, so this grows with the faces split, not with the points.
+    #[must_use]
+    pub fn face_trim_domains(&self) -> u64 {
+        self.face_trim_domains.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1096,6 +1105,7 @@ impl WorkCounters {
         self.rational_surface_approximation_rounds.set(0);
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
+        self.face_trim_domains.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1397,6 +1407,12 @@ impl WorkCounters {
             .set(self.face_extreme_control_points.get().saturating_add(n));
     }
 
+    /// Counts one face trim domain worked out for a split's classifications.
+    pub fn add_face_trim_domain(&self) {
+        self.face_trim_domains
+            .set(self.face_trim_domains.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1493,6 +1509,7 @@ impl WorkCounters {
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
+            face_trim_domains,
         } = self;
         [
             face_pairs,
@@ -1575,6 +1592,7 @@ impl WorkCounters {
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
+            face_trim_domains,
         ]
     }
 
