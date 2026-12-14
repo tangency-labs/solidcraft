@@ -85,6 +85,11 @@
 //! before the turns, two such faces ([`seam_split`]) are given their surface turned so that
 //! its seam lies in the middle of the gap the two leave round the axis, and joined into one
 //! face across the split. Turning back a face the shell keeps splits it at its seam again.
+//! Read back from a file, the two pieces no longer share that surface: each has the quarters
+//! of it that it covers, from a start of its own, and the sliver kept its offset's refusal (a
+//! D plate of radius 25 with its flat 1.74 degrees past the seam, shelled 1.45 or more, #27815).
+//! They are the same split, read by the edge's ruling and the two surfaces' definitions
+//! ([`ruling_split`]).
 //!
 //! The shell tries [`Clearance::Features`] after [`Clearance::Holes`] and, if still
 //! refused, [`Clearance::TorusRims`] on the same working copy
@@ -115,7 +120,7 @@ use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::seam_turn::{
     angle_about, control_points, covering_arc, edges_arc, edges_arc_off_axis, join_across_seam,
-    seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
+    ruling_split, seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
@@ -261,10 +266,10 @@ pub(crate) fn seams_clear_of_loops(
     Ok(out)
 }
 
-/// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
-/// across its edge, on its surface turned clear of the face ([`join_on_copy`]): the turns
-/// made go to `out.turned`, so that [`seams_back`] splits again a face the shell keeps, and
-/// the splits that do not join go to `out.not_cleared`, each kept as it was.
+/// Every seam split of `b` ([`seam_split`], [`ruling_split`]) whose faces are not `open` joined
+/// into one face across its edge, on its surface turned clear of the face ([`join_on_copy`]):
+/// the turns made go to `out.turned`, so that [`seams_back`] splits again a face the shell
+/// keeps, and the splits that do not join go to `out.not_cleared`, each kept as it was.
 ///
 /// # Errors
 ///
@@ -281,7 +286,11 @@ fn join_seam_splits(
         if b.edge(e).is_err() {
             continue;
         }
-        let split = match seam_split(k, b, e, open) {
+        let read = match seam_split(k, b, e, open) {
+            Ok(None) => ruling_split(k, b, e, open),
+            read => read,
+        };
+        let split = match read {
             Ok(Some(split)) => split,
             Ok(None) => continue,
             Err(cause) if cause.is_unported_or_cancelled() => return Err(cause),

@@ -750,6 +750,8 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // #32368: Convert STL to STEP has no dialog and needs its two file names.
+        assert!(hidden.contains("file.stl_to_step"), "search offers Convert STL to STEP, which can only fail from there");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
