@@ -155,6 +155,7 @@ drawing.center_line.edit         paper annotation: tested in crates/engine/src/c
 drawing.center_line.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.add          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_mark.align        paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs

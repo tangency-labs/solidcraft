@@ -1611,7 +1611,11 @@ impl Drawing {
             name(&mut Arc::make_mut(b).edge.body, old, new);
         }
         for m in self.centre_marks.iter_mut() {
-            name(&mut Arc::make_mut(m).edge.body, old, new);
+            let m = Arc::make_mut(m);
+            name(&mut m.edge.body, old, new);
+            if let Some(along) = &mut m.along {
+                name(&mut along.body, old, new);
+            }
         }
         for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {

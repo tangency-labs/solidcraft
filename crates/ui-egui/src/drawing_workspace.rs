@@ -66,6 +66,9 @@ pub struct State {
     image: Option<insert_image::Draft>,
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
     centre_line: Option<centre_line::Draft>,
+    /// The centre marks the Center Mark tool turns to lie along the next straight edge clicked
+    /// (Align to Edge, #32487); none while it adds marks.
+    centre_align: Option<Vec<u64>>,
     parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
@@ -144,6 +147,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
+        app.drawing_workspace.centre_align = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.image = None;
@@ -557,6 +561,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
+    app.drawing_workspace.centre_align = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.image = None;
@@ -750,6 +755,18 @@ pub(crate) fn start_projected(app: &mut SolveApp, parent: u64) -> bool {
     close_panel(app);
     app.drawing_workspace.placement = Some(tool);
     app.drawing_workspace.options = Some(Tool::Projected);
+    true
+}
+
+/// Align to Edge on centre marks `marks` (#32487): the Center Mark tool opens to turn them to lie
+/// along the next straight edge clicked ([`centre_mark::on_sheet`]). Whether it opened.
+pub(crate) fn start_aligning_marks(app: &mut SolveApp, marks: Vec<u64>) -> bool {
+    if marks.is_empty() || !prepare_editor(app, "drawing.center_mark.align") {
+        return false;
+    }
+    close_panel(app);
+    app.drawing_workspace.options = Some(Tool::CentreMark);
+    app.drawing_workspace.centre_align = Some(marks);
     true
 }
 

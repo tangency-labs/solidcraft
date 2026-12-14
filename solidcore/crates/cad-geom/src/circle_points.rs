@@ -3,8 +3,9 @@
 //! radial centre line through each hole) is built from. The circle through three points is the
 //! kernel's (`three_point_circle`); these choose the three and check the rest against it, or find
 //! the ends of points that lie on one line instead (a centre line through hole centres). A centre
-//! mark's arm or a centre line's end, dragged along its own line, is moved here too, and a centre
-//! mark's cross with a gap is laid out here ([`gapped_cross`]).
+//! mark's arm or a centre line's end, dragged along its own line, is moved here too, a centre
+//! mark's cross with a gap is laid out here ([`gapped_cross`]), and a cross is turned to lie along
+//! a straight edge ([`cross_turn`], [`turned_about`]).
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -133,6 +134,41 @@ pub fn gapped_cross(
             [centre - up, centre + up],
         ],
     ))
+}
+
+/// The way a centre mark's +x arm points once the mark is turned to lie along the straight edge
+/// from `ends[0]` to `ends[1]`: the edge's own way or a quarter turn of it, whichever lies nearest
+/// the plane's +x (from -45 degrees up to, but not including, 45 degrees), as a unit vector. A
+/// cross looks the same after each quarter turn, so each arm stays nearest the axis it is named
+/// for, and which way the edge runs makes no difference. `None` when the edge is no longer than
+/// `tol` (it is seen end on), `tol` is negative, or a value isn't finite.
+#[must_use]
+pub fn cross_turn(ends: [Vec2; 2], tol: f64) -> Option<Vec2> {
+    let [from, to] = ends;
+    let run = to - from;
+    let len = run.len();
+    // Written so a NaN fails: only an edge longer than a sound `tol` has a way.
+    if !(from.is_finite() && to.is_finite() && len.is_finite() && tol >= 0.0 && len > tol) {
+        return None;
+    }
+    let u = run * (1.0 / len);
+    // The edge's way and its three quarter turns: exactly one lies in the half-open quarter.
+    [
+        u,
+        Vec2::new(-u.y, u.x),
+        Vec2::new(-u.x, -u.y),
+        Vec2::new(u.y, -u.x),
+    ]
+    .into_iter()
+    .find(|v| v.x > 0.0 && v.y < v.x && v.y >= -v.x)
+}
+
+/// `p` turned about `centre` by the turn that takes the plane's +x to the unit `x`: a centre mark
+/// laid out on the sheet's axes, turned to lie along its edge ([`cross_turn`]).
+#[must_use]
+pub fn turned_about(centre: Vec2, x: Vec2, p: Vec2) -> Vec2 {
+    let d = p - centre;
+    centre + Vec2::new(x.x * d.x - x.y * d.y, x.y * d.x + x.x * d.y)
 }
 
 /// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
@@ -383,6 +419,82 @@ mod tests {
             assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], bad, 0.5), None);
             assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], 2.0, bad), None);
         }
+    }
+
+    /// A cross turned to lie along an edge takes the edge's way, or a quarter turn of it, nearest
+    /// +x: a slope of minus a half gives that slope whichever way the edge runs, and an edge square
+    /// to it gives the same cross. An edge along either axis leaves the cross on the axes, and an
+    /// edge at exactly 45 degrees gives -45 (the quarter is half open). An edge no longer than the
+    /// tolerance is seen end on and gives none, and so does a value that isn't finite or a negative
+    /// tolerance.
+    #[test]
+    fn a_turned_cross_lies_along_its_edge_nearest_the_axes() {
+        let near = |got: Option<Vec2>, want: Vec2| got.is_some_and(|got| got.dist(want) < 1e-12);
+        let slope = Vec2::new(2.0, -1.0) * (1.0 / 5f64.sqrt());
+        let (a, b) = (Vec2::new(70.0, 30.0), Vec2::new(80.0, 25.0));
+        assert!(
+            near(cross_turn([a, b], TOL), slope),
+            "{:?}",
+            cross_turn([a, b], TOL)
+        );
+        assert!(near(cross_turn([b, a], TOL), slope), "either way round");
+        let square = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 10.0)];
+        assert!(
+            near(cross_turn(square, TOL), slope),
+            "an edge square to it: the same cross"
+        );
+        let across = [Vec2::new(3.0, 4.0), Vec2::new(-9.0, 4.0)];
+        assert!(
+            near(cross_turn(across, TOL), Vec2::new(1.0, 0.0)),
+            "along x"
+        );
+        let up = [Vec2::new(3.0, 4.0), Vec2::new(3.0, 11.0)];
+        assert!(near(cross_turn(up, TOL), Vec2::new(1.0, 0.0)), "along y");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let diagonal = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
+        assert!(
+            near(cross_turn(diagonal, TOL), Vec2::new(half, -half)),
+            "45 degrees: -45"
+        );
+
+        let point = Vec2::new(3.0, 4.0);
+        assert_eq!(cross_turn([point, point], TOL), None, "end on");
+        assert_eq!(
+            cross_turn([point, point + Vec2::new(TOL, 0.0)], TOL),
+            None,
+            "tol long"
+        );
+        assert!(cross_turn([point, point + Vec2::new(2.0 * TOL, 0.0)], TOL).is_some());
+        assert_eq!(cross_turn([a, b], -1.0), None, "a negative tolerance");
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(cross_turn([Vec2::new(bad, 0.0), b], TOL), None, "{bad}");
+            assert_eq!(cross_turn([a, Vec2::new(0.0, bad)], TOL), None, "{bad}");
+            assert_eq!(cross_turn([a, b], bad), None, "tolerance {bad}");
+        }
+        let huge = [Vec2::new(-1.0e308, 0.0), Vec2::new(1.0e308, 0.0)];
+        assert_eq!(cross_turn(huge, TOL), None, "longer than an f64 holds");
+    }
+
+    /// A point turned about a centre keeps its distance from it: +x turned to +y goes a quarter
+    /// turn, and turned along a slope it goes along the slope.
+    #[test]
+    fn a_point_turns_about_the_centre() {
+        let centre = Vec2::new(10.0, 20.0);
+        let p = centre + Vec2::new(3.0, 0.0);
+        let up = turned_about(centre, Vec2::new(0.0, 1.0), p);
+        assert!(up.dist(centre + Vec2::new(0.0, 3.0)) < 1e-12, "{up:?}");
+        let slope = Vec2::new(0.8, -0.6);
+        let along = turned_about(centre, slope, p);
+        assert!(along.dist(centre + slope * 3.0) < 1e-12, "{along:?}");
+        let q = turned_about(centre, slope, centre + Vec2::new(0.0, 5.0));
+        assert!(
+            q.dist(centre + Vec2::new(3.0, 4.0)) < 1e-12,
+            "+y goes square to it: {q:?}"
+        );
+        assert!(
+            turned_about(centre, Vec2::new(1.0, 0.0), p).dist(p) < 1e-12,
+            "no turn"
+        );
     }
 
     /// A dragged end follows the pointer only along its own stroke: across it, nowhere; back

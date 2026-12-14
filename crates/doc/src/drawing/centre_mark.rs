@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use cad_values::Vec3;
+use cad_geom::circle_points::cross_turn;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
+use solidcraft_geom::prelude::*;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge};
@@ -30,10 +32,16 @@ pub struct CentreMark {
     /// only when the arms differ; otherwise every arm runs `overshoot_mm` past the circle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_overshoot_mm: Option<[f64; 4]>,
+    /// The straight edge the mark lies along, turning with it as the model changes; none for a mark
+    /// on the sheet's axes. Saved only when set, so a mark on the axes saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub along: Option<ModelEdge>,
 }
 
 /// A centre mark's arms, as [`CentreMark::end_overshoot_mm`] orders them: out from the centre along
-/// the sheet's +x, +y, -x and -y, as the mark is drawn. They are also the names the edit command takes.
+/// the mark's own +x, +y, -x and -y, as the mark is drawn. The mark's axes are the sheet's, or for a
+/// mark that lies along an edge ([`CentreMark::along`]) that edge's way nearest the sheet's +x and
+/// the way square to it. They are also the names the edit command takes.
 pub const ARMS: [&str; 4] = ["+x", "+y", "-x", "-y"];
 
 /// How a drawing draws its centre marks and centre lines ([`Drawing::centre_style`]). Each length is
@@ -112,10 +120,15 @@ pub struct Resolved {
     pub centre: Option<Vec3>,
     pub radius_mm: Option<f64>,
     pub exact: bool,
+    /// The straight edge the mark lies along ([`CentreMark::along`]) as its two ends in the design
+    /// frame, or why the mark lies on the sheet's axes instead: the edge is lost, isn't straight, or
+    /// is seen end on in the view. None for a mark on the sheet's axes by choice.
+    pub along: Option<std::result::Result<[Vec3; 2], Status>>,
 }
 
 impl Document {
-    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions.
+    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions. The
+    /// edge a mark lies along is read as an Angle dimension reads a straight edge ([`Lookup::line`]).
     pub fn resolve_centre_marks(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
         wanted
@@ -124,12 +137,24 @@ impl Document {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(mark.view)?.basis;
                 let found = lookup.whole_arc(&mark.edge, &basis).map(|(radius, points, exact)| (radius, points[0], exact));
+                let along = mark.along.as_ref().map(|edge| along_in_view(&mut lookup, edge, &basis));
                 Ok(match found {
-                    Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact },
-                    Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false },
+                    Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact, along },
+                    Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false, along },
                 })
             })
             .collect()
+    }
+}
+
+/// The ends of straight edge `edge` in the design frame, when the view through `basis` sees it as a
+/// line a mark can turn along: longer than its body's tolerance there ([`cross_turn`]).
+fn along_in_view(lookup: &mut Lookup<'_>, edge: &ModelEdge, basis: &Plane) -> std::result::Result<[Vec3; 2], Status> {
+    let (ends, _) = lookup.line(edge, basis)?;
+    let tol = lookup.tolerance(edge)?;
+    match cross_turn(ends.map(|p| basis.to_local(p)), tol) {
+        Some(_) => Ok(ends),
+        None => Err(Status::Unmeasurable(format!("edge `{}` is seen end on", edge.name))),
     }
 }
 
@@ -170,6 +195,9 @@ impl Drawing {
     fn check_centre_mark(&self, mark: &CentreMark) -> Result<()> {
         require(self.view(mark.view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(mark.view)))?;
         check_edge(&mark.edge)?;
+        if let Some(along) = &mark.along {
+            check_edge(along)?;
+        }
         require(mark.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&mark.overshoot_mm), || {
             format!("its paper overshoot is 0 to {MAX_SIDE_MM} mm")
         })?;

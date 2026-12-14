@@ -17,3 +17,12 @@
 //! automatic ones 2 mm past their circle or ends, every mark one stroke each way, each broken 1 mm
 //! each side of a dimension it crosses. It keeps `centre_style` as it was saved, through a save,
 //! as a field it doesn't understand (`drawing/newer.rs`).
+//!
+//! A drawing's centre mark can lie along a straight edge instead of the sheet's axes: it saves
+//! `along`, the edge by its persistent name, and is drawn turned with the edge as its view shows it.
+//! A mark on the sheet's axes saves no `along`, byte for byte as before, and an older drawing has
+//! none, so nothing in it is rewritten. The last release (v0.64.0) reads a centre mark with
+//! unknown fields refused, so it warns about the newer drawing format, opens the drawing, lists
+//! each aligned mark as one it doesn't understand and keeps it as it was saved, through a save,
+//! without drawing it. Until it is updated it won't delete the view such a mark is on
+//! (`crates/doc/src/newer_file.rs`, `drawing/newer.rs`).

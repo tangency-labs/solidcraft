@@ -4,21 +4,27 @@ use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
-use crate::schema::drawing_centre_mark::{AddParams, ChangeResult, EditParams, MarkParams, MarkResult, StyleParams, StyleResult};
+use crate::schema::drawing_centre_mark::{
+    AddParams, AlignParams, AlignResult, ChangeResult, EditParams, MarkParams, MarkResult, StyleParams, StyleResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_mark::{CentreMark, CentreStyle};
-use solidcraft_doc::drawing::dimension::{Reference, Status};
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::centre_mark::{CentreMark, CentreStyle, MAX_CENTRE_MARKS};
+use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, Status};
 use solidcraft_doc::ids;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const ADD: &str = "drawing.center_mark.add";
+const ALIGN: &str = "drawing.center_mark.align";
 const EDIT: &str = "drawing.center_mark.edit";
 const INSPECT: &str = "drawing.center_mark.inspect";
 const REMOVE: &str = "drawing.center_mark.remove";
 const STYLE: &str = "drawing.center_style.set";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
+const ALIGN_CONTRACT: TypedContract<AlignParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const MARK_CONTRACT: TypedContract<MarkParams> = TypedContract::new();
 const STYLE_CONTRACT: TypedContract<StyleParams> = TypedContract::new();
@@ -27,9 +33,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Center Mark", crate::checked!("drawing.center_mark.add", add))
         .icon("new").in_drawing().doc_only().contract(&ADD_CONTRACT).output(output_schema_for::<MarkResult>)
         .params("view: saved view id; edge: model edge pick with optional occurrence path; overshoot_mm: extension on paper at each end → mark and resolved circle. The view must draw the part and show the assembled design. One undo step."),
+    CommandSpec::new(ALIGN, "Align Center Marks to Edge", crate::checked!("drawing.center_mark.align", align))
+        .icon("edit").in_drawing().doc_only().contract(&ALIGN_CONTRACT).output(output_schema_for::<AlignResult>)
+        .params("marks: [id], 1 to 10000, each once, all on one view; edge?: a straight edge pick drawn in their view (left out or null: back on the sheet's axes) → {marks, changed: the marks whose alignment changed}. Each mark turns to lie along the edge as its view shows it, its +x arm along the edge's way nearest the sheet's +x, and turns with the edge as the model changes; an edge later lost, curved or seen end on leaves it on the sheet's axes, with a warning in its inspect reply. Refused when the edge isn't straight or is seen end on in the view. One undo step if changed."),
     CommandSpec::new(EDIT, "Edit Center Mark", crate::checked!("drawing.center_mark.edit", edit))
         .icon("edit").in_drawing().doc_only().contract(&EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("mark: id; overshoot_mm: extension on paper at each end; end?: one arm only, +x, +y, -x or -y along the sheet, as a drag on its end sets it. One undo step if changed."),
+        .params("mark: id; overshoot_mm: extension on paper at each end; end?: one arm only, +x, +y, -x or -y along the mark's own axes (the sheet's, or its edge's when it lies along one), as a drag on its end sets it. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Center Mark", crate::checked!("drawing.center_mark.inspect", inspect))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&MARK_CONTRACT).output(output_schema_for::<MarkResult>)
         .params("mark: id → saved record and current circle or reference status, with a warning if its view no longer draws the part or draws another configuration or position."),
@@ -50,7 +59,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(ADD, e.to_string()))?;
     check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let mark = CentreMark { id, view, edge, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None };
+    let mark = CentreMark { id, view, edge, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None, along: None };
     let mut probe = (*record).clone();
     probe.add_centre_marks([Arc::new(mark.clone())]);
     probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
@@ -91,6 +100,63 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed_overshoot(before, (mark.overshoot_mm, mark.end_overshoot_mm)))
     })?;
     change_reply(id, changed)
+}
+
+/// `drawing.center_mark.align`: marks of one view turn to lie along a straight edge drawn there, or
+/// go back on the sheet's axes, in one undo step. The edge must be straight and not end on in the
+/// view now. It is read again each time the marks are drawn, so they turn with it.
+fn align(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: AlignParams = crate::schema::read(ALIGN, p)?;
+    let marks: Vec<u64> = request.marks.iter().map(|mark| mark.0).collect();
+    if !(1..=MAX_CENTRE_MARKS).contains(&marks.len()) {
+        return Err(bad(ALIGN, format!("marks: 1 to {MAX_CENTRE_MARKS} centre marks")));
+    }
+    if marks.iter().collect::<BTreeSet<_>>().len() != marks.len() {
+        return Err(bad(ALIGN, "marks: a centre mark is named twice"));
+    }
+    let record = s.drawing(ALIGN)?.clone();
+    let view_of = |id: &u64| record.centre_mark(*id).map(|mark| mark.view).ok_or_else(|| bad(ALIGN, format!("no centre mark {}", ids::encode(*id))));
+    let mut views = marks.iter().map(view_of).collect::<Result<BTreeSet<u64>>>()?.into_iter();
+    let (Some(view), None) = (views.next(), views.next()) else {
+        return Err(bad(ALIGN, "the marks are on more than one view: align each view's marks on their own"));
+    };
+    crate::drawing_view::check_centre_source(&record, view, "centre marks", ALIGN)?;
+    let along = match &request.edge {
+        Some(pick) => {
+            let edge = s.doc.edge_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ALIGN, e.to_string()))?;
+            check_drawn(s, &record, view, [Reference::Edge(&edge)], ALIGN)?;
+            Some(edge)
+        }
+        None => None,
+    };
+    let mut probe = (*record).clone();
+    set_along(&mut probe, &marks, along.as_ref());
+    probe.validate().map_err(|e| bad(ALIGN, e.to_string()))?;
+    // Every mark is on one view, so one mark tells whether the view sees the edge as a line.
+    if let Some(first) = marks.first().filter(|_| along.is_some()) {
+        let resolved = s.doc.resolve_centre_marks(&s.model, &probe, std::slice::from_ref(first)).map_err(|e| bad(ALIGN, e.to_string()))?;
+        if let Some(Some(Err(status))) = resolved.into_iter().next().map(|r| r.along) {
+            let (status, why, _) = status_words(status);
+            return Err(bad(ALIGN, why.unwrap_or_else(|| format!("the edge is {status}"))));
+        }
+    }
+    let changed = s.edit_drawing(ALIGN, |d| Ok(set_along(d, &marks, along.as_ref())))?;
+    let encode = |list: &[u64]| list.iter().map(|id| ids::encode(*id)).collect();
+    serde_json::to_value(AlignResult { marks: encode(&marks), changed: encode(&changed), param_warnings: Vec::new() }).map_err(EngineError::from)
+}
+
+/// Marks `marks` of `d` set to lie along `along` (none: on the sheet's axes). The marks this changed.
+fn set_along(d: &mut Drawing, marks: &[u64], along: Option<&ModelEdge>) -> Vec<u64> {
+    let mut changed = Vec::new();
+    for id in marks {
+        if let Some(mark) = d.centre_mark_index(*id).and_then(|index| d.centre_marks.get_mut(index)).map(Arc::make_mut)
+            && mark.along.as_ref() != along
+        {
+            mark.along = along.cloned();
+            changed.push(*id);
+        }
+    }
+    changed
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -165,6 +231,13 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         .next()
         .ok_or_else(|| bad(cmd, "the centre mark could not be resolved"))?;
     let (status, why, candidates) = status_words(r.status);
+    let references = std::iter::once(Reference::Edge(&mark.edge)).chain(mark.along.as_ref().map(Reference::Edge));
+    let mut warnings = centre_warning(s, d, mark.view, references);
+    // A mark whose edge is lost, curved or seen end on is drawn on the sheet's axes: say why.
+    if let Some(Err(lost)) = r.along {
+        let (status, why, _) = status_words(lost);
+        warnings.push(format!("it can't lie along its edge ({}), so it is drawn on the sheet's axes", why.unwrap_or_else(|| status.into())));
+    }
     let reply = MarkResult {
         mark: ids::encode(id),
         view: ids::encode(mark.view),
@@ -175,7 +248,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         radius_mm: r.radius_mm,
         exact: r.exact,
         candidates,
-        warnings: centre_warning(s, d, mark.view, [Reference::Edge(&mark.edge)]),
+        warnings,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)
