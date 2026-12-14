@@ -197,13 +197,15 @@ def generate(out: Path, count: int | None = None, only: set[str] | None = None, 
             continue
         text, t = build(c)
         p = out / "step" / f"{c['name']}.step"
-        p.write_text(text)
+        # Hashes are over the UTF-8 text with LF newlines above. Write bytes so
+        # Windows does not translate those newlines to CRLF on disk.
+        p.write_bytes(text.encode("utf-8"))
         total += len(text)
         truth[c["name"]] = {"case": {k: v for k, v in c.items() if k != "name"}, **t}
         lines += ["[[file]]", f'name = "{c["name"]}"', 'source = "synthetic"', f'path = "{p.name}"',
                   f'sha256 = "{hashlib.sha256(text.encode()).hexdigest()}"', ""]
-    (out / "manifest.toml").write_text("\n".join(lines))
-    (out / "truth.json").write_text(json.dumps(truth, indent=1, sort_keys=True) + "\n")
+    (out / "manifest.toml").write_bytes("\n".join(lines).encode("utf-8"))
+    (out / "truth.json").write_bytes((json.dumps(truth, indent=1, sort_keys=True) + "\n").encode("utf-8"))
     return {"cases": len(truth), "bytes": total}
 
 

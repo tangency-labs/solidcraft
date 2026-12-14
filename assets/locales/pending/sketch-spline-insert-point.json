@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.sketch.spline.insert_point": "Add Spline Point"
+  },
+  "ar": {
+    "cmd.sketch.spline.insert_point": "إضافة نقطة إلى منحنى سبلاين"
+  },
+  "de": {
+    "cmd.sketch.spline.insert_point": "Spline-Punkt hinzufügen"
+  },
+  "he": {
+    "cmd.sketch.spline.insert_point": "הוספת נקודת ספליין"
+  },
+  "ja": {
+    "cmd.sketch.spline.insert_point": "スプライン点を追加"
+  },
+  "ko": {
+    "cmd.sketch.spline.insert_point": "스플라인 점 추가"
+  },
+  "vi": {
+    "cmd.sketch.spline.insert_point": "Thêm điểm spline"
+  },
+  "zh": {
+    "cmd.sketch.spline.insert_point": "添加样条曲线点"
+  }
+}

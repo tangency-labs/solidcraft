@@ -143,6 +143,29 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// Add derivative rows for a linked fit spline, using and extending this batch's id index.
+    pub(crate) fn add_link_spline_derivative_rows(&mut self, curve: usize) -> Result<()> {
+        let Self { sketch, taken, .. } = self;
+        let start = sketch.points.len();
+        sketch.add_spline_derivative_rows_in_place(curve, Some(taken))?;
+        let ids = sketch.points.get(start..).unwrap_or_default().iter().map(|point| point.id.clone()).collect::<Vec<_>>();
+        taken.extend(ids);
+        let handles = sketch
+            .curves
+            .get(curve)
+            .and_then(|curve| match &curve.kind {
+                CurveKind::Spline { handles, .. } => Some(handles.iter().flatten().copied().collect::<Vec<_>>()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for handle in handles {
+            if let Some(point) = sketch.points.get_mut(handle) {
+                point.fixed = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
     pub(crate) fn push_curve(&mut self, curve: Curve) {
         self.taken.insert(curve.id.clone());

@@ -170,7 +170,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_FIT5_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("points: [[x,y] or point refs] (2-500); differentiability?: 2-4 (default 2); derivative_handles?: visible handle-tip rows in derivative order, one per fit point, each tip [x,y]. Endpoint rows include tangent and acceleration; an interior row includes only visible low-order derivatives. Omit the field to use natural defaults. Each span is degree five", created_doc!())),
+        .params(concat!("points: [[x,y] or point refs] (2-500); differentiability?: 2-4 (default 2); derivative_handles?: visible handle-tip rows in derivative order, one per fit point, each tip [x,y]. Endpoint rows include tangent and acceleration; an interior row includes only visible low-order derivatives. Omit the field to use natural defaults. Each span is degree five", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.spline.fit_tolerance", "Fit Spline Within Tolerance", crate::checked!("sketch.spline.fit_tolerance", spline_fit_tolerance))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -226,7 +226,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_SPLIT_CONTRACT)
         .output(output_schema_for::<SplineSplitResult>)
-        .params("curve: open fit-point spline id, point: an interior fit point id. Replaces the spline with two exact-curve halves that share that fit point and have separate derivative handles of every supported order. The first half keeps the original curve id. Returns curves: [first, second], point: the shared point id"),
+        .params(concat!("curve: open fit-point spline id, point: an interior fit point id. Replaces the spline with two exact-curve halves that share that fit point and have separate derivative handles of every supported order. The first half keeps the original curve id. Returns curves: [first, second], point: the shared point id", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.convert_to_fit_point",
         "Convert to Polynomial Fit Point Spline",
@@ -236,7 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     .enabled(in_sketch)
     .contract(&SPLINE_CONVERT_TO_FIT_POINT_CONTRACT)
     .output(output_schema_for::<DrawResult>)
-        .params("curve: an editable control-point spline with exact polynomial spans of degree at most 9. Converts it to one or more degree-five, seven or nine fit-point splines as needed to preserve each span exactly. The curve shape is preserved, but its source representation is discarded. Returns the resulting curve ids"),
+        .params(concat!("curve: an editable control-point spline with exact polynomial spans of degree at most 9. Converts it to one or more degree-five, seven or nine fit-point splines as needed to preserve each span exactly. The curve shape is preserved, but its source representation is discarded. Returns the resulting curve ids", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.convert_to_polynomial",
         "Convert to Polynomial Fit Point Spline",
@@ -246,13 +246,13 @@ pub static COMMANDS: &[CommandSpec] = &[
     .enabled(in_sketch)
     .contract(&SPLINE_CONVERT_TO_POLYNOMIAL_CONTRACT)
     .output(output_schema_for::<DrawResult>)
-    .params("curve: an editable, open cubic fit-point spline. Converts its chord-scaled tangent handles to explicit derivatives and assigns chord-proportional parameter intervals while preserving the exact curve. Returns the curve id"),
+    .params(concat!("curve: an editable, open cubic fit-point spline. Converts its chord-scaled tangent handles to explicit derivatives and assigns chord-proportional parameter intervals while preserving the exact curve. Returns the curve id", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.change_degree", "Change Spline Degree", crate::checked!("sketch.spline.change_degree", spline_change_degree))
         .icon("spline")
         .enabled(in_sketch)
         .contract(&SPLINE_CHANGE_DEGREE_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params("curves: one or more editable polynomial fit-point spline ids; degree: 3, 5, 7 or 9. Newly added derivative handles use the average of the incoming and outgoing span derivatives at interior fit points, or the adjacent span derivative at an endpoint. Differentiability is adjusted to keep as many handles visible as possible. Returns the curve ids"),
+        .params(concat!("curves: one or more editable polynomial fit-point spline ids; degree: 3, 5, 7 or 9. Newly added derivative handles use the average of the incoming and outgoing span derivatives at interior fit points, or the adjacent span derivative at an endpoint. Differentiability is adjusted to keep as many handles visible as possible. Returns the curve ids", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.change_differentiability",
         "Change Differentiability",
@@ -262,19 +262,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     .enabled(in_sketch)
     .contract(&SPLINE_CHANGE_DIFFERENTIABILITY_CONTRACT)
     .output(output_schema_for::<DrawResult>)
-    .params("curves: one or more editable open polynomial fit-point spline ids; differentiability: a value valid for every selected degree (degree 3: 1–2, degree 5: 2–4, degree 7: 3–6, degree 9: 4–8). Returns the curve ids"),
+    .params(concat!("curves: one or more editable open polynomial fit-point spline ids; differentiability: a value valid for every selected degree (degree 3: 1–2, degree 5: 2–4, degree 7: 3–6, degree 9: 4–8). Returns the curve ids", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.parameter_interval", "Adjust Spline Parameterization", crate::checked!("sketch.spline.parameter_interval", spline_parameter_interval))
         .icon("spline")
         .enabled(in_sketch)
         .contract(&SPLINE_PARAMETER_INTERVAL_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params("curve: open polynomial fit-point spline id; span: zero-based span index; interval: positive parameter interval length. Keeps the parameter values before the span and shifts all following values by the interval change. Returns the curve id"),
+        .params(concat!("curve: open polynomial fit-point spline id; span: zero-based span index; interval: positive parameter interval length. Keeps the parameter values before the span and shifts all following values by the interval change. Returns the curve id", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.join", "Join Splines", crate::checked!("sketch.spline.join", spline_join))
         .icon("sketch_break")
         .enabled(in_sketch)
         .contract(&SPLINE_JOIN_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params("a, b: two open editable spline ids with exact polynomial spans; point: their shared endpoint id. Joins their exact spans into degree-five, seven or nine fit-point splines as needed, averaging every carried derivative at the joint. Adjacent spans share handles where they agree within rounding tolerance. Returns the resulting curve ids"),
+        .params(concat!("a, b: two open editable spline ids with exact polynomial spans; point: their shared endpoint id. Joins their exact spans into degree-five, seven or nine fit-point splines as needed, averaging every carried derivative at the joint. Adjacent spans share handles where they agree within rounding tolerance. Returns the resulting curve ids", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.control_polygon",
         "Add Control Polygon",

@@ -1739,6 +1739,7 @@ impl Sketch {
             Ok(i)
         };
         let mut sk = self.batch();
+        let curve_start = sk.sketch().curves.len();
         for c in &lay.curves {
             let (kind, prefix) = match *c {
                 LCurve::Line(a, b) => (CurveKind::Line { a: point(&mut sk, a)?, b: point(&mut sk, b)? }, "l"),
@@ -1788,6 +1789,14 @@ impl Sketch {
         for li in &lay.lone {
             point(&mut sk, *li)?;
         }
+        let curve_end = sk.sketch().curves.len();
+        for index in curve_start..curve_end {
+            if !sk.sketch().curves.get(index).is_some_and(|curve| matches!(curve.kind, CurveKind::Spline { control: false, .. })) {
+                continue;
+            }
+            sk.add_link_spline_derivative_rows(index)?;
+        }
+        drop(sk);
         Ok(idx)
     }
 
