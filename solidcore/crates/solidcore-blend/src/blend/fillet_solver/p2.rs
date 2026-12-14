@@ -1412,11 +1412,11 @@ impl FilletSolver {
         let end_uv1 = t_last.uv_pos(SrfIndex::Second);
 
         // set OffsetSurface offset = radius for begin point and get sCenter0
-        let mut radius0 = offset_radius(ops, t_first)?;
+        let radius0 = offset_radius(ops, t_first)?;
         let mut center0 = eval_offset(k, ops.solver_mut(), 0, start_uv0)?;
 
         // set OffsetSurface offset = radius for end point and get sCenter1
-        let mut radius1 = offset_radius(ops, t_last)?;
+        let radius1 = offset_radius(ops, t_last)?;
         let mut center1 = eval_offset(k, ops.solver_mut(), 0, end_uv0)?;
 
         // check state - cylinder case = constant radius fillets
@@ -1472,12 +1472,14 @@ impl FilletSolver {
         let ext1 = ext_factor * (end_pnt1 - start_pnt1);
         let center_ext = ext_factor * (center1 - center0);
 
-        // when extending the start of the fillet
+        // when extending the start of the fillet (solidcraft#32352: extending a
+        // constant-radius cylinder along its axis preserves `radius0`; recomputing
+        // `center0.distance(start_pnt0)` in world coordinates rounds to the ULP of
+        // `center0` far from the origin)
         if s.extend_before {
             start_pnt0 -= ext0;
             start_pnt1 -= ext1;
             center0 -= center_ext;
-            radius0 = center0.distance(start_pnt0);
         }
 
         // when extending the end of the fillet
@@ -1485,9 +1487,7 @@ impl FilletSolver {
             end_pnt0 += ext0;
             end_pnt1 += ext1;
             center1 += center_ext;
-            radius1 = center1.distance(end_pnt0);
         }
-        let _ = radius1;
 
         // get the cylinder parameters
         let mut x_vec = start_pnt0 - center0;
