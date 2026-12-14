@@ -208,7 +208,13 @@ const FEW_TRIANGLES: usize = 4096;
 /// each round, for a split that soon moves again. By the triangles of their last meshes (`cost`),
 /// the faces past the first step up of more than [`DEARER`] times (counting a face of fewer than
 /// [`FEW_TRIANGLES`] as that many) wait; the cheapest face never does, so each round plans one.
-fn dearest(todo: &[usize], cost: &[usize]) -> Vec<usize> {
+/// Only on a body with a size function (`sized`): the order faces split their shared sides in
+/// decides where the nodes go, so a body without one is planned in the order it always was, and
+/// its export keeps its triangles.
+fn dearest(todo: &[usize], cost: &[usize], sized: bool) -> Vec<usize> {
+    if !sized {
+        return Vec::new();
+    }
     let of = |fi: &usize| cost.get(*fi).copied().unwrap_or(0);
     let mut by: Vec<usize> = todo.to_vec();
     by.sort_by_key(of);
@@ -439,7 +445,8 @@ fn plan_with_stations(
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits
     // one (or the rounds run out, when the faces left keep their sides whole and are named). A
-    // face far dearer to mesh than the rest waits while they split ([`dearest`]).
+    // face far dearer to mesh than the rest waits while they split, where a size function asks
+    // for fine triangles ([`dearest`]).
     let shape = match purpose {
         Purpose::Mesh(shape) => Some(shape),
         Purpose::Display => None,
@@ -452,6 +459,7 @@ fn plan_with_stations(
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // The triangles of each face's last mesh: what planning it again costs.
     let mut cost = vec![0usize; faces.len()];
+    let sized = shape.is_some_and(|s| s.size_at.is_some());
     // The faces far dearer to plan again than the rest, waiting while the rest still split sides.
     let mut waiting: Vec<usize> = Vec::new();
     for round in 0..=MAX_SPLIT_ROUNDS {
@@ -460,7 +468,7 @@ fn plan_with_stations(
         todo.sort_unstable();
         todo.dedup();
         if !last {
-            waiting = dearest(&todo, &cost);
+            waiting = dearest(&todo, &cost, sized);
             todo.retain(|fi| waiting.binary_search(fi).is_err());
         }
         let done = crate::par::map(

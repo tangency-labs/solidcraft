@@ -1343,6 +1343,10 @@ fn refine_sag(
                     out.push(f);
                 }
             }
+            // In the order a walk over every face meets them: the triangulation starts looking for a
+            // point where it last looked, and on an edge the way it came decides how the edge is
+            // split, so another order gives other triangles where four points lie on one circle.
+            out.sort_unstable_by_key(|f| f.index());
             out
         };
         inserted.clear();

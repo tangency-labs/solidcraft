@@ -1270,12 +1270,13 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
 #[test]
 fn a_far_dearer_face_waits_while_the_rest_split() {
     let cost = [140_000, 2_000, 300, 2_000, 300, 30_000, 5_000];
-    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost), vec![0]);
-    assert_eq!(dearest(&[0], &cost), Vec::<usize>::new(), "alone it is planned");
-    assert_eq!(dearest(&[5, 6], &cost), Vec::<usize>::new(), "a like cost never waits");
-    assert_eq!(dearest(&[1, 2, 4], &cost), Vec::<usize>::new(), "few triangles never wait");
-    assert_eq!(dearest(&[0, 1, 6], &cost), vec![0], "only the faces past the step up wait");
-    assert_eq!(dearest(&[], &cost), Vec::<usize>::new());
+    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost, true), vec![0]);
+    assert_eq!(dearest(&[0], &cost, true), Vec::<usize>::new(), "alone it is planned");
+    assert_eq!(dearest(&[5, 6], &cost, true), Vec::<usize>::new(), "a like cost never waits");
+    assert_eq!(dearest(&[1, 2, 4], &cost, true), Vec::<usize>::new(), "few triangles never wait");
+    assert_eq!(dearest(&[0, 1, 6], &cost, true), vec![0], "only the faces past the step up wait");
+    assert_eq!(dearest(&[], &cost, true), Vec::<usize>::new());
+    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost, false), Vec::<usize>::new(), "without a size function none waits");
 }
 
 /// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's
