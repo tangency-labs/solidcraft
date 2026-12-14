@@ -311,3 +311,41 @@ fn a_feature_mirrored_after_a_move_that_lists_the_body_twice_follows_both_motion
     run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
 }
+
+/// #32379 review: the Move's motion is that of the body's own geometry, in its component's frame,
+/// and the copies are placed in the root's: it is taken into the root's frame first. A plate centred
+/// on the origin in a component turned a quarter turn about Z, its hole drawn at local (20, 10) and
+/// moved +10 along local X, is at world (-10, 30); mirrored over the root's YZ its copy is at
+/// (10, 30). Composing the local motion with the root's mirror as it stands misplaces the copy.
+#[test]
+fn a_feature_in_a_turned_component_mirrored_after_a_move_is_mirrored_where_it_is_now() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    let occ = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-10.0, 30.0], [10.0, 30.0]]);
+}
+
+/// #32379 review: a body transfer after the Mirror does not stop the Mirror's copy from following
+/// the Move before it: only a transfer between the source and the Mirror carries the copies
+/// itself. The hole at x = -30 after the Move is mirrored to x = +30, and the plate is then moved
+/// into a component, where it keeps its place. This pins the behaviour asked for in review; the
+/// code before the round's fixes gives the same answer here (the copier's own walk already
+/// stopped at it), so it guards against a later change rather than proving that round.
+#[test]
+fn a_body_transfer_after_the_mirror_keeps_the_copy_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Body1"], "component": "Part"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
