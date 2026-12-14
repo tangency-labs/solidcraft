@@ -61,6 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("display.list", "List Display States", crate::checked!("display.list", list))
         .icon("list")
         .noundo()
+        .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<DisplayListResult>)
         .doc_only(),

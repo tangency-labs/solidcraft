@@ -26,12 +26,91 @@ impl VisibilitySnapshot {
     /// nothing, and undoing the delete brings the item back as it was.
     pub fn apply(&self, visibility: &mut Visibility) {
         let locked_bodies = std::mem::take(&mut visibility.locked_bodies);
-        *visibility = Visibility { locked_bodies, before_isolate: None, ..self.visibility.clone() };
+        let mut next = Visibility { locked_bodies, before_isolate: None, ..self.visibility.clone() };
+        // A list that holds the same entries as the one it replaces stays as it is: a view that
+        // already shows what the state shows is left alone, whatever order things were hidden in.
+        macro_rules! keep_order {
+            ($($field:ident),* $(,)?) => {
+                $(if same_entries(&visibility.$field, &next.$field) {
+                    next.$field = std::mem::take(&mut visibility.$field);
+                })*
+            };
+        }
+        keep_order!(
+            hidden_bodies,
+            hidden_occurrences,
+            hidden_origin,
+            hidden_sketches,
+            shown_sketches,
+            hidden_joints,
+            shown_component_origins,
+            hidden_profiles,
+            shown_dimensions,
+            hidden_folders,
+            disabled_occurrences,
+        );
+        *visibility = next;
     }
-    /// Does `visibility` show exactly what this state shows (locks apart)?
+    /// Does `visibility` show exactly what this state shows (locks apart)? Lists are compared as
+    /// sets: the order things were hidden in does not matter.
     pub fn matches(&self, visibility: &Visibility) -> bool {
-        self.visibility == Visibility { locked_bodies: Vec::new(), before_isolate: None, ..visibility.clone() }
+        self.matches_placements(visibility, |_| true)
     }
+    /// [`Self::matches`] for a state whose hidden placements `keep` says are still there: the
+    /// others are not compared, as applying the state leaves them out of the view.
+    pub fn matches_placements(&self, visibility: &Visibility, keep: impl Fn(&Vec<u64>) -> bool) -> bool {
+        // Exhaustive, so that a new field must be decided here. Nothing is copied.
+        let Visibility {
+            hidden_bodies,
+            hidden_occurrences,
+            hidden_origin,
+            hidden_sketches,
+            shown_sketches,
+            hidden_joints,
+            origin_hidden,
+            shown_component_origins,
+            hidden_profiles,
+            shown_dimensions,
+            locked_bodies: _,
+            hidden_folders,
+            opacity,
+            disabled_occurrences,
+            before_isolate: _,
+        } = &self.visibility;
+        let hidden_here = if hidden_occurrences.iter().all(&keep) {
+            same_entries(hidden_occurrences, &visibility.hidden_occurrences)
+        } else {
+            let kept: Vec<Vec<u64>> = hidden_occurrences.iter().filter(|p| keep(p)).cloned().collect();
+            same_entries(&kept, &visibility.hidden_occurrences)
+        };
+        hidden_here
+            && same_entries(hidden_bodies, &visibility.hidden_bodies)
+            && same_entries(hidden_origin, &visibility.hidden_origin)
+            && same_entries(hidden_sketches, &visibility.hidden_sketches)
+            && same_entries(shown_sketches, &visibility.shown_sketches)
+            && same_entries(hidden_joints, &visibility.hidden_joints)
+            && *origin_hidden == visibility.origin_hidden
+            && same_entries(shown_component_origins, &visibility.shown_component_origins)
+            && same_entries(hidden_profiles, &visibility.hidden_profiles)
+            && same_entries(shown_dimensions, &visibility.shown_dimensions)
+            && same_entries(hidden_folders, &visibility.hidden_folders)
+            && opacity == &visibility.opacity
+            && same_entries(disabled_occurrences, &visibility.disabled_occurrences)
+    }
+}
+
+/// Do two lists hold the same entries, in any order? Equal lists are told apart without copying.
+fn same_entries<T: Ord + Clone>(a: &[T], b: &[T]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    a.sort();
+    b.sort();
+    a == b
 }
 
 /// A display state saved with the design: what is shown and how it looks. The camera is not part
@@ -52,6 +131,14 @@ impl NamedDisplayState {
     /// A body was renamed: the state follows it, in what it hides and in the looks it keeps.
     pub fn rename_body(&mut self, old: &str, new: &str) {
         self.snapshot.visibility.rename_body(old, new);
+        // The opacity it keeps follows the body too, as the live opacity does.
+        let names = std::collections::BTreeMap::from([(old.to_string(), new.to_string())]);
+        let destinations = std::collections::BTreeSet::from([new.to_string()]);
+        let mut opacity = (*self.snapshot.visibility.opacity).clone();
+        opacity.rename_bodies(&names, &destinations);
+        if opacity != *self.snapshot.visibility.opacity {
+            self.snapshot.visibility.opacity = opacity.into();
+        }
         if let Some(looks) = &mut self.appearances {
             if let Some(look) = looks.bodies.remove(old) {
                 looks.bodies.insert(new.to_string(), look);

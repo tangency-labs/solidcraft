@@ -433,3 +433,31 @@ fn a_restored_state_leaves_the_looks_a_column_decides() {
     assert_ne!(first, blue, "the column's look is kept, not the state's");
     assert_eq!(s.doc.appearances.bodies.get(&n[1]).unwrap().color, [0, 255, 0], "the rest of the state's looks come back");
 }
+
+/// A view that already shows what a state shows is left alone, whatever order things were hidden
+/// in: no undo step, and the state is the marked one.
+#[test]
+fn a_view_that_shows_what_a_state_shows_is_left_alone_in_any_order() {
+    let (mut s, n) = session();
+    hide(&mut s, &[&n[1], &n[2]]);
+    s.execute("display.save", &json!({"name": "Two hidden"})).unwrap();
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+    hide(&mut s, &[&n[2]]);
+    hide(&mut s, &[&n[1]]);
+    assert_eq!(s.active_display_state(), Some("Two hidden"), "the order things were hidden in does not matter");
+    let steps = s.undo.len();
+    s.execute("display.apply", &json!({"state": "Two hidden"})).unwrap();
+    assert_eq!(s.undo.len(), steps, "applying what is shown adds no step");
+}
+
+/// A state keeps the opacity of a body, and follows it when the body is renamed.
+#[test]
+fn a_state_keeps_the_opacity_of_a_renamed_body() {
+    let (mut s, n) = session();
+    s.execute("browser.opacity", &json!({"percent": 25, "bodies": [&n[0]]})).unwrap();
+    s.execute("display.save", &json!({"name": "Faded"})).unwrap();
+    s.execute("body.rename", &json!({"body": &n[0], "name": "Faded body"})).unwrap();
+    s.execute("browser.opacity", &json!({"percent": 100, "bodies": ["Faded body"]})).unwrap();
+    s.execute("display.apply", &json!({"state": "Faded"})).unwrap();
+    assert_eq!(s.visibility.opacity.bodies().get("Faded body"), Some(&25));
+}
