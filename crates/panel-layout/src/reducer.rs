@@ -1197,6 +1197,63 @@ fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &
     })
 }
 
+/// A pinned panel was closed while other panels took the outer places beside its zone. Where the
+/// remembered place would break the pin, it opens in a section ahead of the zone's others, in an
+/// outer column of its own: the returned column is that one, to remember in place of the old. It
+/// keeps its remembered section identity when free, which callers that then collapse or activate
+/// that section rely on.
+fn pin_outermost(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    reservations: &Reservations<'_>,
+    p: &PanelInstance,
+    destination: Destination,
+) -> PanelResult<(Destination, Option<ColumnId>)> {
+    if registry.get(&p.kind)?.edge_rule != EdgeRule::PinOuter {
+        return Ok((destination, None));
+    }
+    let location = match &destination {
+        Destination::JoinTab { section, .. } => layout.section(section)?.location.clone(),
+        Destination::NewSection { location, .. } => location.clone(),
+        Destination::Relative { .. } => return Ok((destination, None)),
+    };
+    let zone = location.zone();
+    if !matches!(zone, Zone::Left | Zone::Right) {
+        return Ok((destination, None));
+    }
+    let Some(first) = layout.sections.iter().position(|s| s.location.zone() == zone) else {
+        return Ok((destination, None));
+    };
+    let first_column = layout.columns.iter().find(|c| c.zone == zone && layout.sections.iter().any(|s| s.column.as_ref() == Some(&c.id)));
+    let outermost =
+        |section: &Section| layout.sections[first].id == section.id && first_column.is_none_or(|c| section.column.as_ref() == Some(&c.id));
+    let section = match &destination {
+        Destination::JoinTab { section, .. } if outermost(layout.section(section)?) => return Ok((destination, None)),
+        // The remembered place keeps the pin: in the zone's first column, or in its own column
+        // restored ahead of it. An own column left empty counts when it stands ahead already.
+        Destination::NewSection { index, .. }
+            if *index <= first
+                && p.memory.column.as_ref().is_some_and(|own| {
+                    let at = |id: &ColumnId| layout.columns.iter().position(|c| c.id == *id);
+                    let empty = !layout.sections.iter().any(|s| s.column.as_ref() == Some(own));
+                    match at(own) {
+                        Some(own_at) => first_column.is_some_and(|c| c.id == *own || (empty && at(&c.id).is_some_and(|f| own_at < f))),
+                        None => p.memory.column_index == 0,
+                    }
+                }) =>
+        {
+            return Ok((destination, None));
+        }
+        Destination::NewSection { section, .. } => section.clone(),
+        _ => next_section_id_with_reservations(layout, reservations.sections)?,
+    };
+    let column = match &p.memory.column {
+        Some(own) if layout.column(own).is_err() => own.clone(),
+        _ => next_column_id_with_reservations(layout, reservations.columns)?,
+    };
+    Ok((Destination::NewSection { section, index: first, location, size: p.memory.size }, Some(column)))
+}
+
 fn inherited_extent_preference(source: Zone, target: Zone, preferred_extent: Option<f32>, extent_priority: u16) -> (Option<f32>, u16) {
     // Free placements retain latent intent; only concrete dock axes establish incompatibility.
     if source.docked() && target.docked() && source.side() != target.side() { (None, 0) } else { (preferred_extent, extent_priority) }
@@ -1259,6 +1316,16 @@ fn apply(
                     Some(destination) => destination,
                     None => reopen_destination(layout, registry, reservations, &p)?,
                 };
+                if remembered {
+                    let (placed, own_column) = pin_outermost(layout, registry, reservations, &p, destination)?;
+                    destination = placed;
+                    if let Some(column) = own_column
+                        && let Some(entry) = layout.instances.iter_mut().find(|p| p.id == instance)
+                    {
+                        entry.memory.column = Some(column);
+                        entry.memory.column_index = 0;
+                    }
+                }
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
                 let created = !matches!(&destination, Destination::JoinTab { .. });
                 place_remembered(layout, &instance, destination, reservations, None, remembered)?;

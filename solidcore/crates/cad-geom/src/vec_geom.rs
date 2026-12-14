@@ -251,6 +251,30 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The point of the runs of points `lines` nearest `to`: each run is a line through its points
+/// in order, and the nearest point of its nearest piece is the answer. Pieces whose squared length
+/// is below `1e-24` have no direction and are passed over. None when no run has a piece with
+/// length, or when no piece's distance from `to` is finite. Of pieces equally near, the first.
+#[must_use]
+pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
+    let mut best: Option<(f64, Vec2)> = None;
+    for line in lines {
+        for (a, b) in line.iter().zip(line.iter().skip(1)) {
+            let run = *b - *a;
+            let along = run.dot(run);
+            if along.is_nan() || along < NO_DIRECTION_SQ {
+                continue;
+            }
+            let foot = *a + run * ((to - *a).dot(run) / along).clamp(0.0, 1.0);
+            let away = foot.dist(to);
+            if away.is_finite() && best.is_none_or(|(least, _)| away < least) {
+                best = Some((away, foot));
+            }
+        }
+    }
+    best.map(|(_, foot)| foot)
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -283,6 +307,21 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
             along
         },
     )
+}
+
+/// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
+/// segments. `chord` (from the first point towards the last) stands in where an end segment has no
+/// length or there is none.
+pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
+    let first = match points {
+        [a, b, ..] => (*a - *b).normalized(),
+        _ => None,
+    };
+    let last = match points {
+        [.., a, b] => (*b - *a).normalized(),
+        _ => None,
+    };
+    (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
 #[cfg(test)]
@@ -399,5 +438,41 @@ mod tests {
             None,
             "no length, no direction"
         );
+    }
+
+    /// The nearest point is on the nearest piece of the nearest run, an end where the point is
+    /// past it; runs without length and points that are not numbers give none.
+    #[test]
+    fn the_nearest_point_of_runs_of_points_is_on_the_nearest_piece() {
+        let lines = [
+            vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 5.0),
+            ],
+            vec![Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0)],
+        ];
+        let near = |x: f64, y: f64| nearest_on_polylines(&lines, Vec2::new(x, y));
+        assert_eq!(near(4.0, 3.0), Some(Vec2::new(4.0, 0.0)));
+        assert_eq!(
+            near(14.0, 3.0),
+            Some(Vec2::new(10.0, 3.0)),
+            "a later piece of a run"
+        );
+        assert_eq!(
+            near(4.0, 16.0),
+            Some(Vec2::new(4.0, 20.0)),
+            "the nearer run"
+        );
+        assert_eq!(
+            near(-6.0, 1.0),
+            Some(Vec2::new(0.0, 0.0)),
+            "past an end, the end"
+        );
+        assert_eq!(near(f64::NAN, 7.0), None);
+        let point = Vec2::new(3.0, 3.0);
+        let no_length = [vec![point, point], vec![point], Vec::new()];
+        assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
+        assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
     }
 }

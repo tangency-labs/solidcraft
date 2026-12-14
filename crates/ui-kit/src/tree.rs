@@ -62,6 +62,9 @@ pub struct Row<'a> {
     pub eye: Option<bool>,
     /// The eye between the fold arrow and the radio, as before #8718, instead of at the row's end.
     pub eye_left: bool,
+    /// Why what the row names isn't drawn although its own eye is on (its folder is hidden): a
+    /// second line of the eye's tooltip and of the row's.
+    pub eye_note: Option<&'a str>,
     pub icon: &'a str,
     pub label: &'a str,
     /// A stable automation identity when several rows have the same visible label.
@@ -561,6 +564,10 @@ pub(crate) fn tree_row_with_badges(
         _ => None,
     };
     let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
+    let with_note = |text: Option<&str>| row.eye_note.map(|note| text.map_or_else(|| note.to_string(), |text| format!("{text}\n{note}")));
+    let (eye_tip, state_tip) = (with_note(tip.filter(|_| hover_on == 2)), with_note(state));
+    let tip = if hover_on == 2 { eye_tip.as_deref().or(tip) } else { tip };
+    let state = state_tip.as_deref().or(state);
     let resp = match (tip, state) {
         // The eye at the row's end shows its tip there, not under the name.
         (Some(t), _) if hover_on == 2 && eye_end => {
