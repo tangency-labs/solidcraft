@@ -3964,7 +3964,11 @@ fn lost_body_overrides(
     for name in removed.iter().filter(|name| !other_bodies.contains(name.as_str()) && !doc.body_components.contains_key(name.as_str())) {
         let took = old_names.iter().position(|was| was == name).and_then(|slot| inherited.get(slot));
         let mut what = Vec::new();
-        if doc.materials.get(name).is_some_and(|set| took.is_none_or(|took| *set != took.material)) {
+        // A custom material edited here keeps its name: its definition tells, as for an update.
+        let edited = |set: &str, took: &LinkedBodyProperties| {
+            set != took.material || material_fingerprint(doc, set).is_ok_and(|now| now != took.material_fingerprint)
+        };
+        if doc.materials.get(name).is_some_and(|set| took.is_none_or(|took| edited(set, took))) {
             what.push("material");
         }
         if doc.appearances.bodies.get(name).is_some_and(|set| took.and_then(|took| took.appearance.as_ref()) != Some(set)) {

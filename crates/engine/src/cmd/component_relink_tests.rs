@@ -4976,3 +4976,24 @@ fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// A linked custom material whose definition was edited here is a local override though its name
+/// is the one the link brought; one left alone is not.
+#[test]
+fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body() {
+    for edited in [true, false] {
+        let dir = folder(&format!("lost-custom-{edited}"));
+        let file = dir.join("src.sc");
+        let mut source = properties_part(&file, "Alloy", Some(3.0), [12, 34, 56]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        if edited {
+            s.doc_mut().user_materials.iter_mut().find(|m| m.name == "Alloy").unwrap().density = 4.0;
+        }
+        run(&mut source, "body.rename", json!({"body": "Cube", "name": "Block"}));
+        run(&mut source, "file.save", json!({}));
+        let warnings = run(&mut s, "component.update_links", json!({}))["warnings"].to_string();
+        assert_eq!(warnings.contains("the material set on it here was removed"), edited, "edited {edited}: {warnings}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
