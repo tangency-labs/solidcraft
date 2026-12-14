@@ -2428,6 +2428,34 @@ fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
     assert_eq!(added["text"], "10.00", "between the parallel edge and line: {added}");
 }
 
+/// The Dimension tool picks a pitch circle's radial line through a hole as that hole's radius, over
+/// the hole's rim and the plate's edge, and two radii give the angle at the circle's centre (#32487).
+#[test]
+fn dimension_tool_measures_the_angle_between_two_radii_of_a_pitch_circle() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    let circle = h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // Each hole's radial line runs 2.75 mm either side of its centre: the right hole's along y = 180,
+    // the top hole's along x = 140, up past the plate's top edge at y = 185.
+    click_paper(&mut h, 145.5, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Radius(circle, 0))], "the right hole's radius");
+    click_paper(&mut h, 140.0, 185.5);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Radius(circle, 0)), Some(CentreObject::Radius(circle, 1))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 152.0, 188.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centre_angle"]["b"]["radius"]["circle"], solidcraft_engine::doc::ids::encode(circle), "{added}");
+    assert!((added["value"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{added}");
+}
+
 /// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
 /// hole picked it does nothing; with four it adds the pitch circle in one undo step, and the tool
 /// starts again, still in hand.

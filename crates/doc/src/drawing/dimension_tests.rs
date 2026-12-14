@@ -1611,3 +1611,70 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
     assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
     assert!(check_centres(&CentreEnd::Mark(mark), &CentreEnd::Circle(line), LinearDirection::Horizontal, Reading::Projected).is_ok());
 }
+
+/// An angle between centre lines saves each line by what it is, a radius by its circle's id and its
+/// hole, and reads back as saved. A radius whose circle no longer goes through its hole is lost,
+/// naming the hole; radii of two circles, the other side of two radii, and one line twice are
+/// refused.
+#[test]
+fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
+    use crate::drawing::centre_circle::CentreCircle;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front", "F7:hole|F1:front"].map(edge).to_vec();
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let radius = |hole: usize| AngleLine::Radius { circle, hole: holes[hole].clone() };
+    let kind = DimensionKind::CentreAngle { a: radius(0), b: radius(1), reading: Reading::Projected, other_side: false };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 10.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, angle_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &angle_id)["kind"]["centre_angle"].clone();
+    assert_eq!(saved["a"]["radius"]["circle"], json!(circle_id), "{saved}");
+    assert_eq!(saved["b"]["radius"]["hole"], file(&d)["centre_circles"][0]["holes"][1], "{saved}");
+    assert_eq!(saved.get("other_side"), None, "written only when true");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    assert!(d.dimension(id).unwrap().kind.is_angle(), "it reads in degrees");
+    assert!(at_pitch_centre(&radius(0), &radius(1)) && !at_pitch_centre(&radius(0), &AngleLine::Edge(holes[2].clone())));
+
+    let mut fewer = d.clone();
+    let mut through = (*fewer.centre_circles[0]).clone();
+    through.holes.remove(0);
+    fewer.centre_circles.retain(|c| c.id != circle);
+    fewer.add_centre_circles([Arc::new(through)]);
+    fewer.validate().unwrap();
+    let lost = Document::default().resolve_dimensions(&Model::default(), &fewer, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer goes through hole `F4:hole|F1:front`")));
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {angle_id}: {why}");
+    let other_side = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["other_side"] = json!(true);
+    assert_eq!(refused(&d, other_side), damaged("not supported yet: the angle round the other side of a pitch circle's centre"));
+    let twice = |v: &mut Value| {
+        let a = dim(v, &angle_id)["kind"]["centre_angle"]["a"].clone();
+        dim(v, &angle_id)["kind"]["centre_angle"]["b"] = a;
+    };
+    assert_eq!(refused(&d, twice), damaged("it names one line twice"));
+    let second = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: second, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    d.validate().unwrap();
+    let apart = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["b"]["radius"]["circle"] = json!(ids::encode(second));
+    assert_eq!(refused(&d, apart), damaged("an angle between radii is at the centre of one pitch circle"));
+}

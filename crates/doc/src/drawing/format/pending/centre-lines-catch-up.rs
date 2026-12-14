@@ -48,3 +48,10 @@
 //! last release (v0.64.0) lists each such dimension as one it doesn't understand and keeps it as
 //! it was saved, through a save, without drawing it; until it is updated it won't delete the centre
 //! annotations or the view such a dimension names (`drawing/newer.rs`).
+//!
+//! A dimension can also measure the angle between centre lines: kind `centre_angle`, with lines `a`
+//! and `b`, each a centre line (`line`, by id), a straight model edge (`edge`), or a pitch circle's
+//! radius through one of its holes (`radius`: the circle's id and the hole's edge), with `reading`
+//! and `other_side` (saved only when true) as an angle's. v0.64.0 sets each one aside, keeps it
+//! through a save without drawing it, and won't delete the centre line, pitch circle or view it
+//! names (`drawing/newer.rs`).

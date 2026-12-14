@@ -56,7 +56,7 @@ use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
-use solidcraft_doc::drawing::dimension::{CentreEnd, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, Reference, reading_label};
+use solidcraft_doc::drawing::dimension::{AngleLine, CentreEnd, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
@@ -1671,6 +1671,15 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                                 CentreEnd::LineEnd { line, .. } | CentreEnd::Line(line) => renamed(&lined, &line_copies, line)?,
                                 CentreEnd::Circle(circle) => renamed(&circled, &circle_copies, circle)?,
                                 CentreEnd::Point(_) | CentreEnd::Edge(_) => {}
+                            }
+                        }
+                    }
+                    DimensionKind::CentreAngle { a, b, .. } => {
+                        for line in [a, b] {
+                            match line {
+                                AngleLine::Line(line) => renamed(&lined, &line_copies, line)?,
+                                AngleLine::Radius { circle, .. } => renamed(&circled, &circle_copies, circle)?,
+                                AngleLine::Edge(_) => {}
                             }
                         }
                     }

@@ -367,6 +367,19 @@ pub enum CentreEndParam {
     Edge(EdgeParam),
 }
 
+/// One line of an angle between centre lines, as `drawing.dimension.add` takes it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AngleLineParam {
+    /// A centre line, by its id.
+    Line(super::drawing_centre_line::LineId),
+    /// A straight model edge, as the line it lies on.
+    Edge(EdgeParam),
+    /// A pitch circle's radius through one of its holes: `hole` is the hole's number among the
+    /// circle's, from 0, as `drawing.center_circle.inspect` lists them.
+    Radius { circle: super::drawing_centre_circle::CircleId, hole: usize },
+}
+
 /// What a dimension measures, as `drawing.dimension.add` takes it: the saved record's kinds, with
 /// picks for its names.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -441,6 +454,19 @@ pub enum KindParam {
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "String")]
         reading: Option<Reading>,
+    },
+    /// The angle between two lines, where either may be a centre line or a pitch circle's radius
+    /// through one of its holes, of the same view, by id: as `angle` between lines; between two
+    /// radii of one pitch circle, the angle at its centre from one hole to the other.
+    CentreAngle {
+        a: AngleLineParam,
+        b: AngleLineParam,
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        reading: Option<Reading>,
+        /// π minus the smaller angle between two lines; not for two radii.
+        #[serde(default)]
+        other_side: bool,
     },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.
