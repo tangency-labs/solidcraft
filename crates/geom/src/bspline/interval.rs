@@ -98,6 +98,7 @@ impl Blend for HInterval {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Each operation holds its exact result (checked with a fused multiply-add, which rounds
     /// once, so its sign is the exact one's), including where it rounds below the normal range or
@@ -110,8 +111,8 @@ mod tests {
         let tiny = Interval::point(f64::from_bits(1)).mul(Interval::point(0.5));
         assert!(tiny.lo < 0.0 && tiny.hi > 0.0, "{tiny:?}");
         // α = (1.5 − 2⁻⁵²)/1.5; the exact 1 − α is 2⁻⁵²/1.5.
-        let rest = Interval::point(1.0).sub(Interval::point(1.5 - 2f64.powi(-52)).div(Interval::point(1.5)));
-        assert!(holds(rest, 1.5, 2f64.powi(-52)), "{rest:?}");
+        let rest = Interval::point(1.0).sub(Interval::point(1.5 - 2f64.det_powi(-52)).div(Interval::point(1.5)));
+        assert!(holds(rest, 1.5, 2f64.det_powi(-52)), "{rest:?}");
         assert_eq!(Interval::point(1.0).div(Interval::ZERO), Interval::ENTIRE);
         assert!(!Interval::point(f64::MAX).add(Interval::point(f64::MAX)).is_finite());
         assert!(!Interval::point(0.0).mul(Interval::point(f64::INFINITY)).is_finite());

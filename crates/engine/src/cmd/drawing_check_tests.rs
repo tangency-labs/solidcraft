@@ -591,6 +591,24 @@ fn a_lost_placement_and_its_unanswered_prompt_are_listed() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("symbol", &on_edge)]);
 }
 
+/// A feature control frame the sheet leaves out, here one whose tolerance rounds to nothing at the
+/// frame's 4 decimals, is failed as a placed symbol the sheet can't draw is; the frame it draws isn't.
+#[test]
+fn a_frame_the_sheet_leaves_out_is_listed_as_failed() {
+    let (mut s, _) = plate();
+    let (_, view) = drawn(&mut s);
+    let add = |tolerance: f64| {
+        let controls = json!({"edge": [100, 30, 10]});
+        json!({"view": ids::encode(view), "controls": controls, "at": [10, 40], "characteristic": "flatness", "tolerance_mm": tolerance})
+    };
+    run(&mut s, "drawing.gdt.frame.add", add(0.05));
+    let left_out = run(&mut s, "drawing.gdt.frame.add", add(0.00001))["frame"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("feature_frame", &left_out)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["object"]["id"] == left_out).unwrap();
+    assert!(finding["why"].as_str().unwrap().contains("round to zero"), "{finding}");
+}
+
 /// A component, Bolt, of a 10 x 10 x 40 mm box called Shank, placed once; a drawing of the design,
 /// open, with a front view at 1:1 and a parts list on its sheet. The view, the list and the Bolt's
 /// occurrence.
@@ -1099,6 +1117,51 @@ fn a_note_that_prints_nothing_is_not_outside_the_sheet() {
     run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": content}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+    assert!(of_kind(&reply, "failed").is_empty(), "{reply}");
+}
+
+/// The stored field parts are small; only their expanded value crosses the paper-text limit.
+/// Trailing spaces in the sheet name keep glyph work small and are preserved by its name rule.
+#[test]
+fn a_sheet_note_refused_after_field_expansion_is_reported_when_checking_and_exporting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let sheet_name = format!("I{}", " ".repeat(64));
+    let limit = solidcraft_sketch::MAX_PAPER_TEXT_CHARS;
+    assert_eq!(63 * sheet_name.chars().count() + 1, limit);
+    run(&mut s, "drawing.create", json!({"standard_views": false, "first_sheet_name": sheet_name, "omit_first_sheet_title_block": true}));
+    let sheet = ids::encode(s.drawing(CHECK).unwrap().sheets[0].id);
+    let content = |tail: &str| {
+        let mut parts = vec![Part::Field { source: Source::Sheet, key: "name".into(), format: Format::default() }; 63];
+        parts.push(Part::Text(tail.into()));
+        Content(parts)
+    };
+    let [drawn, refused] = [(20, "I"), (40, "II")].map(|(y, tail)| {
+        let stored = content(tail);
+        assert_eq!(stored.0.len(), solidcraft_geom::cell::MAX_PARTS);
+        stored.validate().unwrap();
+        run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, y], "content": stored, "cap_mm": 0.5}))["note"].clone()
+    });
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    let drawing = s.open_drawing.unwrap();
+    let mut s = reopened(&mut s, drawing, "expanded-sheet-note.sc");
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    for (note, tail) in [(&drawn, "I"), (&refused, "II")] {
+        let saved = run(&mut s, "drawing.note.inspect", json!({"note": note}));
+        assert_eq!(saved["record"]["content"], json!(content(tail)), "{saved}");
+        assert_eq!(saved["text"].as_str().unwrap().chars().count(), limit + tail.len() - 1, "{saved}");
+    }
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("note", &refused)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+    assert!(finding["why"].as_str().unwrap().contains(&format!("a text on paper is at most {limit} characters")), "{finding}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    let notes = export["notes"].as_array().unwrap();
+    let state = |id: &Value| notes.iter().find(|entry| &entry["note"] == id).unwrap();
+    assert_eq!(state(&drawn)["drawn"], true);
+    assert_eq!(state(&refused)["drawn"], false);
+    assert_eq!(state(&refused)["status"], "ok");
+    assert_eq!(state(&refused)["why"], finding["why"]);
 }
 
 /// [`plate`] with a component, Bolt, a 10 mm cube above it, on revolute joint Turn about Z, and an

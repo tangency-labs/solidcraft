@@ -12,9 +12,9 @@ use cad_values::Seg2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_doc::drawing::fold::Axonometry;
-use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
@@ -652,6 +652,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
+    /// A section view's cutting line, as `drawing.view.section` takes it: the cut moved or reshaped.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -668,6 +672,24 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "AxonometryParam")]
     pub axonometry: Option<AxonometryParam>,
+    /// A detail view's region on its parent's plane, in model millimetres (give this or `boundary_mm`).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "DetailBoundaryParam")]
+    pub boundary: Option<DetailBoundaryParam>,
+    /// A detail view's region as drawn round its parent on the sheet, in paper millimetres (give this
+    /// or `boundary`).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "DetailBoundaryParam")]
+    pub boundary_mm: Option<DetailBoundaryParam>,
+    /// Whether a detail view draws its region's outline round itself, thin.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub border: Option<bool>,
+    /// What it is called wherever the app names it (#24734): one line, printed as its label's name
+    /// line when the label has none of its own; "" for the name the app gives it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "String")]
+    pub name: Option<String>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
@@ -897,6 +919,12 @@ pub struct InspectResult {
     /// A pictorial view's axonometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub axonometry: Option<AxonometryParam>,
+    /// A detail view's region on its parent's plane, in model millimetres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<DetailBoundaryResult>,
+    /// Whether a detail view draws its region's outline round itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<bool>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -933,6 +961,12 @@ pub struct InspectResult {
     /// Its manual centre lines, in id order; absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub centre_lines: Vec<String>,
+    /// Its pitch circles, in id order; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub centre_circles: Vec<String>,
+    /// What the person named it, when they have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Its label, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<LabelResult>,
@@ -1095,8 +1129,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1231,8 +1266,9 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1379,6 +1415,23 @@ pub enum DetailBoundaryParam {
     Rectangle { min: Point2, max: Point2 },
 }
 
+/// A detail's region as `drawing.view.inspect` reports it, in the form `boundary` takes.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailBoundaryResult {
+    Circle { centre: [f64; 2], radius: f64 },
+    Rectangle { min: [f64; 2], max: [f64; 2] },
+}
+
+impl From<DetailBoundary> for DetailBoundaryResult {
+    fn from(b: DetailBoundary) -> Self {
+        match b {
+            DetailBoundary::Circle { centre, radius } => DetailBoundaryResult::Circle { centre, radius },
+            DetailBoundary::Rectangle { min, max } => DetailBoundaryResult::Rectangle { min, max },
+        }
+    }
+}
+
 /// What `drawing.view.section` takes: its parent, the cutting line drawn across the parent, and
 /// where it sits.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1386,7 +1439,16 @@ pub enum DetailBoundaryParam {
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
     pub parent: ViewIdParam,
-    pub line: CuttingLineParam,
+    /// The cutting line on the parent's plane, in model millimetres from its origin (give this or
+    /// `line_mm`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
+    /// The same line as drawn across the parent on its sheet, its points in paper millimetres (give
+    /// this or `line`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line_mm: Option<CuttingLineParam>,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
     /// lined up with its parent, a gap past the parent's boundary).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1407,6 +1469,18 @@ pub struct CuttingLineParam {
     pub arrows: ArrowSideParam,
 }
 
+impl CuttingLineParam {
+    /// The line as the drawing saves it, or why it is refused: the one rule a new section view and
+    /// a moved cut both keep. A kind not cut yet ([`crate::drawing_view::not_cut_yet_kind`]) is
+    /// refused first, then the shape by [`CuttingLine::new`].
+    pub fn line(&self) -> std::result::Result<CuttingLine, String> {
+        if let Some(why) = crate::drawing_view::not_cut_yet_kind(self.kind.0) {
+            return Err(why.to_string());
+        }
+        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0).map_err(|e| e.to_string())
+    }
+}
+
 /// A cutting line's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(transparent)]
@@ -1419,7 +1493,7 @@ impl JsonSchema for SectionKindParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| serde_json::to_value(k).ok()).collect();
         json_schema!({
-            "description": "full: one straight cut (the only kind supported so far); half, offset and aligned are refused as not supported yet.",
+            "description": "full: one straight cut; half: a cut to the middle that turns away from its arrows; offset: a stepped cut; aligned is refused as not supported yet.",
             "type": "string",
             "enum": names
         })
@@ -1765,9 +1839,26 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
         "required": ["min", "max"],
         "additionalProperties": false
     });
+    // A picture's own clip, as `solidcraft_geom::paper::Clip` is written: a rectangle or a circle.
+    let circle = json!({
+        "type": "object",
+        "properties": {"center": point, "radius": {"type": "number", "exclusiveMinimum": 0}},
+        "required": ["center", "radius"],
+        "additionalProperties": false
+    });
+    let clip = json!({"anyOf": [
+        {"type": "object", "properties": {"rect": rect}, "required": ["rect"], "additionalProperties": false},
+        {"type": "object", "properties": {"circle": circle}, "required": ["circle"], "additionalProperties": false}
+    ]});
     let picture = json!({
         "type": "object",
-        "properties": {"kind": {"const": "picture"}, "source": {"type": "integer", "minimum": 0}, "rect": rect, "opacity": {"type": "number"}},
+        "properties": {
+            "kind": {"const": "picture"},
+            "source": {"type": "integer", "minimum": 0},
+            "rect": rect,
+            "opacity": {"type": "number"},
+            "clip": clip
+        },
         "required": ["kind", "source", "rect", "opacity"],
         "additionalProperties": false
     });

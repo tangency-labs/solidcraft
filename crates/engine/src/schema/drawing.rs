@@ -65,11 +65,61 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub font: Option<String>,
+    /// The height its dimension texts are set at, in millimetres (the template's when not given).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
     /// Another design file to draw instead of this design, which may then be empty: a design
     /// file's path, at most 4096 bytes. A template with a parts list requires the current design.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub source: Option<String>,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// Open one of the design's drawings.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DrawingOpenParams {
+    /// Its id (`drawing.list`), or a name only one drawing has.
+    pub drawing: String,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// How creating or opening a drawing replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawingReplyKind {
+    /// The whole drawing inspection.
+    #[default]
+    Full,
+    /// The drawing and sheet identities, with view counts.
+    Short,
+}
+
+/// A short reply when a drawing is created or opened (`reply: short`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingShortReply {
+    /// The drawing's id, as `drawing.list` gives it.
+    pub id: String,
+    pub name: String,
+    /// The sheets, in their saved order.
+    pub sheets: Vec<DrawingSheetShortReply>,
+}
+
+/// One sheet in a drawing's short reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingSheetShortReply {
+    pub id: String,
+    pub name: String,
+    /// The number of views on this sheet.
+    pub views: usize,
 }
 
 /// Change the open drawing's own settings: one undo step.
@@ -106,6 +156,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub font: Option<String>,
+    /// The height its dimension texts are set at, in millimetres; a dimension may still set its own.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
     #[serde(default, deserialize_with = "revision_numbering", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "revision_numbering_schema")]
     pub revision_numbering: Option<Numbering>,
@@ -198,6 +252,9 @@ pub struct SheetTemplateChange {
     pub border: bool,
     /// It takes the template sheet's title block.
     pub title_block: bool,
+    /// It takes the sketches and notes of the template sheet's format, in place of its own. Not given when it doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
     /// The cells whose typed text is dropped: the new block has no text cell of their name.
     pub lost: Vec<String>,
 }

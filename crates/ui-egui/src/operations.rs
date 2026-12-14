@@ -274,7 +274,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         let key = format!("file:{}", file.serial);
         let label = if file.name.is_empty() { command_name(file.command) } else { format!("{} {}", command_name(file.command), file.name) };
         let label = match file.importer_status {
-            Some(stage) => format!("{label}: {stage}"),
+            Some(stage) => format!("{label}: {}", stage.text),
             None => label,
         };
         let cancel = if file.waiting {

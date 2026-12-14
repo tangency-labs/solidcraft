@@ -11,6 +11,28 @@ and the [skills index](../README.md) first. Follow their current rules; use this
 help a first-time contributor apply them. This skill concerns the repository,
 not modelling a part through MCP.
 
+## Review is strict: write every PR as if the strictest reviewer you know will read every line
+
+Maintainers read the whole diff, and the maintainers' review agents flag every one of these straight to
+the owner, who will not be happy to see them. Shortcuts get PRs closed. Big new things (a new mode,
+workspace, panel or way of working) are discussed with the owner first, on Discord or in an issue, before
+any code. The ones below will not be accepted, so do not even try them unless you have talked to the
+owner first and he said yes:
+
+- **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
+  new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
+  the owner asked for exactly that first. Not "off by default", not "optional", not "small".
+- **Building your own UI pieces** instead of using the UI kit (`crates/ui-kit`): hand-painted buttons,
+  switches, pills, panels or menus, your own icons or colours, your own spacing. Every control comes
+  from the kit, every icon from the app's icon set, every colour from theme tokens. If the kit lacks
+  what you need, open an issue to add it to the kit first. A PR with bespoke widgets is closed.
+- **Gaming a check**: editing a test, a ledger, a label, an expectation or a PR description only so a
+  gate passes, instead of fixing what the gate found. If a check blocks you, say so in the PR and wait.
+- **Slipping scope**: a PR titled as one thing that also changes UI, defaults, dependencies, CI or
+  agent rules it does not mention in its first lines.
+
+Before you push, ask: would I defend every line of this diff, out loud, to that reviewer? If not, cut it.
+
 ## Rules for every PR
 
 The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing it), `.agents/skills/solidcraft-babysit-pr/SKILL.md` (CI and review), `.agents/skills/solidcraft-full-stop/SKILL.md` (end to end), `.agents/skills/solidcraft-takeover/SKILL.md` and `.agents/skills/solidcraft-modernize/SKILL.md` (other people's and old PRs).
