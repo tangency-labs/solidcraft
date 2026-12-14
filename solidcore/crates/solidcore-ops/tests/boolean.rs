@@ -14004,9 +14004,9 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
 /// #2963, the comment's ring and symmetric twenty-degree revolve cut.
 /// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
 /// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
 #[test]
 fn cone_slot_cut_has_no_void_sided_sheet() {
-    all_fixes();
     fn turned(points: &[[f64; 2]], angle: f64) -> Body {
         let half = if angle == TAU { 0.0 } else { angle / 2.0 };
         let point = |p: [f64; 2]| [p[0] * det::cos(half), p[1], p[0] * det::sin(half)];
@@ -14020,6 +14020,7 @@ fn cone_slot_cut_has_no_void_sided_sheet() {
             .collect();
         revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
     }
+    all_fixes();
     let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
     let stock = PI
         * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
