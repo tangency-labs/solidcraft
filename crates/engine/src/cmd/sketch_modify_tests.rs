@@ -10386,6 +10386,10 @@ fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
         let pieces = sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
         (point.curve.clone(), point.at, solidcraft_kernel::profile_curve_point(&pieces, point.at).unwrap())
     };
+    let builds = |s: &Session, what: &str| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty() && !s.model.state().bodies.is_empty(), "{what}: {errors:?}");
+    };
     for cmd in ["solid.loft", "surface.loft"] {
         // The kept piece holds the point, then the new piece does.
         for (cut, kept, at) in [(6, true, 0.625), (-6, false, 0.375)] {
@@ -10396,6 +10400,7 @@ fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
             let (curve, fraction, p) = connector(&s, "Square", 0);
             assert_eq!(&curve, &made[usize::from(!kept)], "{cmd} {cut}");
             assert!(close(fraction, at) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} {cut}: {fraction} at {p:?}");
+            builds(&s, &format!("{cmd} break at {cut}"));
         }
         // A circle broken in two.
         let mut s = lofted(cmd);
@@ -10405,6 +10410,7 @@ fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
         run(&mut s, "sketch.finish", json!({}));
         let (.., after) = connector(&s, "Circle", 1);
         assert!(before.dist(after) < 1e-6, "{cmd}: {before:?} became {after:?}");
+        builds(&s, &format!("{cmd} broken circle"));
         // A Trim of one end shortens the curve: the point has another fraction of it.
         let mut s = lofted(cmd);
         run(&mut s, "sketch.edit", json!({"sketch": "Square"}));

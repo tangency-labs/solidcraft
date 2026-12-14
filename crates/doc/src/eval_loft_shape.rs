@@ -47,7 +47,8 @@ impl Document {
 
     /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
-    /// holds is left as it is.
+    /// holds is left as it is. A section of such a Surface Loft that lists its curves takes the
+    /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
     pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
         // The curves the cut made: none when it only shortened a curve.
         let made: Vec<usize> =
@@ -69,10 +70,27 @@ impl Document {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, point)| point)
         };
+        // Each new curve with the one it was cut from: the one its middle lay on.
+        let cut_from: Vec<(String, String)> = made
+            .iter()
+            .filter_map(|&i| {
+                let middle = on_curve(&sketch_curve_pieces(after, i), 0.5)?;
+                let old = (0..before.curves.len()).find(|&j| {
+                    let pieces = sketch_curve_pieces(before, j);
+                    curve_fraction(&pieces, middle, None).is_some_and(|(_, distance)| distance <= on_section_tolerance(&pieces))
+                })?;
+                Some((before.curves.get(old)?.id.clone(), after.curves.get(i)?.id.clone()))
+            })
+            .collect();
         let ids: Vec<u64> = self.features.iter().map(|f| f.id).collect();
         for id in ids {
             let Some(f) = self.feature(id) else { continue };
             let Some((connectors, sections)) = connector_sections(&f.kind) else { continue };
+            if connectors.is_empty() || !sections.contains(&Some(sketch)) {
+                continue;
+            }
+            let lists_cut = matches!(&f.kind, FeatureKind::SurfaceLoft { sections, .. }
+                if sections.iter().any(|s| s.body.is_none() && s.sketch.0 == sketch && cut_from.iter().any(|(old, _)| s.curves.contains(old))));
             let mut changes = Vec::new();
             for (c, connector) in connectors.iter().enumerate() {
                 for (s, point) in connector.points.iter().enumerate() {
@@ -83,7 +101,7 @@ impl Document {
                     }
                 }
             }
-            if changes.is_empty() {
+            if changes.is_empty() && !lists_cut {
                 continue;
             }
             if let Some(f) = self.feature_mut(id)
@@ -92,6 +110,19 @@ impl Document {
                 for (c, s, new) in changes {
                     if let Some(point) = connectors.get_mut(c).and_then(|x| x.points.get_mut(s)) {
                         *point = new;
+                    }
+                }
+            }
+            if let Some(f) = self.feature_mut(id)
+                && let FeatureKind::SurfaceLoft { sections, .. } = &mut f.kind
+            {
+                for section in sections.iter_mut().filter(|s| s.body.is_none() && s.sketch.0 == sketch) {
+                    for (old, new) in &cut_from {
+                        if let Some(i) = section.curves.iter().position(|c| c == old)
+                            && !section.curves.contains(new)
+                        {
+                            section.curves.insert(i + 1, new.clone());
+                        }
                     }
                 }
             }
