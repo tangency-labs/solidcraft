@@ -1560,6 +1560,8 @@ impl Drawing {
                         }
                     }
                 }
+                // A centre annotation names no body: its own references are renamed with it.
+                ModelPoint::Centre(_) => {}
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {

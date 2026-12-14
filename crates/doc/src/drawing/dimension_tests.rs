@@ -1611,6 +1611,57 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
     assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
     assert!(check_centres(&CentreEnd::Mark(mark), &CentreEnd::Circle(line), LinearDirection::Horizontal, Reading::Projected).is_ok());
 }
+/// A chain's point can be a centre annotation (#32487), saved by id as a distance between centres
+/// saves the same end, and read back as saved; the chain measures that annotation. As a linear
+/// dimension's corner, or with its mark on another view, the drawing refuses it.
+#[test]
+fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::model_ref::CentrePoint;
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let mark = d.allocate_id(&mut id_source).unwrap();
+    let edge = edge("F4:hole|F1:front");
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
+    let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
+    let points = vec![ModelPoint::Centre(CentrePoint::Mark(mark)), hole("F5:hole|F1:front"), hole("F6:hole|F1:front")];
+    let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
+    assert_eq!(kind.centre_annotations(), [mark], "the chain measures the mark");
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let record = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    };
+    d.add_dimensions([Arc::new(record)]);
+    d.validate().unwrap();
+    let (mark_id, chain_id) = (ids::encode(mark), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &chain_id)["kind"]["chain"]["points"].clone();
+    assert_eq!(saved[0], json!({"mark": mark_id}), "{saved}");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {chain_id}: {why}");
+    let linear = json!({"linear": {"a": {"mark": mark_id}, "b": saved[1], "direction": "aligned", "reading": "projected"}});
+    let as_corner = |v: &mut Value| dim(v, &chain_id)["kind"] = linear.clone();
+    let why = "a centre annotation is a point of a chain or a set only: between two centres, use a `centres` dimension";
+    assert_eq!(refused(&d, as_corner), damaged(why));
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    let moved = |v: &mut Value| v["centre_marks"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
+}
 
 /// An angle between centre lines saves each line by what it is, a radius by its circle's id and its
 /// hole, and reads back as saved. A radius whose circle no longer goes through its hole is lost,
