@@ -26,6 +26,15 @@ use crate::params::{self, MAX_STRING_LIST, json_brief};
 #[schemars(deny_unknown_fields)]
 pub struct ConfigTableParams {}
 
+/// Read the configuration table, optionally leaving out its cell values and rules.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigTableReadParams {
+    /// `short` returns column keys, row ids and names, the row count and active row. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
 /// Switch to a configuration row: its parameter values, suppressions, materials and appearances
 /// are set, and its rules run. Always switched to, so a row can be opened and fixed whatever
 /// fails in it (#28994): failing features in `errors`, and on the row (`failures`, `warnings`,
@@ -42,6 +51,17 @@ pub struct ConfigRowParams {
     /// on a row that fails, such as finishing an edit in place.
     #[serde(default)]
     pub refuse_failures: bool,
+}
+
+/// Activate a configuration, optionally returning only its active row, errors and body changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigActivateParams {
+    #[serde(flatten)]
+    pub row: ConfigRowParams,
+    /// `short` omits the table, rule trace and style records. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
 }
 
 /// Take the design's current values into a configuration row: each of its cells becomes what the
@@ -217,14 +237,14 @@ pub struct ConfigRowEditParams {
     pub reply: Option<RowReplyKind>,
 }
 
-/// How `config.row` replies.
+/// How configuration commands reply.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RowReplyKind {
-    /// The whole table, as `config.table` gives it.
+    /// The command's complete result.
     #[default]
     Full,
-    /// An acknowledgment of the row edited.
+    /// A compact summary of the result.
     Short,
 }
 
@@ -887,6 +907,63 @@ pub struct ConfigTableReply {
     #[serde(flatten)]
     pub table: ConfigTable,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `config.table` returns: the full table by default, or its row and column names.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigTableOutput {
+    Full(ConfigTableReply),
+    Short(ConfigTableSummary),
+}
+
+/// A configuration table without cells, rules, rebuild problems or style records.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigTableSummary {
+    pub columns: Vec<String>,
+    pub rows: Vec<ConfigRowSummary>,
+    pub row_count: usize,
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A row's fixed id and name, in table order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowSummary {
+    pub id: u64,
+    pub name: String,
+}
+
+/// What `config.activate` returns: the full activation by default, or its essential results.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigActivationOutput {
+    Full(ConfigActivation),
+    Short(ConfigActivationSummary),
+}
+
+/// The activated row and its failures, without repeating the configuration table.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigActivationSummary {
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    pub row_count: usize,
+    /// The same feature failures as the full activation reply.
+    pub errors: Vec<String>,
+    /// The active row's failures (including joints and face colours), warnings and sketch problems.
+    #[serde(flatten)]
+    pub problems: RowProblems,
+    /// Why the style columns could not be applied, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style_error: Option<String>,
+    pub created_bodies: Vec<String>,
+    /// Existing solids whose exact geometry or topology differs, and mesh bodies whose held shape was replaced.
+    pub changed_bodies: Vec<String>,
+    pub removed_bodies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
