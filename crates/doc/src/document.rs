@@ -1403,6 +1403,8 @@ pub enum FeatureKind {
         to: Option<FacePick>,
         /// To Object on a construction plane through the axis or a construction point (#8527),
         /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
+        /// A plane that does not hold the axis, or a planar face (a face plane picked by a point
+        /// on it), ends the solid in that plane: each point of the profile turns until it meets it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
     },
@@ -1724,6 +1726,12 @@ pub enum FeatureKind {
         /// one id per matrix. Kept across count changes so survivors keep their identity (#12116).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         occurrences: Vec<u64>,
+        /// The placements this pattern of components copies from, for the components it does not
+        /// copy from their first placement: at most one occurrence id per component, a root-level
+        /// placement picked by its path. A component none of them places is copied from its first
+        /// placement, as every component was before; so is every component of an older design.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seeds: Vec<u64>,
         /// Join the bodies it copies from and their copies where they touch or overlap (#21625):
         /// a part made of one patterned sector is one body, whatever the count. Copies that touch
         /// nothing stay bodies of their own. Off: every copy is a body of its own, as before.
@@ -1839,6 +1847,11 @@ pub enum FeatureKind {
         /// Only the format note sets it; an edit keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         half_turn_flanks: bool,
+        /// A modelled tapped thread saved before such holes were drilled at the thread's size keeps
+        /// its hole drilled at `diameter`, the thread then setting the wall to its size (#28931).
+        /// Only the format note sets it; an edit keeps it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drilled_then_sized: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
         /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3134,6 +3147,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "End extension")]
         end_extension: Option<Expr>,
+        /// These flanges' bends unfold by a K-factor of their own, in place of the sheet's rule's
+        /// (#32315): `k_factor`, from 0 to 1, or `bend_allowance`, the flat length of each bend at
+        /// its own angle, which gives the bend the K-factor `(BA / θ − R) / T` (outside 0 to 1
+        /// where a shop's measured allowance is). One of them at most; none follows the rule.
+        /// Walked last, so the inputs before them keep their names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "K-factor")]
+        k_factor: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend allowance")]
+        bend_allowance: Option<Expr>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -3867,6 +3891,8 @@ pub enum FeatureKind {
     /// (tangent, curvature), or a strip built from the edges themselves leaving them at `angle`
     /// to the surface (law; 0° when missing). `neighbours`: the edges next to an extended edge
     /// are lengthened to meet it (else the extension's sides run square to the edge).
+    /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
+    /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -3886,6 +3912,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Up to a whole body: the target body's faces the extension stops on grow to meet it
+        /// (#31077). Saved only when set; designs saved before it leave the target as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend_target: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -4362,6 +4392,10 @@ pub enum ExtendMode {
     /// A ruled run-off in the surface's tangent plane (G1).
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
+    ///
+    /// Natural, Tangent and Curvature extend a trimmed edge of a curved face too: its trim grows
+    /// across the surface (the edge moved by its offset along the surface, its neighbours always
+    /// carried on to meet it), the surface continued where the new trim passes its bounds.
     Curvature,
     /// A ruled strip built from the edges themselves, leaving them at the feature's angle to the
     /// surface (trimmed edges too).
@@ -4409,6 +4443,10 @@ pub enum ExtendTo {
     Body(BodyName),
     /// The surface's own bounds (natural only): a trim undone.
     Bounds,
+    /// Each other: the two picked edges are the end edges of two faces at a corner they share,
+    /// each face continued until it reaches the other's surface, both cut where they meet and
+    /// sewn there (saved as `"each_other"`; natural, tangent or curvature).
+    EachOther,
 }
 
 /// How a fillet's size is given.
@@ -4427,8 +4465,8 @@ pub enum FilletStyle {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
-    /// G2 blend of planar faces along a straight edge. `radius` sets the
-    /// equivalent circular setback, not a constant curvature radius.
+    /// A G2 blend matches the curvature of both adjacent faces.
+    /// `radius` sets the equivalent circular setback.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
     /// positions between (0 to 1 from the start end); straight between them, or `smooth`.
@@ -5397,6 +5435,11 @@ pub enum PatternKind {
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip_members: Vec<PatternMember>,
+        /// `spacing` is the straight distance from each copy's start to the next one's, both on
+        /// the path, instead of the distance along it: a chain's links on their pins. With
+        /// `orient` each copy also lies along the line to the next one's start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        straight_spacing: bool,
     },
 }
 
@@ -5540,7 +5583,8 @@ impl FeatureKind {
         )
     }
 
-    /// Profile sketch id for a constructor feature that captures `Feature::profile_frame`.
+    /// Profile sketch id (a Pipe's path sketch) for a constructor feature that captures
+    /// `Feature::profile_frame`.
     pub fn constructor_profile_sketch(&self) -> Option<u64> {
         match self {
             FeatureKind::Extrude { sketch, .. }
@@ -5548,6 +5592,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceExtrude { sketch, .. }
             | FeatureKind::SurfaceRevolve { sketch, .. }
             | FeatureKind::Sweep { sketch, .. } => Some(sketch.0),
+            // A pipe has no profile sketch: its path sketch places it.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => Some(path_sketch.0),
             _ => None,
         }
     }
@@ -6171,6 +6217,18 @@ define_default_feature_kinds!(
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
 
+/// The `participants` entry that stands for every body of one component, as the evaluator finds
+/// them each time the feature runs: `*component:<id>`. A cut or intersect sketched on a part's
+/// face from an assembly's top level takes part in that part's bodies, those added to it later
+/// included, and never in another part's (T-6296). See [`Feature::part_scope`].
+pub const PART_SCOPE: &str = "*component:";
+
+/// The `participants` of a feature that takes part in every body of `component`
+/// ([`PART_SCOPE`]).
+pub fn part_scope_participants(component: u64) -> Vec<String> {
+    vec![format!("{PART_SCOPE}{component}")]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -6294,6 +6352,13 @@ pub struct Feature {
     /// when a configuration suppresses the feature using it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_kept_names: Vec<String>,
+    /// Names for the pieces a join that keeps touching bodies apart (`Touching::Separate`) splits
+    /// off its targets, past each target's first piece, which keeps the target's name (#30840):
+    /// in the order the join lists them; missing ones are named after the target (`A (1)`). Kept
+    /// apart from `body_names`, which hold the names of the bodies a feature makes itself, and
+    /// those a primitive made before it was turned into a join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -6319,6 +6384,15 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// The component whose bodies the feature takes part in when its `participants` are a part
+    /// scope ([`PART_SCOPE`]); `None` otherwise.
+    pub fn part_scope(&self) -> Option<u64> {
+        match self.participants.as_slice() {
+            [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);
@@ -6351,11 +6425,12 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names.
+    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6382,8 +6457,9 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let len =
-            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+        let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -6868,6 +6944,10 @@ pub struct Document {
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// Features that keep taking the first body whose box holds a pick that names no body
+    /// (`format/pending/box-pick-first-body.rs`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub first_box_picks: std::collections::BTreeSet<u64>,
     /// The names of deleted features, by id, as they were when deleted (#28953). A reference
     /// keeps a feature's id, and ids are never used again, so a reference to a deleted feature
     /// finds nothing; its error names the feature from here rather than by a bare id.
@@ -7369,8 +7449,35 @@ impl Document {
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
     pub fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_item_id()?;
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let floor = self.next_item_id()?;
+        Self::take_id(&mut self.next_id, floor)
+    }
+
+    /// A new design object's id: the one function that makes one. Today it is the numbered id
+    /// [`Self::allocate_id`] reserves, so files and replies stay as they were; stage 4 of #1017
+    /// makes it random.
+    pub fn new_object_id(&mut self) -> Result<crate::ids::ObjectId> {
+        Ok(crate::ids::ObjectId::numbered(self.allocate_id()?))
+    }
+
+    /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
+    pub fn next_model_id(&self) -> u64 {
+        self.next_id.max(1)
+    }
+
+    /// Reserve an identity for a feature, a component or an occurrence. These kinds take the
+    /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
+    /// ids, which gives the same id in a healthy design, where the counter is past every id.
+    pub fn allocate_model_id(&mut self) -> Result<u64> {
+        Self::take_id(&mut self.next_id, 1)
+    }
+
+    /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
+    /// and the counter moves past it. Used directly only where the counter is borrowed apart
+    /// from the rest of the design.
+    pub(crate) fn take_id(counter: &mut u64, floor: u64) -> Result<u64> {
+        let id = (*counter).max(floor);
+        *counter = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(id)
     }
 
@@ -7393,6 +7500,7 @@ impl Document {
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
+            first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
             components: Vec::new(),
             next_component_color_index: 0,
@@ -8356,8 +8464,7 @@ impl Document {
         self.normalise_component_color_indices()?;
         let color_index = self.next_component_color_index;
         let next_color_index = color_index.checked_add(1).ok_or_else(|| DocError::Invalid("component colour sequence exhausted".into()))?;
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let name = match name.map(str::trim) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
@@ -8718,8 +8825,7 @@ impl Document {
         if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let f = Feature {
             id,
             name,
@@ -8747,6 +8853,7 @@ impl Document {
             keep_removed: false,
             kept_names: Vec::new(),
             requested_kept_names: Vec::new(),
+            split_names: Vec::new(),
             profile_frame: None,
             kind,
         };
@@ -8768,7 +8875,8 @@ impl Document {
         self.check_form_pattern_order(&f.kind)?;
         crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
-            f.id = self.next_id.max(1);
+            // Reserved below, with a kept id, once nothing refuses the feature.
+            f.id = self.next_model_id();
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() {
@@ -9148,10 +9256,29 @@ impl Document {
     pub fn eval(&self, e: &str, kind: Kind) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values, and evaluating every parameter of a large design for
-        // each of them made every new feature cost more than the last.
-        let vals: std::cell::OnceCell<std::collections::BTreeMap<String, expr::Value>> = std::cell::OnceCell::new();
+        // each of them made every new feature cost more than the last. Then only the ones it
+        // reads are: a field that names a parameter is evaluated on every frame, and evaluating
+        // them all took milliseconds each time in a large design.
+        let read: std::cell::RefCell<Option<std::collections::BTreeMap<String, Option<expr::Value>>>> = std::cell::RefCell::new(None);
         expr::eval_with(e, &|n| {
-            vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+            let known = read.borrow().as_ref().and_then(|read| read.get(n).copied());
+            let value = match known {
+                Some(value) => value,
+                None => {
+                    // All the names the expression reads at once, the first time.
+                    let mut names = if read.borrow().is_none() { expr::references(e) } else { Vec::new() };
+                    names.push(n.to_string());
+                    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let vals = self.param_values_of(&wanted);
+                    let mut read = read.borrow_mut();
+                    let read = read.get_or_insert_with(Default::default);
+                    for name in &names {
+                        read.insert(name.clone(), vals.get(name).copied());
+                    }
+                    vals.get(n).copied()
+                }
+            };
+            value.ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
         })?
         .to_kind(kind)
     }
@@ -9222,6 +9349,9 @@ impl Document {
         if depth > 32 {
             return Err(DocError::Invalid("plane offsets nested too deeply".into()));
         }
+        // A length as a feature reads it: a bare number beside a parameter (`1 - w`) is in the
+        // design's unit when `vals` carries it (#9015), as a box's corner or an extrude's distance.
+        let length = |e: &str| crate::eval::val(vals, e, Kind::Length);
         match p {
             PlaneRef::Origin { name } => Plane::named(name).ok_or_else(|| DocError::Unknown(format!("plane `{name}`"))),
             PlaneRef::Custom { plane } | PlaneRef::Face { plane, .. } => {
@@ -9229,8 +9359,7 @@ impl Document {
             }
             PlaneRef::Placed { origin, x_dir, y_dir } => {
                 let [x, y, z] = origin;
-                let o =
-                    Vec3::new(Self::eval_in(vals, x, Kind::Length)?, Self::eval_in(vals, y, Kind::Length)?, Self::eval_in(vals, z, Kind::Length)?);
+                let o = Vec3::new(length(x)?, length(y)?, length(z)?);
                 if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
                     return Err(DocError::Invalid("the plane's origin is out of range".into()));
                 }
@@ -9242,7 +9371,7 @@ impl Document {
             },
             PlaneRef::Offset { base, distance } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
-                Ok(b.offset(Self::eval_in(vals, distance, Kind::Length)?))
+                Ok(b.offset(length(distance)?))
             }
             PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
@@ -9254,11 +9383,7 @@ impl Document {
                     }
                     None => {
                         let [x, y, z] = axis_origin;
-                        let o = Vec3::new(
-                            Self::eval_in(vals, x, Kind::Length)?,
-                            Self::eval_in(vals, y, Kind::Length)?,
-                            Self::eval_in(vals, z, Kind::Length)?,
-                        );
+                        let o = Vec3::new(length(x)?, length(y)?, length(z)?);
                         // Up to and including 1e9 mm, the largest number a design file holds: an
                         // origin saved at exactly that distance rebuilt before this check existed.
                         if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() <= 1e9) {
@@ -9568,6 +9693,7 @@ impl Document {
             }
             if let Some(e) = &exprs.text {
                 let words = self.eval_words(e, vals).map_err(|error| DocError::Expr(format!("text: {error}")))?;
+                let words = solidcraft_sketch::clean_text(&words);
                 if words.trim().is_empty() || words.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS {
                     return Err(DocError::Invalid(format!("text: `{e}` gives no words, or too many")));
                 }
@@ -9838,6 +9964,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 

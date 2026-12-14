@@ -46,6 +46,7 @@ assembly.bom.item.set             the bill of materials: its tests in crates/eng
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
+assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
@@ -144,6 +145,10 @@ drawing.balloon.edit              a drawing: its tests in crates/engine/src/cmd/
 drawing.balloon.inspect           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.balloon.repair            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.break.preview             read-only drawing preview: crates/engine/src/cmd/drawing_break_tests.rs and crates/ui-egui/src/broken_view_preview_tests.rs
+drawing.center_circle.add         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.edit        paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.inspect     paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_circle.remove      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.add          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
@@ -152,6 +157,7 @@ drawing.center_mark.add          paper annotation: tested in crates/engine/src/c
 drawing.center_mark.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_marks.from_holes   paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.check                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.close                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.create                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -875,6 +881,7 @@ window.options.use_as_default     copies pop-out presentation settings to prefer
 body.repair                       repair: the solid a refused or open part becomes
 component.move_sketches           assemblies: sketches moved between components
 component.revert_position         assemblies: a placement reverted
+file.export_face_dxf              writes a flat face's outline as a drawing; the numbers are checked in crates/engine/src/cmd/face_dxf_tests.rs
 file.export_view_dxf              drawings: the projection of the model a view DXF holds
 inspect.draft                     inspect: the number or curves it reports
 inspect.parameter_sweep           inspect: results rebuilt over a parameter range
