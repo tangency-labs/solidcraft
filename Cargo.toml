@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.62.0"
+version = "0.64.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -38,7 +38,7 @@ solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", defaul
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
-solidcraft-feature-forms = { path = "crates/feature-forms" }
+solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
@@ -115,6 +115,8 @@ cad-values = { path = "solidcore/crates/cad-values" }
 cad-refusals = { path = "solidcore/crates/cad-refusals" }
 # A failure's plain data (its kinds, code and class), the same for every kernel (RFC 0024 §14.2): neutral, no kernel.
 solidcore-failure = { path = "solidcore/crates/solidcore-failure" }
+# A weld bead operation's plain values (docs/design/kernel-layer.md §3): neutral, no kernel.
+solidcore-weld-values = { path = "solidcore/crates/solidcore-weld-values" }
 cad-mesh = { path = "solidcore/crates/cad-mesh" }
 # The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { path = "solidcore/crates/cad-geom" }
@@ -136,6 +138,8 @@ solidcore-cadir = { path = "solidcore/crates/solidcore-cadir" }
 # subtree (RFC 0003, item 1.1), with the display mesh and its levels of detail, the types
 # SolidCraft's meshes are. Vendored with solidcore, in the same subtree.
 solidcore-tess = { path = "solidcore/crates/solidcore-tess" }
+# Threads that a call waits for, shared out the one way (std threads, the browser's worker pool, or none).
+solidcore-par = { path = "solidcore/crates/solidcore-par" }
 # test tooling: a dev-dependency only (xtask/src/layers.rs)
 solidcraft-testkit = { path = "crates/testkit" }
 
@@ -373,6 +377,8 @@ opt-level = 3
 [profile.web-release.package.solidcore-deform]
 opt-level = 3
 [profile.web-release.package.solidcore-forms]
+opt-level = 3
+[profile.web-release.package.solidcore-faceted]
 opt-level = 3
 [profile.web-release.package.solidcore-hlr]
 opt-level = 3

@@ -1053,9 +1053,13 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             let source = sk.curve_index(source).ok_or_else(|| bad(cmd, "missing offset source"))?;
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let kind = match sk.curves.get(target).map(|c| &c.kind) {
-                Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => {
-                    ConstraintKind::CircleCircleDistance { a: source, b: target, value, circles: TwoCircles::Nested }
-                }
+                Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => ConstraintKind::CircleCircleDistance {
+                    a: source,
+                    b: target,
+                    value,
+                    circles: TwoCircles::Nested,
+                    axis: solidcraft_sketch::LinearAxis::Aligned,
+                },
                 Some(CurveKind::Line { a: p, .. }) => {
                     let p = *p;
                     if !sk.constraints.iter().any(|c| {
@@ -3285,22 +3289,33 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     let pq = sk.point(q);
     let through =
         |i: usize| pq.is_some_and(|pq| sk.exact_pieces(i).iter().any(|s| s.point_at(s.closest_param(pq)).dist(pq) <= 1e-9 * (1.0 + pq.len())));
-    let at: Vec<usize> = (0..sk.curves.len())
-        .filter(|i| {
-            !sk.is_linked_curve(*i)
-                && !sk.is_ellipse_axis(*i)
-                && sk.curves.get(*i).is_some_and(|c| match c.kind.ends() {
-                    Some((a, b)) => a == q || b == q,
-                    None => c.kind.uses(q) && through(*i),
-                })
+    let reaches = |i: usize| {
+        sk.curves.get(i).is_some_and(|c| match c.kind.ends() {
+            Some((a, b)) => a == q || b == q,
+            None => c.kind.uses(q) && through(i),
         })
-        .collect();
-    let at: Vec<usize> = if at.len() == 2 { at } else { at.into_iter().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    };
+    let at: Vec<usize> = (0..sk.curves.len()).filter(|i| !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect();
+    let counted: Vec<usize> =
+        if at.len() == 2 { at.clone() } else { at.iter().copied().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    // Curves that reach the corner but do not count as its sides, named so the refusal explains them (#31467).
+    let named = |is: Vec<usize>| is.iter().filter_map(|i| sk.curves.get(*i).map(|c| format!("`{}`", c.id))).collect::<Vec<_>>().join(", ");
+    let linked = named((0..sk.curves.len()).filter(|i| sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect());
+    let construction = named(at.iter().copied().filter(|i| !counted.contains(i)).collect());
+    let mut left_out = String::new();
+    if !linked.is_empty() {
+        let be = if linked.contains(", ") { "are" } else { "is" };
+        left_out += &format!("; {linked} {be} projected from the model and not counted (use Break Link first)");
+    }
+    if !construction.is_empty() {
+        left_out += &format!("; construction {construction} not counted when more than two curves meet here");
+    }
+    let at = counted;
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if !lines => bad(cmd, "the corner must join exactly two curves (or give the two curves as `a` and `b`)"),
-        None => bad(cmd, "the corner must join exactly two lines (or give the two lines as `a` and `b`)"),
+        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){left_out}")),
+        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){left_out}")),
     }
 }
 
@@ -3694,7 +3709,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let r = doc.eval(&r_expr, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+        let r =
+            super::sketch::drawn_value(doc, &r_expr, solidcraft_doc::expr::Kind::Length, on_sheet).map_err(|e| bad(cmd, format!("radius: {e}")))?;
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
@@ -3713,7 +3729,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let released = release_corner_offsets(sk, doc, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
-        let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, "mm")? };
+        let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, &super::sketch::drawn_unit(doc, &r_expr))? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
         let (mut arcs, mut cons, mut kept): (Vec<String>, _, _) = (Vec::new(), Vec::new(), Vec::new());
         for q in &corners {
@@ -5003,7 +5019,7 @@ fn offset_length(s: &Session, p: &Value, key: &str, positive: bool) -> Result<(f
         None => expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a length expression")))?.into_string(),
     };
     let expression = s.doc.with_design_unit(&expression, solidcraft_doc::expr::Kind::Length);
-    let value = s.doc.eval(&expression, solidcraft_doc::expr::Kind::Length)?;
+    let value = super::sketch::drawn_value(&s.doc, &expression, solidcraft_doc::expr::Kind::Length, s.sheet_sketching())?;
     if !value.is_finite() || value.abs() <= 1e-9 || value.abs() > solidcraft_sketch::MAX_COORD || (positive && value < 0.0) {
         return Err(bad(cmd, format!("`{key}` must be a {}length within the sketch bounds", if positive { "positive " } else { "finite nonzero " })));
     }
@@ -5411,8 +5427,8 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         sk.refresh_offsets()?;
         let eligible = sk.curves.iter().map(|c| c.id.clone()).collect::<std::collections::HashSet<_>>();
         let mut make = |name: Option<&str>, e: &str| match name {
-            Some(name) => doc.new_named_model_param(name, e, "mm").map_err(|error| bad(cmd, format!("param: {error}"))),
-            None => doc.new_model_param(e, "mm").map_err(|error| bad(cmd, format!("param: {error}"))),
+            Some(name) => doc.new_named_model_param(name, e, &super::sketch::drawn_unit(doc, e)).map_err(|error| bad(cmd, format!("param: {error}"))),
+            None => doc.new_model_param(e, &super::sketch::drawn_unit(doc, e)).map_err(|error| bad(cmd, format!("param: {error}"))),
         };
         // A chosen name is made before a generated one, so `param2: "d1"` is not taken by the
         // `d1` generated for an unnamed first side.
@@ -6086,6 +6102,12 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
             VerticalPoints { p, q } => HorizontalPoints { p, q },
             DistanceX { p, q, value } => DistanceY { p, q, value },
             DistanceY { p, q, value } => DistanceX { p, q, value },
+            PointCircleDistance { p, c, value, inside, far, axis } if !axis.is_aligned() => {
+                PointCircleDistance { p, c, value, inside, far, axis: axis.quarter_turned() }
+            }
+            CircleCircleDistance { a, b, value, circles, axis } if !axis.is_aligned() => {
+                CircleCircleDistance { a, b, value, circles, axis: axis.quarter_turned() }
+            }
             LineAngle { l, value } => {
                 let turned = (value + angle + PI).rem_euclid(TAU) - PI;
                 c.kind = LineAngle { l, value: turned };

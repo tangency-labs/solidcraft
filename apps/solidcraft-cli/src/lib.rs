@@ -15,7 +15,7 @@
 //! solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N]
 //!                                 [--timeout-s 300] [--json out.json] [--markdown out.md]
 //!                                                             the standard Assistant model test (#4851) on a running app
-//! solidcraft-cli snapshot <script.json|design> [--in design|part.step] --out shot.png [--width W] [--height H] [--view iso|front|top|…|NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--quality LEVEL]
+//! solidcraft-cli snapshot <script.json|design> [--in design|part.step] --out shot.png [--width W] [--height H] [--view iso|front|top|…|NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--labels bodies] [--quality LEVEL]
 //!                                                             [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli exec [--in design.sc|part.step] [--save FILE] <command> [json-params] run one command on an empty design or --in
 //! solidcraft-cli commands [FILTER] [--schemas]              the command registry as JSON, with --schemas each command's JSON Schemas
@@ -95,7 +95,7 @@ const USAGE_BENCH_AGENT: &str = "  solidcraft-cli bench-agent [--scale F] [--sav
 /// `bench-assistant`'s lines in the usage.
 const USAGE_BENCH_ASSISTANT: &str = "  solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N] [--timeout-s 300] [--json out.json] [--markdown out.md]\n";
 /// `snapshot`'s lines in the usage.
-const USAGE_SNAPSHOT: &str = "  solidcraft-cli snapshot <script.json|design> [--in design.sc|part.step] --out shot.png [--width W] [--height H] [--view NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent]\n      [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--quality coarse|normal|fine|ultra]\n      [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli snapshot --in <design.sc|part.step> --out shot.png ...\n      (as with run, --in starts from a design and the script runs on top of it; an option snapshot doesn't take is an error;\n       --param NAME=EXPR and --params-file FILE.json override existing parameters of the design before any script runs, without\n       touching the file, as in run and eval;\n       --view: iso, front, back, top, bottom, left, right, or the name of a view saved in the design with view.save;\n       --camera: {target: [x,y,z], yaw, pitch, distance, fov?} in mm and radians, as the MCP screenshot takes it (docs/mcp.md);\n       --no-grid and --no-axes leave the ground grid (on Z 0) and the origin's axes out of the picture;\n       --transparent: a transparent background instead of the gradient: alpha 0 where nothing is drawn,\n         the model opaque, its anti-aliased edges and see-through bodies partly so; drawn twice (over black\n         and over white), so it takes about twice as long; the grid and the axes stay unless left out;\n       --body: how one body is drawn, as appearance.assign takes it: opacity 0-1 (below 1 is see-through, so what is inside\n         it shows) and color #rrggbb, either or both, once per body;\n       --tool: draw this body solid in the tool colour and every other body see-through, so a cut's or a join's tool body\n         is visible inside the material it meets; NAME may also be a part inserted by parts.insert or file.insert_step, or\n         one of its placements, by the name it was given: the bodies inside it are drawn; a later --body overrides it;\n       --section: cut the model as inspect.section does, so the inside shows: z=27 (the plane through that world\n         coordinate, keeping the smaller side), add ,flip to keep the other side, or XY, XZ, YZ, or its own JSON;\n       --quality: the display quality the bodies are meshed at, as the app's setting (default normal))\n";
+const USAGE_SNAPSHOT: &str = "  solidcraft-cli snapshot <script.json|design> [--in design.sc|part.step] --out shot.png [--width W] [--height H] [--view NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--labels bodies]\n      [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--quality coarse|normal|fine|ultra]\n      [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli snapshot --in <design.sc|part.step> --out shot.png ...\n      (as with run, --in starts from a design and the script runs on top of it; an option snapshot doesn't take is an error;\n       --param NAME=EXPR and --params-file FILE.json override existing parameters of the design before any script runs, without\n       touching the file, as in run and eval;\n       --view: iso, front, back, top, bottom, left, right, or the name of a view saved in the design with view.save;\n       --camera: {target: [x,y,z], yaw, pitch, distance, fov?} in mm and radians, as the MCP screenshot takes it (docs/mcp.md);\n       --no-grid and --no-axes leave the ground grid (on Z 0) and the origin's axes out of the picture;\n       --transparent: a transparent background instead of the gradient: alpha 0 where nothing is drawn,\n         the model opaque, its anti-aliased edges and see-through bodies partly so; drawn twice (over black\n         and over white), so it takes about twice as long; the grid and the axes stay unless left out;\n       --labels bodies: put body names or numbers on the model and list labelled, unlabelled and hidden bodies in the JSON reply;\n       --body: how one body is drawn, as appearance.assign takes it: opacity 0-1 (below 1 is see-through, so what is inside\n         it shows) and color #rrggbb, either or both, once per body;\n       --tool: draw this body solid in the tool colour and every other body see-through, so a cut's or a join's tool body\n         is visible inside the material it meets; NAME may also be a part inserted by parts.insert or file.insert_step, or\n         one of its placements, by the name it was given: the bodies inside it are drawn; a later --body overrides it;\n       --section: cut the model as inspect.section does, so the inside shows: z=27 (the plane through that world\n         coordinate, keeping the smaller side), add ,flip to keep the other side, or XY, XZ, YZ, or its own JSON;\n       --quality: the display quality the bodies are meshed at, as the app's setting (default normal))\n";
 /// `render`'s lines in the usage.
 const USAGE_RENDER: &str = "  solidcraft-cli render <script.json|design> --out image.png [--setup NAME] [--width W] [--height H] [--transparent] [--overwrite] [--timeout SECONDS]\n      [--progressive] [--samples N] [--max-depth N] [--seed N] [--exposure EV] [--lighting FILE.json] [--environment FILE.json] [--tone-map reinhard|aces_fitted] [--legacy-memory-admission]\n      --legacy-memory-admission skips available-RAM checks; fixed shared/host budgets and allocation limits still apply.\n";
 /// `exec`'s lines in the usage.
@@ -231,24 +231,77 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
     std::path::Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("solidcraft-cli"))
 }
 
-/// Runs the command this process's arguments name, as `solidcraft-cli` does.
+/// A kernel handed to the router: [`compiled_kernels`]'s element type.
+pub type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+
+/// The kernels a binary wrapping this crate added before it started ([`register_kernel`]).
+static REGISTERED: std::sync::Mutex<Vec<Kernel>> = std::sync::Mutex::new(Vec::new());
+
+/// Set once the router has taken [`compiled_kernels`] ([`install_kernel`], [`run`]): a kernel
+/// registered after that would never be asked, so [`register_kernel`] refuses it.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adds `kernel` to the kernels this binary is built with ([`compiled_kernels`]), for
+/// `SOLIDCRAFT_KERNEL`, `--kernel` and `--kernel-route` to choose by its name. This is the hook for
+/// a kernel whose adapter lives outside this tree (built against `solidcraft-kernel-api` alone,
+/// like `crates/kernel-probe`): its own binary registers the kernel, then runs this crate.
+///
+/// ```ignore
+/// fn main() -> std::process::ExitCode {
+///     if let Err(e) = solidcraft_cli::register_kernel(std::sync::Arc::new(my_adapter::Kernel::new())) {
+///         eprintln!("{e}");
+///         return std::process::ExitCode::FAILURE;
+///     }
+///     solidcraft_cli::run()
+/// }
+/// ```
+///
+/// Nothing in this tree calls it, so the builds we ship have no kernel but solidcore. Refused, by
+/// name: a kernel registered after the router started (it would never be asked), a name the router
+/// handles itself (`solidcore`, `loopback`, `occt`), an empty name, and a name this binary already
+/// has.
+pub fn register_kernel(kernel: Kernel) -> Result<(), String> {
+    let name = kernel.backend().0;
+    if INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(format!("kernel {name} registered after the kernel router started; register it before `run`"));
+    }
+    if name.trim().is_empty() || name.trim() != name {
+        return Err(format!("kernel name `{name}` is empty or has spaces around it"));
+    }
+    if solidcraft_engine::kernel::held_kernel::reserved(name) {
+        return Err(format!("kernel name {name} is one the router handles itself; give the kernel a name of its own"));
+    }
+    if compiled_kernels().iter().any(|k| k.backend().0 == name) {
+        return Err(format!("this binary already has a kernel named {name}"));
+    }
+    REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(kernel);
+    Ok(())
+}
+
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
-/// kernel with the `kernel-probe` feature, for testing the seam.
-pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
-    type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+/// kernel with the `kernel-probe` feature, for testing the seam; and any kernel a binary wrapping
+/// this crate registered ([`register_kernel`]).
+pub fn compiled_kernels() -> Vec<Kernel> {
     #[cfg(feature = "kernel-probe")]
     let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     #[cfg(not(feature = "kernel-probe"))]
     let probe: Option<Kernel> = None;
-    probe.into_iter().collect()
+    let registered = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    probe.into_iter().chain(registered).collect()
+}
+
+/// [`compiled_kernels`], for the router to take: after this no kernel can be registered.
+fn kernels_to_install() -> Vec<Kernel> {
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    compiled_kernels()
 }
 
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
 /// binary picks its kernel. Called once at start by the window and the CLI.
 pub fn install_kernel() -> Option<&'static str> {
-    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+    solidcraft_engine::kernel::held_kernel::install(kernels_to_install())
 }
 
 /// The CLI's leading `--kernel NAME`, `--kernel-route SPEC` and `--kernel-fallback
@@ -314,19 +367,32 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
-/// A program's arguments as text. One that is not valid Unicode (a file name in an older encoding on
-/// Linux, a lone UTF-16 surrogate on Windows) has its bad parts replaced by `�`, where
-/// `std::env::args` would stop the program: a file of that name is then reported missing like any
-/// other.
-pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
-    args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+/// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
+/// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
+/// `std::env::args` would stop the program. It is not read with `�` in its bad part: as a file
+/// name, that is another file, which a write would overwrite. The refusal shows it that way.
+pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|bad| {
+                format!("the argument `{}` is not valid Unicode, so it can't be used (`\u{FFFD}` marks the part that isn't)", bad.to_string_lossy())
+            })
+        })
+        .collect()
 }
 
+/// Runs the command this process's arguments name, as `solidcraft-cli` does.
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
-    let mut args: Vec<String> = text_arguments(std::env::args_os().skip(1));
+    let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
     if args.first().is_some_and(|arg| arg == "--cli") {
@@ -348,7 +414,7 @@ pub fn run() -> ExitCode {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
     let kernel = solidcraft_engine::kernel::held_kernel::install_with(
-        compiled_kernels(),
+        kernels_to_install(),
         kernel_flags.kernel.as_deref(),
         kernel_flags.route.as_deref(),
         kernel_flags.fallback.as_deref(),
@@ -796,7 +862,8 @@ fn read_session(
     s.param_check = check;
     s.set_validation(validation);
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        print_file_warnings(path, &opened);
         return Ok(s);
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
@@ -1502,14 +1569,19 @@ fn validation_flag(cmd: &str, args: &[String]) -> Result<solidcraft_engine::kern
 /// Refuses an option `cmd` doesn't take, and one missing its value: a typo, or another
 /// command's option, would otherwise be ignored without a word. `positionals` says whether the
 /// command takes a word of its own (a file, a seed): `fuzz` takes none, and would start a run.
+/// A valued option given twice is refused too, unless [`may_repeat`]: only the first is read.
 fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], positionals: bool) -> Result<(), String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if valued.contains(&a.as_str()) {
             match args.get(i + 1) {
-                Some(v) if !v.starts_with("--") => i += 2,
+                Some(v) if !v.starts_with("--") => {}
                 _ => return Err(format!("{cmd}: {a} needs a value")),
             }
+            if !may_repeat(cmd, a) && args.iter().take(i).any(|earlier| earlier == a) {
+                return Err(format!("{cmd}: {a} may be given only once"));
+            }
+            i += 2;
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
@@ -1519,6 +1591,13 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         }
     }
     Ok(())
+}
+
+/// Whether every value of `option` counts, or `cmd` checks a second one itself, in its own words.
+fn may_repeat(cmd: &str, option: &str) -> bool {
+    matches!(option, "--param" | "--body" | "--tool" | "--suppress" | "--allow-path" | "--params-file")
+        || (cmd, option) == ("commands", "--id")
+        || (cmd == "run" && matches!(option, "--out" | "--quality" | "--chord"))
 }
 
 /// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
@@ -1901,25 +1980,40 @@ fn install_renderer() {
 }
 
 fn cmd_snapshot(args: &[String]) -> Result<(), String> {
+    use solidcraft_engine::capture;
+
     install_renderer();
     known_args(
         "snapshot",
         args,
-        &["--in", "--out", "--width", "--height", "--view", "--camera", "--body", "--tool", "--section", "--quality", "--param", "--params-file"],
+        &[
+            "--in",
+            "--out",
+            "--width",
+            "--height",
+            "--view",
+            "--camera",
+            "--body",
+            "--tool",
+            "--section",
+            "--quality",
+            "--param",
+            "--params-file",
+            "--labels",
+        ],
         &["--no-grid", "--no-axes", "--transparent"],
         true,
     )?;
-    // A snapshot writes one picture. Only --body, --tool and --param take several values.
-    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
-        }
-    }
     let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
     }
     let out = flag(args, "--out").ok_or("snapshot needs --out FILE.png")?;
+    let label_bodies = match flag(args, "--labels") {
+        Some("bodies") => true,
+        Some(mode) => return Err(format!("snapshot: --labels must be `bodies`, not `{mode}`")),
+        None => false,
+    };
     let size = |name: &str, default: u32| match flag(args, name) {
         None => Ok(default),
         Some(x) => x.parse().ok().filter(|n| (16..=8192).contains(n)).ok_or_else(|| format!("{name} must be 16 to 8192 pixels, not `{x}`")),
@@ -1970,15 +2064,21 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     };
     let guides = Guides { grid: !args.iter().any(|a| a == "--no-grid"), axes: !args.iter().any(|a| a == "--no-axes") };
     let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
-    // `--transparent`: drawn over black and over white and the alpha recovered; else once, as before.
-    let png = if args.iter().any(|a| a == "--transparent") {
-        solidcraft_engine::capture::png_transparent(&mut scene, &cam, w, h)?
+    let transparent = args.iter().any(|a| a == "--transparent");
+    let (png, labels) = if label_bodies {
+        let (png, labels) = capture::png_with_body_labels(&s, &mut scene, &cam, w, h, transparent)?;
+        (png, Some(labels))
+    } else if transparent {
+        (capture::png_transparent(&mut scene, &cam, w, h)?, None)
     } else {
-        solidcraft_engine::capture::png(&scene, &cam, w, h)?
+        (capture::png(&scene, &cam, w, h)?, None)
     };
     std::fs::write(out, &png.bytes).map_err(|e| format!("{out}: {e}"))?;
     let mut reply = json!({"path": out, "width": w, "height": h, "bytes": png.bytes.len(), "renderer": png.renderer});
-    if let Some(w) = solidcraft_engine::capture::warning(png.renderer) {
+    if let Some(labels) = labels {
+        labels.write_to(&mut reply);
+    }
+    if let Some(w) = capture::warning(png.renderer) {
         solidcraft_engine::note!("warning: {w}");
         reply["warning"] = json!(w);
     }
@@ -2030,11 +2130,6 @@ fn ico(images: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, String> {
 /// Parse `exec [--in FILE] [--save FILE] <command> [json-params]` (flags may appear before or after the command).
 fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str, Option<&str>), String> {
     known_args("exec", args, &["--in", "--save"], &[], true)?;
-    for option in ["--in", "--save"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("exec: {option} may be given only once"));
-        }
-    }
     let mut input = None;
     let mut save = None;
     let mut positionals = Vec::new();
@@ -2595,23 +2690,26 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
-    /// An argument that is not valid Unicode is read with `�` in place of its bad part, never a
-    /// crash (`std::env::args` panics on it); the others are read as given.
+    /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
+    /// panics on it) and never read with `�` in its bad part, which as a file to write would be
+    /// another file. Arguments that are all Unicode are read as given.
     #[test]
-    fn an_argument_that_is_not_unicode_is_read_with_a_replacement_character() {
+    fn an_argument_that_is_not_unicode_is_refused_not_read_as_another_name() {
         #[cfg(unix)]
         let bad = {
             use std::os::unix::ffi::OsStringExt;
-            std::ffi::OsString::from_vec(b"caf\xe9.sc".to_vec())
+            std::ffi::OsString::from_vec(b"caf\xe9.json".to_vec())
         };
         #[cfg(windows)]
         let bad = {
             use std::os::windows::ffi::OsStringExt;
-            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x73, 0x63])
+            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x6A, 0x73, 0x6F, 0x6E])
         };
         assert!(bad.to_str().is_none(), "the argument must not be Unicode");
-        let read = super::text_arguments(["info".into(), bad, "--json".into()]);
-        assert_eq!(read, ["info", "caf\u{FFFD}.sc", "--json"]);
+        let refused = super::text_arguments(["eval".into(), "valid.sc".into(), "--json-out".into(), bad]).unwrap_err();
+        assert!(refused.contains("`caf\u{FFFD}.json` is not valid Unicode"), "{refused}");
+        let read = super::text_arguments(["eval".into(), "café.sc".into(), "--json-out".into(), "out.json".into()]);
+        assert_eq!(read.unwrap(), ["eval", "café.sc", "--json-out", "out.json"]);
     }
 
     /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a
@@ -2987,5 +3085,46 @@ mod dispatch_tests {
         // Unsupported script forms fall back conservatively to keeping step evaluations.
         assert!(script_may_undo(&json!({"other": []})));
         assert!(script_may_undo(&json!("not-a-script")));
+    }
+
+    /// A kernel with a name and nothing else: every operation goes to solidcore.
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl solidcraft_engine::kernel::api::HeldKernel for Named {
+        fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
+            solidcraft_engine::kernel::api::BackendId(self.0)
+        }
+    }
+
+    /// A kernel registered from outside the tree ([`super::register_kernel`]) joins the kernels
+    /// the router can choose from, once. A name the router handles itself, an empty name, a
+    /// second kernel of one name, and any kernel registered once the router has started are
+    /// refused, naming why; none of them joins.
+    #[test]
+    fn registered_kernels_join_the_compiled_ones_until_the_router_starts() {
+        use std::sync::Arc;
+
+        use super::{compiled_kernels, kernels_to_install, register_kernel};
+        let names = || compiled_kernels().iter().map(|k| k.backend().0).collect::<Vec<_>>();
+        let before = names();
+        assert!(register_kernel(Arc::new(Named("registered-test"))).is_ok());
+        assert_eq!(names().iter().filter(|n| **n == "registered-test").count(), 1);
+        let again = register_kernel(Arc::new(Named("registered-test"))).unwrap_err();
+        assert!(again.contains("already has a kernel named registered-test"), "{again}");
+        for reserved in ["solidcore", "loopback", "occt"] {
+            let e = register_kernel(Arc::new(Named(reserved))).unwrap_err();
+            assert!(e.contains("router handles itself"), "{reserved}: {e}");
+        }
+        for bad in ["", " padded "] {
+            let e = register_kernel(Arc::new(Named(bad))).unwrap_err();
+            assert!(e.contains("empty or has spaces"), "{bad:?}: {e}");
+        }
+        assert_eq!(names().len(), before.len() + 1);
+        // The router takes the list: a kernel after that would never be asked.
+        assert!(kernels_to_install().iter().any(|k| k.backend().0 == "registered-test"));
+        let late = register_kernel(Arc::new(Named("late"))).unwrap_err();
+        assert!(late.contains("after the kernel router started"), "{late}");
+        assert!(!names().contains(&"late"));
     }
 }

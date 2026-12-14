@@ -1,0 +1,42 @@
+{
+  "en": {
+    "pattern.spacing_along_path": "Along path",
+    "pattern.spacing_measured": "Measured",
+    "pattern.spacing_straight": "Straight line"
+  },
+  "ar": {
+    "pattern.spacing_along_path": "على طول المسار",
+    "pattern.spacing_measured": "القياس",
+    "pattern.spacing_straight": "خط مستقيم"
+  },
+  "de": {
+    "pattern.spacing_along_path": "Entlang Pfad",
+    "pattern.spacing_measured": "Gemessen",
+    "pattern.spacing_straight": "Gerade Linie"
+  },
+  "he": {
+    "pattern.spacing_along_path": "לאורך הנתיב",
+    "pattern.spacing_measured": "מדידה",
+    "pattern.spacing_straight": "קו ישר"
+  },
+  "ja": {
+    "pattern.spacing_along_path": "パスに沿う",
+    "pattern.spacing_measured": "測定",
+    "pattern.spacing_straight": "直線"
+  },
+  "ko": {
+    "pattern.spacing_along_path": "경로를 따라",
+    "pattern.spacing_measured": "측정",
+    "pattern.spacing_straight": "직선"
+  },
+  "vi": {
+    "pattern.spacing_along_path": "Dọc đường dẫn",
+    "pattern.spacing_measured": "Đo",
+    "pattern.spacing_straight": "Đường thẳng"
+  },
+  "zh": {
+    "pattern.spacing_along_path": "沿路径",
+    "pattern.spacing_measured": "测量",
+    "pattern.spacing_straight": "直线"
+  }
+}

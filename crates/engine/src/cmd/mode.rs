@@ -154,7 +154,6 @@ pub(crate) struct Entry {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Pending {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
-    /// The exploded view's placements among them ([`Session::exploded`]).
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     records: Vec<crate::PendingMoveRecord>,
     joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,

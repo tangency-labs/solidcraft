@@ -119,6 +119,18 @@ impl ChatJobs {
             || self.held.iter().any(|r| r.chat_turn.is_some())
     }
 
+    /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
+    /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
+    pub(crate) fn chat_work_label(&self) -> Option<String> {
+        let running = self.job.iter().chain(&self.answering).find(|job| job.is_chat()).map(|job| job.label.clone());
+        running.or_else(|| {
+            self.held.iter().find(|r| r.chat_turn.is_some()).map(|r| {
+                let command = r.params.get("command").or_else(|| r.params.get("id")).and_then(Value::as_str);
+                command.unwrap_or(&r.method).to_string()
+            })
+        })
+    }
+
     /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
     /// external MCP requests on this tab untouched.
     pub(crate) fn cancel_chat(&mut self) {

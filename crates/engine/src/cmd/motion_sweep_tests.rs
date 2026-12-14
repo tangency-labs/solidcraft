@@ -280,6 +280,57 @@ fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
     assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
 }
 
+/// A nested part named by its path from the top, names or ids with `/` between (as replies spell
+/// it), is the part that name alone gives: `occurrences`, `against` and `exclude_pairs` take it.
+/// A path that is not one, from the top down, is refused with the path itself.
+#[test]
+fn a_sweep_takes_a_nested_part_by_its_path() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let ids = format!("{}/{}", id_of(&s, "Frame:1"), id_of(&s, "Stop:1"));
+    let by_name = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop:1"]}));
+    assert!(by_parts(&by_name["stopped_by"], "Door:1", "Stop:1"), "{by_name}");
+    // The path the reply gives the stop, spelt with `/`.
+    let by = &by_name["stopped_by"];
+    let side = if by["b"] == "Stop:1" { "b_part" } else { "a_part" };
+    let spelt = by[side]["path"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    assert_eq!(spelt, "Frame:1/Stop:1", "{by_name}");
+    for stop in [json!(spelt), json!(" Frame:1 / Stop:1 "), json!(ids)] {
+        for p in [
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", stop]}),
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": [stop]}),
+        ] {
+            let r = run(&mut s, "joint.sweep", p.clone());
+            assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{p}: {r}");
+            assert_eq!(r["stopped_at"], by_name["stopped_at"], "{p}: {r}");
+        }
+        let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [["Door", "Block"], ["Door", stop]]}));
+        assert!(r["stopped_by"].is_null(), "{stop}: {r}");
+    }
+    for wrong in ["Frame:1/Nope", "Stop:1/Frame:1", "Door:1/Stop:1", "Frame:1/Stop:1/", "/Stop:1"] {
+        let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", wrong]});
+        let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("no occurrence `{wrong}`")), "{wrong}: {e}");
+    }
+    // Stop's one occurrence stands for its first placement: a path through a second Frame is
+    // refused, not taken as the first.
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Frame", "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap_or_default();
+    let second = format!("{copy}/{}", id_of(&s, "Stop:1"));
+    let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", second]});
+    let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("inside another copy"), "{e}");
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Frame:1/Stop:1"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
+}
+
+fn id_of(s: &Session, name: &str) -> u64 {
+    s.doc.occurrences.iter().find(|o| o.name == name).map(|o| o.id).unwrap_or_else(|| panic!("no {name}"))
+}
+
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
 /// stop: then it stops at the last placement checked clear (#5963). The door turns 5000° with a
 /// block well out of its reach in its contact set: far more than 4096 samples.
@@ -305,6 +356,85 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     assert!(b["budget"] == "samples" && fraction > 0.0 && fraction < 1.0, "{r}");
     assert!((hinge(&s).to_degrees() - 5000.0 * fraction).abs() < 1e-6, "{}° at {fraction}", hinge(&s).to_degrees());
     assert_eq!(r["moved"], true, "{r}");
+}
+
+/// A 120 x 120 x 20 plate with a 40 mm bore and 48 small holes round it, and a 40 mm hub in the
+/// bore, sliding on it all round, on a revolute joint about Z through `pivot`.
+fn hub_in_plate(pivot: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 20]], "position": [0, 0, 20], "diameter": 40, "extent": "all"}));
+    for (ring, radius) in [(0, 45.0f64), (1, 53.0)] {
+        for k in 0..24 {
+            let a = (f64::from(k) + 0.5 * f64::from(ring)) * 15f64.to_radians();
+            let (sin, cos) = a.det_sin_cos();
+            let at = [radius * cos, radius * sin, 20.0];
+            run(&mut s, "solid.hole", json!({"faces": [at], "position": at, "diameter": 3, "extent": "all"}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": pivot, "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+    s
+}
+
+/// A hub turning in the bore it slides on stands as it started: a whole turn is swept, the pair
+/// named in `turning_in_place`, instead of the work cap running out within the first part of it on
+/// measuring the two round parts at every sample. Turned about a pivot 5 mm off the bore's axis,
+/// the hub goes into the plate within a few degrees and is stopped.
+#[test]
+fn a_hub_turning_in_its_bore_is_not_measured() {
+    let mut s = hub_in_plate([0.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(r["stopped_by"].is_null() && r["stopped_at"].is_null(), "a whole turn: {r}");
+    assert_eq!((&r["budget_exceeded"], &r["budget_ran_out"]), (&json!(false), &Value::Null), "{r}");
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    let turning = r["turning_in_place"].as_array().cloned().unwrap_or_default();
+    assert!(turning.len() == 1 && pair(&turning[0]), "{r}");
+
+    let mut s = hub_in_plate([5.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((0.0..10.0).contains(&num(&r["stopped_at"])), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+}
+
+/// A half hub (the half y >= 0 of a 40 mm cylinder, 30 tall) in the 40 mm bore of a 120 x 120 x
+/// 20 plate, turning about the bore's axis, with a 10 x 20 x 10 stop joined on the plate over the
+/// bore's other half (x -5..5, y -30..-10). Turning about its own axis still moves what it fills:
+/// the pair is measured, not named in `turning_in_place`, and the hub's flat meets the stop's
+/// inner corner after atan(10 / 5) - 90° = 63.4° either way round. Left out, it would turn
+/// through the stop.
+#[test]
+fn a_half_hub_turning_in_its_bore_is_still_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 20]], "position": [0, 0, 20], "diameter": 40, "extent": "all"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [-5, -30, 20], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 25, "height": 32, "corner": [-25, -25, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
 }
 
 /// A point turned about `c` by `a` radians in the XY plane.

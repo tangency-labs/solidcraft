@@ -684,7 +684,7 @@ mod tests {
             unchecked: None,
             results: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, cache_whole: true, change: None }
     }
 
     fn checks() -> Checks {

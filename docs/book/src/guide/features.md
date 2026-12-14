@@ -126,8 +126,9 @@ still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
-whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
+on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
+sketched on one body's face still goes through every body it meets. A profile on no body, and
 the other features, leave it empty. Until you pick or remove a body there, the box follows your
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
@@ -285,9 +286,13 @@ Pick a target away from the axis so its angular position is defined.
 **To Object** also takes an origin or construction plane, or a construction point. The revolve
 follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
 Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and
-`to: {construct_point: "P1"}`. The plane must hold the axis: the revolve stops at the first
+`to: {construct_point: "P1"}`. A plane that holds the axis stops the revolve at the first
 half of the plane it meets, turning its own way; the half that holds the profile does not stop
-it. A plane that does not hold the axis gives no end, so it is refused.
+it. A plane that does not hold the axis, or a planar face of a body (`to: {face: [x, y, z]}`),
+ends the solid in that plane instead: each point of the profile turns until it meets the
+plane, so the end face lies on it. A plane the profile can't reach, one that crosses the
+starting profile, or one too close to it to build the thin solid between is refused and the
+message says which.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a

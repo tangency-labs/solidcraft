@@ -704,15 +704,19 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
     if matches!(d.kind, Kind::Move { .. }) {
-        let mut dragging = false;
+        // A handle with a value of its own (an arrow, a ring) dragged this frame, and one let go
+        // or clicked with no drag. The ball and the plane squares drive no one value, so they
+        // leave the keyboard where it was.
+        let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
+                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
+                released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g);
-                dragging = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
-                crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -720,13 +724,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        dragging |= rotation.is_some_and(|(_, changed)| changed);
-        // The press on a handle queued giving the keyboard back to the field that had it before
-        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
-        // value instead, so a number typed straight after the drag edits that axis.
-        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
-            d.restore_value_focus = false;
-        }
+        dragged |= rotation.is_some_and(|(_, changed)| changed);
+        let handled = dragged || released;
+        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -748,7 +748,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             // beside the centre would cover the handles the user is reaching for.
             let off = if triad.is_some() { vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0) } else { vec2(16.0, -30.0) };
             let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
-            value_box_with(ui, label, value, box_at, focus || dragging, true, place);
+            value_box_with(ui, label, value, box_at, focus || handled, true, place);
         }
         app.dialog = Some(d);
         return;
@@ -773,7 +773,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && !app.preferences.sketch_move_classic
         && let Some((pivot, _)) = anchor(app, &d)
     {
-        let mut dragging = false;
+        // As Move's: only an arrow or a ring, dragged or let go or clicked, moves the keyboard.
+        let (mut dragged, mut released) = (false, false);
         // Picking comes first: a click picks sketch geometry even under a handle of the triad.
         let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         let unpicked = match &app.viewport.hover {
@@ -785,13 +786,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad_id = egui::Id::unique("sc_sketch_move_triad");
         if let Some(t) = sketch_move_triad(app, &d, pivot) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
+                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
+                released = dragged && g.done;
                 sketch_move_drag(app, &mut d, &t, g);
-                dragging = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         crate::gizmo::give_way(false);
+        let handled = dragged || released;
+        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         let triad = sketch_move_triad(app, &d, pivot);
         let at = triad.as_ref().map_or(pivot, |t| t.center);
         let mut place = box_place(app, proj);
@@ -801,7 +805,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         if let Some(bs) = proj.to_screen(at)
             && let Some((label, _, value)) = d.primary()
         {
-            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || dragging, true, place);
+            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || handled, true, place);
         }
         app.dialog = Some(d);
         return;
@@ -848,6 +852,25 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // Frame Member's section and its hot points at the first line's start.
     crate::place_gizmo::frame_anchor::show(app, ui, painter, proj);
     crate::hole_place::marks(app, painter, proj);
+}
+
+/// A move's box keeps the keyboard for the value of the arrow or ring dragged or clicked, so a number
+/// typed straight after edits that axis (#31989). The press on the handle queued giving the
+/// keyboard back to the field that had it before (X after a pick) once the pointer is idle; the
+/// box takes it at every frame of a drag instead. A handle let go where it was pressed (a click:
+/// the handle senses drags only, so its press starts one at once) or clicked with no drag
+/// (`released`) loses the keyboard to the click while the click is still handled, in a later pass
+/// of the frame, so the queued hand-back goes to the box. Without boxes in this view the form's
+/// field still gets it.
+fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, dragged: bool, released: bool) {
+    if !(boxes_shown(ctx) && TOOL_WINDOW.get()) {
+        return;
+    }
+    if released {
+        d.give_keyboard(egui::Id::unique("sc_canvas_value"));
+    } else if dragged {
+        d.restore_value_focus = false;
+    }
 }
 
 /// Tab and Shift+Tab in a move's box show the next or previous value (Y after X; #4776),
@@ -965,6 +988,16 @@ fn sketch_move_len(app: &SolveApp, text: &str) -> f64 {
     crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// Whether `handle` can translate along triad `axis` (0 = X, 1 = Y, 2 = Z).
+pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bool {
+    match handle {
+        crate::gizmo::Handle::Axis(a) => a == axis,
+        crate::gizmo::Handle::Plane(normal) => normal != axis,
+        crate::gizmo::Handle::Ball => true,
+        crate::gizmo::Handle::Ring(_) => false,
+    }
+}
+
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
 fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
     crate::dialogs_move::show_handle_value(d, g.handle);
@@ -973,15 +1006,35 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         let len = |v: &String| sketch_move_len(app, v);
         let deg = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0).to_degrees();
         d.extra.insert("drag0".into(), serde_json::json!([len(x), len(y), len(z), deg]));
+        d.extra.insert("drag0_fields".into(), serde_json::json!([x, y, z]));
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            format_len(&app.session.doc, mm)
+        } else {
+            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height()), app.preferences.length_decimals)
+        }
+    };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
     match g.change {
         crate::gizmo::Change::Translate(v) => {
-            *x = format_len(&app.session.doc, v0[0] + v.dot(t.frame[0]));
-            *y = format_len(&app.session.doc, v0[1] + v.dot(t.frame[1]));
+            let apply_axis = |i: usize, slot: &mut String, delta: f64| {
+                if !handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            };
+            apply_axis(0, x, v.dot(t.frame[0]));
+            apply_axis(1, y, v.dot(t.frame[1]));
             if *three_d {
-                *z = format_len(&app.session.doc, v0[2] + v.dot(t.frame[2]));
+                apply_axis(2, z, v.dot(t.frame[2]));
             }
         }
         crate::gizmo::Change::Rotate { angle: a, .. } => {
@@ -990,7 +1043,9 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         }
     }
     if g.done {
-        d.extra.remove("drag0");
+        for key in ["drag0", "drag0_fields"] {
+            d.extra.remove(key);
+        }
     }
 }
 
@@ -1023,6 +1078,22 @@ pub(crate) fn along(proj: &Proj, pos: Pos2, base: Vec3, dir: Vec3) -> Option<f64
 /// Snapped drag write: Length decimals, but enough places for `step` (#9035).
 pub(crate) fn format_len_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
     crate::length_input::model_drag(doc, v, step, decimals)
+}
+
+/// [`format_len_drag`] with redundant trailing decimal zeros dropped ("20 mm" instead of
+/// "20.00 mm", while rounding fractional values like "-192.76 mm" to `Length decimals`), matching
+/// Move triad distance fields (#32468).
+pub(crate) fn format_len_triad_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
+    let formatted = format_len_drag(doc, v, step, decimals);
+    let Some((number, unit)) = formatted.split_once(' ') else {
+        return formatted;
+    };
+    if !number.contains('.') {
+        return formatted;
+    }
+    let trimmed = number.trim_end_matches('0').trim_end_matches('.');
+    let clean = if trimmed == "-0" || trimmed.is_empty() { "0" } else { trimmed };
+    format!("{clean} {unit}")
 }
 
 pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
@@ -1423,6 +1494,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // diameter is typed in the box.
     let mut dir = dir;
     // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
+    let mut taper_grabbed = false;
     let cam_right = app.cam.basis().0;
     if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
         let n = n * sign;
@@ -1449,7 +1521,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 })
                 .collect();
             let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
-            taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
+            taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
+            if taper_grabbed {
+                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
+            }
             if *taper != before {
                 *taper_present = true;
             }
@@ -1608,6 +1683,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
     // the box past the arrow. Other tools keep the old step up and to the right (#25902).
     let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
+    // The taper handle grabbed after the distance arrow: the box shows and edits Taper Angle (a
+    // copy, written back below) until the arrow is grabbed again (#31135).
+    let taper_box = taper_box_id(d.opened);
+    let taper_before = match &d.kind {
+        Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
+        _ => None,
+    };
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1716,6 +1798,16 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         second = None;
         label = "Distance 1";
     }
+    // The distance arrow grabbed or moved: the box goes back to Distance.
+    let arrow_moved = crate::motion::primary_dragging(ui.ctx(), arrow_id) || *value != before;
+    if arrow_moved {
+        ui.ctx().data_mut(|m| m.remove::<bool>(taper_box));
+    }
+    let taper_before = taper_before.filter(|_| !arrow_moved);
+    let mut taper_shown = taper_before.clone();
+    if taper_shown.is_some() {
+        label = "Taper Angle";
+    }
     if on_second && let Some(t2) = tip2 {
         box_at = t2 + vec2(14.0, -12.0);
         anchor = t2;
@@ -1744,6 +1836,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // must give this field the keyboard, or the previously focused form row takes it back.
     let changed = dragged1
         || dragged2
+        || taper_grabbed
         || *value != before
         || match (&second, &second_before) {
             (Some(now), Some(was)) => now != was,
@@ -1752,12 +1845,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let select_all = focus || changed;
     let Some((_, _, value)) = d.primary() else { return };
     let mut typed = String::new();
-    let shown = match second.as_mut() {
-        Some(second) => second,
-        None if shows_all => &mut typed,
-        None => &mut *value,
+    let shown = match (taper_shown.as_mut(), second.as_mut()) {
+        (Some(taper), _) => taper,
+        (None, Some(second)) => second,
+        (None, None) if shows_all => &mut typed,
+        (None, None) => &mut *value,
     };
-    let hint = if shows_all { "All" } else { "" };
+    let hint = if shows_all && taper_before.is_none() { "All" } else { "" };
     value_box_noted(ui, label, shown, box_at, select_all, hint, note.as_deref(), BoxPlace { dialog: None, ..place });
     // The box's distance, or the arrow's, is the one being edited now.
     let box_has_keyboard = ui.ctx().memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value")));
@@ -1785,10 +1879,17 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     {
         *distance2 = text;
     }
+    if let (Some(text), Some(was)) = (taper_shown, taper_before)
+        && text != was
+        && let Kind::Extrude { taper, taper_present, .. } = &mut d.kind
+    {
+        *taper = text;
+        *taper_present = true;
+    }
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
     }
-    if two_distances && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+    if (two_distances || taper_grabbed) && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
         // The viewport press queued restoring the old form field after release. The canvas
         // editor now has the keyboard, so that stale restoration must not take it back.
         d.restore_value_focus = false;
@@ -3635,11 +3736,11 @@ fn taper_handle(
     limits: (f64, f64),
     value: &mut String,
     handles: &mut Vec<egui::Rect>,
-) {
+) -> bool {
     let t = Tokens::get();
     let l = span.len();
     let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
-    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return };
+    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return false };
     let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
     handles.push(r.rect);
     crate::scenario::publish_handle("taper", es);
@@ -3664,8 +3765,16 @@ fn taper_handle(
             deg = deg.round().clamp(lo.ceil().min(0.0), hi.floor().max(0.0));
         }
         let txt = format!("{deg:.1}");
-        *value = format!("{} deg", txt.trim_end_matches('0').trim_end_matches('.'));
+        *value = format!("{}°", txt.trim_end_matches('0').trim_end_matches('.'));
     }
+    // A press by another button is the view's (its menu, the camera), not a grab.
+    (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
+}
+
+/// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
+/// view's box: its taper handle was grabbed after its distance arrow (#31135).
+fn taper_box_id(opened: u64) -> egui::Id {
+    egui::Id::unique("sc_taper_in_box").with(opened)
 }
 
 /// The revolve axis (a point on it and its unit direction).
