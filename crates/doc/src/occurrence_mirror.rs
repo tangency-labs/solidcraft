@@ -190,51 +190,43 @@ fn placed_by(lookup: &mut Lookup, st: Option<&ModelState>, m: &OccurrenceMirror)
     Ok(local)
 }
 
-/// Where `doc`, a design as it was read, has its mirrored occurrences, for
-/// [`moved_on_open`]. Empty for a design no plane reading can move: one in millimetres, or
-/// without a plane offset or origin like `1 - w`.
-pub fn saved_placements(doc: &Document) -> HashMap<u64, Mat> {
+/// What an open says of the mirrored occurrences `doc`, a design as it opened, holds elsewhere
+/// than this version mirrors them. A design saved before #31221 placed them by the millimetre
+/// reading of a plane offset or origin like `1 - w`; the refresh that ends the open moves them,
+/// and they must not move without a word. Nothing is said, and nothing worked out, of a design
+/// in millimetres or without such a plane.
+pub fn moving_after_open(doc: &Document, st: Option<&ModelState>) -> Vec<String> {
+    /// The most occurrences named one by one.
+    const NAMED: usize = 20;
     let in_millimetres = crate::expr::unit_info(doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
     if in_millimetres || doc.assembly.mirrors.is_empty() {
-        return HashMap::new();
+        return Vec::new();
     }
     let reads = |json: serde_json::Result<String>| json.is_ok_and(|json| crate::eval::plane_length_in_design_unit(&json));
     if !doc.assembly.mirrors.iter().any(|m| reads(serde_json::to_string(&m.plane)))
         && !doc.features.iter().any(|f| reads(serde_json::to_string(&f.kind)))
     {
-        return HashMap::new();
-    }
-    let mirrored: std::collections::HashSet<u64> = doc.assembly.mirrors.iter().take(MAX_MIRRORS).map(|m| m.occurrence).collect();
-    doc.occurrences.iter().filter(|o| mirrored.contains(&o.id)).map(|o| (o.id, o.transform)).collect()
-}
-
-/// What an open says of the mirrored occurrences it placed elsewhere than `saved`
-/// ([`saved_placements`]) has them: a design saved before #31221 placed them by the millimetre
-/// reading of such a plane, and they must not move without a word.
-pub fn moved_on_open(saved: &HashMap<u64, Mat>, now: &Document) -> Vec<String> {
-    /// The most occurrences named one by one.
-    const NAMED: usize = 20;
-    if saved.is_empty() {
         return Vec::new();
     }
-    let moved: Vec<&Occurrence> = now
+    let moves: HashMap<u64, Mat> = follow(doc, st).0.into_iter().collect();
+    let moving: Vec<&Occurrence> = doc
         .occurrences
         .iter()
-        .filter(|o| saved.get(&o.id).is_some_and(|was| was.iter().flatten().zip(o.transform.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6)))
+        .filter(|o| moves.get(&o.id).is_some_and(|to| to.iter().flatten().zip(o.transform.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6)))
         .collect();
-    let mut said: Vec<String> = moved
+    let mut said: Vec<String> = moving
         .iter()
         .take(NAMED)
         .map(|o| {
             format!(
-                "{} moved when this version of SolidCraft opened the design: a plane offset or origin like `1 - w` now reads its bare number in the design's unit ({}). It is shown where it is mirrored now",
+                "{} is mirrored elsewhere than where the design was saved: a plane offset or origin like `1 - w` now reads its bare number in the design's unit ({})",
                 o.name,
-                now.units.trim()
+                doc.units.trim()
             )
         })
         .collect();
-    if moved.len() > NAMED {
-        said.push(format!("{} more mirrored occurrences moved the same way", moved.len() - NAMED));
+    if moving.len() > NAMED {
+        said.push(format!("{} more mirrored occurrences are elsewhere for the same reason", moving.len() - NAMED));
     }
     said
 }

@@ -2567,7 +2567,6 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
     let disk = file.disk;
     let mut doc = file.doc;
-    let mirrored = solidcraft_doc::occurrence_mirror::saved_placements(&doc);
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
     let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
@@ -2637,7 +2636,6 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // ([`Session::settle_recheck`]).
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
-    linked.extend(solidcraft_doc::occurrence_mirror::moved_on_open(&mirrored, &opened.doc));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
     if let Some(keep) = keep {
         keep.write(s);

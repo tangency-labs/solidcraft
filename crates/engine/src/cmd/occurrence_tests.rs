@@ -4567,7 +4567,7 @@ fn a_part_mirrored_about_a_plane_beside_a_parameter_reads_it_in_the_designs_unit
 }
 
 /// A design saved before #31221 holds the mirrored placement at the millimetre reading, the plane
-/// at z 1 - 5.08 mm. Opening it moves the part to the new reading, and says so.
+/// at z 1 - 5.08 mm. Opening it mirrors the part at the new reading, and says so.
 #[test]
 fn opening_a_part_mirrored_at_the_millimetre_reading_says_it_moved() {
     let dir = tempfile::tempdir().unwrap();
@@ -4575,8 +4575,9 @@ fn opening_a_part_mirrored_at_the_millimetre_reading_says_it_moved() {
     let name = s.doc.occurrences.iter().find(|o| o.id == mirrored).unwrap().name.clone();
     let open = |s: &mut Session, file: &str| {
         let path = dir.path().join(file);
+        // The design as it stands, written without a save's refresh.
+        std::fs::write(&path, solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
         let path = path.to_str().unwrap();
-        run(s, "doc.save", json!({"path": path}));
         let mut opened = Session::default();
         let reply = run(&mut opened, "doc.open", json!({"path": path, "reuse_import": false}));
         let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
@@ -4584,13 +4585,13 @@ fn opening_a_part_mirrored_at_the_millimetre_reading_says_it_moved() {
     };
     // As this version saves it, nothing moves and nothing is said.
     let (_, said) = open(&mut s, "now.sc");
-    assert!(!said.contains("moved"), "{said}");
+    assert!(!said.contains("mirrored elsewhere"), "{said}");
     // As saved before: the cube's middle mirrored across z -4.08, at -13.16.
     let shift = -13.16 - mirrored_middle(&s, mirrored);
     let o = s.doc_mut().occurrences.iter_mut().find(|o| o.id == mirrored).unwrap();
     o.transform[3][2] += shift;
     let (opened, said) = open(&mut s, "before.sc");
-    assert!(said.contains(&format!("{name} moved")), "{said}");
+    assert!(said.contains(&format!("{name} is mirrored elsewhere")), "{said}");
     let z = mirrored_middle(&opened, mirrored);
     assert!((z - 35.64).abs() < 1e-9, "mirrored to z {z}");
 }

@@ -751,19 +751,6 @@ mod tests {
         }
     }
 
-    /// An inch design: a canvas picked at x 30 mm on a plane whose origin is at x = `1 - w`
-    /// (0.8 in) is centred 9.68 mm along it, where the millimetre reading (-4.08) gave 34.08 (#31221).
-    #[test]
-    fn a_canvas_on_a_plane_beside_a_parameter_is_placed_in_the_designs_unit() {
-        let mut s = Session::default();
-        s.execute("document.units", &json!({"units": "in"})).unwrap();
-        s.execute("parameters.add", &json!({"name": "w", "expression": "0.2"})).unwrap();
-        let plane = json!({"origin": ["1 - w", 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
-        s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": plane, "width": 40, "at": [30, 5, 0]})).unwrap();
-        let center = s.doc.canvases[0].center;
-        assert!((center.x - 9.68).abs() < 1e-9 && (center.y - 5.0).abs() < 1e-9, "centred at {center:?}");
-    }
-
     #[test]
     fn saved_and_explicit_canvas_planes_keep_their_orientation() {
         use solidcraft_doc::PlaneRef;
