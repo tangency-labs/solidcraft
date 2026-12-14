@@ -1300,26 +1300,16 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
     }
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    let faces = |dir: [f64; 3]| solidcore_ops::chamfer_first_faces_ordered(ops, order, &once, dir).ok();
-    let unflipped = faces([0.0, 0.0, 1.0])?;
-    if !normals && !unflipped.iter().any(|&(_, tied)| tied) {
+    let chosen = chamfer_first_faces(ops, order, &once, flip)?;
+    if !normals && !chosen.iter().any(|&(_, tied)| tied) {
         return None;
     }
-    let flipped = if flip { Some(faces([0.0, 0.0, -1.0])?) } else { None };
     let mut firsts = Vec::with_capacity(once.len());
-    for (i, (&e, &(face, tied))) in once.iter().zip(&unflipped).enumerate() {
+    for (&e, &(face, tied)) in once.iter().zip(&chosen) {
         if !(tied || normals) {
             firsts.push(up);
             continue;
         }
-        let face = match &flipped {
-            None => face,
-            Some(_) if tied => {
-                let [(f0, _), (f1, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, e, [0.0, 0.0, 1.0]).ok()?;
-                if face == f0 { f1 } else { f0 }
-            }
-            Some(down) => down.get(i)?.0,
-        };
         match face_singled_out(ops, order, e, face) {
             Some(n) => firsts.push(n),
             None if !normals => firsts.push(up),
@@ -1327,6 +1317,70 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
         }
     }
     picked.iter().map(|e| once.iter().position(|g| g == e).and_then(|i| firsts.get(i).copied())).collect()
+}
+
+/// The face each of `once` (distinct edges, by index in `order`) takes a two-sided chamfer's first
+/// distance along when [`chamfer_sides`] chamfers them together, by index in `order`'s faces, and
+/// whether a tie set it ([`solidcore_ops::chamfer_first_faces_ordered`]): the face leaning clearly
+/// more along up, with `flip` along down; where a tie sets it (the faces' order, kept across the
+/// faces tied edges share), that face, and with `flip` the edge's other face. This is the face
+/// SMLib takes itself where no tie sets one. `None` where the kernel cannot tell.
+fn chamfer_first_faces(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, once: &[usize], flip: bool) -> Option<Vec<(usize, bool)>> {
+    let faces = |dir: [f64; 3]| solidcore_ops::chamfer_first_faces_ordered(ops, order, once, dir).ok();
+    let unflipped = faces([0.0, 0.0, 1.0])?;
+    if !flip {
+        return Some(unflipped);
+    }
+    let down = faces([0.0, 0.0, -1.0])?;
+    once.iter()
+        .zip(&unflipped)
+        .zip(&down)
+        .map(|((&e, &(face, tied)), &(down_face, _))| {
+            if tied {
+                let [(f0, _), (f1, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, e, [0.0, 0.0, 1.0]).ok()?;
+                Some((if face == f0 { f1 } else { f0 }, true))
+            } else {
+                Some((down_face, false))
+            }
+        })
+        .collect()
+}
+
+/// For a two-sided chamfer of the edges at `picks` on a surface body sewn from two (by
+/// [`crate::stitch`], whose history it carries), the body each pick's first distance runs along,
+/// as [`chamfer_sides`] would build them together with `flip`: 0 for a face sewn from the first
+/// body, 1 for the second ([`chamfer_first_faces`]). Refused where the kernel cannot tell the
+/// face, a pick does not take its own edge, or the history does not say which body a face was
+/// sewn from.
+pub fn sewn_chamfer_first_sides(sewn: &Body, picks: &[Vec3], flip: bool) -> Result<Vec<usize>> {
+    sewn.require_brep("chamfer sides")?;
+    let untold = || KernelError::Invalid("the chamfer's reference surface could not be told at each seam".into());
+    let history = sewn.history().ok_or_else(|| KernelError::Invalid("the sewn body has no history to tell its surfaces by".into()))?;
+    let (picked, _) = crate::blend_smlib::picked_edges(sewn, picks)?;
+    if picked.len() != picks.len() {
+        return Err(untold());
+    }
+    let mut once: Vec<usize> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        if !once.contains(&e) {
+            once.push(e);
+        }
+    }
+    let form = sewn.ops_body().ok_or_else(untold)?;
+    let (ops, order) = &*form;
+    let chosen = chamfer_first_faces(ops, order, &once, flip).ok_or_else(untold)?;
+    let operand = |face: usize| {
+        history.faces.get(face).and_then(|f| {
+            f.origins.iter().find_map(|o| match o {
+                crate::history::FaceOrigin::Face { operand, .. } => Some(*operand),
+                _ => None,
+            })
+        })
+    };
+    picked
+        .iter()
+        .map(|e| once.iter().position(|g| g == e).and_then(|i| chosen.get(i)).and_then(|&(face, _)| operand(face)).ok_or_else(untold))
+        .collect()
 }
 
 /// A thread's end chamfered ([`solidcraft_kernel_api::EndChamfer`]): the cut by its cone, the
