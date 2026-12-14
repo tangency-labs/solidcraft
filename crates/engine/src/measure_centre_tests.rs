@@ -1166,6 +1166,36 @@ fn a_sketch_spline_is_refused_by_name() {
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }
 
+/// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
+/// circle and a body's rim alike, standing off the plane or cut by it.
+#[test]
+fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let mut circle = |centre: [f64; 2]| {
+        let c = run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": 5}));
+        json!({"type": "sketch_curve", "id": c["curves"][0]})
+    };
+    let (off, across) = (circle([30.0, 40.0]), circle([80.0, 2.0]));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 1, 10], "radius": 5, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let rim = json!({"type": "edge", "body": "Pin", "point": [-25, 1, 10]});
+    let mut to = |item: &Value, plane: &str| run(&mut s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+    let value = |r: &Value, key: &str, i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+    for (item, plane, want) in [(&off, "XZ", 35.0), (&rim, "XY", 10.0), (&rim, "YZ", 25.0)] {
+        let r = to(item, plane);
+        assert!(close(&r["distance_mm"], want, 0.05) && r["closest_exact"] == false, "{plane} {r}");
+    }
+    // Cut by XZ: 0, at one point on the plane and on the circle (within the polyline's chords).
+    for (item, x, y) in [(&across, 80.0, 2.0), (&rim, -30.0, 1.0)] {
+        let r = to(item, "XZ");
+        assert!(close(&r["distance_mm"], 0.0, 1e-9) && r["closest_exact"] == false, "{r}");
+        assert_eq!(r["from"], r["to"], "{r}");
+        assert!(value(&r, "from", 1).abs() < 1e-9, "{r}");
+        let from_axis = (value(&r, "from", 0) - x).det_hypot(value(&r, "from", 1) - y);
+        assert!((from_axis - 5.0).abs() < 0.05, "{from_axis} {r}");
+    }
+}
+
 /// A datum plane runs on for ever: a body, a cylinder face or a sphere face measured against it
 /// is as far from it as its nearest point, not as far as the point where the plane is drawn
 /// (the origin). Each part stands well off the origin, so the two answers differ.
