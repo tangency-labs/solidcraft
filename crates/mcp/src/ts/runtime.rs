@@ -28,6 +28,60 @@ const DEADLINE: Duration = Duration::from_secs(60);
 pub(crate) struct Outcome {
     pub value: Value,
     pub output: String,
+    /// Every command that went through, with the script's call sites that made it (code-backed designs).
+    pub calls: Vec<CallRec>,
+}
+
+/// One call site in the script: line and column (1-based, as QuickJS reports them) and the name
+/// of the function it called (`box`, `standoff`; empty for an anonymous command wrapper).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Frame {
+    pub line: u32,
+    pub col: u32,
+    pub callee: String,
+}
+
+/// A command the script ran: its id, its parameters, a compact result, and the script frames
+/// that led to it, innermost first.
+#[derive(Clone, Debug)]
+pub(crate) struct CallRec {
+    pub id: String,
+    pub params: Value,
+    pub result: Value,
+    pub frames: Vec<Frame>,
+}
+
+/// The frames of `stack` that are in the script, innermost first, each with the function it called.
+pub(crate) fn script_frames(stack: &str) -> Vec<Frame> {
+    let tag = format!("{SCRIPT_FILE}:");
+    let mut out = Vec::new();
+    let mut prev_fn = String::new();
+    for line in stack.lines() {
+        let t = line.trim_start();
+        let t = t.strip_prefix("at ").unwrap_or(t);
+        let func = t.split(" (").next().unwrap_or("").trim().to_string();
+        if let Some(at) = t.find(&tag) {
+            let rest = &t[at + tag.len()..];
+            let mut nums = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+            if let (Some(l), Some(c)) = (nums.next().and_then(|x| x.parse().ok()), nums.next().and_then(|x| x.parse().ok())) {
+                let callee = if prev_fn.starts_with('<') || prev_fn.starts_with("__") { String::new() } else { prev_fn.clone() };
+                out.push(Frame { line: l, col: c, callee });
+            }
+        }
+        prev_fn = func;
+    }
+    out
+}
+
+/// The parts of a command's result a code map needs.
+fn compact_result(v: &Value) -> Value {
+    let mut o = serde_json::Map::new();
+    for k in ["feature", "name", "param", "sketch", "id"] {
+        if let Some(x) = v.get(k) {
+            o.insert(k.into(), x.clone());
+        }
+    }
+    Value::Object(o)
 }
 
 /// Why a script stopped: `{name, message, line?, column?, command?, stack?}`.
@@ -43,7 +97,7 @@ fn binding() -> String {
     format!(
         "{}\n__bindAll({});\n",
         r#"'use strict';
-function __run(id, p) { var r = JSON.parse(__sc_call(id, JSON.stringify(p === undefined ? {} : p)));
+function __run(id, p) { var st = new Error().stack; var r = JSON.parse(__sc_call(id, JSON.stringify(p === undefined ? {} : p), st || ''));
   if (r.error !== undefined) { var e = new Error(id + ': ' + r.error); e.name = 'CommandError'; e.command = id; throw e; }
   return r.ok; }
 function __named(id) { return function (p) {
@@ -98,11 +152,20 @@ pub(crate) fn run(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>) -> Re
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline || stopped.load(Ordering::Relaxed))));
     let ctx = Context::full(&rt).map_err(|e| host(e.to_string()))?;
     let output = Arc::new(std::sync::Mutex::new(String::new()));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<CallRec>::new()));
+    let log = calls.clone();
     ctx.with(|ctx| {
-        let call = Function::new(ctx.clone(), move |id: String, params: String| -> String {
+        let call = Function::new(ctx.clone(), move |id: String, params: String, stack: String| -> String {
             let p: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
+            let keep = matches!(id.as_str(), "parameters.add" | "timeline.add" | "sketch.dimension" | "sketch.create");
+            let kept = if keep { p.clone() } else { Value::Null };
             match exec_cmd(&id, p) {
-                Ok(v) => json!({"ok": v}).to_string(),
+                Ok(v) => {
+                    if let Ok(mut l) = log.lock() {
+                        l.push(CallRec { id: id.clone(), params: kept, result: compact_result(&v), frames: script_frames(&stack) });
+                    }
+                    json!({"ok": v}).to_string()
+                }
                 Err(e) => json!({"error": e}).to_string(),
             }
         })
@@ -167,7 +230,8 @@ pub(crate) fn run(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>) -> Re
             }
         };
         let output = output.lock().map(|o| o.clone()).unwrap_or_default();
-        Ok(Outcome { value, output })
+        let calls = calls.lock().map(|c| c.clone()).unwrap_or_default();
+        Ok(Outcome { value, output, calls })
     })
 }
 

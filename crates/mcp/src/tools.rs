@@ -93,6 +93,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "batch",
     "run_script",
     "model_as_code",
+    "set_design_code",
     "inspect_design",
     "measure",
     "body_topology",
@@ -300,6 +301,22 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             Effect::Files,
         ),
         tool("model_as_code", "Read the model as code", crate::ts::MODEL_AS_CODE_DESCRIPTION, object(json!({}), &[]), Effect::ReadOnly),
+        tool(
+            "set_design_code",
+            "Set the design's code",
+            crate::ts::code::SET_DESIGN_CODE_DESCRIPTION,
+            object(
+                json!({
+                    "source": string("The whole TypeScript code of the design"),
+                    "edits": {"type": "array", "items": {"type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"}}, "required": ["old", "new"]},
+                              "description": "Exact text replacements in the design's current code, applied in order; each `old` must occur once"},
+                    "revert": {"type": "boolean", "description": "Run the stored code again (drops changes made outside it that it could not take)"},
+                    "detach": {"type": "boolean", "description": "Keep the model as plain features; the design stops being defined by code"},
+                }),
+                &[],
+            ),
+            Effect::Files,
+        ),
         inspect_design_tool(opts),
         tool(
             "measure",
@@ -862,6 +879,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
             | "batch"
             | "run_script"
             | "model_as_code"
+            | "set_design_code"
             | "inspect_design"
             | "measure"
             | "body_topology"
@@ -1244,7 +1262,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target =
-            if matches!(name, "batch" | "run_script" | "model_as_code") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+            if matches!(name, "batch" | "run_script" | "model_as_code" | "set_design_code") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
     }
@@ -1259,13 +1277,26 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         },
         "screenshot" => return screenshot(b, a),
         "compare_picture" => return compare_picture(b, a, opts),
-        "batch" => return batch(b, a, opts, ctx),
-        "run_script" => return crate::ts::run_script(b, a, opts, ctx),
+        "batch" => {
+            let r = batch(b, a, opts, ctx);
+            return crate::ts::with_code(b, ctx, r);
+        }
+        "run_script" => {
+            let r = crate::ts::run_script(b, a, opts, ctx);
+            return crate::ts::with_code(b, ctx, r);
+        }
         "model_as_code" => return crate::ts::model_as_code(b, a, opts, ctx),
+        "set_design_code" => return crate::ts::set_design_code(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
-        "execute" => return execute(b, a, opts, ctx),
+        "execute" => {
+            let r = execute(b, a, opts, ctx);
+            return crate::ts::with_code(b, ctx, r);
+        }
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
-        "call_command" => return call_command(b, a, opts, ctx),
+        "call_command" => {
+            let r = call_command(b, a, opts, ctx);
+            return crate::ts::with_code(b, ctx, r);
+        }
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -2250,7 +2281,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
-        "run_script" | "model_as_code" => Err("`run_script` and `model_as_code` are tools, not commands: call them on their own".into()),
+        "run_script" | "model_as_code" | "set_design_code" => Err("`run_script`, `model_as_code` and `set_design_code` are tools, not commands: call them on their own".into()),
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),
@@ -2305,6 +2336,7 @@ fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "model_as_code",
+    "set_design_code",
     "run_script",
     "agent_cursor",
     "assistant_list",

@@ -247,7 +247,7 @@
     return k;
   };
   const RESERVED = new Set(["box", "body", "param", "check", "feature", "expect", "face", "cmd", "asCode", "solid", "sketch", "model", "inspect",
-    "extrude", "parameters", "timeline", "document", "edit", "file", "view", "new", "delete", "default", "function", "class", "const", "let", "var"]);
+    "extrude", "featureCode", "parameters", "timeline", "document", "edit", "file", "view", "new", "delete", "default", "function", "class", "const", "let", "var"]);
   const lit = (v: any): string => JSON.stringify(v);
   const dirName = (n: number[]) => Object.keys(DIRS).find((k) => dot(DIRS[k], n) > 0.999999);
 
@@ -311,6 +311,25 @@
     const m = g.inspect.measure({});
     out.push(`expect({ bodies: ${m.bodies.length}, volume_mm3: ${fmt(m.total?.volume_mm3 ?? 0)} }); // as read: a rebuild that differs throws`);
     return `// ${doc.name}: ${feats.length} features, ${Object.keys(vars).length} parameters (SolidCraft model as code; run_script rebuilds it)\n${out.join("\n")}\n`;
+  }
+
+  /** One feature of the timeline as a line of code in these verbs (code-backed designs: a
+   *  feature added in the window is appended to the design's source this way). */
+  function featureCode(name: string): string {
+    const ex = g.timeline.export_script({}).script.commands;
+    const feats: any[] = ex.filter((c: any) => c.command === "timeline.add").map((c: any) => Object.assign({}, c.params.feature, { __params: c.params.params }));
+    const names: Record<number, string> = {};
+    for (const f of feats) names[f.id] = f.name;
+    const f = feats.find((x: any) => x.name === name);
+    if (!f) throw new Error(`featureCode: no feature ${name}`);
+    const val = (e: any) => (typeof e === "string" && /^-?[0-9.]+$/.test(e.trim()) ? String(+e) : lit(fmt(e)));
+    if (f.type === "box" && f.operation === "new_body" && f.body_names?.length === 1 && !f.suppressed) {
+      const where = f.centred ? `center: ${lit((f.corner ?? [0, 0, 0]).map(fmt))}` : `corner: ${lit((f.corner ?? [0, 0, 0]).map(fmt))}`;
+      return `box(${lit(f.body_names[0])}, { length: ${val(f.length)}, width: ${val(f.width)}, height: ${val(f.height)}, ${where}, feature: ${lit(f.name)} });`;
+    }
+    const code = f.suppressed ? null : f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
+      : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : f.type === "pattern" ? patternCode(f, val, names) : null;
+    return code ?? raw(f);
   }
 
   const only = (o: any, keys: string[]) => Object.keys(o).every((k) => keys.includes(k) || k === "__params");
@@ -495,7 +514,7 @@
   }
 
   // A verb whose name is also a command namespace (`body.*`, say) keeps that namespace's commands.
-  const verbs: Record<string, any> = { check, param, box, body, feature, expect, sketch, extrude, asCode, Param, Body, Face, Holes };
+  const verbs: Record<string, any> = { check, param, box, body, feature, expect, sketch, extrude, asCode, featureCode, Param, Body, Face, Holes };
   for (const k of Object.keys(verbs)) {
     const prev = g[k];
     if (prev != null && (typeof prev === "object" || typeof prev === "function")) for (const m of Object.keys(prev)) if (!(m in verbs[k])) verbs[k][m] = prev[m];
