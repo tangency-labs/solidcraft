@@ -985,6 +985,29 @@ fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     assert!(rel(added, 32.0 * 3.8) < 1e-6, "{added}");
 }
 
+/// A rib whose line ends on a wall that is not square to it fills out to that wall (#31260): the
+/// wedge between its square end and the wall is part of the rib. The line runs from the top edge
+/// of a tall boss to the top edge of a short one, over a plate, and the rib is the whole 2 mm slab
+/// of the region between them, as an extrude of that outline would be.
+#[test]
+fn a_rib_ending_on_a_slanted_wall_fills_out_to_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 180, "width": 60, "height": 8, "corner": [-50, -30, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 26, "base": [105, 0, 0], "operation": "join"}));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 60], [80, 26]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 2, "curves": ["l1"]}));
+    // 1400 mm2 between the line, the tall boss, the plate top and the short boss, 2 thick; the
+    // rib runs a little into the bosses and the plate, which adds nothing.
+    let added = volume(&mut s) - before;
+    assert!((added - 2800.0).abs() < 8.0, "{added}");
+    // At the rib's faces the short boss stands 0.02 further off than at its middle: no sliver.
+    assert!(in_body(&s, "Body1", [80.01, 0.99, 18.0]) && in_body(&s, "Body1", [80.01, -0.99, 18.0]));
+}
+
 #[test]
 fn emboss_and_deboss_on_a_face() {
     let mut s = Session::default();
@@ -998,6 +1021,22 @@ fn emboss_and_deboss_on_a_face() {
     run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 3, "mode": "deboss"}));
     assert!(rel(volume(&mut s), 12000.0 - 300.0) < 1e-6);
     assert!(s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "sideways"})).is_err());
+}
+
+/// `rib-slanted-wall-0.63.0.sc` was saved by SolidCraft 0.63.0 from the design above, when the
+/// rib left a wedge of air against the short boss. Opened now, the rebuild says it came out
+/// differently, keeps it as saved, and Undo shows it filled.
+#[test]
+fn a_rib_on_a_slanted_wall_saved_by_0_63_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-slanted-wall-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(volume(&mut opened) - saved > 1.0, "{} then {saved}", volume(&mut opened));
 }
 
 /// An Emboss on a picked face keeps the name of the face's body, and a design file refuses a

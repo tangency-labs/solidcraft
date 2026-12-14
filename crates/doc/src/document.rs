@@ -4373,6 +4373,10 @@ pub enum ExtendMode {
     /// A ruled run-off in the surface's tangent plane (G1).
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
+    ///
+    /// Natural, Tangent and Curvature extend a trimmed edge of a curved face too: its trim grows
+    /// across the surface (the edge moved by its offset along the surface, its neighbours always
+    /// carried on to meet it), the surface continued where the new trim passes its bounds.
     Curvature,
     /// A ruled strip built from the edges themselves, leaving them at the feature's angle to the
     /// surface (trimmed edges too).
@@ -6317,6 +6321,13 @@ pub struct Feature {
     /// when a configuration suppresses the feature using it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_kept_names: Vec<String>,
+    /// Names for the pieces a join that keeps touching bodies apart (`Touching::Separate`) splits
+    /// off its targets, past each target's first piece, which keeps the target's name (#30840):
+    /// in the order the join lists them; missing ones are named after the target (`A (1)`). Kept
+    /// apart from `body_names`, which hold the names of the bodies a feature makes itself, and
+    /// those a primitive made before it was turned into a join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -8781,6 +8792,7 @@ impl Document {
             keep_removed: false,
             kept_names: Vec::new(),
             requested_kept_names: Vec::new(),
+            split_names: Vec::new(),
             profile_frame: None,
             kind,
         };
@@ -9891,6 +9903,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 
