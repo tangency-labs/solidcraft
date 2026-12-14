@@ -480,6 +480,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let (b10, (t, k, gap)) = (bend(10.0), (1.0, 0.44, 0.5));
         // The hole's corner at (0, 0): one wall's line along its bottom edge from it, the other's
@@ -516,6 +517,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let (b9, (t, k, gap)) = (bend(9.0), (1.0, 0.44, 0.5));
         // The 50 x 50 plate with a 9 x 9 opening at (1, 1) … (10, 10), and the walls' feet beside

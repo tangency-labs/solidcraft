@@ -109,6 +109,11 @@ dome	false
 dots	false
 draft	false
 draft_analysis	false
+drag_assembly	false
+drag_joint	false
+drag_none	false
+drag_scope_assembly	false
+drag_subassembly	false
 drawing_align_annotations	false
 drawing_align_views	false
 drawing_auto_balloon	false

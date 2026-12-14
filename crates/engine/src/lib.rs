@@ -963,6 +963,8 @@ pub struct Snapshot {
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -997,6 +999,7 @@ impl Snapshot {
             sketch_entry: s.sketch_entry.clone(),
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
+            exploded: s.exploded.clone(),
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -1019,6 +1022,7 @@ impl Snapshot {
             sketch_entry: None,
             active_sheet_sketch: None,
             pending_moves: Default::default(),
+            exploded: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -1042,6 +1046,7 @@ impl Snapshot {
             sketch_entry: self.sketch_entry.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -1114,6 +1119,7 @@ pub(crate) struct SketchEntry {
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1191,6 +1197,8 @@ pub struct Preview {
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
     pub doc: Arc<Document>,
+    /// `doc` with its parts where `after` shows them ([`Session::placed_document`]).
+    pub shown_doc: Arc<Document>,
     /// The evaluation of `doc`, which gives each feature's state before it (`Model::state_before`).
     pub model: Model,
 }
@@ -1201,7 +1209,11 @@ impl Preview {
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
         let routes = (!result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
-        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
+        let shown_doc = match result.placed_document() {
+            std::borrow::Cow::Borrowed(_) => result.doc.clone(),
+            std::borrow::Cow::Owned(doc) => Arc::new(doc),
+        };
+        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), shown_doc, model: result.model.clone() }
     }
 
     fn visible_world(before: &Session, after: &Session, replies: Vec<Value>) -> Result<Self> {
@@ -1934,6 +1946,7 @@ pub(crate) struct Checkpoint {
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -3765,7 +3778,7 @@ impl Session {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
         let rechecking = self.recheck.take().is_some();
-        self.rebuild_from_nothing();
+        self.rebuild_from_nothing(None);
         if rechecking {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
@@ -3773,10 +3786,13 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks.
-    pub(crate) fn rebuild_from_nothing(&mut self) {
+    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
+    /// and the run that follows here takes it rather than building it all again on the window.
+    pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
         let validation = self.validation();
         self.model = Model::new();
+        self.model.keep(kept);
         self.row_models.clear();
         if let Ok(mut cache) = self.clearance_cache.lock() {
             cache.clear();
@@ -4295,8 +4311,7 @@ impl Session {
         // Undo/redo restored visibility in the target document's names already. Remapping
         // those names again can transfer a deleted body's stale hide to the restored body.
         if !visibility_restored {
-            self.follow_plane_renames(previous);
-            self.follow_axis_point_renames(previous);
+            self.follow_construction_renames(previous);
             self.remap_hidden_bodies(previous, &self.model.state(), rename.as_ref().map(|(old, new, _)| (old.as_str(), new.as_str())));
             // Locked bodies follow explicit renames and outside edits too (#9737).
             if let Some((old, new, _)) = &rename {
@@ -4812,25 +4827,37 @@ impl Session {
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
-    /// A hidden construction plane stays hidden when the design renames it, or undo or redo
-    /// gives it another name (#4353): the hidden list keeps planes by name.
-    fn follow_plane_renames(&mut self, previous: &Document) {
+    /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
+    /// gives it another name (#4353): the hidden list keeps it by name. A name another
+    /// construction still has (one in another component) stays listed beside the new one.
+    fn follow_construction_renames(&mut self, previous: &Document) {
         if self.visibility.hidden_origin.is_empty() {
             return;
         }
-        let before: std::collections::HashMap<u64, &str> = previous
-            .features
-            .iter()
-            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }))
-            .map(|f| (f.id, f.name.as_str()))
-            .collect();
-        for f in &self.doc.features {
-            if let Some(old) = before.get(&f.id).filter(|old| **old != f.name) {
-                for n in self.visibility.hidden_origin.iter_mut().filter(|n| *n == old) {
-                    n.clone_from(&f.name);
+        let names: std::collections::HashMap<u64, &str> =
+            self.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.id, f.name.as_str())).collect();
+        let mut renamed: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for f in previous.features.iter().filter(|f| f.kind.is_construction()) {
+            if let Some(new) = names.get(&f.id).filter(|new| **new != f.name) {
+                renamed.entry(f.name.as_str()).or_default().push(new);
+            }
+        }
+        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str())) {
+            return;
+        }
+        let held: std::collections::HashSet<&str> = names.values().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut hidden = Vec::new();
+        for name in &self.visibility.hidden_origin {
+            let new = renamed.get(name.as_str());
+            let old = (new.is_none() || held.contains(name.as_str())).then_some(name.as_str());
+            for n in old.into_iter().chain(new.into_iter().flatten().copied()) {
+                if seen.insert(n) {
+                    hidden.push(n.to_string());
                 }
             }
         }
+        self.visibility.hidden_origin = hidden;
     }
 
     /// The body rename that turned `previous` into the design (old name, new name, whether
@@ -5940,6 +5967,7 @@ impl Session {
                     self.doc = before.doc;
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
+                    self.exploded = before.exploded;
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
@@ -6097,6 +6125,7 @@ impl Session {
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -6170,6 +6199,7 @@ impl Session {
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
         self.pending_moves = c.pending_moves;
+        self.exploded = c.exploded;
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
@@ -7630,6 +7660,23 @@ impl Session {
         Ahead(copy)
     }
 
+    /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
+    /// (`edit.restore_checkpoint`), so it restores and evaluates what this session will. Only
+    /// those, as each holds its undo history; a copy has none otherwise.
+    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
+        let mut ahead = self.ahead();
+        let restored: Vec<u64> = commands
+            .iter()
+            .filter(|(id, _)| find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint"))
+            .filter_map(|(_, params)| params.get("checkpoint").and_then(Value::as_u64))
+            .collect();
+        if !restored.is_empty() {
+            ahead.0.checkpoints = self.checkpoints.iter().filter(|c| restored.contains(&c.id)).cloned().collect();
+            ahead.0.next_checkpoint = self.next_checkpoint;
+        }
+        ahead
+    }
+
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
@@ -8053,6 +8100,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         marker,
         next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences,
         assembly,
@@ -8122,6 +8170,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly
