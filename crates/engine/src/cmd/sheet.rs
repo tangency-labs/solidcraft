@@ -656,6 +656,15 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     if ty != "edge" && p.get("corners").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`corners` is only for edge flanges"));
     }
+    // An edge flange is bent from the sheet it stands on, with that sheet's rule: a rule given
+    // for it was read by nobody, and the bend unfolded with another K-factor than asked (#32315).
+    if ty == "edge" && p.get("rule").is_some_and(|v| !v.is_null()) {
+        return Err(bad(
+            cmd,
+            "`rule` is only for base and contour flanges: an edge flange takes the rule of the sheet it stands on, and a sheet metal body has one rule \
+             (not supported yet: a rule, K-factor or bend allowance of a bend's own)",
+        ));
+    }
     match flange_type(&ty).map_err(|why| bad(cmd, why))? {
         FlangeType::Base => {
             let sketch = feature_sketch(s, p, cmd)?;
