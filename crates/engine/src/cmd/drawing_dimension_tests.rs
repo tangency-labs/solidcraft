@@ -190,6 +190,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
+        clear_of_others: true,
     };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
@@ -357,8 +358,9 @@ fn offset_of(s: &mut Session, view: u64, kind: Value, more: Value) -> f64 {
 }
 
 /// A new linear, length or chain dimension sits on the side of its line away from the box: below
-/// the bottom edge, above the top one, left of the left one and right of the right one. Radial and
-/// angle dimensions keep +10.
+/// the bottom edge, above the top one, left of the left one and right of the right one. The right
+/// corners' dimension measures what the right edge's does, so it stands one set's spacing past
+/// that one's line (#29387). Radial and angle dimensions keep +10.
 #[test]
 fn a_new_dimension_sits_away_from_what_it_measures() {
     let (mut s, view) = front_view();
@@ -367,7 +369,7 @@ fn a_new_dimension_sits_away_from_what_it_measures() {
     assert_eq!(offset(json!({"length": {"edge": [40, 0, 30]}})), 10.0, "above the top edge");
     assert_eq!(offset(json!({"length": {"edge": [0, 0, 15]}})), 10.0, "left of the left edge");
     assert_eq!(offset(json!({"length": {"edge": [80, 0, 15]}})), -10.0, "right of the right edge");
-    assert_eq!(offset(json!({"linear": {"a": [80, 0, 0], "b": [80, 0, 30], "direction": "vertical"}})), -10.0, "the right corners");
+    assert_eq!(offset(json!({"linear": {"a": [80, 0, 0], "b": [80, 0, 30], "direction": "vertical"}})), -17.0, "the right corners, past the right edge's line");
     assert_eq!(offset(json!({"angle": {"a": [40, 0, 0], "b": [0, 0, 15]}})), 10.0, "an angle keeps +10");
 }
 
