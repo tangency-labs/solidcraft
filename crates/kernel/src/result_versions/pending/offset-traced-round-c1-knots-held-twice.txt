@@ -1,1 +1,0 @@
-offset: a traced round that Move/Offset Faces puts back holds a station's knot twice where its edges are C1, with fewer control points (#30754)

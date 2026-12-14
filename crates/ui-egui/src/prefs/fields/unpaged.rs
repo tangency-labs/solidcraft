@@ -44,6 +44,12 @@ macro_rules! unpaged_preferences {
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
+            /// preferences saved before that, which all carry `escape_twice_finishes_sketch: true`
+            /// whether it was chosen or not: [`migrate`] turns it off once and sets this, so turning it
+            /// back on in Preferences stays.
+            #[serde(default)]
+            escape_twice_migrated: bool = true;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();

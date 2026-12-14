@@ -54,7 +54,7 @@ impl RetainedContext {
             }
             let body = entry.exact.as_ref().ok_or(CaptureError::ContextWithoutCad)?;
             records.try_reserve(1).map_err(|_| CaptureError::Allocation)?;
-            records.push(body.shared_record());
+            records.push(body.try_shared_record().map_err(|_| CaptureError::ContextWithoutCad)?);
         }
         Ok(Self { version: app.forms_prototype.context.version, records, section: app.forms_prototype.section.clone() })
     }
@@ -66,7 +66,7 @@ impl RetainedContext {
         let mut before = self.records.iter();
         for entry in context::retained_entries(app).filter(|entry| !entry.mesh_reference) {
             let (Some(old), Some(new)) = (before.next(), &entry.exact) else { return false };
-            if !std::ptr::eq(old.as_ref(), new.record()) {
+            if !new.try_record().is_ok_and(|record| std::ptr::eq(old.as_ref(), record)) {
                 return false;
             }
         }
@@ -109,7 +109,8 @@ impl Query {
             live_cad::ExactFaceOwner::Surface if self.allowed.contains(&Element::Surface) => Some(Owner::Surface),
             _ => None,
         }));
-        let scene = ray::Scene::prepare(self.exact.body.shared_record(), &owners, &self.context.records, &mut { PREPARE_WORK })?;
+        let edited = self.exact.body.try_shared_record().map_err(|_| ray::FrontError::NoKernel)?;
+        let scene = ray::Scene::prepare(edited, &owners, &self.context.records, &mut { PREPARE_WORK })?;
         Ok(self.prepared.get_or_init(|| Prepared { scene, section: self.context.section.clone() }))
     }
 }
