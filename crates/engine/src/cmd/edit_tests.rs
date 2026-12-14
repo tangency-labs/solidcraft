@@ -5424,7 +5424,7 @@ fn redo_brings_an_undone_feature_back_with_its_id() {
 /// Today that wall is whole; rolling must not lose the round saved on its foot.
 #[test]
 fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
-    let mut s = crate::session();
+    let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, -25], "p1": [25, 25]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -5441,7 +5441,7 @@ fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
     // Emulate the old naming shape, without keeping any reporter document bytes.
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     saved["features"].as_array_mut().unwrap().last_mut().unwrap()["edge_names"] = json!(["F5:inner:F4:bottom|F5:inner:F4:side:c1#2"]);
-    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     for position in [5, 0, 5] {
         run(&mut s, "timeline.roll_to", json!({"position": position}));
         run(&mut s, "timeline.roll_to_end", json!({}));

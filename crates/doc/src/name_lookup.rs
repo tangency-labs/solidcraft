@@ -270,7 +270,10 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
         tied
     }
     let mut e = EdgeName::parse(name).ok()?;
-    let tied = e.faces.iter_mut().fold(false, |tied, f| untie(f) || tied);
+    let mut tied = false;
+    for f in &mut e.faces {
+        tied |= untie(f);
+    }
     tied.then_some(e)
 }
 
