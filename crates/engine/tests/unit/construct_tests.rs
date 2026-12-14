@@ -2910,3 +2910,89 @@ fn a_point_redefined_where_three_planes_meet_keeps_what_is_built_on_it() {
         assert!((p - origin).cross(dir).len() / dir.len() < 1e-3, "the axis through it follows: {origin:?} {dir:?}");
     }
 }
+
+/// #9015: a plane's offset or origin like `1 - w` reads the bare 1 in the design's unit, as a
+/// box's corner or an extrude's distance does. In an inch design with `w` at 0.2 in, `1 - w` is
+/// 0.8 in (20.32 mm), where it was 1 mm less 5.08 mm (-4.08 mm).
+#[test]
+fn a_planes_offset_or_origin_beside_a_parameter_is_in_the_designs_unit() {
+    let inch = || {
+        let mut s = crate::session();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        s
+    };
+    let mut s = inch();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "1 - w", "name": "Shelf"}));
+    let z = plane(&s, "Shelf").origin.z;
+    assert!((z - 20.32).abs() < 1e-9, "the offset plane is at z {z}");
+    // A sketch on XY offset by `1 - w`, and one on an explicit plane whose origin is at that height.
+    for plane in [json!({"plane": "XY", "offset": "1 - w"}), json!({"plane": {"origin": [0, 0, "1 - w"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})] {
+        let mut s = inch();
+        run(&mut s, "sketch.create", plane.clone());
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 1}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let low = m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+        assert!((low - 20.32).abs() < 1e-6, "{plane}: the sketch's block starts at z {low}");
+    }
+}
+
+/// #31221: a sketch on a box's top offset by `1 - w` in an inch design (`w` at 0.2 in): its face
+/// attachment status gives the plane where the sketch is built, 0.8 in (20.32 mm) above the top,
+/// not at the millimetre reading (-4.08 mm).
+#[test]
+fn a_sketch_on_a_face_offset_beside_a_parameter_reports_its_plane_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 1}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let corner = |i: usize, end: &str| m["bodies"][0]["bbox"][end][i].as_f64().unwrap_or(f64::NAN);
+    let top = corner(2, "max");
+    let at = [(corner(0, "min") + corner(0, "max")) / 2.0, (corner(1, "min") + corner(1, "max")) / 2.0, top];
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": at}, "offset": "1 - w", "project_edges": false}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let solidcraft_doc::FaceAttachmentStatus::Healthy { plane, .. } = s.placed_document().sketch_face_attachment(id, &s.model) else {
+        panic!("the sketch stays on the box's top")
+    };
+    let above = plane.origin.z - top;
+    assert!((above - 20.32).abs() < 1e-6, "the attachment's plane is {above} mm above the top");
+}
+
+/// #31221: `plane-offset-beside-parameter-0.62.0.sc`, saved by 0.62.0: an inch design with `w` at
+/// 0.2 in, a plane Shelf on XY offset by `1 - w`, and a 10 mm square sketched on XY offset by
+/// `1 - w`, extruded 1 in as Block. 0.62.0 read the bare 1 in millimetres: Shelf and Block's
+/// bottom at z -4.08 mm. A window shows that model at once and rebuilds the design beside itself.
+/// The rebuild must not keep that build's Shelf and sketch (their kernel results are numbered as
+/// this build's): it builds them at the inch reading (20.32 mm), so Block came out differently,
+/// the saved Block is kept and the open says so; Undo shows the rebuilt one. A script's open,
+/// which rebuilds first, says the same.
+#[test]
+fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plane-offset-beside-parameter-0.62.0.sc");
+    let low = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Block"]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let shown = low(&mut s);
+    assert!((shown + 4.08).abs() < 1e-6, "shown as saved at once: bottom at z {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block") && said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Shelf", "Sketch1", "Extrude1", "Remove Block", "Block Saved Model"], "{said}");
+    let z = plane(&s, "Shelf").origin.z;
+    assert!((z - 20.32).abs() < 1e-9, "Shelf is rebuilt at the inch reading: z {z}");
+    let kept = low(&mut s);
+    assert!((kept + 4.08).abs() < 1e-6, "Block as saved: bottom at z {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), 3);
+    let rebuilt = low(&mut s);
+    assert!((rebuilt - 20.32).abs() < 1e-6, "Block as rebuilt: bottom at z {rebuilt}");
+
+    let mut scripted = crate::session();
+    let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
+    assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
+}

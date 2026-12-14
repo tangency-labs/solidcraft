@@ -1,3 +1,4 @@
+#[cfg(feature = "solidcore")]
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
@@ -59,6 +60,7 @@ fn point(s: &Session, name: &str) -> Vec3 {
     solidcraft_doc::naming::named_face_point(&s.model.state(), None, name).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+#[cfg(feature = "solidcore")]
 /// A sheet's faces are named by the model, after what made each (#7990): a panel's faces after
 /// the feature that made it and the face of the rim it stands on (`F<flange>:top:F<base>:side:l2`,
 /// the right flange on the base's sketch line `l2`), a bend's after its panel's maker, a rim after
@@ -168,6 +170,7 @@ fn a_contour_flanges_first_leg_names_its_rims_as_the_others_do() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// `p` lies on face `face` of `body`, on its exact geometry: within rounding at the part's scale
 /// of the plane the face lies on, and inside the boundary its edges trace there (each a line,
 /// counted by crossings).
