@@ -38,9 +38,9 @@
     if (!ok) throw new Error(`check failed: ${what}`);
   }
 
-  function param(name: string, value: number | string): Param {
-    const expression = typeof value === "number" ? `${value} mm` : value;
-    const r = g.parameters.add({ name, expression });
+  function param(name: string, value: number | string, unit?: string): Param {
+    const expression = typeof value === "number" && !unit ? `${value} mm` : String(value);
+    const r = g.parameters.add(unit ? { name, expression, unit } : { name, expression });
     const v = typeof r?.value === "number" ? r.value : mmOf(expression);
     return new Param(name, expression, v);
   }
@@ -269,7 +269,8 @@
       if (c.command === "parameters.add") {
         const v = ident(c.params.name, used);
         vars["$" + c.params.name] = v;
-        out.push(`const ${v} = param(${lit(c.params.name)}, ${lit(c.params.expression)});`);
+        const u = c.params.unit && c.params.unit !== "mm" ? `, ${lit(c.params.unit)}` : "";
+        out.push(`const ${v} = param(${lit(c.params.name)}, ${lit(c.params.expression)}${u});`);
       } else if (c.command === "timeline.add") feats.push(Object.assign({}, c.params.feature, { __params: c.params.params }));
       else out.push(`cmd(${lit(c.command)}, ${lit(c.params)});`);
     }
@@ -304,7 +305,7 @@
         continue;
       }
       const code = f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
-        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : null;
+        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : f.type === "pattern" ? patternCode(f, val, names) : null;
       out.push(code ?? raw(f));
     }
     const m = g.inspect.measure({});
@@ -434,6 +435,18 @@
     const b = f.body ? `, body: ${lit(f.body)}` : "";
     const by = f.edge_names?.length ? ` // picks as first made; the fillet follows ${f.edge_names.length} edges by name` : "";
     return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)}${b} });${by}`;
+  }
+
+  function patternCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
+    const pt = f.pattern;
+    if (!pt || pt.type !== "circular" || !only(f, [...COMMON, "blend_copies_together", "features", "pattern"]) || !only(pt, ["angle", "axis", "count", "origin", "type"])) return null;
+    if (!f.features?.every((id: number) => names[id])) return null;
+    const axes: Record<string, number[]> = { X: [1, 0, 0], Y: [0, 1, 0], Z: [0, 0, 1] };
+    const at0 = (pt.origin ?? [0, 0, 0]).every((v: any) => v === 0);
+    const named = at0 ? Object.keys(axes).find((k) => axes[k].every((v, i) => v === pt.axis?.[i])) : undefined;
+    const axis = named ? lit(named) : lit({ origin: pt.origin, dir: pt.axis });
+    const ang = pt.angle && pt.angle !== "360 deg" ? `, angle: ${val(pt.angle)}` : "";
+    return `solid.pattern.circular({ name: ${lit(f.name)}, features: ${lit(f.features.map((id: number) => names[id]))}, axis: ${axis}, count: ${val(pt.count)}${ang} });`;
   }
 
   function chamferCode(f: any, val: (e: any) => string): string | null {

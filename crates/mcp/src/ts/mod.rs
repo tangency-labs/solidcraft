@@ -203,7 +203,7 @@ pub(crate) fn model_as_code(b: &mut dyn Backend, _a: &Map<String, Value>, opts: 
 pub(crate) const RUN_SCRIPT_DESCRIPTION: &str = "Run one TypeScript script inside SolidCraft (QuickJS; types are stripped, not checked) that \
 builds, measures and checks in one call. Every engine command is a function taking one object: `solid.box({...})`, \
 `sketch.point({...})`, `inspect.holes({})`, `cmd(\"id\", {...})`; it returns the command's result and throws on error. \
-Verbs (they emit native, associative features): `param(name, \"100 mm\" | 100)` -> Param (use it as a length: `length: span`); \
+Verbs (they emit native, associative features): `param(name, \"100 mm\" | 100, unit?: \"none\"|\"deg\")` -> Param (use it as a length: `length: span`); \
 `box(bodyName, {length, width, height, corner?: [x,y,z], center?, feature?})` -> Body; `body(name)` -> Body; \
 `Body.face(\"+z\"|\"-x\"|[x,y,z])` -> the one flat face furthest along that direction (none or a tie throws, naming the faces); \
 `Body.faceNamed(\"F1:+z\")`; `Body.measure()`; `Face.inset(d).corners().drillThrough({diameter, name?, sketch?})` -> Holes: one \
