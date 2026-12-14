@@ -465,6 +465,13 @@ fn quoted_flags_run_a_tool_as_the_booleans_do() {
         );
         let r = raw_tool(&mut s, "inspect_design", json!({"timeline": "yes"}));
         assert!(r.to_string().contains("`timeline` must be true, false or"), "{r}");
+        // `joints` had no such check: any word listed every joint.
+        for word in ["yes", "none", "off"] {
+            let r = raw_tool(&mut s, "inspect_design", json!({"joints": word}));
+            assert!(r.to_string().contains("`joints` must be true, false or"), "{word}: {r}");
+        }
+        let r = raw_tool(&mut s, "inspect_design", json!({"joints": " Summary "}));
+        assert!(!r.to_string().contains("`joints` must be"), "{r}");
     }
 }
 

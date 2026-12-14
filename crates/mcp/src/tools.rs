@@ -950,6 +950,15 @@ fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `joints` takes one word. Any other was read as the default and listed every joint, so a
+/// caller that wrote "none" or "yes" got an answer to a question it had not asked (#32363).
+fn joints_word(a: &Map<String, Value>) -> Result<(), String> {
+    if a.get("joints").and_then(Value::as_str).is_some_and(|w| !w.trim().eq_ignore_ascii_case("summary")) {
+        return Err("inspect_design: `joints` must be true, false or \"summary\"".into());
+    }
+    Ok(())
+}
+
 /// `inspect_design`'s `bodies` argument without compact output.
 const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\": only the body names, nothing measured; false: no bodies";
 
@@ -1172,7 +1181,13 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     // gets its quoted booleans read here.
     let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
         let mut args = args.clone();
-        solidcraft_mcp_server::read_quoted_booleans(&tool_definitions_with(opts), name, &mut args);
+        // A plugin's tool is not among the built-in ones: its own entry says which are flags.
+        let definitions = if crate::plugin_tools::is_plugin_tool(name) {
+            crate::plugin_tools::definition_for(b, name).into_iter().collect()
+        } else {
+            tool_definitions_with(opts)
+        };
+        solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
         args
     });
     let args = read.as_ref().unwrap_or(args);
@@ -1683,6 +1698,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
             let params = inspect_params(a, measure, &["timeline", "bodies"]);
             inspect_words(&params, false)?;
+            joints_word(a)?;
             let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
@@ -2315,6 +2331,7 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
     inspect_words(&p, true)?;
+    joints_word(a)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
@@ -2414,7 +2431,8 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
         Some(Value::Bool(false)) => return,
         Some(Value::Bool(true)) => false,
         Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("summary") => true,
-        // Anything else: as the default, every joint.
+        // A word other than "summary" was refused by `joints_word`; a number or a list is
+        // refused by the argument check.
         Some(_) => false,
     };
     let filtered = if summary { exec(b, "joint.inspect", json!({"exclude_rigid_groups": true})).ok() } else { None };
