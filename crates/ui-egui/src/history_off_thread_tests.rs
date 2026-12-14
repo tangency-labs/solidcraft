@@ -1658,6 +1658,38 @@ fn a_checkpoint_taken_and_restored_in_one_batch_is_computed_ahead() {
     assert_eq!(history, twin_history, "the same history");
 }
 
+/// #32460: a batch that starts with readings answered on a copy of their own, a checkpoint taken
+/// among them, then goes back to that checkpoint in a later step has the restore computed ahead
+/// too: the copy that computes the steps after the readings takes a checkpoint for each one they
+/// took, so the restore finds it there. That copy only moved its next checkpoint id past them: the
+/// restore failed on it, which ended what it computed ahead, and the window thread evaluated the
+/// steps after it. The reply, the design and the history are those of the batch run at once on the
+/// window thread.
+#[test]
+fn a_checkpoint_taken_among_the_first_readings_and_restored_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "inspect.clearance", "params": {}},
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
 fn feature_ids(h: &Harness) -> Vec<u64> {
     h.app.session.doc.features.iter().map(|f| f.id).collect()
 }
