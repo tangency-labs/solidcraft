@@ -136,6 +136,12 @@ impl Session {
     /// a flat-back pattern, drafted whole, with nothing to split. False when either can't be
     /// read, or the plane crosses the body or misses it. `editing`, the Parting Draft being
     /// edited: its body is read as it was before it (a split renamed it).
+    ///
+    /// `plane` is read as it is, in the active component's frame: it must already be mapped, as
+    /// the command maps a construction plane of another (moved) component before it records it
+    /// (`construction_planes_in_frame`). A raw name of another component's construction plane is
+    /// read in that component's own frame, which is not where the view shows it; a plane picked
+    /// in the view goes through [`Session::parting_draft_flat_back_shown`].
     pub fn parting_draft_flat_back(&self, plane: &Value, body: Option<&str>, editing: Option<u64>) -> bool {
         let Ok(plane) = super::features::plane_param_named(self, Some(plane), "solid.parting_draft", "plane") else { return false };
         let (vals, _) = self.doc.param_values();

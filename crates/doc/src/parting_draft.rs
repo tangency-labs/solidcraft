@@ -976,4 +976,43 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// Each kernel cause a draft of one side is refused with reads as its advice, by method: the
+    /// typed cause (`OffsetCause`, as the kernel-api maps it), never the words. A refusal with no
+    /// cause, or a cause a method has no advice for, is passed on as the kernel's.
+    #[test]
+    fn each_kernel_cause_reads_as_its_method_s_advice() {
+        use kernel::OffsetCause as Cause;
+        let refused = |cause: Option<Cause>| kernel::KernelError::Wrapper {
+            call: "SMLib draft: operation".into(),
+            error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
+            note: String::new(),
+        };
+        let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept) {
+            DocError::Invalid(words) => words,
+            other => panic!("{cause:?} {method:?}: {other:?}"),
+        };
+        for closes in [Cause::FaceCloses, Cause::EdgeVanishes] {
+            assert!(says(closes, PartingMethod::Shrink, "").contains("with Shrink: a wall narrows to nothing"));
+            assert!(says(closes, PartingMethod::Enlarge, "F4:side").contains("past a face kept with its taper beside it (F4:side)"));
+            assert!(says(closes, PartingMethod::Enlarge, "").contains("can't close the drafted walls"));
+        }
+        assert!(says(Cause::FailsCheck, PartingMethod::Shrink, "").contains("either a wall narrows to nothing"));
+        for gap in [Cause::LoopGap, Cause::NotManifold] {
+            assert!(says(gap, PartingMethod::Enlarge, "").contains("can't close the drafted walls"));
+        }
+        assert!(says(Cause::LoopsCross, PartingMethod::Enlarge, "").contains("grown walls run into each other"));
+        // no advice for these: the kernel's own error, unchanged
+        for (cause, method) in [
+            (Some(Cause::FailsCheck), PartingMethod::Enlarge),
+            (Some(Cause::LoopGap), PartingMethod::Shrink),
+            (Some(Cause::NotManifold), PartingMethod::Shrink),
+            (Some(Cause::LoopsCross), PartingMethod::Shrink),
+            (None, PartingMethod::Enlarge),
+        ] {
+            assert!(matches!(refusal(refused(cause), method, "Part", ""), DocError::Kernel(e) if e == refused(cause)), "{cause:?} {method:?}");
+        }
+        let plain = kernel::KernelError::Failed("draft: refused".into());
+        assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", ""), DocError::Kernel(e) if e == plain));
+    }
 }
