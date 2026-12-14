@@ -950,6 +950,15 @@ fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `joints` takes one word. Any other was read as the default and listed every joint, so a
+/// caller that wrote "none" or "yes" got an answer to a question it had not asked (#32363).
+fn joints_word(a: &Map<String, Value>) -> Result<(), String> {
+    if a.get("joints").and_then(Value::as_str).is_some_and(|w| !w.trim().eq_ignore_ascii_case("summary")) {
+        return Err("inspect_design: `joints` must be true, false or \"summary\"".into());
+    }
+    Ok(())
+}
+
 /// `inspect_design`'s `bodies` argument without compact output.
 const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\": only the body names, nothing measured; false: no bodies";
 
@@ -1168,6 +1177,20 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     if ctx.is_cancelled() {
         return text_result(&Value::String(format!("cancelled: `{name}` was cancelled by client")), true, opts);
     }
+    // A caller that did not come through the server's own check (the in-app assistant, a test)
+    // gets its quoted booleans read here.
+    let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
+        let mut args = args.clone();
+        // A plugin's tool is not among the built-in ones: its own entry says which are flags.
+        let definitions = if crate::plugin_tools::is_plugin_tool(name) {
+            crate::plugin_tools::definition_for(b, name).into_iter().collect()
+        } else {
+            tool_definitions_with(opts)
+        };
+        solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
+        args
+    });
+    let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
@@ -1632,10 +1655,6 @@ fn measure_params(a: &Map<String, Value>) -> Value {
 /// given, so an app from before them is asked as it always was.
 fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value {
     let mut p = pick(a, keys);
-    // Some models quote the flag because `bodies` also takes "names". Keep document.inspect strict.
-    if let Some(flag) = p.get("bodies").and_then(Value::as_str).and_then(|s| s.parse::<bool>().ok()) {
-        p["bodies"] = Value::Bool(flag);
-    }
     p["measure"] = json!(measure);
     p
 }
@@ -1679,6 +1698,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
             let params = inspect_params(a, measure, &["timeline", "bodies"]);
             inspect_words(&params, false)?;
+            joints_word(a)?;
             let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
@@ -2213,6 +2233,29 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
     }
 }
 
+/// `args` as tool `name` takes them, a quoted boolean read as the boolean
+/// ([`solidcraft_mcp_server::read_quoted_booleans`]), when its schema accepts them.
+pub(crate) fn checked_arguments(opts: Options, name: &str, mut args: Value) -> Option<Value> {
+    let defs = tool_definitions_with(opts);
+    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+    solidcraft_mcp_server::check_arguments(&defs, name, &args).ok().map(|()| args)
+}
+
+/// A step that names a tool, with the quoted booleans in its `params` read as that tool's own
+/// call reads them. `None`: the step has none, or names no tool, and goes as it is.
+fn step_with_booleans(step: &Value, opts: Options, defs: &mut Option<Vec<Value>>) -> Option<Value> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
+    let params = step.get("params").filter(|p| solidcraft_mcp_server::has_quoted_boolean(p))?;
+    if tool.contains('.') || !TOOL_STEPS.contains(&tool) {
+        return None;
+    }
+    let mut params = params.clone();
+    solidcraft_mcp_server::read_quoted_booleans(defs.get_or_insert_with(|| tool_definitions_with(opts)), tool, &mut params);
+    let mut step = step.clone();
+    step.as_object_mut()?.insert("params".into(), params);
+    Some(step)
+}
+
 /// A step that names a tool takes that tool's arguments as its `params`, so they are checked
 /// against the tool's schema (`defs`) as the tool's own call checks them. Unchecked, the mapping
 /// in [`batch_step`] dropped what it did not know and the step ran without it: a `call_command`
@@ -2288,6 +2331,7 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
     inspect_words(&p, true)?;
+    joints_word(a)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
@@ -2387,7 +2431,8 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
         Some(Value::Bool(false)) => return,
         Some(Value::Bool(true)) => false,
         Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("summary") => true,
-        // Anything else: as the default, every joint.
+        // A word other than "summary" was refused by `joints_word`; a number or a list is
+        // refused by the argument check.
         Some(_) => false,
     };
     let filtered = if summary { exec(b, "joint.inspect", json!({"exclude_rigid_groups": true})).ok() } else { None };
@@ -2859,6 +2904,8 @@ fn batch_run(
     // The tools' schemas, built when the first step names a tool.
     let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
+        let read = step_with_booleans(step, opts, &mut tool_defs);
+        let step = read.as_ref().unwrap_or(step);
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {

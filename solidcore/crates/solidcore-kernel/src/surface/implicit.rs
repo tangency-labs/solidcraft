@@ -2114,7 +2114,8 @@ fn insertion_levels(p: usize, q: usize) -> usize {
 /// The `n` of [`off_surface_bound`]'s `γ_n`: `8 L + 16`, `L` the [`insertion_levels`]
 /// (eight roundings a level, one for the size's feedback, eight for the coefficients'
 /// scale, the rest spare).
-fn rounding_index(p: usize, q: usize) -> usize {
+#[must_use]
+pub fn rounding_index(p: usize, q: usize) -> usize {
     insertion_levels(p, q).saturating_mul(8).saturating_add(16)
 }
 
@@ -2122,7 +2123,8 @@ fn rounding_index(p: usize, q: usize) -> usize {
 /// origin `origin`: `(max |H|∞ + |O|∞ W_max, W_max)` over its homogeneous points `H`
 /// (stored weighted when rational) and weights `W` (1 when not rational); `None` when a
 /// value is not finite.
-fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64, f64)> {
+#[must_use]
+pub fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64, f64)> {
     let mut hmax = 0.0_f64;
     let mut wmax = 0.0_f64;
     for c in net.rows().flatten() {
@@ -3471,7 +3473,7 @@ impl AnalyticSupport {
             Err(e) if e.is_unported_or_cancelled() => return surface,
             _ => {}
         }
-        // a cylinder or cone the recognised parametrisation does not prove, read again off
+        // a cylinder, cone or sphere the recognised parametrisation does not prove, read again off
         // the form about the support's own axis (#3383, #3381)
         if implicit_ok {
             if let Some(about) = self.proved_about_axis(k, &form)? {
@@ -3559,10 +3561,10 @@ impl AnalyticSupport {
         Err(not_form())
     }
 
-    /// A cylinder or cone read off `form` about this support's own axis ([`Reading::AboutAxis`]),
+    /// A cylinder, cone or sphere read off `form` about this support's own axis ([`Reading::AboutAxis`]),
     /// trying [`exact_form_converter`] when unequal interior double knots cause the uniform polar
-    /// converter to miss [`evaluates_as`]. Returns `Ok(None)` when this support is not a cylinder
-    /// or cone, or neither reading proves [`evaluates_as`].
+    /// converter to miss [`evaluates_as`]. Returns `Ok(None)` when this support is not one
+    /// of these, or neither reading proves [`evaluates_as`].
     fn proved_about_axis(&self, k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
         if !self.reads_about_axis() {
             return Ok(None);
@@ -3585,9 +3587,13 @@ impl AnalyticSupport {
     }
 
     /// Whether [`Self::build`] and [`Self::place_on`] read this support's parametrisation off its
-    /// form about its own axis where the recognised one does not prove it: a cylinder or a cone.
+    /// form about its own axis where the recognised one does not prove it: a cylinder, a cone or
+    /// a sphere.
     const fn reads_about_axis(&self) -> bool {
-        matches!(self, Self::Cylinder { .. } | Self::Cone { .. })
+        matches!(
+            self,
+            Self::Cylinder { .. } | Self::Cone { .. } | Self::Sphere { .. }
+        )
     }
 
     /// The placement's axes as stored: unit and square to rounding (8 ulps).
@@ -3600,6 +3606,108 @@ impl AnalyticSupport {
             | Self::Torus { placement, .. } => placement,
         };
         axes_are_orthonormal(p.x_axis(), p.y_axis())
+    }
+
+    /// This support, a label's own numbers, on the face's NURBS form `form`, for a reader that
+    /// works a surface back out of the form (as SMLib's flat arrays are read) and has `found` that
+    /// one, where such a reader needs the label: `found` is missing, or the form does not prove it
+    /// ([`Self::proved_on`]: the form lies on it and it evaluates as the form).
+    ///
+    /// A surface worked back out of its form is good only to the form's rounding over the square
+    /// of the arc it shows. A 1.2 degree arc of a tube of radius 13.7 comes back 3e-10 to 5e-10
+    /// off the form it was found in, which a body's own check then refuses, and under about 0.3
+    /// degrees none is found; a patch of 1.1 by 1.6 degrees of a sphere of radius 35.6 came back
+    /// up to 8e-11 off (#31382). The label's numbers are the ones the surface was made with. They
+    /// are taken as the record's reader takes a label ([`crate::surface::face_surface`], owner
+    /// 22254): where the kernel proves the form on them ([`Self::build`]).
+    ///
+    /// A sphere's or torus's form can start at another meridian than the label's frame (a face cut
+    /// to a part of the sweep keeps the whole surface's frame): where the label does not prove as
+    /// it stands, it is tried with its frame turned about its own axis onto the form's first
+    /// meridian, where the surface found has its frame too.
+    ///
+    /// A form can lie on the label and still miss its parametrisation by a little more than
+    /// rounding: one cut out of a surface carried far past its source has the source's rounding,
+    /// grown, in its weights (a patch of 0.35 degrees, 1.5e-12 off at its middle, where the
+    /// sphere found was 2.4e-10 off). Where it proves neither, the label's surface is taken if the
+    /// form lies on it and it evaluates nearer the form than `found`.
+    ///
+    /// `None` where the form proves `found` (the reader keeps `found`, to the last bit) and
+    /// where the label gives the reader no surface by the above.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::proved_on`]. From the proof of the label only an unported path or a
+    /// cancellation ([`SolidError::is_unported_or_cancelled`]): a label its form does not prove
+    /// is no surface, as it is none for the record's reader.
+    pub fn build_unless_found_stands(
+        &self,
+        k: &Kernel,
+        form: &BSplineSurface,
+        found: Option<&Surface>,
+    ) -> Result<Option<Surface>> {
+        if let Some(found) = found {
+            if Self::proved_on(k, found, form)? {
+                return Ok(None);
+            }
+        }
+        match self.build(k, form.copy()) {
+            Ok(own) => return Ok(Some(own)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        let turned = match self.turned_onto(k, form) {
+            Ok(Some(turned)) => turned,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        match turned.build(k, form.copy()) {
+            Ok(own) => return Ok(Some(own)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        // the form proves neither, but lies on the label: the nearer of the two
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if !lies_on(form, &turned.implicit())? {
+            return Ok(None);
+        }
+        let own = match turned.on_form(k, form, Reading::AboutAxis) {
+            Ok(own) => own,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        match (
+            evaluation_margin(k, &own, form)?,
+            evaluation_margin(k, found, form)?,
+        ) {
+            (Some(label), Some(fitted)) if label < fitted => Ok(Some(own)),
+            _ => Ok(None),
+        }
+    }
+
+    /// This sphere or torus with its frame turned about its own axis so that x points at
+    /// `form`'s first meridian ([`Torus::conventions_on`]); `None` for another kind, or where
+    /// the form gives no reading.
+    fn turned_onto(&self, k: &Kernel, form: &BSplineSurface) -> Result<Option<Self>> {
+        let (placement, major, minor) = match *self {
+            Self::Sphere { placement, radius } => (placement, 0.0, radius),
+            Self::Torus {
+                placement,
+                major_radius,
+                minor_radius,
+            } => (placement, major_radius, minor_radius),
+            _ => return Ok(None),
+        };
+        let Some(read) = Torus::conventions_on(k, &placement, major, minor, form)? else {
+            return Ok(None);
+        };
+        let mut turned = *self;
+        if let Self::Sphere { placement: p, .. } | Self::Torus { placement: p, .. } = &mut turned {
+            *p = Axis2Placement::new(placement.origin(), read.x, read.y);
+        }
+        Ok(Some(turned))
     }
 
     /// The largest ratio, over the form's Greville points, of this support's analytic
@@ -3642,8 +3750,8 @@ impl AnalyticSupport {
     /// this support's own numbers and `form` as its NURB ([`Self::build`] after its checks of
     /// the point set, before the parametrisation's). A cylinder, cone or sphere takes the
     /// parametrisation the kernel recognises in `form`; a torus's is read off `form` about
-    /// this support's own axis ([`Torus::of_support`]). With [`Reading::AboutAxis`] a cylinder
-    /// or cone is read off `form` about the support's own axis too ([`cone_conventions_on`],
+    /// this support's own axis ([`Torus::of_support`]). With [`Reading::AboutAxis`] a sphere is
+    /// read about its own centre the same way ([`Sphere::of_support`]), and a cylinder or cone is read off `form` about the support's own axis too ([`cone_conventions_on`],
     /// [`sweep_about`]), with the sweep converter on the support's own circle
     /// ([`own_converter`]).
     fn on_form(&self, k: &Kernel, form: &BSplineSurface, reading: Reading) -> Result<Surface> {
@@ -3659,6 +3767,13 @@ impl AnalyticSupport {
         } = *self
         {
             return Torus::of_support(k, placement, major_radius, minor_radius, &form)?
+                .map(Surface::from)
+                .ok_or_else(not_form);
+        }
+        // a sphere's support says where its centre is: read about it, nothing is fitted either
+        // (a patch that shows a degree or two does not fix its circles, #31382)
+        if let (Reading::AboutAxis, Self::Sphere { placement, radius }) = (reading, *self) {
+            return Sphere::of_support(k, placement, radius, &form)?
                 .map(Surface::from)
                 .ok_or_else(not_form);
         }
@@ -3780,7 +3895,7 @@ enum Reading {
     /// The one the kernel recognises in the form ([`recognise`]), a torus's read about its
     /// axis.
     Recognised,
-    /// For a cylinder or cone, the one read off the form about the support's own axis.
+    /// For a cylinder, cone or sphere, the one read off the form about the support's own axis.
     AboutAxis,
 }
 

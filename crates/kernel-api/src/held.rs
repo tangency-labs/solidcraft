@@ -280,6 +280,15 @@ pub trait HeldQueries {
     /// As [`HeldQueries::ray`], answering what it can: every meeting it is sure of, nearest
     /// first, and the first face it could not test, if any.
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
+
+    /// Whether cylinder face `face`'s parameters put the angle round its axis in `v` and its
+    /// axial coordinate in `u`. `None` when `face` is not a cylinder or cannot be read.
+    fn cylinder_angle_in_v(&self, face: u64) -> Option<bool>;
+
+    /// The axial extent of cylinder face `face`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm, with whether every edge met `tolerance`
+    /// ([`crate::Queries::query_cylinder_axial_extent`]).
+    fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<crate::query::AxialExtent>;
 }
 
 /// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
