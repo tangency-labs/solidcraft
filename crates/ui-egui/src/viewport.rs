@@ -11401,10 +11401,8 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     if ss.sketch.view.no_snap {
         return Some((lp, None));
     }
-    // On a crossing of the grid the user can see when the pointer is near one, on the finer
-    // lattice between the crossings otherwise (#7114).
-    // The crossing of the drawn grid's lines takes the pointer when the pointer means one; with
-    // the preference off the point lands on the finer lattice only, as before (#7114).
+    // On the lines the grid draws. The lattice is that same step, so a point between crossings
+    // lands on the nearest line. With the preference off the point still uses that step (#7114).
     if app.preferences.sketch_snap_to_visible_grid {
         Some((solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None))
     } else {

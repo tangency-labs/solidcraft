@@ -145,6 +145,7 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
     let steps = grid_step_ladder(ladder, scale);
     let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
     let grid_ctx = GridDrawContext { ladder, viewport_height_px: viewport_px };
+    // The rung the pull starts on is the step of the lines on screen.
     let snap_mm = manipulator_snap_step(app.cam.half_height(), grid_ctx);
     app.viewport.drag_extrude.gesture = Some(Gesture {
         press: at,

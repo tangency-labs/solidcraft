@@ -930,9 +930,7 @@ fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
 
 /// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
 /// the first the view hears of it, with no hover before it to put the stem's grab under it.
-/// The distance keeps that offset. The arrow snaps to the fine lattice, one radix below the
-/// grid's minor (`grid_step` / N). 10.3 mm already sits on that lattice, so adding the pointer's
-/// travel stays there.
+/// The distance keeps that offset, then snaps to the lines on screen (the drawn grid step).
 #[test]
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let mut h = make(json!({"distance":10.3}));
@@ -959,15 +957,15 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
     let ctx = solidcraft_engine::view::GridDrawContext::default();
     let hh = h.app.cam.half_height();
-    let (minor, _) = ctx.grid_step(hh);
-    let lattice = minor / f64::from(ctx.ladder.uniform_factor().max(2));
-    let start = 10.3;
-    let travel = 5.0;
-    assert!((crate::canvas::snap_step(hh, ctx) - lattice).abs() < 1e-9, "the arrow snaps to the fine lattice");
-    assert!(((start / lattice).round() * lattice - start).abs() < 1e-6, "the starting distance is already on the fine lattice");
+    let (drawn, lattice) = solidcraft_engine::view::sketch_grid_step_with(hh, ctx);
+    let step = crate::canvas::snap_step(hh, ctx);
+    assert!((step - drawn).abs() < 1e-9 && (lattice - drawn).abs() < 1e-9, "half height {hh}: snap {step}, drawn {drawn}, lattice {lattice}");
+    // The press is 4 mm along an arrow of 10.3 mm and the release is at 9 mm, so the stem's
+    // offset keeps 15.3 mm, and that snaps to the drawn step.
+    let kept = 10.3 + (9.0 - 4.0);
     let end = dialog_distance(&h);
-    assert!((end - (start + travel)).abs() < 1e-6, "the stem keeps the offset: {start} plus {travel} mm is {end}");
-    assert!(((end / lattice).round() * lattice - end).abs() < 1e-6, "the distance lands on the fine lattice of {lattice} mm");
+    let on_lines = (kept / step).round() * step;
+    assert!((end - on_lines).abs() < 1e-6, "half height {hh}: distance {end}, {kept} snapped to the {step} mm lines is {on_lines}");
 }
 
 #[test]
