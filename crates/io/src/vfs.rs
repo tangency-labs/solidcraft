@@ -1087,7 +1087,7 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
 /// The folders installed fonts are looked up in (#29975): the system's, the user's and the
 /// ones `SOLIDCRAFT_FONT_DIRS` names. Single files in that list are not granted.
 fn installed_font_dirs() -> Vec<std::path::PathBuf> {
-    solidcraft_doc::sketch::font_dirs().into_iter().filter(|d| d.is_dir()).collect()
+    solidcraft_doc::sketch::font_folders().into_iter().filter(|d| d.is_dir()).collect()
 }
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
@@ -2201,32 +2201,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// An agent reads the fonts installed on this computer, on every system (#29975).
+    /// An agent reads the fonts of the font folders, on every system (#29975). The folder is
+    /// named in a process of its own, so no other test sees the variable.
     #[test]
-    fn an_agent_reads_an_installed_font() {
-        let mut folders = super::installed_font_dirs();
-        let mut font = None;
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    folders.push(path);
-                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttf")) {
-                    font = Some(path);
-                }
-            }
-            if font.is_some() {
-                break;
-            }
+    fn an_agent_reads_a_font_from_a_font_folder() {
+        const CHILD: &str = "SOLIDCRAFT_TEST_FONT_FOLDER";
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let font = std::path::Path::new(&folder).join("Copy.ttf");
+            super::install_checks();
+            super::scoped(Some(super::PathScope::new([])), || {
+                let read = solidcraft_doc::sketch::font_data(Some(&font.to_string_lossy()));
+                assert!(read.is_ok(), "{font:?}: {:?}", read.err());
+                assert!(super::check(&font.to_string_lossy()).is_err());
+            });
+            return;
         }
-        // A machine with no installed TrueType font has nothing to read.
-        let Some(font) = font else { return };
-        super::install_checks();
-        super::scoped(Some(super::PathScope::new([])), || {
-            let read = solidcraft_doc::sketch::font_data(Some(&font.to_string_lossy()));
-            assert!(read.is_ok(), "{font:?}: {:?}", read.err());
-            assert!(super::check(&font.to_string_lossy()).is_err());
-        });
+        let root = super::temp_dir().join(format!("solidcraft-agent-font-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Copy.ttf"), include_bytes!("../../sketch/assets/fonts/liberation-sans/LiberationSans-Regular.ttf")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("an_agent_reads_a_font_from_a_font_folder")
+            .env("SOLIDCRAFT_FONT_DIRS", &root)
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
     }
 
     /// The font file a design's sketch text names follows the same rule.
