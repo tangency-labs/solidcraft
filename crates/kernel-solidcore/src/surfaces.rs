@@ -940,8 +940,17 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 
 /// A body with some of its faces (indices in its face order) taken away and the gap left open: a
 /// surface body of the faces left. Deleting every face is refused. The history is over `[body]`:
-/// each face left is the body's.
+/// each face left is the body's. The lines the body's faces were split along on purpose stay, as
+/// through a healed delete, so the pieces of another split face stay apart through a further
+/// Delete Face.
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    Ok(faces_taken_away(body, faces)?.inherit_split_lines(&[body]))
+}
+
+/// [`remove_faces`] without the body's split lines: for a step inside another operation whose
+/// body carries lines that operation does not keep (a Surface Trim's split, whose new edges are
+/// its cut, not lines split on purpose).
+pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     body.require_brep("Delete Face")?;
     crate::checks::remove_faces(faces)?;
     // Solidcore's operation, on its own form of the body.
