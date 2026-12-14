@@ -13773,6 +13773,21 @@ fn issue_32157_thin_spherical_shell_passes_inner_shell_check() {
                 Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
             }
         }
+        // Control: a ball 0.000005 larger than the void puts the two faces within one face's
+        // tolerance band (5e-6 < 1e-5), so it must still not be accepted as a valid thin shell.
+        let center = [20_000.0; 3];
+        let block = make_box([0.0; 3], [40_000.0; 3]).unwrap();
+        let void = make_sphere(center, 10_000.0).unwrap();
+        let hollow = boolean(block, void, BooleanOp::Subtract).unwrap().unwrap();
+        let too_close_ball = make_sphere(center, 10_000.0 + 0.000005).unwrap();
+        if let Ok(Some(res)) = boolean(hollow, too_close_ball, BooleanOp::Intersect) {
+            let chk = res.check(CheckLevel::All).unwrap();
+            if chk.is_valid() {
+                failures.push(format!(
+                    "dr=0.000005 all_on={all_on}: expected invalid/refused shell, got valid body"
+                ));
+            }
+        }
     }
     all_fixes();
     assert!(
