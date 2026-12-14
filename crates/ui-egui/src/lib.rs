@@ -4382,6 +4382,13 @@ impl SolveApp {
         if self.editing_state.is_some() || self.dialog.as_ref().is_some_and(|d| d.editing.is_some()) {
             dialogs::cancel(self);
         }
+        // An open Appearance dialog no longer owns the top of the history: its Cancel must not
+        // undo the user's own step (#25482).
+        if let Some(d) = &mut self.dialog
+            && let dialogs::Kind::Appearance(k) = &mut d.kind
+        {
+            dialogs_appearance::history_moved(k);
+        }
         Ok(())
     }
 

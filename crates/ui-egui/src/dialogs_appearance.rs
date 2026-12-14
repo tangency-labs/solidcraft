@@ -493,6 +493,16 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     });
 }
 
+/// Undo, Redo or a timeline move with the dialog open: the live preview is no longer the last
+/// step, so neither Cancel nor the next preview may undo it, and the look is previewed again only
+/// after it is edited.
+pub(crate) fn history_moved(k: &mut Ap) {
+    k.live = false;
+    k.applied = None;
+    k.failed_preview = None;
+    k.touched = false;
+}
+
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
     revert_live(app, k);
@@ -1603,6 +1613,56 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.session.doc.appearances.faces.iter().map(|f| f.look.color).collect::<Vec<_>>(), vec![[10, 20, 30]]);
         assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
+    /// Undo with the dialog open takes back the live preview; the dialog then no longer counts it
+    /// as its own, so neither Cancel nor a new target undoes the user's step below it.
+    #[test]
+    fn undo_under_a_live_preview_leaves_the_users_history_to_cancel_and_target_changes() {
+        // Body1 and Body2 are the user's steps; Body1 is previewed red, then Undo takes the preview back.
+        fn previewed_then_undone() -> (crate::scenario::Harness, usize) {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Body2"})).unwrap();
+            let before = h.app.session.undo.len();
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let mut d = h.app.dialog.take().unwrap();
+            d.pick(&h.app.session, Sel::Body { name: "Body1".into() });
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            k.color = [200, 30, 30];
+            k.touched = true;
+            h.app.dialog = Some(d);
+            h.frames(2);
+            assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([200, 30, 30]));
+            assert_eq!(h.app.session.undo.len(), before + 1);
+            h.app.start("edit.undo");
+            h.frames(8);
+            assert!(h.app.dialog.is_some(), "Undo leaves the Appearance dialog open");
+            assert!(h.app.session.doc.appearances.bodies.is_empty(), "Undo took the preview back");
+            assert_eq!(h.app.session.undo.len(), before);
+            (h, before)
+        }
+        let kept =
+            |h: &crate::scenario::Harness, before: usize| h.app.session.undo.len() == before && h.app.session.model.state().body("Body2").is_some();
+
+        // Cancel after Undo: Body2 stays.
+        let (mut h, before) = previewed_then_undone();
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(8);
+        assert!(kept(&h, before), "Cancel undid the user's Body2 ({} steps, {} before)", h.app.session.undo.len(), before);
+
+        // Another target after Undo: no preview replaces the undone one by undoing again.
+        let (mut h, before) = previewed_then_undone();
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Body2".into() });
+        h.app.dialog = Some(d);
+        h.frames(8);
+        assert!(kept(&h, before), "a target change undid the user's Body2 ({} steps, {} before)", h.app.session.undo.len(), before);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(8);
+        assert!(kept(&h, before));
     }
 
     #[test]
