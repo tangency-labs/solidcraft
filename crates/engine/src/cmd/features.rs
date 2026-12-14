@@ -5430,10 +5430,12 @@ impl Session {
         let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
-        // An edited Pattern's copies are planned on the model as it is just before it, with only
-        // the Moves before it, as its replay places them; the end of the timeline holds what comes
-        // after it (a body moved into a component).
-        let copier = editing.and_then(|id| self.doc.feature_index(id));
+        // An edited Pattern's feature copies are planned on the model as it is just before it, with
+        // only the Moves before it, as its replay places them; the end of the timeline holds what
+        // comes after it (a body moved into a component). Copied bodies stay on the model the
+        // bodies and their placements were resolved in, the current one (#32379 review): a body
+        // moved into a component later is found there by its placement, and not before.
+        let copier = editing.filter(|_| bodies.is_empty()).and_then(|id| self.doc.feature_index(id));
         let state = match editing {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),

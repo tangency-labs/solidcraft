@@ -398,3 +398,89 @@ fn an_edited_patterns_markers_ignore_a_body_transfer_after_it() {
     xs.dedup();
     assert_eq!(xs, vec![0.0]);
 }
+
+/// #32379 review: a body transfer of another body between the hole and its Mirror leaves the
+/// plate's Move to carry the copy. The hole at x = 20 on the plate is at x = -30 after the plate's
+/// Move by -50; a second body is then moved into a component, and the hole is mirrored over YZ:
+/// the copy is at x = +30. Before, any transfer between them turned the carry off, so the copy
+/// was the image of the drawn hole, at x = -20.
+#[test]
+fn a_transfer_of_another_body_leaves_the_mirrored_copy_carried() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
+    let other = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.move_bodies", json!({"bodies": [other], "component": "Part"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
+
+/// #32379 review: a new body's copies follow its own Moves, whatever other bodies stand beside it.
+/// The box drawn at x = 15..25 is moved by +10 while a second box stays where it is; the Mirror
+/// of the box feature over YZ is at x = -35..-25. Before, the box's scope was every body there,
+/// whose Moves differ, so the carry was turned off and the copy was at x = -25..-15.
+#[test]
+fn a_new_bodys_mirror_follows_its_own_move_beside_a_body_that_stays() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [15, -5, 0], "length": 10, "width": 10, "height": 10}));
+    let moved = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let boxed = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.move", json!({"bodies": [moved], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [boxed], "plane": "YZ"}));
+    let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert!((min_x(&s, &image) + 35.0).abs() < 1e-6, "{}", min_x(&s, &image));
+}
+
+/// #32379 review: a Pattern spaced to a reference measures from where the Moves carried its seed.
+/// The hole drawn at x = 20 is at x = -30 after the plate's Move by -50; two copies toward the
+/// plate's right edge (x = 50), 10 mm short of it, put the second at x = 40. Before, the spacing
+/// was measured from the drawn hole (20 mm) and then carried by -50, so the copy was at x = -10.
+#[test]
+fn a_reference_spaced_pattern_after_a_move_measures_from_the_moved_seed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "reference1": {"edge": [50, 20, 10]}, "offset1": 10}),
+    );
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [40.0, 20.0]]);
+}
+
+/// #32379 review: the nested case of `a_mirror_of_a_mirrored_moved_copy_is_the_image_of_where_the_copy_is`
+/// in a component turned a quarter turn about Z, so the inner copier's rewind and the outer carry
+/// are both taken into the root's frame. In the component a box at local x = -5..5 is copied +20
+/// along local X, the copy mirrored over the local YZ (local x = -25..-15), and all three bodies
+/// moved +10 along local X (the image at local x = -15..-5). Turned, the image is at world
+/// y = -15..-5. Mirroring the inner Mirror over the root's XZ puts its copy at world y = 5..15.
+#[test]
+fn a_nested_mirror_in_a_turned_component_is_the_image_of_where_the_copy_is() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    let occ = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
+    let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Body1", copy, image], "translate": [10, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": ["Mirror1"], "plane": "XZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 1);
+    let mirrored = st.bodies.last().map(|b| b.name.clone()).unwrap();
+    // the copy's centre in the world, wherever the copy is kept
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": [mirrored]}));
+    let centre = &measured["bodies"][0]["center_of_mass"];
+    let (x, y) = (centre[0].as_f64().unwrap_or(f64::NAN), centre[1].as_f64().unwrap_or(f64::NAN));
+    assert!(x.abs() < 1e-6 && (y - 10.0).abs() < 1e-6, "{x}, {y}: {measured}");
+}

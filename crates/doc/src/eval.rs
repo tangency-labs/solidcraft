@@ -24094,16 +24094,19 @@ fn pattern_seed_center(
             if src.suppressed || matches!(src.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) {
                 continue;
             }
+            // Where the Moves after it carried it, as its copies are (#32379 review): a seed
+            // drawn at X = 20 and moved by -50 is measured from X = -30.
+            let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
                 for spot in spots {
-                    bounds.add(spot.at);
+                    seed.add(spot.at);
                 }
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
                 // A rib is built against the bodies its sketch's frame shows, as its copies are.
                 let shown = targets_as_shown(st, src, &["*".to_string()])?;
                 for tool in more::rib_tools(vals, &shown, src, None)? {
-                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                    seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -24119,9 +24122,22 @@ fn pattern_seed_center(
                     true,
                 )?;
                 for tool in tools {
-                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                    seed = seed.union(&tool.body.exact_bounds()?);
                 }
             }
+            let seed = match moves_since(doc, st, src, component, None) {
+                Some(carry) if !seed.is_empty() => {
+                    let (lo, hi) = (seed.min, seed.max);
+                    let mut carried = solidcraft_geom::Aabb3::EMPTY;
+                    for corner in 0..8usize {
+                        let pick = |bit: usize, a: f64, b: f64| if corner & bit == 0 { a } else { b };
+                        carried.add(crate::apply_point(&carry, Vec3::new(pick(1, lo.x, hi.x), pick(2, lo.y, hi.y), pick(4, lo.z, hi.z))));
+                    }
+                    carried
+                }
+                _ => seed,
+            };
+            bounds = bounds.union(&seed);
         }
     }
     if bounds.is_empty() || !bounds.center().is_finite() {
@@ -27481,23 +27497,45 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     }
     let to = within.unwrap_or(doc.features.len());
     let after = |i: usize| i > from && i < to;
-    if doc.features.iter().enumerate().any(|(i, g)| after(i) && !g.suppressed && matches!(g.kind, FeatureKind::BodyTransfer { .. })) {
-        return None;
-    }
     let mut moves: Vec<(usize, &MoveRecord)> =
         st.moved.iter().filter_map(|(id, r)| doc.feature_index(*id).filter(|i| after(*i)).map(|i| (i, r))).collect();
     if moves.is_empty() {
         return None;
     }
     moves.sort_by_key(|(i, _)| *i);
-    // the bodies the feature acts on: a cut's targets, not participants it only reads
-    let targets = feature_op(src).1;
-    let scope = if targets.is_empty() { effective_participants(st, src).into_owned() } else { targets };
+    // The bodies the feature acts on: a cut's targets, not participants it only reads; a new
+    // body's own bodies, not every body beside it, which a Move may leave where it is (#32379
+    // review); else its participants.
+    let (operation, targets) = feature_op(src);
+    let made: Vec<String> = if operation == Operation::NewBody && targets.is_empty() {
+        st.bodies.iter().filter(|b| !b.envelope && b.feature == src.id).map(|b| b.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let scope = if !targets.is_empty() {
+        targets
+    } else if !made.is_empty() {
+        made
+    } else {
+        effective_participants(st, src).into_owned()
+    };
+    // Every body there now, for a feature that names none, is every body made before it: one
+    // made later is none of its bodies, and its Moves or transfers do not carry the feature.
     let names: Vec<&str> = if scope.is_empty() || scope.iter().any(|b| b == "*") {
-        st.bodies.iter().filter(|b| !b.envelope).map(|b| b.name.as_str()).collect()
+        st.bodies.iter().filter(|b| !b.envelope && doc.feature_index(b.feature).is_none_or(|i| i <= from)).map(|b| b.name.as_str()).collect()
     } else {
         scope.iter().map(String::as_str).collect()
     };
+    // A body transfer of one of those bodies carries the copies itself
+    // ([`crate::body_transfer::carried_between`]); one of other bodies leaves their Moves to carry
+    // them (#32379 review).
+    let transferred = |g: &Feature| match &g.kind {
+        FeatureKind::BodyTransfer { bodies, .. } => bodies.iter().any(|m| names.iter().any(|n| *n == m.as_ref() as &str)),
+        _ => false,
+    };
+    if doc.features.iter().enumerate().any(|(i, g)| after(i) && !g.suppressed && transferred(g)) {
+        return None;
+    }
     // A Move's motion is the one it gave its bodies' own geometry, in the frame they are kept in;
     // the copies are placed in `own`'s, so the motion is taken into that frame, and only where
     // every body shares one frame.
