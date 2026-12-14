@@ -345,12 +345,8 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         if cancelled() {
             return Err(crate::watch::cancelled_error("fillet"));
         }
-        match crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, radius)) {
-            Ok(found) if !found.is_empty() => lone.push(i),
-            Ok(_) => {}
-            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("fillet")),
-            Err(_) if cancelled() => return Err(crate::watch::cancelled_error("fillet")),
-            Err(_) => {}
+        if carries_a_face(crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, radius)))? {
+            lone.push(i);
         }
     }
     if lone.is_empty() {
@@ -406,6 +402,22 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         out = next;
     }
     Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
+}
+
+/// Whether a pick's round carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s
+/// answer for it ([`lone_rounds_in_turn`]). A cancellation, a reentered call or a spent budget
+/// stops the work, as in [`edges_within`], so the caller does not get SMLib's refusal instead;
+/// any other failure leaves the pick with the rest.
+fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -> Result<bool> {
+    match found {
+        Ok(found) => Ok(!found.is_empty()),
+        Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("fillet")),
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
+            Err(crate::body::ops_failure("rounding lone picks in turn", e))
+        }
+        Err(_) if cancelled() => Err(crate::watch::cancelled_error("fillet")),
+        Err(_) => Ok(false),
+    }
 }
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
@@ -1989,6 +2001,24 @@ mod tests {
         let e = or_refused(refused(), own).unwrap_err();
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
         clear();
+    }
+
+    /// A pick's carried-face search that stops (#31321's review): a cancellation, a reentered
+    /// call or a spent budget is passed up as an error, so `fillet_removing` returns the stop
+    /// and not SMLib's refusal; any other failure only leaves the pick out of the lone ones.
+    #[test]
+    fn a_stopped_carried_face_search_is_passed_up_not_read_as_no_face() {
+        use solidcore_ops::Error;
+        assert_eq!(carries_a_face(Ok(vec![()])), Ok(true));
+        assert_eq!(carries_a_face(Ok(Vec::<()>::new())), Ok(false));
+        assert_eq!(carries_a_face::<()>(Err(Error::Argument)), Ok(false));
+        let e = carries_a_face::<()>(Err(Error::Cancelled)).unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        let stops: [fn() -> Error; 2] = [|| Error::Reentered, || Error::OutOfFuel { op: "carried_faces", spent: 11, limit: 10 }];
+        for stop in stops {
+            let e = carries_a_face::<()>(Err(stop())).expect_err("a stop is not read as no face");
+            assert_eq!(e, crate::body::ops_failure("rounding lone picks in turn", stop()));
+        }
     }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
