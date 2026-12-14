@@ -15823,7 +15823,8 @@ mod tests {
         let profiles = &crate::open_meshing::session_world(&h.app.session).sketch(sketch).expect("sketch").profiles.len();
         assert_eq!(*profiles, 2, "the ring of the O and its counter");
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-10.0, 20.0), screen(20.0, -10.0)), false, true);
-        let taken: Vec<usize> = h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
+        let taken: Vec<usize> =
+            h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(taken.len(), 1, "only the letter, not its counter: {:?}", h.app.session.selection);
         assert!(!crate::sketch_text::is_counter(&h.app.session, sketch, taken[0]));
     }

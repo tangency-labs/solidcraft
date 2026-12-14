@@ -199,9 +199,12 @@ fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option
     // bounded by its edges and the letters crossing them) does not, and neither does a counter
     // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
     if !in_letter(index) {
-        let only_text = ss.profiles.get(index)?.curve_ids().iter().all(|id| {
-            ss.sketch.curves.iter().find(|curve| curve.id == *id).is_some_and(|curve| curve.link.as_deref() == Some(link.as_str()))
-        });
+        let only_text = ss
+            .profiles
+            .get(index)?
+            .curve_ids()
+            .iter()
+            .all(|id| ss.sketch.curves.iter().find(|curve| curve.id == *id).is_some_and(|curve| curve.link.as_deref() == Some(link.as_str())));
         return Some(if only_text { Part::Counter } else { Part::Other });
     }
     let mut letters: Vec<usize> =
