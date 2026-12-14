@@ -6068,3 +6068,37 @@ fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
         assert!((made - volume).abs() < 1e-3 * volume, "{angle}°: volume {made} against {volume}");
     }
 }
+
+/// #30145 review: `model_threads` exports a scratch copy of the design, and a scratch copy drops
+/// the frame a previewed study shows for an ordinary joint (`Session::drag_preview`); the copy is
+/// given that frame's moves, so the file with `model_threads` is the plain export's, with the lid
+/// turned. Once a step is applied at rest the file differs, so the turned lid is really in it.
+#[test]
+fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
+    let mut s = hinged_plates(0.0);
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+    let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(!s.drag_moves().is_empty(), "the preview shows its turn as a frame of moves");
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-motion-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The triangles: the 80-byte header of an STL differs between any two exports.
+    let stl = |s: &mut Session, file: &str, threads: bool| {
+        let path = dir.join(file);
+        let mut p = json!({"path": path.to_string_lossy()});
+        if threads && let Some(m) = p.as_object_mut() {
+            m.insert("model_threads".into(), json!("all"));
+        }
+        let reply = run(s, "file.export", p);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        (bytes.get(80..).unwrap_or_default().to_vec(), reply)
+    };
+    let (plain, _) = stl(&mut s, "plain.stl", false);
+    let (threaded, reply) = stl(&mut s, "threaded.stl", true);
+    assert_eq!(reply["modelled_threads"], json!(0), "{reply}");
+    assert!(plain == threaded, "the file with model_threads shows the previewed turn");
+    run(&mut s, "motion.play", json!({"study": "Turn", "step": 0}));
+    let (rest, _) = stl(&mut s, "rest.stl", true);
+    assert!(rest != threaded, "the preview's turn changes the file");
+    let _ = std::fs::remove_dir_all(&dir);
+}

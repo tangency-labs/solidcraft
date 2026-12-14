@@ -692,7 +692,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "What the app is running",
             "What the app is running or has queued right now, for every client: each request's connection and id, method, \
              command id (a batch's step count), seconds since it arrived (running_s) and whether it still waits its turn \
-             (queued); `self` marks a request sent on the connection that asks. Answers at once, even while the app is busy, \
+             (queued); `self` marks a request sent on the connection that asks. Headless: this client's own requests, \
+             each with its id, method (and tool for a tools/call). Answers at once, even while the app is busy, \
              and never shows parameters. Ask it when a call timed out or the app seems slow, before sending a change again.",
             object(json!({}), &[]),
             Effect::ReadOnly,
@@ -779,6 +780,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "save",
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
+             For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
              By default the path must lie in one of the agent's folders: the folder of a design opened or saved in this session (not its hidden files), \
              SolidCraft's recovery folder, or a folder this server was started with `--allow-path DIR`. For a folder outside them, ask the user \
              to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
@@ -786,6 +788,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
+                    "cache": {"type": "boolean", "description": "Keep the evaluated model in the file, so the design opens without rebuilding (default true; plain json has no room for it)"},
                     "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
                     "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
@@ -932,13 +935,16 @@ fn timeline_arg() -> Value {
     })
 }
 
-/// `inspect_design`'s words, checked before anything is sent: `timeline` takes "summary", and
-/// `bodies` (when `bodies_word`) "names". Their schemas list no values (see [`timeline_arg`]).
-fn inspect_words(a: &Map<String, Value>, bodies_word: bool) -> Result<(), String> {
-    if a.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
+/// Check the words left after [`inspect_params`] converts quoted booleans. The tool schemas
+/// list no values (see [`timeline_arg`]).
+fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
+    if params.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
         return Err("inspect_design: `timeline` must be true, false or \"summary\"".into());
     }
-    if bodies_word && a.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+    if params.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+        if compact {
+            return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
+        }
         return Err("inspect_design: `bodies` must be true, false or \"names\"".into());
     }
     Ok(())
@@ -949,7 +955,7 @@ const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\
 
 /// A tool result: content blocks plus the error flag. JSON is pretty-printed, or compact with
 /// compact output.
-fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
+pub(crate) fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
     let text = match v {
         Value::String(s) => s.clone(),
         v => opts.json_text(v),
@@ -1626,6 +1632,10 @@ fn measure_params(a: &Map<String, Value>) -> Value {
 /// given, so an app from before them is asked as it always was.
 fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value {
     let mut p = pick(a, keys);
+    // Some models quote the flag because `bodies` also takes "names". Keep document.inspect strict.
+    if let Some(flag) = p.get("bodies").and_then(Value::as_str).and_then(|s| s.parse::<bool>().ok()) {
+        p["bodies"] = Value::Bool(flag);
+    }
     p["measure"] = json!(measure);
     p
 }
@@ -1666,9 +1676,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             Ok(if a.get("verbose").and_then(Value::as_bool).unwrap_or(true) { v } else { compact(v) })
         }
         "inspect_design" => {
-            inspect_words(a, true)?;
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
-            let mut d = b.call("document.inspect", inspect_params(a, measure, &["timeline", "bodies"]))?;
+            let params = inspect_params(a, measure, &["timeline", "bodies"]);
+            inspect_words(&params, false)?;
+            let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
                 let full: Vec<Value> = ids
@@ -1865,7 +1876,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
+        "save" => exec(b, "file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -2174,7 +2185,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
+        "save" => mapped("file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {
@@ -2265,12 +2276,6 @@ fn name_list(names: &[String]) -> String {
 fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, String> {
     let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
     // `bodies` as a list keeps only those bodies; true, false or "names" go to document.inspect.
-    if let Some(Value::String(form)) = a.get("bodies")
-        && form != "names"
-    {
-        return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
-    }
-    inspect_words(a, false)?;
     let bodies: Option<Vec<String>> = match a.get("bodies").filter(|v| v.is_array()) {
         None => None,
         Some(v) => Some(
@@ -2282,6 +2287,7 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     // With `bodies`, only those are measured.
     let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
+    inspect_words(&p, true)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
