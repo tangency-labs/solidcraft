@@ -1461,7 +1461,7 @@ pub(crate) fn rows(app: &SolveApp, target: &Target) -> Vec<Row> {
     // Anything of the model selected: it can be kept as a named selection (#18716).
     if crate::browser::selection_savable(app, target) {
         v.push(Row::sep());
-        v.push(command_row(app, "named_selection.save", solidcraft_ui_text::tr("cmd.named_selection_save")).with(json!({})));
+        v.push(command_row(app, "named_selection.save", tr!("cmd.named_selection_save")).with(json!({})));
     }
     each_item(&mut v, &mut |item: &mut Row| {
         if item.id != "ui.appearance" {
@@ -2916,7 +2916,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Row>
         v.push(Row::action("ui.showAllBodies", "Show All Bodies", "eye"));
     }
     if id == 0 {
-        v.push(command_row(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
+        v.push(command_row(app, "browser.visibility", tr!(app, "ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
         // The matching way back at the same scope, shown when a sketch is hidden (#31115).
         if sketches_hidden(app) {
             v.push(command_row(app, "browser.visibility", tr!(app, "ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));

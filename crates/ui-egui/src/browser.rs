@@ -3218,10 +3218,8 @@ pub fn selection_savable(app: &SolveApp, target: &Target) -> bool {
 pub(crate) fn named_selection_menu_rows(app: &SolveApp, name: &str) -> Vec<MenuRow> {
     let something = selection_savable(app, &Target::Viewport);
     vec![
-        MenuRow::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
-        MenuRow::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
-            .with(json!({ "selection": name }))
-            .on(something),
+        MenuRow::action("named_selection.apply", tr!("ui.named_selection_select"), "select").with(json!({ "selection": name })),
+        MenuRow::action("named_selection.update", tr!("ui.named_selection_update"), "refresh").with(json!({ "selection": name })).on(something),
         MenuRow::sep(),
         MenuRow::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
         MenuRow::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
