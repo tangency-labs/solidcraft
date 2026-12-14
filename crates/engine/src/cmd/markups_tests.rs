@@ -515,6 +515,7 @@ fn a_markup_on_a_joined_face_is_not_given_to_a_far_body_of_the_same_feature() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [10, 30]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "new_body"}));
     let beside_base = s
@@ -522,13 +523,15 @@ fn a_markup_on_a_joined_face_is_not_given_to_a_far_body_of_the_same_feature() {
         .state()
         .bodies
         .iter()
-        .find(|b| b.name != "Base" && b.body.exact_bounds().is_ok_and(|bb| bb.min.x > 20.0))
+        .find(|b| b.name != "Base" && b.body.exact_bounds().is_ok_and(|bb| bb.min.x > 20.0 && bb.min.y < 15.0))
         .map(|b| b.name.clone())
         .unwrap();
     let id = mark(&mut s, json!({"body": beside_base, "at": [35.0, 5.0, 5.0], "text": "top"}));
     run(&mut s, "solid.combine", json!({"target": "Base", "tools": [beside_base], "operation": "join"}));
     let row = listed(&mut s).into_iter().find(|m| m["id"] == json!(id)).unwrap();
     assert_eq!(row["found"]["state"], "anchored", "{}", row["found"]);
+    // Base, and the two bodies of the extrude the marked one left.
+    assert_eq!(s.model.state().bodies.len(), 3);
 }
 
 #[test]
