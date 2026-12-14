@@ -5448,7 +5448,14 @@ fn prepare_preferences(
 /// Set preferences from JSON (control channel); returns them all.
 pub fn set(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let new = prepare_preferences(app, &app.preferences, followed_theme(&app.preferences, &app.prefs_window.follow), p)?;
-    apply_preferences(app, new, p)
+    let result = apply_preferences(app, new, p)?;
+    for lock in crate::policy::LOCKS {
+        if p.get(lock.pref).is_some() && !app.policy.locks(lock.pref) {
+            app.policy.chosen.insert(lock.pref);
+            app.policy.untouched.remove(lock.pref);
+        }
+    }
+    Ok(result)
 }
 
 /// All fallible preference checks finish before any application or file write.

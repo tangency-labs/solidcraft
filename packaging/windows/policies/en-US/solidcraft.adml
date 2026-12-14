@@ -4,6 +4,7 @@
   <description>Settings an organization sets for the people who use SolidCraft on its computers.</description>
   <resources>
     <stringTable>
+      <string id="Recommended">Recommended defaults (users can change)</string>
       <string id="SolidCraft">SolidCraft</string>
       <string id="SUPPORTED_SolidCraft_0_44">SolidCraft 0.44 or later</string>
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
