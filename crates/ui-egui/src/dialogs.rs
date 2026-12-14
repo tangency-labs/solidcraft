@@ -4354,7 +4354,8 @@ mod face_snap_tests {
             let st = h.app.session.world_state().unwrap();
             let b = st.body(name).unwrap();
             b.body
-                .record()
+                .try_record()
+                .unwrap()
                 .faces
                 .iter()
                 .map(|f| match f.surface {
