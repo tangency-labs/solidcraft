@@ -40,8 +40,18 @@
 //! there, where its edges hold it. A part whose greatest reach no point found explains, to
 //! the tolerance, leaves the answer unsettled ([`QueryFailure::ExtremeUnsettled`]).
 //!
-//! Known limit: two farthest points of one searched part that its directions do not tell
-//! apart (closer than the search's last cells) are followed to one of them.
+//! Where a body is nearest ([`nearest`]): a line that passes through the body is nearest
+//! wherever it does, at the points where it meets the faces ([`crate::query::face_line_hits`]),
+//! along the straight edges that lie on it and at the vertices on it. Otherwise a part is
+//! nearest on its boundary or inside it, where the way to the centre is square to it: in
+//! closed form for the same kinds as above (`edge_nearest`, `face_nearest`), else where the
+//! kernel's closest solve on the exact geometry finds it
+//! ([`crate::query::api_queries::closest_to_members`]). A part is solved only where its box
+//! may come nearer than the least distance found, plus the tolerance.
+//!
+//! Known limits: two farthest points of one searched part that its directions do not tell
+//! apart (closer than the search's last cells) are followed to one of them; a solved part's
+//! nearest points are found as one, the one its solve answers (#20438).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -703,7 +713,11 @@ fn search(
             round.push(sky.add(k, b, x * det::cos(angle) + y * det::sin(angle))?);
         }
         for (n, &i) in round.iter().enumerate() {
-            let j = round.get((n + 1) % round.len()).copied().unwrap_or(i);
+            let j = round
+                .get(n + 1)
+                .or_else(|| round.first())
+                .copied()
+                .unwrap_or(i);
             cells.push(sky.cell(vec![i, j])?);
         }
     } else {
@@ -796,6 +810,468 @@ fn follow(
         d = next;
     }
     Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled))
+}
+
+/// Where `b` is nearest to `centre`, and which of its parts reach that distance within
+/// `tol` (module notes, "Nearest"): [`Support::level`] is the distance, the touches are as
+/// [`super::support`]'s. `b` is the caller's copy: a solve or a point classification may add
+/// its UV trims.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a centre or a line's direction that is not finite, a
+/// line's direction of no length, or a tolerance that is not finite and positive;
+/// [`QueryFailure::ExtremeUnsettled`] for a body with no point; those of the tight boxes,
+/// the line intersections, the closest solves and the face classification.
+pub fn nearest(k: &mut Kernel, b: &mut Brep, centre: Centre, tol: f64) -> Result<Support> {
+    check_tolerance(tol)?;
+    let c = Measured::new(centre)?;
+    let vertices: Vec<VertexId> = b.vertex_list().to_vec();
+    let edges: Vec<EdgeId> = b.edge_list().to_vec();
+    let faces: Vec<FaceId> = b.face_list().to_vec();
+
+    let mut found: Vec<(Touch, f64)> = Vec::new();
+    for &v in &vertices {
+        let point = b.vertex(v)?.point;
+        found.push((Touch::Vertex { vertex: v, point }, c.distance(point)));
+    }
+    // A line through the body is nearest where it passes through, all of it.
+    if let Some(a) = c.axis {
+        let mut through = found.clone();
+        for &e in &edges {
+            if let Some(t) = edge_along(&*k, b, e, &c, tol)? {
+                through.push(t);
+            }
+        }
+        for &f in &faces {
+            if b.face(f)?.surface.is_none() {
+                continue;
+            }
+            for hit in crate::query::face_line_hits(&*k, b, f, c.at, a)? {
+                let point = hit.point;
+                through.push((Touch::FacePoint { face: f, point }, c.distance(point)));
+            }
+        }
+        if through.iter().any(|(_, d)| *d <= tol) {
+            return Ok(settled(through, 0.0, tol, |d| d <= tol));
+        }
+    }
+    let mut solved: Vec<(Part, Extent3d)> = Vec::new();
+    for &e in &edges {
+        if let Some(touches) = edge_nearest(&*k, b, e, &c, tol)? {
+            found.extend(touches);
+        } else if let Some(x) = crate::query::edge::calculate_tight_bounding_box(&*k, b, e)? {
+            solved.push((Part::Edge(e), x));
+        }
+    }
+    for &f in &faces {
+        if let Some(touches) = face_nearest(&*k, b, f, &c, tol)? {
+            found.extend(touches);
+        } else {
+            let x = crate::query::face::p3::calculate_tight_bounding_box(&*k, &*b, f)?;
+            solved.push((Part::Face(f), x));
+        }
+    }
+    let mut best = least(found.iter().map(|(_, d)| *d));
+    for (part, x) in solved {
+        if c.box_least(&x) > best + tol {
+            continue;
+        }
+        let (touch, d) = closest(k, b, part, &x, &c)?;
+        best = best.min(d);
+        found.push((touch, d));
+    }
+    if !best.is_finite() {
+        return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
+    }
+    Ok(settled(found, best, tol, |d| d <= best + tol))
+}
+
+/// The touches of `found` whose distance `keep` holds, each point once ([`Found::point`]),
+/// with `level`.
+fn settled(found: Vec<(Touch, f64)>, level: f64, tol: f64, keep: impl Fn(f64) -> bool) -> Support {
+    let mut kept = Found {
+        touches: Vec::new(),
+        tol,
+    };
+    for (t, d) in found {
+        if !keep(d) {
+            continue;
+        }
+        if t.point().is_some() {
+            kept.point(t);
+        } else if !kept.touches.contains(&t) {
+            kept.touches.push(t);
+        }
+    }
+    Support {
+        level,
+        touches: kept.touches,
+    }
+}
+
+/// The least finite value of `values`, or infinity.
+fn least(values: impl Iterator<Item = f64>) -> f64 {
+    values
+        .filter(|v| v.is_finite())
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Edge `e` whole where it is a straight edge on the line `c` names, within `tol`.
+fn edge_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    c: &Measured,
+    tol: f64,
+) -> Result<Option<(Touch, f64)>> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(None);
+    }
+    let start = curve.evaluate_point(k, edge.interval.min())?;
+    let end = curve.evaluate_point(k, edge.interval.max())?;
+    let on = c.distance(start) <= tol && c.distance(end) <= tol;
+    Ok(on.then(|| {
+        (
+            Touch::Edge { edge: e },
+            c.distance(start).max(c.distance(end)),
+        )
+    }))
+}
+
+/// Where edge `e` is nearest to `c` in closed form, each touch with its distance; `None`
+/// for an edge to solve. A straight edge at the foot of the centre on it, where that is
+/// inside it, or all along it where it runs along the line; a circle all round it where it
+/// turns about the centre, or from a point at its points whose tangent is square to the way
+/// from the point's foot in its plane (its nearest point is one). An edge without curve holds
+/// no point of its own.
+fn edge_nearest(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    c: &Measured,
+    tol: f64,
+) -> Result<Option<Vec<(Touch, f64)>>> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(Some(Vec::new()));
+    };
+    match curve.kind() {
+        CurveKind::Line(_) => {
+            let start = curve.evaluate_point(k, edge.interval.min())?;
+            let end = curve.evaluate_point(k, edge.interval.max())?;
+            let along = end - start;
+            let length = along.length();
+            if length <= 0.0 {
+                return Ok(Some(Vec::new()));
+            }
+            if c.axis
+                .is_some_and(|a| along.cross(a).length() <= PARALLEL * length)
+            {
+                return Ok(Some(vec![(Touch::Edge { edge: e }, c.distance(start))]));
+            }
+            // The squared distance along the edge is a convex quadratic in its share t: its
+            // least is at t = -(o . u) / (u . u), o and u the offsets of the start and of the
+            // edge's run square to the line (or whole, from a point).
+            let (o, u) = (c.offset(start), c.offset(start + along) - c.offset(start));
+            let t = -o.dot(u) / u.length_squared();
+            if t > 0.0 && t < 1.0 {
+                let point = start + along * t;
+                return Ok(Some(vec![(
+                    Touch::EdgePoint { edge: e, point },
+                    c.distance(point),
+                )]));
+            }
+            Ok(Some(Vec::new()))
+        }
+        CurveKind::Ellipse(el) if el.is_circle() => {
+            let m = el.position.origin();
+            let n = el.position.z_axis();
+            if c.about(m, n, tol) {
+                let on = curve.evaluate_point(k, edge.interval.min())?;
+                return Ok(Some(vec![(Touch::Edge { edge: e }, c.distance(on))]));
+            }
+            if c.axis.is_some() {
+                return Ok(None);
+            }
+            let v = c.at - m;
+            let Ok(toward) = (v - n * v.dot(n)).unitize() else {
+                return Ok(None);
+            };
+            let touches = Curve::top_candidates(curve, k, &edge.interval, toward)?
+                .into_iter()
+                .filter(|p| finite3(*p))
+                .map(|point| (Touch::EdgePoint { edge: e, point }, c.distance(point)))
+                .collect();
+            Ok(Some(touches))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The foot of `p` on the line through `q` along the unit `g`.
+fn foot(p: Point3, q: Point3, g: Vec3) -> Point3 {
+    q + g * (p - q).dot(g)
+}
+
+/// Where face `f` is nearest to `c` inside it in closed form, each touch with its distance;
+/// the rest of the face is held by its boundary. `None` for a face to solve. Inside a face
+/// its nearest point is where the way to the centre is square to it:
+/// - a plane: from a point its foot; from a line nowhere (a line crossing it was met
+///   before; one along it is nearest along a line that ends on the boundary);
+/// - a cylinder: from a point its foot on the nearest ruling, or round the circle at the
+///   point's height where the point is on its axis; from its axis all over; from a line
+///   along its axis nowhere (the nearest ruling ends on the boundary);
+/// - a cone: its apex; from a point the feet on its two rulings in the plane through the
+///   point and the axis, or round a circle where the point is on its axis;
+/// - a sphere: from a point its nearest point, or all over from its centre; from a line that
+///   misses it its point toward the line;
+/// - a torus (ring at least as wide as its tube): from a point the nearest points of the two
+///   tube circles in the plane through the point and the axis, or round a ring where the
+///   point is on its axis; from its own axis round its inner equator.
+///
+/// A face without surface holds no point of its own.
+fn face_nearest(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    c: &Measured,
+    tol: f64,
+) -> Result<Option<Vec<(Touch, f64)>>> {
+    let face = b.face(f)?;
+    let zone = face.tolerance.max(EFF_ZERO_SQRT);
+    let Some(surface) = face.surface.clone() else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut out: Vec<(Touch, f64)> = Vec::new();
+    let point = |p: Point3| (Touch::FacePoint { face: f, point: p }, c.distance(p));
+    match surface.kind() {
+        SurfaceKind::Plane(plane) => {
+            if c.axis.is_none() {
+                let at = plane.position();
+                let n = at.z_axis();
+                let p = c.at - n * (c.at - at.origin()).dot(n);
+                if in_face(k, b, f, p, zone)? {
+                    out.push(point(p));
+                }
+            }
+        }
+        SurfaceKind::Cone(cone) => {
+            let (o, a) = (cone.rev.position.origin(), cone.rev.position.z_axis());
+            let apex = cone.apex(k)?;
+            if apex.is_cylinder {
+                let r = cone.base_radius().abs();
+                match c.axis {
+                    Some(_) if c.about(o, a, tol) => out.push((Touch::Face { face: f }, r)),
+                    Some(line) if line.cross(a).length() <= PARALLEL => {}
+                    Some(_) => return Ok(None),
+                    None => {
+                        let axial = foot(c.at, o, a);
+                        let across = c.at - axial;
+                        if across.length() <= tol {
+                            if ring_meets_face(k, b, f, axial, a, r, zone)? {
+                                let ring = Touch::Ring {
+                                    face: f,
+                                    centre: axial,
+                                    axis: a,
+                                    radius: r,
+                                };
+                                out.push((ring, r));
+                            }
+                        } else {
+                            let p = axial + across * (r / across.length());
+                            if in_face(k, b, f, p, zone)? {
+                                out.push(point(p));
+                            }
+                        }
+                    }
+                }
+            } else {
+                if in_face(k, b, f, apex.point, zone)? {
+                    out.push(point(apex.point));
+                }
+                if c.axis.is_some() {
+                    if !c.about(o, a, tol) {
+                        return Ok(None);
+                    }
+                } else {
+                    // The rulings in the plane through the point and the axis run from the
+                    // apex along a cos s + u sin s and a cos s - u sin s, s the semi-angle.
+                    let s = cone.semi_angle_deg * std::f64::consts::PI / 180.0;
+                    let across = c.at - foot(c.at, o, a);
+                    let on_axis = across.length() <= tol;
+                    let u = if on_axis {
+                        square_pair(a)?.0
+                    } else {
+                        across * (1.0 / across.length())
+                    };
+                    let rulings = [
+                        a * det::cos(s) + u * det::sin(s),
+                        a * det::cos(s) - u * det::sin(s),
+                    ];
+                    for g in rulings {
+                        let p = foot(c.at, apex.point, g);
+                        if on_axis {
+                            let centre = foot(p, o, a);
+                            let radius = (p - centre).length();
+                            if ring_meets_face(k, b, f, centre, a, radius, zone)? {
+                                let ring = Touch::Ring {
+                                    face: f,
+                                    centre,
+                                    axis: a,
+                                    radius,
+                                };
+                                out.push((ring, c.distance(p)));
+                            }
+                            break;
+                        }
+                        if in_face(k, b, f, p, zone)? {
+                            out.push(point(p));
+                        }
+                    }
+                }
+            }
+        }
+        SurfaceKind::Sphere(sphere) => {
+            let (o, r) = (sphere.base.position.origin(), sphere.radius.abs());
+            match c.axis {
+                None if o.distance(c.at) <= tol => out.push((Touch::Face { face: f }, r)),
+                None => {
+                    if let Ok(toward) = (c.at - o).unitize() {
+                        let p = o + toward * r;
+                        if in_face(k, b, f, p, zone)? {
+                            out.push(point(p));
+                        }
+                    }
+                }
+                Some(_) => {
+                    let away = c.offset(o);
+                    if away.length() <= r {
+                        // A line through the sphere: nearest where it passes through, or
+                        // inside the face where the face does not hold those points.
+                        return Ok(None);
+                    }
+                    let p = o - away * (r / away.length());
+                    if in_face(k, b, f, p, zone)? {
+                        out.push(point(p));
+                    }
+                }
+            }
+        }
+        SurfaceKind::Torus(t) if t.major_radius >= t.minor_radius => {
+            let (o, a) = (t.base.position.origin(), t.base.position.z_axis());
+            let (ring, tube) = (t.major_radius, t.minor_radius);
+            match c.axis {
+                None => {
+                    let v = c.at - o;
+                    let h = v.dot(a);
+                    let across = v - a * h;
+                    if across.length() <= tol {
+                        // In each half plane through the axis the tube circle about
+                        // (ring, 0) is nearest to (0, h) at (ring, 0) + tube (-ring, h) / reach.
+                        let reach = det::hypot(ring, h);
+                        if reach > 0.0 {
+                            let centre = o + a * (tube * h / reach);
+                            let radius = ring - tube * ring / reach;
+                            if ring_meets_face(k, b, f, centre, a, radius, zone)? {
+                                let touch = Touch::Ring {
+                                    face: f,
+                                    centre,
+                                    axis: a,
+                                    radius,
+                                };
+                                out.push((touch, (reach - tube).abs()));
+                            }
+                        }
+                    } else {
+                        let u = across * (1.0 / across.length());
+                        for m in [o + u * ring, o - u * ring] {
+                            if let Ok(toward) = (c.at - m).unitize() {
+                                let p = m + toward * tube;
+                                if in_face(k, b, f, p, zone)? {
+                                    out.push(point(p));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(line) => {
+                    if !c.about(o, a, tol) {
+                        return Ok(None);
+                    }
+                    let radius = ring - tube;
+                    if ring_meets_face(k, b, f, o, a, radius, zone)? {
+                        let touch = Touch::Ring {
+                            face: f,
+                            centre: o,
+                            axis: line,
+                            radius,
+                        };
+                        out.push((touch, radius));
+                    }
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(out))
+}
+
+impl Measured {
+    /// A distance no point of box `x` is nearer than: its middle's, less half its diagonal.
+    fn box_least(&self, x: &Extent3d) -> f64 {
+        let (lo, hi) = (x.min(), x.max());
+        let middle = (lo + hi) * 0.5;
+        self.distance(middle) - (hi - lo).length() * 0.5
+    }
+}
+
+/// Where `part` is nearest to `c` by the kernel's closest solve on its exact geometry
+/// ([`crate::query::api_queries::closest_to_members`]): from a point, the point; from a line,
+/// the stretch of it the feet of the part's box `x` can take, a little longer. The touch at
+/// the part's point, with its distance.
+fn closest(
+    k: &mut Kernel,
+    b: &mut Brep,
+    part: Part,
+    x: &Extent3d,
+    c: &Measured,
+) -> Result<(Touch, f64)> {
+    use crate::query::api_queries::{closest_to_members, Probe};
+    let (faces, edges) = match part {
+        Part::Face(f) => (vec![f], Vec::new()),
+        Part::Edge(e) => (Vec::new(), vec![e]),
+    };
+    let id = crate::topology::BrepId::from_index(0);
+    let found = match c.axis {
+        None => closest_to_members(k, b, id, &faces, &edges, Probe::Point(c.at))?,
+        Some(a) => {
+            let (lo, hi) = (x.min(), x.max());
+            let middle = ((lo + hi) * 0.5 - c.at).dot(a);
+            let half = (hi - lo).length() * 0.5 + 1.0;
+            let line = crate::primitive::api_curves::create_line_segment(
+                c.at + a * (middle - half),
+                c.at + a * (middle + half),
+            )?;
+            let curve = Curve::from(line);
+            let interval = curve.natural_interval();
+            let probe = Probe::Curve {
+                curve: &curve,
+                interval,
+            };
+            closest_to_members(k, b, id, &faces, &edges, probe)?
+        }
+    };
+    let point = found.on_members;
+    let touch = match part {
+        Part::Face(face) => Touch::FacePoint { face, point },
+        Part::Edge(edge) => Touch::EdgePoint { edge, point },
+    };
+    Ok((touch, c.distance(point)))
 }
 
 #[cfg(test)]
@@ -1014,6 +1490,193 @@ mod tests {
         assert!((s.level - 13.0).abs() <= 1e-6, "{s:?}");
         assert!(s.is_one_point(), "{s:?}");
         assert!(near(points(&s.touches)[0], p(0.0, -12.0, 0.0)), "{s:?}");
+    }
+
+    /// [`nearest`] of a body `make` builds afresh.
+    fn close(
+        k: &mut Kernel,
+        make: impl Fn(&mut Kernel) -> Result<Brep>,
+        centre: Centre,
+    ) -> Support {
+        let mut b = make(k).unwrap();
+        nearest(k, &mut b, centre, TOL).unwrap()
+    }
+
+    /// [`extreme`] from `centre`'s nearest, then along `then`.
+    fn close_then(
+        k: &mut Kernel,
+        make: impl Fn(&mut Kernel) -> Result<Brep>,
+        centre: Centre,
+        then: &[Vec3],
+    ) -> Extreme {
+        let mut b = make(k).unwrap();
+        extreme(k, &mut b, Measure::Nearest(centre), then, TOL).unwrap()
+    }
+
+    /// The 10 x 20 x 30 box from the origin.
+    /// - From (5, 10, 40) its nearest point is the foot (5, 10, 30) on its top, at 10.
+    /// - From (15, 25, 35) its corner (10, 20, 30), at sqrt 75.
+    /// - From its middle (5, 10, 15) the feet on its sides x = 0 and x = 10, at 5; x leaves
+    ///   (10, 10, 15).
+    /// - The upright line through its middle passes through its bottom and top at
+    ///   (5, 10, 0) and (5, 10, 30), at 0; z leaves the top one.
+    /// - The upright line through (5, 30, 0) is nearest to its side y = 20 along the line
+    ///   (5, 20, z), at 10, which ends at (5, 20, 0) and (5, 20, 30); z leaves the top one.
+    #[test]
+    fn a_box_is_nearest_at_a_foot_a_corner_or_where_a_line_passes() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_box(k, p(0.0, 0.0, 0.0), 10.0, 20.0, 30.0);
+
+        let s = close(&mut k, body, Centre::Point(p(5.0, 10.0, 40.0)));
+        assert!((s.level - 10.0).abs() <= 1e-9, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(5.0, 10.0, 30.0)), "{s:?}");
+
+        let s = close(&mut k, body, Centre::Point(p(15.0, 25.0, 35.0)));
+        assert!((s.level - 75f64.sqrt()).abs() <= 1e-9, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(10.0, 20.0, 30.0)), "{s:?}");
+
+        let middle = Centre::Point(p(5.0, 10.0, 15.0));
+        let s = close(&mut k, body, middle);
+        assert!((s.level - 5.0).abs() <= 1e-9, "{s:?}");
+        assert_eq!(points(&s.touches).len(), 2, "{s:?}");
+        let e = close_then(&mut k, body, middle, &[X]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(10.0, 10.0, 15.0)), "{e:?}");
+
+        let through = axis(p(5.0, 10.0, 0.0), Z);
+        let s = close(&mut k, body, through);
+        assert!(s.level.abs() <= 1e-9, "{s:?}");
+        let pts = points(&s.touches);
+        assert!(
+            pts.len() == 2
+                && pts.iter().any(|q| near(*q, p(5.0, 10.0, 0.0)))
+                && pts.iter().any(|q| near(*q, p(5.0, 10.0, 30.0))),
+            "{s:?}"
+        );
+        let e = close_then(&mut k, body, through, &[Z]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(5.0, 10.0, 30.0)), "{e:?}");
+
+        let beside = axis(p(5.0, 30.0, 0.0), Z);
+        let s = close(&mut k, body, beside);
+        assert!((s.level - 10.0).abs() <= 1e-9, "{s:?}");
+        let pts = points(&s.touches);
+        assert!(
+            pts.iter().any(|q| near(*q, p(5.0, 20.0, 0.0)))
+                && pts.iter().any(|q| near(*q, p(5.0, 20.0, 30.0))),
+            "{s:?}"
+        );
+        let e = close_then(&mut k, body, beside, &[Z]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(5.0, 20.0, 30.0)), "{e:?}");
+    }
+
+    /// The sphere of radius 5 about (1, 2, 3). From (1, 2, 10) its nearest point is
+    /// (1, 2, 8), at 2; from its centre it is all at 5. The upright line through its centre
+    /// passes through it at (1, 2, 8) and (1, 2, -2); z leaves (1, 2, 8). The line along x
+    /// through (0, 2, 10), 7 from the centre, is nearest to (1, 2, 8), at 2.
+    #[test]
+    fn a_sphere_is_nearest_at_a_point_all_over_or_where_a_line_passes() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_sphere(k, p(1.0, 2.0, 3.0), 5.0);
+
+        let s = close(&mut k, body, Centre::Point(p(1.0, 2.0, 10.0)));
+        assert!((s.level - 2.0).abs() <= 1e-6, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(1.0, 2.0, 8.0)), "{s:?}");
+
+        let s = close(&mut k, body, Centre::Point(p(1.0, 2.0, 3.0)));
+        assert!((s.level - 5.0).abs() <= 1e-6, "{s:?}");
+        assert!(
+            s.touches.iter().any(|t| matches!(t, Touch::Face { .. })),
+            "{s:?}"
+        );
+
+        let through = axis(p(1.0, 2.0, 0.0), Z);
+        let s = close(&mut k, body, through);
+        assert!(s.level.abs() <= 1e-9, "{s:?}");
+        let pts = points(&s.touches);
+        assert!(
+            pts.iter().any(|q| near(*q, p(1.0, 2.0, 8.0)))
+                && pts.iter().any(|q| near(*q, p(1.0, 2.0, -2.0))),
+            "{s:?}"
+        );
+        let e = close_then(&mut k, body, through, &[Z]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(1.0, 2.0, 8.0)), "{e:?}");
+
+        let s = close(&mut k, body, axis(p(0.0, 2.0, 10.0), X));
+        assert!((s.level - 2.0).abs() <= 1e-6, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(1.0, 2.0, 8.0)), "{s:?}");
+    }
+
+    /// The upright cylinder of radius 2 and height 10 on the origin. From (0, 0, 5) on its
+    /// axis its side is nearest round the circle at height 5, at 2 (its ends are 5 away); x
+    /// leaves (2, 0, 5). From (5, 0, 5) its nearest point is (2, 0, 5), at 3. Its own axis
+    /// passes through its ends at (0, 0, 0) and (0, 0, 10); z leaves the top one.
+    #[test]
+    fn a_cylinder_is_nearest_round_a_circle_at_a_point_or_where_its_axis_passes() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_cylinder(k, p(0.0, 0.0, 0.0), 2.0, 10.0);
+
+        let inside = Centre::Point(p(0.0, 0.0, 5.0));
+        let s = close(&mut k, body, inside);
+        assert!((s.level - 2.0).abs() <= 1e-6, "{s:?}");
+        assert!(!s.is_one_point(), "{s:?}");
+        let e = close_then(&mut k, body, inside, &[X]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(2.0, 0.0, 5.0)), "{e:?}");
+
+        let s = close(&mut k, body, Centre::Point(p(5.0, 0.0, 5.0)));
+        assert!((s.level - 3.0).abs() <= 1e-6, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(2.0, 0.0, 5.0)), "{s:?}");
+
+        let own = axis(p(0.0, 0.0, 0.0), Z);
+        let s = close(&mut k, body, own);
+        assert!(s.level.abs() <= 1e-9, "{s:?}");
+        let e = close_then(&mut k, body, own, &[Z]);
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(near(points(&e.touches)[0], p(0.0, 0.0, 10.0)), "{e:?}");
+    }
+
+    /// The torus about z (ring 10, tube 2). From the origin, and from its own axis, its inner
+    /// equator is nearest, radius 8, at 8. From (20, 0, 0) its point (12, 0, 0) is, at 8. The
+    /// line along x through (0, 20, 5), no axis of it, is solved: the tube circle about
+    /// (0, 10, 0) in the plane x = 0 is nearest to (y, z) = (20, 5) at
+    /// (10, 0) + 2 (10, 5) / sqrt 125, at sqrt 125 - 2; the tube circles of the other planes
+    /// through z are farther.
+    #[test]
+    fn a_torus_is_nearest_round_its_inner_equator_at_a_point_or_as_solved() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_torus(k, p(0.0, 0.0, 0.0), 10.0, 2.0);
+        let ring_of = |s: &Support| {
+            s.touches.iter().find_map(|t| match t {
+                Touch::Ring { centre, radius, .. } => Some((*centre, *radius)),
+                _ => None,
+            })
+        };
+        for centre in [Centre::Point(p(0.0, 0.0, 0.0)), axis(p(0.0, 0.0, 0.0), Z)] {
+            let s = close(&mut k, body, centre);
+            assert!((s.level - 8.0).abs() <= 1e-6, "{centre:?}: {s:?}");
+            let (c, radius) = ring_of(&s).expect("the inner equator");
+            assert!(near(c, p(0.0, 0.0, 0.0)) && (radius - 8.0).abs() <= 1e-9);
+        }
+
+        let s = close(&mut k, body, Centre::Point(p(20.0, 0.0, 0.0)));
+        assert!((s.level - 8.0).abs() <= 1e-6, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(12.0, 0.0, 0.0)), "{s:?}");
+
+        let s = close(&mut k, body, axis(p(0.0, 20.0, 5.0), X));
+        let root = 125f64.sqrt();
+        assert!((s.level - (root - 2.0)).abs() <= 1e-6, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        let want = p(0.0, 10.0 + 20.0 / root, 10.0 / root);
+        assert!(points(&s.touches)[0].distance(want) <= 1e-5, "{s:?}");
     }
 
     /// A centre or a line's direction not finite, or a line's direction of no length, is

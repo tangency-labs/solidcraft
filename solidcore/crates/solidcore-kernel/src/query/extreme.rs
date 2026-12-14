@@ -25,8 +25,8 @@
 //! left unsettled and the query refuses ([`QueryFailure::ExtremeUnsettled`]), never naming a
 //! point the box does not prove is the top.
 //!
-//! [`farthest`] answers the same of the greatest distance from a point or a line (module
-//! `distance`), its parts and points in the same terms.
+//! [`farthest`] and [`nearest`] answer the same of the greatest and the least distance from a
+//! point or a line (module `distance`), its parts and points in the same terms.
 //!
 //! Where several parts reach the top, [`refine`] keeps those that reach farthest along a further
 //! direction, and [`extreme`] asks up to three directions in turn, each one the earlier ones do
@@ -43,7 +43,7 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`support`], [`Support`], [`Touch`], [`refine`], [`extreme`], [`Extreme`], [`Measure`] | (none) |
-//! | [`farthest`], [`Centre`] | (none) |
+//! | [`farthest`], [`nearest`], [`Centre`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -72,7 +72,7 @@ const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
 
 mod distance;
 
-pub use distance::{farthest, Centre};
+pub use distance::{farthest, nearest, Centre};
 
 /// A part of the body that reaches its top along the direction, and where.
 #[derive(Clone, Debug, PartialEq)]
@@ -346,10 +346,12 @@ pub enum Measure {
     /// The greatest distance from a point or a line ([`farthest`]): a spherical or a
     /// cylindrical extremum.
     Farthest(Centre),
+    /// The least distance from a point or a line ([`nearest`]).
+    Nearest(Centre),
 }
 
-/// Where `b` reaches the `first` measure's best: its top along a direction ([`support`]) or
-/// its greatest distance from a point or a line ([`farthest`]). Then, among the parts that
+/// Where `b` reaches the `first` measure's best: its top along a direction ([`support`]), or
+/// its greatest or least distance from a point or a line ([`farthest`], [`nearest`]). Then, among the parts that
 /// reach it, farthest along `then[0]`, then `then[1]`, then `then[2]` ([`refine`]). Each
 /// direction must add one the earlier ones do not span, the measure's own direction counted
 /// first: the second is not parallel to the first, and the third does not lie in their
@@ -361,7 +363,7 @@ pub enum Measure {
 /// [`SolidError::InvalidInput`] for more directions than that, a direction of no length or
 /// not finite, a second direction parallel to the first or a third in their plane (within
 /// [`PARALLEL`]), a centre not finite, or a tolerance that is not finite and positive; those
-/// of [`support`], [`farthest`] and [`refine`].
+/// of [`support`], [`farthest`], [`nearest`] and [`refine`].
 pub fn extreme(
     k: &mut Kernel,
     b: &mut Brep,
@@ -381,6 +383,10 @@ pub fn extreme(
         Measure::Farthest(centre) => {
             let rest = independent(then)?;
             (farthest(k, b, centre, tol)?, rest)
+        }
+        Measure::Nearest(centre) => {
+            let rest = independent(then)?;
+            (nearest(k, b, centre, tol)?, rest)
         }
     };
     let mut levels = vec![s.level];
