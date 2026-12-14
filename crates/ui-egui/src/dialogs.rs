@@ -5239,8 +5239,10 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let mut paths = occurrence_paths(s, sels(d, 0));
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
+        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
-            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
         } else {
             crate::occurrence_drag::placement_of(app, &body)
         };
@@ -14403,6 +14405,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     start_fraction,
                     skip,
                     skip_members,
+                    straight_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -14419,6 +14422,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
+                    d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
                     if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }

@@ -168,8 +168,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
-        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
-        "solid.scale" => &[("origin", Moved), ("bodies", Body)],
+        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
+        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
+        "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
@@ -2097,6 +2098,11 @@ fn map_local_with_input(
             let Some(v) = obj.get(*k) else { continue };
             // Exact face capture retains world coordinates and occurrence identity (#27739).
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
+                continue;
+            }
+            // A saved reference to scale about (an object with `type`, as Edit Feature gives it
+            // back) holds its point in the body's frame already: it is not a new pick.
+            if id == "solid.scale" && *k == "about" && v.get("type").is_some() {
                 continue;
             }
             // Split Face ignores its plane when it is given a tool face: that plane must not set
