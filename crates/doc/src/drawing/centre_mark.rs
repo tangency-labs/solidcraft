@@ -64,10 +64,11 @@ pub struct CentreStyle {
     /// default, its lines and text.
     #[serde(default, skip_serializing_if = "CentreBreaks::is_default")]
     pub breaks: CentreBreaks,
-    /// Whether a note's text, a balloon and a GD&T frame or datum box break a centre mark or line
-    /// that crosses them too, as a dimension's text does. Saved only when on.
+    /// Whether every other annotation that carries text breaks a centre mark or line that crosses
+    /// it too, as a dimension's text does: notes, balloons, GD&T frames and datum boxes, view labels,
+    /// placed symbols' text and revision tags (not tables). Saved only when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub break_at_notes: bool,
+    pub break_at_text: bool,
 }
 
 /// What of a dimension breaks a centre mark or line that crosses it ([`CentreStyle::breaks`]).
@@ -93,7 +94,7 @@ impl CentreStyle {
     /// a dimension's line or text it crosses and at nothing else. The mark size shows only once a gap
     /// is set.
     pub const DEFAULT: Self =
-        Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0, break_mm: 1.0, breaks: CentreBreaks::TextAndLines, break_at_notes: false };
+        Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0, break_mm: 1.0, breaks: CentreBreaks::TextAndLines, break_at_text: false };
 
     /// Its lengths, each checked the same way.
     fn lengths(&self) -> [f64; 4] {

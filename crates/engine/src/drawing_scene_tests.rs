@@ -6137,8 +6137,8 @@ fn note_text_breaks_a_centre_line_when_asked() {
     let pieces = pieces_along_y(group_of(&whole.scene, line));
     assert!(same_pieces(&pieces, &[(115.0, 185.0)]), "off by default: {pieces:?}");
 
-    let reply = run(&mut s, "drawing.center_style.set", json!({"break_at_notes": true}));
-    assert_eq!((reply["changed"].clone(), reply["style"]["break_at_notes"].clone()), (json!(["break_at_notes"]), json!(true)), "{reply}");
+    let reply = run(&mut s, "drawing.center_style.set", json!({"break_at_text": true}));
+    assert_eq!((reply["changed"].clone(), reply["style"]["break_at_text"].clone()), (json!(["break_at_text"]), json!(true)), "{reply}");
     let broken = settled(&mut s, sheet);
     let (low, high) = sheet_span(&s.drawing_scenes.dimensions[&note].drawn.layout.text_boxes[0]);
     let pieces = pieces_along_y(group_of(&broken.scene, line));
@@ -6150,6 +6150,43 @@ fn note_text_breaks_a_centre_line_when_asked() {
 
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&whole.scene), "undo makes it whole");
+}
+
+/// Breaking at text takes every annotation that carries it (#32487): a view's label, a placed
+/// symbol's text and a revision tag too. Up the post's centre line sit the top view's label, moved to
+/// y = 125, a symbol's text on the front view at y = 150 (drawn from the view's centre), and a
+/// revision tag's letter at y = 175: the line runs whole until the style asks, then breaks round
+/// each of the three. The provider and a one-shot build agree.
+#[test]
+fn every_text_breaks_a_centre_line_when_asked() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let top = s.drawing("test").unwrap().views.iter().map(|view| view.id).find(|id| *id != front).unwrap();
+    // Placed apart from its projection place, the top view has a label; at an offset it sits there.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"place": {"at": [150.0, 80.0]}}}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"label": {"offset": [0.0, 45.0]}}}));
+    // Its text reaches across x = 150 whichever way it is aligned; its line is no obstacle.
+    let pieces = json!([
+        {"stroke": {"path": [{"type": "line", "a": [-5, -4], "b": [10, -4]}], "line": "visible"}},
+        {"text": {"at": [-5, 0], "content": [{"text": "SYMBOL"}]}}
+    ]);
+    let symbol = run(&mut s, "drawing.symbol.define", json!({"name": "Mark", "pieces": pieces}))["symbol"].clone();
+    let anchor = json!({"edge": {"view": ids::encode(front), "edge": [20, 0, 20]}});
+    run(&mut s, "drawing.symbol.place", json!({"symbol": symbol, "anchor": anchor, "at": [0, 0]}));
+    let row = run(&mut s, "drawing.revision.add", json!({"set": {"revision": "B"}}))["row"].clone();
+    run(&mut s, "drawing.revision.tag.add", json!({"row": row, "sheet": ids::encode(sheet), "at": [150.0, 175.0]}));
+    let whole = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&whole.scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, 185.0)]), "off by default: {pieces:?}");
+
+    run(&mut s, "drawing.center_style.set", json!({"break_at_text": true}));
+    let broken = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&broken.scene, line));
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert!((pieces[0].0 - 115.0).abs() < 1e-7 && (pieces[3].1 - 185.0).abs() < 1e-7, "{pieces:?}");
+    for (gap, (what, y)) in [("the view's label", 125.0), ("the symbol's text", 150.0), ("the revision tag", 175.0)].into_iter().enumerate() {
+        assert!(pieces[gap].1 < y && pieces[gap + 1].0 > y, "{what} at y = {y}: {pieces:?}");
+    }
+    assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
 }
 
 /// A dimension never breaks the centre annotation it measures (#32487): a distance from the post's

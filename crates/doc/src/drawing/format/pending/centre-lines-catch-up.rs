@@ -19,8 +19,9 @@
 //! as a field it doesn't understand (`drawing/newer.rs`).
 //!
 //! The style can also save `breaks`, `text` when a centre mark or line breaks only at a dimension's
-//! text and runs on through its lines, and `break_at_notes`, true when it also breaks at a note's
-//! text, a balloon and a GD&T frame or datum box. Each is saved only when set; a style without them
+//! text and runs on through its lines, and `break_at_text`, true when it also breaks at every other
+//! annotation that carries text: notes, balloons, GD&T frames and datum boxes, view labels, placed
+//! symbols' text and revision tags. Each is saved only when set; a style without them
 //! breaks at a dimension's lines and text and at nothing else, as every drawing did. v0.64.0 keeps
 //! them with the rest of `centre_style` and draws today's breaks.
 //!

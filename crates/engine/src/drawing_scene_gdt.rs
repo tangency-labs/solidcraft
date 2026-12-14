@@ -120,17 +120,18 @@ fn placed_datum(d: &DatumFeature, standard: gdt::Standard, at: Vec2) -> std::res
     Ok((layout, corner))
 }
 
-/// The box of every frame and datum feature in the views of `frames` that lays out, as
-/// [`crate::drawing_dimension_paper::Layout::text_boxes`] has a text's: what a centre style that
-/// breaks at notes breaks centre marks and lines at. Their leaders are left out.
-pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<[Vec2; 4]> {
+/// The box of every frame and datum feature in the views of `frames` that lays out, each with its
+/// kind, as [`crate::drawing_dimension_paper::Layout::text_boxes`] has a text's: what a centre style
+/// that breaks at text breaks centre marks and lines at. Their leaders are left out.
+pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<(ObjectKind, [Vec2; 4])> {
     let standard = drawing.gdt_standard_in_use();
     let units = s.doc.drawing_units(drawing);
     let at = |view: u64| frames.get(&view).map(|(_, at)| *at);
-    let feature_frames = drawing.feature_frames.iter().filter_map(|f| placed_frame(f, standard, units, at(f.view)?).ok());
-    let datums = drawing.datum_features.iter().filter_map(|d| placed_datum(d, standard, at(d.view)?).ok());
+    let feature_frames =
+        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, standard, units, at(f.view)?).ok()?)));
+    let datums = drawing.datum_features.iter().filter_map(|d| Some((ObjectKind::DatumFeature, placed_datum(d, standard, at(d.view)?).ok()?)));
     let half = |layout: &gdt::Layout| layout.size_mm * 0.5;
-    feature_frames.chain(datums).map(|(layout, corner)| text_box(corner + half(&layout), Vec2::X, half(&layout))).collect()
+    feature_frames.chain(datums).map(|(kind, (layout, corner))| (kind, text_box(corner + half(&layout), Vec2::X, half(&layout)))).collect()
 }
 
 /// Every frame and datum feature in the views of `frames`, by kind then id.
