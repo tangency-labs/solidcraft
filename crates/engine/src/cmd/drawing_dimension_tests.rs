@@ -397,7 +397,8 @@ fn an_l_shapes_inner_edges_take_the_open_side() {
 
 /// A slot's floor and walls have their material on the side the middle of the view's box would
 /// send them, so only the material puts them in the open: above the floor, into the slot from
-/// each wall.
+/// each wall. The 20 mm slot puts both walls' lines 10 mm in on one line down its middle, so the
+/// second stands one set's spacing past the first one's line, still in the slot (#29387).
 #[test]
 fn a_slots_floor_and_walls_take_the_open_side() {
     let mut s = Session::default();
@@ -407,7 +408,7 @@ fn a_slots_floor_and_walls_take_the_open_side() {
     let mut offset = |kind: Value| offset_of(&mut s, view, kind, json!({}));
     assert_eq!(offset(json!({"length": {"edge": [30, 0, 10]}})), 10.0, "above the floor, below the box's middle (30, 20)");
     assert_eq!(offset(json!({"length": {"edge": [20, 0, 25]}})), -10.0, "right of the left wall");
-    assert_eq!(offset(json!({"length": {"edge": [40, 0, 25]}})), 10.0, "left of the right wall");
+    assert_eq!(offset(json!({"length": {"edge": [40, 0, 25]}})), 17.0, "left of the right wall, past the left wall's line");
 }
 
 /// A line through the middle of the view's box with material on both sides (a symmetric pair of
