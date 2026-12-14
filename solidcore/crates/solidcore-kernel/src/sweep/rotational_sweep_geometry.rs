@@ -1230,7 +1230,16 @@ impl RotationalSweepGeometry {
                     .cpts()
                     .iter()
                     .all(|p| p.w == crate::nurbs::math::NOW || (p.w.is_finite() && p.w > 0.0));
-                (clamped && positive).then_some(eps.min(orig_edge_tol))
+                let tol = eps.min(orig_edge_tol);
+                // A short chord can fail the line test even for a straight
+                // spline. If its whole control hull is within the axis tolerance,
+                // leave it for the degenerate sweep check instead of collapsing
+                // the generator onto the axis (#17033).
+                let reaches_off_axis = positive
+                    && net.cpts().iter().any(|p| {
+                        line_point_distance(self.base_pt, self.axis, p.to_euclid()).0 >= tol
+                    });
+                (clamped && reaches_off_axis).then_some(tol)
             }
             _ => None,
         };
