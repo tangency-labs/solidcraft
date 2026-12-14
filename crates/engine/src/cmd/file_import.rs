@@ -953,7 +953,7 @@ fn put_in_folders(s: &mut Session, feature: u64, layered: &[(&str, &str)]) -> Re
                 Some(id) => id,
                 None => {
                     let d = s.doc_mut();
-                    let id = d.allocate_id()?;
+                    let id = d.new_object_id()?;
                     d.browser_groups.push(solidcraft_doc::BrowserGroup {
                         id,
                         name: part,

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::browser_find::{Kind, Pattern, find};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::scenario::{Harness, handle_at};
 
@@ -458,7 +459,8 @@ fn hide_others_is_one_undo_step() {
 #[test]
 fn f2_renames_a_group_during_a_search() {
     let mut h = assembly();
-    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
     let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Bolt holes").map(|f| f.id).unwrap();
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
@@ -958,7 +960,8 @@ fn groups_do_not_drag_during_a_search() {
     ]});
     h.app.session.run_script(&script).unwrap();
     let mut group = |sketch: &str, name: &str| {
-        let id = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+        let id =
+            ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
         let sketch = h.app.session.doc.features.iter().find(|f| f.name == sketch).map(|f| f.id).unwrap();
         h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": id, "items": [sketch.to_string()]})).unwrap();
         h.app.run("browser.rename_group", json!({"group": id, "name": name})).unwrap();

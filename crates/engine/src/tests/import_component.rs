@@ -1171,7 +1171,8 @@ fn a_multi_object_step_insert_is_one_history_folder() {
     let path = rig_file(&dir);
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "name": "Later"}));
     let all: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
-    let outer = run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"].as_u64().unwrap();
+    let outer =
+        solidcraft_doc::ids::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"]).unwrap();
     run(&mut s, "timeline.roll_to", json!({"feature": "Mine"}));
     let r = run(&mut s, "file.insert_step", json!({"path": path, "folder": true}));
     let folder = s.doc.timeline_groups.iter().find(|f| json!(f.id) == r["group"]).unwrap();

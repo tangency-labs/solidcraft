@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Feature, FeatureKind};
 
 use crate::occurrences::OccurrencePlacement;
@@ -171,7 +172,8 @@ pub struct Found {
     pub path: Vec<u64>,
     /// The browser groups it is listed inside, outermost first (omitted when in none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// What `select.set` takes for it (none for a joint or a canvas).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
@@ -180,7 +182,7 @@ pub struct Found {
 
 /// The groups `found` is listed inside, outermost first. `held` maps its component's grouped
 /// items, by folder and key, to the group each is in.
-fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found) -> Vec<u64> {
+fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &Found) -> Vec<ObjectId> {
     let folder = match found.kind {
         Kind::Body => "bodies",
         Kind::Sketch => "sketches",
@@ -189,11 +191,12 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found)
         _ => return Vec::new(),
     };
     let holder = if found.kind == Kind::Group {
-        found.key.parse().ok().and_then(|id| s.doc.browser_group(id)).and_then(|g| g.parent)
+        // A group's key is its id as text.
+        found.key.parse().ok().and_then(|id| s.doc.browser_group(ObjectId::numbered(id))).and_then(|g| g.parent)
     } else {
         held.get(&(folder, found.key.as_str())).copied()
     };
-    let mut ids: Vec<u64> =
+    let mut ids: Vec<ObjectId> =
         std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
     ids.reverse();
     ids
@@ -332,7 +335,7 @@ impl Walk<'_> {
             return;
         }
         // Which group holds each item, read once however many items are listed.
-        let mut held: HashMap<(&str, &str), u64> = HashMap::new();
+        let mut held: HashMap<(&str, &str), ObjectId> = HashMap::new();
         for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
             for key in g.item_keys() {
                 held.entry((g.folder.as_str(), key)).or_insert(g.id);

@@ -666,7 +666,8 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
     // Bore is through; the others are 4 and 6 mm deep.
     h.app.run("solid.hole", json!({"position": [30, 8, 20], "diameter": 6, "depth": 4, "name": "A"})).unwrap();
     h.app.run("solid.hole", json!({"position": [30, 22, 20], "diameter": 6, "depth": 6, "name": "B"})).unwrap();
-    let folder = h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A", "B"]})).unwrap()["group"].as_u64().unwrap();
+    let reply = h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A", "B"]})).unwrap();
+    let folder = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     let before = hole_fields(&h);
     h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
     h.frames(3);

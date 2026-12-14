@@ -14,6 +14,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, TimelineGroup};
 
 use crate::SolveApp;
@@ -26,18 +27,18 @@ pub(crate) const KEY: &str = "timeline_group:";
 /// Folders nested this deep are left out; their features show one by one.
 const DEPTH_MAX: usize = 32;
 
-fn key(id: u64) -> String {
+fn key(id: ObjectId) -> String {
     format!("{KEY}{id}")
 }
 
 /// Whether folder `id` shows what it holds: as last opened or folded in either History, else
 /// `unless_clicked` (the History beside the browser shows folders open, the History bar folded).
-pub(crate) fn is_open(app: &SolveApp, id: u64, unless_clicked: bool) -> bool {
+pub(crate) fn is_open(app: &SolveApp, id: ObjectId, unless_clicked: bool) -> bool {
     crate::history_folds::is_open(app, &key(id), unless_clicked)
 }
 
 /// Open or fold folder `id` in both Histories.
-pub(crate) fn set_open(app: &mut SolveApp, id: u64, open: bool) {
+pub(crate) fn set_open(app: &mut SolveApp, id: ObjectId, open: bool) {
     crate::history_folds::set_open(app, &key(id), open);
 }
 
@@ -46,7 +47,7 @@ pub(crate) fn set_open(app: &mut SolveApp, id: u64, open: bool) {
 /// the run it is in ends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
-    pub id: u64,
+    pub id: ObjectId,
     pub start: usize,
     pub end: usize,
     pub joints: usize,
@@ -57,13 +58,13 @@ pub(crate) struct Span {
 #[derive(Default)]
 pub(crate) struct Folders {
     pub spans: Vec<Span>,
-    names: HashMap<u64, String>,
+    names: HashMap<ObjectId, String>,
     /// Each folder's own joints, in the design's order.
-    pub joints: HashMap<u64, Vec<u64>>,
+    pub joints: HashMap<ObjectId, Vec<u64>>,
     /// Every joint some folder shows, which the joints chip after the history leaves out.
     pub held: HashSet<u64>,
     /// Each folder's items: its features and the joints in it and its folders.
-    count: HashMap<u64, usize>,
+    count: HashMap<ObjectId, usize>,
 }
 
 impl Folders {
@@ -84,7 +85,7 @@ impl Folders {
         Self { spans, names, joints, held, count }
     }
 
-    pub(crate) fn name(&self, id: u64) -> &str {
+    pub(crate) fn name(&self, id: ObjectId) -> &str {
         self.names.get(&id).map_or("Folder", String::as_str)
     }
 
@@ -93,7 +94,7 @@ impl Folders {
     /// of a folder in `past` (open, dropped on its chip or after it), so a folder of one feature
     /// takes drops too (#18471), and the last slot of a folder in `within` (open, dropped in its
     /// tray right of its last feature), so a feature can go last in a folder (#24332).
-    pub(crate) fn at_slot(&self, slot: usize, past: &[u64], within: &[u64]) -> Option<u64> {
+    pub(crate) fn at_slot(&self, slot: usize, past: &[ObjectId], within: &[ObjectId]) -> Option<ObjectId> {
         let mut level = &self.spans;
         let mut found = None;
         let holds = |s: &&Span| {
@@ -109,7 +110,7 @@ impl Folders {
 }
 
 /// A folder's items, and those of the folders in it, into `count`. Returns them.
-fn count_items(span: &Span, joints: &HashMap<u64, Vec<u64>>, count: &mut HashMap<u64, usize>) -> usize {
+fn count_items(span: &Span, joints: &HashMap<ObjectId, Vec<u64>>, count: &mut HashMap<ObjectId, usize>) -> usize {
     let own = joints.get(&span.id).map_or(0, Vec::len);
     let nested: usize = span.children.iter().map(|c| count_items(c, joints, count) - (c.end - c.start)).sum();
     let total = (span.end - span.start) + own + nested;
@@ -120,9 +121,9 @@ fn count_items(span: &Span, joints: &HashMap<u64, Vec<u64>>, count: &mut HashMap
 /// Each folder's parent and depth, following only parents that are there (a missing parent
 /// makes a folder outermost). A loop of parents (a damaged design) or a folder nested
 /// `DEPTH_MAX` deep leaves the folder out (`None`): its features show one by one.
-fn levels(folders: &[TimelineGroup]) -> HashMap<u64, Option<(Option<u64>, usize)>> {
-    let parent: HashMap<u64, Option<u64>> = folders.iter().map(|g| (g.id, g.parent.filter(|p| *p != g.id))).collect();
-    let up = |id: u64| parent.get(&id).copied().flatten().filter(|p| parent.contains_key(p));
+fn levels(folders: &[TimelineGroup]) -> HashMap<ObjectId, Option<(Option<ObjectId>, usize)>> {
+    let parent: HashMap<ObjectId, Option<ObjectId>> = folders.iter().map(|g| (g.id, g.parent.filter(|p| *p != g.id))).collect();
+    let up = |id: ObjectId| parent.get(&id).copied().flatten().filter(|p| parent.contains_key(p));
     folders
         .iter()
         .map(|g| {
@@ -143,12 +144,12 @@ fn levels(folders: &[TimelineGroup]) -> HashMap<u64, Option<(Option<u64>, usize)
 /// The folders' places for features `ids` (in history order), outermost first. Every feature of
 /// a folder or of the folders in it counts toward its run, so a damaged design whose folder is
 /// not one run still shows each feature once (`timeline_fold::entries` cuts runs that overlap).
-pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<u64, Vec<u64>>) -> Vec<Span> {
+pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<ObjectId, Vec<u64>>) -> Vec<Span> {
     let position: HashMap<u64, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let levels = levels(folders);
-    let kept = |id: &u64| levels.get(id).copied().flatten();
+    let kept = |id: &ObjectId| levels.get(id).copied().flatten();
     // Each folder's run, from its own features and then its folders', deepest first.
-    let mut run: HashMap<u64, (usize, usize)> = HashMap::new();
+    let mut run: HashMap<ObjectId, (usize, usize)> = HashMap::new();
     for g in folders.iter().filter(|g| kept(&g.id).is_some()) {
         let mut own = g.features.iter().filter_map(|f| position.get(f).copied()).peekable();
         if own.peek().is_some() {
@@ -156,7 +157,7 @@ pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<u64
             run.insert(g.id, (lo, hi));
         }
     }
-    let mut by_depth: Vec<(usize, u64, Option<u64>)> = folders.iter().filter_map(|g| kept(&g.id).map(|(p, d)| (d, g.id, p))).collect();
+    let mut by_depth: Vec<(usize, ObjectId, Option<ObjectId>)> = folders.iter().filter_map(|g| kept(&g.id).map(|(p, d)| (d, g.id, p))).collect();
     by_depth.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for (_, id, parent) in &by_depth {
         if let (Some(parent), Some((lo, hi))) = (parent, run.get(id).copied()) {
@@ -164,7 +165,7 @@ pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<u64
             *entry = (entry.0.min(lo), entry.1.max(hi));
         }
     }
-    let mut children: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
+    let mut children: HashMap<Option<ObjectId>, Vec<ObjectId>> = HashMap::new();
     for (_, id, parent) in by_depth.iter().rev() {
         children.entry(*parent).or_default().push(*id);
     }
@@ -172,11 +173,11 @@ pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<u64
 }
 
 fn build(
-    parent: Option<u64>,
+    parent: Option<ObjectId>,
     end: usize,
-    children: &HashMap<Option<u64>, Vec<u64>>,
-    run: &HashMap<u64, (usize, usize)>,
-    joints: &HashMap<u64, Vec<u64>>,
+    children: &HashMap<Option<ObjectId>, Vec<ObjectId>>,
+    run: &HashMap<ObjectId, (usize, usize)>,
+    joints: &HashMap<ObjectId, Vec<u64>>,
 ) -> Vec<Span> {
     let mut out: Vec<Span> = children
         .get(&parent)
@@ -193,7 +194,7 @@ fn build(
 
 /// The joints in `folder` and in the folders inside it, at any depth: the ones whose marks a
 /// folded folder carries (#27039).
-pub(crate) fn joints_within(doc: &Document, folder: u64) -> Vec<u64> {
+pub(crate) fn joints_within(doc: &Document, folder: ObjectId) -> Vec<u64> {
     let mut folders = vec![folder];
     let mut out = Vec::new();
     // A folder is visited once, so a parent cycle in a damaged design cannot loop.
@@ -214,9 +215,9 @@ pub(crate) fn joints_within(doc: &Document, folder: u64) -> Vec<u64> {
 }
 
 /// Each folder's own joints, in the design's joint order; ids no joint has any more are left out.
-fn folder_joints(doc: &Document) -> HashMap<u64, Vec<u64>> {
-    let folder_of: HashMap<u64, u64> = doc.timeline_groups.iter().flat_map(|g| g.joints.iter().map(move |j| (*j, g.id))).collect();
-    let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+fn folder_joints(doc: &Document) -> HashMap<ObjectId, Vec<u64>> {
+    let folder_of: HashMap<u64, ObjectId> = doc.timeline_groups.iter().flat_map(|g| g.joints.iter().map(move |j| (*j, g.id))).collect();
+    let mut out: HashMap<ObjectId, Vec<u64>> = HashMap::new();
     for joint in &doc.assembly.joints {
         if let Some(folder) = folder_of.get(&joint.id) {
             out.entry(*folder).or_default().push(joint.id);
@@ -227,9 +228,9 @@ fn folder_joints(doc: &Document) -> HashMap<u64, Vec<u64>> {
 
 /// The innermost folder that holds every one of `features` (directly or in its folders): where
 /// a folder made of them goes, so grouping features inside a folder nests the new one there.
-pub(crate) fn group_parent(folders: &[TimelineGroup], features: &[u64]) -> Option<u64> {
-    let parent: HashMap<u64, Option<u64>> = folders.iter().map(|g| (g.id, g.parent)).collect();
-    let chain = |feature: &u64| -> Vec<u64> {
+pub(crate) fn group_parent(folders: &[TimelineGroup], features: &[u64]) -> Option<ObjectId> {
+    let parent: HashMap<ObjectId, Option<ObjectId>> = folders.iter().map(|g| (g.id, g.parent)).collect();
+    let chain = |feature: &u64| -> Vec<ObjectId> {
         let mut out = Vec::new();
         let mut at = folders.iter().find(|g| g.features.contains(feature)).map(|g| g.id);
         while let Some(id) = at {
@@ -243,15 +244,15 @@ pub(crate) fn group_parent(folders: &[TimelineGroup], features: &[u64]) -> Optio
     };
     let mut chains = features.iter().map(chain);
     let first = chains.next()?;
-    let rest: Vec<Vec<u64>> = chains.collect();
+    let rest: Vec<Vec<ObjectId>> = chains.collect();
     first.into_iter().find(|id| rest.iter().all(|c| c.contains(id)))
 }
 
 /// A new folder of `features` in `parent`, folded, with its name to type at `at` (Group Features
 /// in a feature's menu, `timeline::feature_items`).
-pub(crate) fn group(app: &mut SolveApp, features: &[u64], parent: Option<u64>, at: egui::Pos2) -> Option<u64> {
+pub(crate) fn group(app: &mut SolveApp, features: &[u64], parent: Option<ObjectId>, at: egui::Pos2) -> Option<ObjectId> {
     let made = app.run("timeline.group", json!({ "features": features, "parent": parent })).ok()?;
-    let folder = made.get("group").and_then(serde_json::Value::as_u64)?;
+    let folder = made.get("group").and_then(ObjectId::from_json)?;
     set_open(app, folder, false);
     crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::TimelineGroup(folder), at);
     Some(folder)
@@ -394,8 +395,8 @@ pub(crate) fn drop_feature(
     slot: usize,
     active: bool,
     marker_slot: usize,
-    past: &[u64],
-    within: &[u64],
+    past: &[ObjectId],
+    within: &[ObjectId],
 ) {
     let target = folders.at_slot(slot, past, within);
     let from = app.session.doc.feature_index(id).unwrap_or(0);
@@ -416,15 +417,17 @@ mod tests {
     use std::collections::HashMap;
 
     use solidcraft_engine::doc::TimelineGroup;
+    use solidcraft_engine::doc::ids::ObjectId;
 
     use super::{Span, group_parent, spans};
 
     fn folder(id: u64, parent: Option<u64>, features: &[u64]) -> TimelineGroup {
+        let (id, parent) = (ObjectId::numbered(id), parent.map(ObjectId::numbered));
         TimelineGroup { id, name: format!("F{id}"), parent, features: features.to_vec(), joints: Vec::new() }
     }
 
     fn span(id: u64, start: usize, end: usize, children: Vec<Span>) -> Span {
-        Span { id, start, end, joints: 0, children }
+        Span { id: ObjectId::numbered(id), start, end, joints: 0, children }
     }
 
     /// A folder's run takes in its folders' features; folders sit in history order, an empty one
@@ -446,11 +449,11 @@ mod tests {
         let mut folders = vec![folder(1, Some(2), &[1]), folder(2, Some(1), &[2]), folder(3, Some(99), &[5]), folder(4, Some(4), &[6])];
         folders.extend((10..60).map(|id| folder(id, (id > 10).then(|| id - 1), &[100 + id])));
         let got = spans(&ids, &folders, &HashMap::new());
-        let ids: Vec<u64> = got.iter().map(|s| s.id).collect();
+        let ids: Vec<u64> = got.iter().filter_map(|s| s.id.number()).collect();
         assert!(!ids.contains(&1) && !ids.contains(&2), "a loop of parents is left out: {ids:?}");
         assert!(ids.contains(&3) && ids.contains(&4), "a missing parent or a folder its own parent is outermost: {ids:?}");
         let mut depth = 0;
-        let mut at = got.iter().find(|s| s.id == 10);
+        let mut at = got.iter().find(|s| s.id == ObjectId::numbered(10));
         while let Some(s) = at {
             depth += 1;
             at = s.children.first();
@@ -479,7 +482,7 @@ mod tests {
         run(&mut s, "file.export", json!({"path": path}));
 
         let mut s = solidcraft_engine_app::session();
-        let folder = run(&mut s, "file.insert_step", json!({"path": path, "folder": true}))["group"].as_u64().unwrap();
+        let folder = ObjectId::from_json(&run(&mut s, "file.insert_step", json!({"path": path, "folder": true}))["group"]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         // One rigid group holds the plate and both Inner placements; the folder holds the feature.
         let [group] = s.doc.assembly.rigid_groups.as_slice() else { panic!("one rigid group: {:?}", s.doc.assembly.rigid_groups) };
@@ -491,8 +494,8 @@ mod tests {
     #[test]
     fn a_new_folder_nests_where_all_its_features_are() {
         let folders = [folder(1, None, &[1, 2]), folder(2, Some(1), &[3, 4]), folder(3, None, &[9])];
-        assert_eq!(group_parent(&folders, &[3, 4]), Some(2));
-        assert_eq!(group_parent(&folders, &[2, 3]), Some(1));
+        assert_eq!(group_parent(&folders, &[3, 4]), Some(ObjectId::numbered(2)));
+        assert_eq!(group_parent(&folders, &[2, 3]), Some(ObjectId::numbered(1)));
         assert_eq!(group_parent(&folders, &[4, 9]), None);
         assert_eq!(group_parent(&folders, &[5]), None);
         assert_eq!(group_parent(&folders, &[]), None);
