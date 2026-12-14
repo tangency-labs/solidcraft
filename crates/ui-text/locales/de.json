@@ -20,7 +20,7 @@
   "prefs.browser_body_features": "Merkmale unter Körpern",
   "prefs.browser_body_features_note": "Jeder Körper im Browser lässt sich aufklappen und zeigt die Merkmale, aus denen er aufgebaut wurde, in der Reihenfolge des Modellverlaufs.",
   "prefs.browser_components_open": "Komponenten zu Beginn aufgeklappt",
-  "prefs.browser_components_open_note": "Jede Komponente im Browser ist wie bisher von Anfang an aufgeklappt, statt zugeklappt zu bleiben, bis du sie aufklappst.",
+  "prefs.browser_components_open_note": "Jede Komponente im Browser ist wie bisher von Anfang an aufgeklappt, statt zugeklappt zu bleiben, bis Sie sie aufklappen.",
   "prefs.browser_eye_left": "Auge neben dem Aufklapppfeil",
   "prefs.browser_eye_left_note": "Browserzeilen zeigen ihr Auge zum Ein- und Ausblenden wie bisher neben dem Aufklapppfeil statt in einer Spalte am rechten Zeilenende.",
   "prefs.browser_rows_start_closed": "Browser-Zeilen beginnen geschlossen",
