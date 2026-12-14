@@ -10199,3 +10199,88 @@ fn features_along_a_curve_follow_every_piece_of_a_break_or_trim() {
         }
     }
 }
+
+/// The same beyond one straight line: a line drawn against the path's direction, a spline, a
+/// circle that a break replaces with two arcs, and a trim drawn across the curve.
+#[test]
+fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves() {
+    let cases = [
+        (
+            "a line drawn against the path",
+            "sketch.line",
+            json!({"points": [[20, 0], [0, 0]], "ids": ["a"]}),
+            "solid.pipe",
+            "sketch.break",
+            json!({"curve": "a", "points": [[15, 0]]}),
+            1.0,
+        ),
+        (
+            "a spline",
+            "sketch.spline.fit_point",
+            json!({"points": [[0, 0], [10, 4], [20, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.break",
+            json!({"curve": "a", "points": [[10, 4]]}),
+            1.0,
+        ),
+        (
+            "a circle",
+            "sketch.circle.center",
+            json!({"center": [0, 0], "radius": 10, "id": "a"}),
+            "surface.extrude",
+            "sketch.break",
+            json!({"curve": "a", "points": [[10, 0], [-10, 0]]}),
+            1.0,
+        ),
+        (
+            "a trim drawn across it",
+            "sketch.line",
+            json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.trim.path",
+            json!({"points": [[15, -2], [15, 2]]}),
+            2.0 / 3.0,
+        ),
+    ];
+    for (name, draw, curve, feature, command, mut args, share) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        // A spline names its own curve.
+        let made = run(&mut s, draw, curve);
+        let a = made["curves"][0].as_str().or_else(|| made["id"].as_str()).unwrap_or("a").to_string();
+        if args.get("curve").is_some() {
+            args["curve"] = a.clone().into();
+        }
+        if command == "sketch.trim.path" {
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let params = if feature == "solid.pipe" {
+            json!({"path_sketch": "Path", "path": [a], "diameter": 2, "operation": "new", "body_name": "B"})
+        } else {
+            json!({"sketch": "Path", "curves": [a], "distance": 10, "body_name": "B"})
+        };
+        run(&mut s, feature, params);
+        let size = |s: &Session| -> f64 {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .map(|b| {
+                    let m = solidcraft_kernel::measure(&b.body).unwrap();
+                    if m.volume.abs() > 1.0 { m.volume } else { m.area }
+                })
+                .sum()
+        };
+        let whole = size(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{name}: {report}");
+        let now = size(&s);
+        assert!((now - whole * share).abs() < 0.01 * whole, "{name}: {now} of {whole}");
+    }
+}
