@@ -1359,7 +1359,8 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(mut set) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set);
+                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set)
+                        .backing_on_disabled_hover_text(tr!("update.check_automatically_tip"));
                     crate::scenario::publish_target("prefs:check_updates", check.rect);
                 });
                 ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
@@ -1367,7 +1368,8 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.add_enabled_ui(can, |ui| {
-                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates);
+                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates)
+                    .backing_on_hover_text(tr!("update.check_automatically_tip"));
                 crate::scenario::publish_target("prefs:check_updates", check.rect);
             });
         }

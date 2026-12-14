@@ -1023,7 +1023,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
         }
         ui.add_space(8.0);
         let was_expanded = app.preferences.plugin_limits_expanded;
-        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
+        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded)
+            .backing_on_hover_text(tr!("prefs.plugins_advanced_limits_tip"));
         crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
         if was_expanded && !app.preferences.plugin_limits_expanded {
             // Do not leave a hidden, unfinished fuel or memory change pending for Apply.

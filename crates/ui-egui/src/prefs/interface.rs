@@ -330,7 +330,8 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         });
                         ui_kit::row(ui, tr!(app, "prefs.tooltips"), |ui| {
-                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help);
+                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help)
+                                .backing_on_hover_text(tr!(app, "prefs.tooltip_descriptions_tip"));
                             crate::scenario::publish_target("prefs:ribbon_help", response.rect);
                         });
                         let response = setting::construct_menu_groups(app, ui);
