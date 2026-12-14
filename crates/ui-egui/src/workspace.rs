@@ -694,17 +694,10 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-/// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
-/// only fail; it goes on the ribbon with its dialog. The bulk fit and explicit-knot spline
-/// commands also need data the Sketch tools cannot collect. [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] = &[
-    "sketch.solve",
-    "sketch.move3d",
-    "sketch.spline.control_knots",
-    "sketch.spline.fit_tolerance",
-    "surface.offset_curve",
-    "view.toolbar_reset_all",
-];
+/// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect.
+/// [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] =
+    &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -744,7 +737,12 @@ pub const SECTIONS: &[Section] = &[
     // GD&T sits next to the dimensions (#26059); it may become its own tab once it has five tools.
     Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
-    Section { tab: "DRAWING ANNOTATE", panel: "SYMBOLS", promoted: 3, ids: &["drawing.centre_mark", "drawing.surface_texture", "drawing.weld"] },
+    Section {
+        tab: "DRAWING ANNOTATE",
+        panel: "SYMBOLS",
+        promoted: 4,
+        ids: &["drawing.centre_mark", "drawing.centre_line", "drawing.surface_texture", "drawing.weld"],
+    },
     Section {
         tab: "DRAWING ANNOTATE",
         panel: "ARRANGE",
@@ -903,6 +901,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
+    // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
+    // opening the four choices, its icon the one chosen.
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
         tab: "INSERT",
@@ -1211,6 +1212,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("assemble.begin", "Start"),
     ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
+    ("assembly.drag_scope", "Drag"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
@@ -1300,6 +1302,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("surface.extrude", "Extrude"),
     ("surface.revolve", "Revolve"),
     ("surface.sweep", "Sweep"),
+    ("surface.loft", "Loft"),
     ("timeline.dependents", "Dependents"),
     ("view.apply", "Restore View"),
     ("view.save", "Save View"),
@@ -2635,6 +2638,13 @@ mod tests {
         assert_eq!(construction.label, "Construction Line");
     }
 
+    #[test]
+    fn surface_loft_has_compact_ribbon_label() {
+        let command = solidcraft_engine_app::find_command("surface.loft").unwrap();
+        assert_eq!(ribbon_button_label(command), "Loft");
+        assert_eq!(command.label, "Surface Loft");
+    }
+
     /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).
     #[test]
     fn make_group_is_in_sketch_modify_and_constrain() {
@@ -3368,13 +3378,11 @@ mod tests {
         }
     }
 
-    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place:
-    /// Offset Curve is placed under SURFACE/CREATE but has no dialog yet, so a button could only
-    /// fail. Agents, scripts and MCP still run it.
+    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place.
+    /// Agents, scripts and MCP still run them.
     #[test]
     fn agent_only_commands_are_on_no_ribbon_panel() {
         let specs = solidcraft_engine_app::command_specs();
-        assert!(AGENT_ONLY.contains(&"surface.offset_curve"));
         for id in AGENT_ONLY {
             let spec = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
             assert_eq!(destination(spec), None, "{id}");
@@ -3383,6 +3391,21 @@ mod tests {
                 assert!(!commands.iter().any(|c| c.id == *id), "{}/{} must not offer {id}", section.tab, section.panel);
             }
         }
+    }
+
+    /// Offset Curve has its dialog (#22414), so people find it in SURFACE/CREATE's menu, with its
+    /// icon, after the promoted buttons (the buttons people already have stay as they were).
+    #[test]
+    fn offset_curve_is_in_the_surface_create_menu() {
+        let specs = solidcraft_engine_app::command_specs();
+        let command = solidcraft_engine_app::find_command("surface.offset_curve").unwrap();
+        assert!(!AGENT_ONLY.contains(&"surface.offset_curve"));
+        assert_eq!(destination(command), Some(("SURFACE", "CREATE")));
+        assert_eq!(command.icon, "surface_offset_curve");
+        let (commands, promoted) = layout("SURFACE", "CREATE", &specs).unwrap();
+        let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
+        assert_eq!(ids.get(..promoted), Some(&["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft"][..]), "{ids:?}");
+        assert!(ids.iter().skip(promoted).any(|id| *id == "surface.offset_curve"), "{ids:?}");
     }
 
     /// Every view icon colour reads as a 3:1 graphic on its theme's panel, and view kinds map to
