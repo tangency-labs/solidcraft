@@ -243,6 +243,7 @@ fn clipped_plane_rails(
     let mut trim_ends = Vec::new();
     let mut candidates = Vec::new();
     for &u in uses {
+        k.check_cancelled(OP)?;
         let Some((id, adjacent)) = neighbour(b, p, u)? else {
             return Ok(None);
         };
@@ -262,16 +263,27 @@ fn clipped_plane_rails(
     }
     let tol = b.tolerance();
     let parallel = det::sin(tan_tol_deg.to_radians());
+    let mut eligible = Vec::new();
+    for (id, rail) in candidates {
+        let mut inside = true;
+        for &point in &trim_ends {
+            k.check_cancelled(OP)?;
+            let in_halfspace = plane_value(rail, point).hi <= tol;
+            if !in_halfspace {
+                inside = false;
+                break;
+            }
+        }
+        if inside {
+            eligible.push((id, rail));
+        }
+    }
     let mut result = None;
     let mut bounds = None;
-    for (i, &(e1, n1)) in candidates.iter().enumerate() {
-        k.check_cancelled(OP)?;
-        for &(e2, n2) in candidates.iter().skip(i + 1) {
-            if !plane_pair_closes(strip, n1, n2, d, tol, parallel)
-                || !trim_ends.iter().all(|&point| {
-                    plane_value(n1, point).hi <= tol && plane_value(n2, point).hi <= tol
-                })
-            {
+    for (i, &(e1, n1)) in eligible.iter().enumerate() {
+        for &(e2, n2) in eligible.iter().skip(i + 1) {
+            k.check_cancelled(OP)?;
+            if !plane_pair_closes(strip, n1, n2, d, tol, parallel) {
                 continue;
             }
             let bounds = match bounds {
@@ -375,11 +387,12 @@ impl OffsetExecutive {
                 continue;
             };
             for &u in uses.iter().cycle().skip(other + 1).take(uses.len()) {
+                k.check_cancelled(OP)?;
                 if let Some(end) = ends.get(&u) {
                     run.push((u, end));
                     continue;
                 }
-                if retains_end_run(original, &run, self.offset_distance(), tolerance)? {
+                if retains_end_run(k, original, &run, self.offset_distance(), tolerance)? {
                     keep.extend(run.iter().map(|(u, _)| *u));
                 }
                 run.clear();
@@ -481,6 +494,7 @@ fn within_plane(value: Interval, tolerance: f64) -> bool {
 }
 
 fn retains_end_run(
+    k: &Kernel,
     original: &Brep,
     run: &[(EdgeuseId, &StripEnd)],
     d: f64,
@@ -515,6 +529,7 @@ fn retains_end_run(
         }
         let mut outside = true;
         for (_, end) in run {
+            k.check_cancelled(OP)?;
             if signed(end.trim).lo < -tol
                 || !end
                     .points
