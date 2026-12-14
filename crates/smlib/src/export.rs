@@ -769,11 +769,55 @@ fn mapped(
         carried_along_edge: &dyn Fn(&b::Curve2) -> bool,
         build: &dyn Fn(&[f64], &[T]) -> b::Curve2,
     ) -> Res<(Vec<f64>, Vec<T>)> {
-        let mut k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
+        // the largest knot before the remap, for its rounding below
+        let unmapped = k.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+        let k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
         let n = points.len();
         let degree = k.len().checked_sub(n + 1).ok_or_else(|| invalid("UV trim knots"))?;
         let (a, z) = (at(&k, degree, "UV trim knots")?, at(&k, n, "UV trim knots")?);
-        let rounding = 1e-9 * t0.abs().max(t1.abs());
+        let trim_on = || format!("a UV trim on [{a}, {z}], its edge on [{t0}, {t1}]");
+        if t1 - t0 <= 1e-12 {
+            return Err(invalid(format!("{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)", trim_on())));
+        }
+        // The remap's rounding: 1e-9 of the edge's parameter.
+        let wide = 1e-9 * t0.abs().max(t1.abs());
+        let quarter = 0.25 * (t1 - t0).abs();
+        let mapped = snap(&k, &points, degree, [a, z], [t0, t1], wide, false, 0.0, on_edge, carried_along_edge, build)?;
+        // Where that rounding is wider than the edge's whole interval (a parameter in the tens of
+        // thousands, an edge 0.00002 long: a top face drafted down to 0.00002 wide on a block 60000
+        // long), it snapped both ends of the trim onto its start, a domain without length the
+        // record refuses. Only there the rounding is capped at a quarter of the interval, and a
+        // knot inside the interval is a span of the trim, not a rounding of an end: it is an end
+        // only within the remap's own rounding (`scale * t + offset` in floating point, and its
+        // comparison with the end: a few units of rounding of their magnitudes), or between the
+        // end and the trim's end knot. Every trim this rounding maps onto the edge's interval is
+        // kept as it was, the short edges up to 4e-9 of their parameter included.
+        let spans = |(k, points): &(Vec<f64>, Vec<T>)| k.get(degree) == Some(&t0) && k.get(points.len()) == Some(&t1);
+        if wide <= quarter || spans(&mapped) {
+            return Ok(mapped);
+        }
+        let remapped = 8.0 * f64::EPSILON * (unmapped * scale.abs() + offset.abs() + t0.abs().max(t1.abs()));
+        snap(&k, &points, degree, [a, z], [t0, t1], quarter, true, remapped, on_edge, carried_along_edge, build)
+    }
+
+    /// The knots `k`, already remapped, snapped onto the edge's interval `[t0, t1]` with `rounding`
+    /// as each end's rounding, for [`map`]: `capped`, a knot is an end only within `remapped` or
+    /// between the end and the trim's end knot.
+    #[allow(clippy::too_many_arguments)]
+    fn snap<T: Clone>(
+        k: &[f64],
+        points: &[T],
+        degree: usize,
+        [a, z]: [f64; 2],
+        [t0, t1]: [f64; 2],
+        rounding: f64,
+        capped: bool,
+        remapped: f64,
+        on_edge: &dyn Fn(f64, f64) -> bool,
+        carried_along_edge: &dyn Fn(&b::Curve2) -> bool,
+        build: &dyn Fn(&[f64], &[T]) -> b::Curve2,
+    ) -> Res<(Vec<f64>, Vec<T>)> {
+        let mut k = k.to_vec();
         // Each end's slack: the rounding, or the gap where it is one point of the edge (less
         // than a quarter of the interval, so the two ends' slacks never meet).
         let end = |x: f64, t: f64| {
@@ -787,9 +831,6 @@ fn mapped(
             }
         };
         let trim_on = || format!("a UV trim on [{a}, {z}], its edge on [{t0}, {t1}]");
-        if t1 - t0 <= 1e-12 {
-            return Err(invalid(format!("{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)", trim_on())));
-        }
         let (Some(s0), Some(s1)) = (end(a, t0), end(z, t1)) else {
             // SMLib gives the trim of an edge that runs further off its face than it tolerates
             // on the unit interval, whatever the edge's own parameter is (it reports it as
@@ -803,7 +844,7 @@ fn mapped(
             let far = |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
                 let mut carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
-                let mut points = points.clone();
+                let mut points = points.to_vec();
                 solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
                 if carried_along_edge(&build(&carried, &points)) {
                     return Ok((carried, points));
@@ -824,7 +865,13 @@ fn mapped(
         // A knot within the rounding of an end is that end, and so is one past the end on the
         // side the trim runs over it, up to the trim's end; a knot inside the edge's interval
         // farther than the rounding stays (moving it would change the curve).
-        let snaps = |x: f64, t: f64, end: f64, slack: f64| (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack);
+        let snaps = |x: f64, t: f64, end: f64, slack: f64| {
+            if capped {
+                (x - t).abs() <= remapped || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= (end - t).abs() + remapped)
+            } else {
+                (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack)
+            }
+        };
         for x in &mut k {
             if snaps(*x, t0, a, s0) {
                 *x = t0;
@@ -833,7 +880,7 @@ fn mapped(
             }
         }
         // The end spans left without length, and any the map's rounding closed inside.
-        let mut points = points;
+        let mut points = points.to_vec();
         solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
         Ok((k, points))
     }

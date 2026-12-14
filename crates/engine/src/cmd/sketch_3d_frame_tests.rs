@@ -3032,3 +3032,31 @@ fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     let rdir = (re - rs).normalized().unwrap();
     assert!(((rs - Vec3::new(0.0, 0.0, 10.0)).cross(rdir).len() - 15.0).abs() < 1e-5, "{rs:?} {re:?}");
 }
+
+/// Regression for the 0.63.0 uninitialized-frame bug (#25294): constraining a 3D line to a
+/// 2D line of the same sketch must work on the very first constraint and after reopening a saved
+/// design, when `Sketch::frame` has not been populated yet.
+#[test]
+fn first_3d_to_2d_constraints_work_without_intermediate_edits_or_after_reopen() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[2, 4, 5], [8, 18, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    // Immediately constrain `w1` to `l2` with no other 3D edits in between.
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{w1}.end"), "b": l2}));
+    let end = fit(&s, &w1, 1);
+    assert!((end.y - 10.0).abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
+
+    // Reopen the saved design and immediately add 3D-to-2D Perpendicular and Parallel on fresh lines.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": sketch}));
+    let w2 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 0, 5], [10, 5, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w3 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 20, 5], [5, 30, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut reopened, "sketch.constraint.perpendicular", json!({"a": w2, "b": l2}));
+    run(&mut reopened, "sketch.constraint.parallel", json!({"a": w3, "b": l2}));
+    let d2 = fit(&reopened, &w2, 1) - fit(&reopened, &w2, 0);
+    let d3 = fit(&reopened, &w3, 1) - fit(&reopened, &w3, 0);
+    assert!(d2.x.abs() < 1e-6, "perpendicular to X-aligned 2D line: {d2:?}");
+    assert!(d3.y.abs() < 1e-6 && d3.z.abs() < 1e-6, "parallel to X-aligned 2D line: {d3:?}");
+}

@@ -1587,3 +1587,22 @@ fn tangent_curve_solves_3d_lines_arcs_and_control_splines_to_2d_curves() {
     let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
 }
+
+#[test]
+fn operand_classification_for_2d_curves_works_without_resolved_frame() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    let l2 = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(5.0, 5.0), 4.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+    let a2 = sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(0.0, 4.0), [None, None, None], None).unwrap();
+    let a2 = sk.curves[a2].id.clone();
+    assert!(sk.frame.0.is_none());
+    assert!(sk.is_line_operand(&l2));
+    assert!(!sk.is_line_operand(&c2));
+    assert!(!sk.is_line_operand(&a2));
+    assert!(sk.is_curve_operand(&l2));
+    assert!(sk.is_curve_operand(&c2));
+    assert!(sk.is_curve_operand(&a2));
+}
