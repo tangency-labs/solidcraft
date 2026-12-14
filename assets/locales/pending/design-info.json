@@ -1,0 +1,50 @@
+{
+  "en": {
+    "design_info.button": "Design Info",
+    "design_info.count": "{shown} of {total}",
+    "design_info.hover": "Search design properties and parameters to insert at the cursor",
+    "design_info.search": "Search design info"
+  },
+  "ar": {
+    "design_info.button": "معلومات التصميم",
+    "design_info.count": "{shown} من {total}",
+    "design_info.hover": "ابحث في خصائص التصميم والمعاملات لإدراجها عند المؤشر",
+    "design_info.search": "ابحث في معلومات التصميم"
+  },
+  "de": {
+    "design_info.button": "Designinfo",
+    "design_info.count": "{shown} von {total}",
+    "design_info.hover": "Designeigenschaften und Parameter suchen, um sie an der Cursorposition einzufügen",
+    "design_info.search": "Designinfo durchsuchen"
+  },
+  "he": {
+    "design_info.button": "מידע תכן",
+    "design_info.count": "{shown} מתוך {total}",
+    "design_info.hover": "חיפוש מאפייני תכן ופרמטרים להוספה במיקום הסמן",
+    "design_info.search": "חיפוש במידע התכן"
+  },
+  "ja": {
+    "design_info.button": "デザイン情報",
+    "design_info.count": "{total} 件中 {shown} 件",
+    "design_info.hover": "カーソル位置に挿入するデザインのプロパティとパラメーターを検索",
+    "design_info.search": "デザイン情報を検索"
+  },
+  "ko": {
+    "design_info.button": "설계 정보",
+    "design_info.count": "{total}개 중 {shown}개",
+    "design_info.hover": "커서 위치에 삽입할 설계 속성과 매개변수 검색",
+    "design_info.search": "설계 정보 검색"
+  },
+  "vi": {
+    "design_info.button": "Thông tin thiết kế",
+    "design_info.count": "{shown} trên {total}",
+    "design_info.hover": "Tìm thuộc tính thiết kế và tham số để chèn tại con trỏ",
+    "design_info.search": "Tìm thông tin thiết kế"
+  },
+  "zh": {
+    "design_info.button": "设计信息",
+    "design_info.count": "{shown} / {total}",
+    "design_info.hover": "搜索要在光标处插入的设计属性和参数",
+    "design_info.search": "搜索设计信息"
+  }
+}

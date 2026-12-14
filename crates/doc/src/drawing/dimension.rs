@@ -217,6 +217,16 @@ pub const VALUE_TOKEN: &str = "{value}";
 /// it goes (`{qty}× {value}`, `{value} ({qty}X)`).
 pub const QUANTITY_TOKEN: &str = "{qty}";
 
+/// The names of the tokens a dimension's text can hold, as a template field takes them: `value`
+/// ([`VALUE_TOKEN`]) and `qty` ([`QUANTITY_TOKEN`]).
+pub const TEXT_TOKENS: &[&str] = &["value", "qty"];
+
+/// The text a dimension keeps for `template`: none (its number, measured) for an empty one or
+/// `{value}` alone, which say nothing the number doesn't, else the template as it is.
+pub fn own_text(template: &str) -> Option<&str> {
+    (!template.is_empty() && template != VALUE_TOKEN).then_some(template)
+}
+
 /// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, the measured
 /// number, or the hole's count.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -640,6 +650,12 @@ impl DimensionKind {
             DimensionKind::Ordinate { .. } => Some(SetKind::Ordinate),
             _ => None,
         }
+    }
+
+    /// Whether a text of its own can stand round its number ([`Dimension::override_text`]): not a
+    /// chain's or a set's, which show each member's number.
+    pub fn takes_text(&self) -> bool {
+        !matches!(self, DimensionKind::Chain { .. }) && self.set().is_none()
     }
 }
 
@@ -2874,6 +2890,24 @@ fn needed_decimals(display_val: f64) -> u8 {
     MAX_DECIMALS
 }
 
+/// The decimals a tolerance's two numbers `a` and `b` are written with, `scale` taking them to the
+/// units shown: the dimension's own `decimals`, or more where either needs them to read exactly.
+fn deviation_decimals(decimals: u8, a: f64, b: f64, scale: f64) -> u8 {
+    decimals.max(needed_decimals(a * scale)).max(needed_decimals(b * scale)).min(MAX_DECIMALS)
+}
+
+/// The decimals `d`'s ± or limits tolerance is written with on a drawing in `units` (degrees for an
+/// angle) (#32090). None without one, or for a fit, which has no numbers of its own.
+pub fn tolerance_decimals(d: &Dimension, units: &str) -> Option<u8> {
+    let (a, b) = match d.tolerance.as_ref()? {
+        DimensionTolerance::PlusMinus { plus, minus } => (*plus, *minus),
+        DimensionTolerance::Limits { upper, lower } => (*upper, *lower),
+        DimensionTolerance::Fit { .. } => return None,
+    };
+    let scale = if d.kind.is_angle() { 180.0 / PI } else { unit_scale(units).0 };
+    Some(deviation_decimals(d.decimals, a, b, scale))
+}
+
 /// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`.
 fn split_single_value_template(text: &str) -> Option<(String, String)> {
     let pieces = text_pieces(text).ok()?;
@@ -2931,7 +2965,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = deviation_decimals(d.decimals, *plus, *minus, display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -2997,7 +3031,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = deviation_decimals(d.decimals, *upper, *lower, display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),

@@ -90,6 +90,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::drawing_workspace::edit(app, object, at);
             }
         }
+        "ui.drawingEditDimension" => {
+            if let Some(dimension) = p.get("object").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_workspace::dimension_window::open(app, dimension);
+            }
+        }
         "ui.drawingRenameView" => {
             if let Some(view) = p.get("object").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
                 crate::drawing_workspace::rename_view(app, view);
