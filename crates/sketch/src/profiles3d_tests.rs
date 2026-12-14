@@ -1,6 +1,7 @@
 //! Tests for planar 3D loop detection (#741): the pyramid of the issue report, skew loops,
 //! nesting, tolerance, and the no-duplication rule against the 2D profiles.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -268,9 +269,9 @@ fn many_curves_in_a_planar_3d_loop_finds_profile() {
             let t0 = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
             let t1 = 2.0 * std::f64::consts::PI * ((i + 1) as f64) / (n as f64);
             let tm = 0.5 * (t0 + t1);
-            let p0 = Vec3 { x: r * t0.cos(), y: 0.0, z: r * t0.sin() };
-            let pm = Vec3 { x: r * tm.cos(), y: 0.0, z: r * tm.sin() };
-            let p1 = Vec3 { x: r * t1.cos(), y: 0.0, z: r * t1.sin() };
+            let p0 = Vec3 { x: r * t0.det_cos(), y: 0.0, z: r * t0.det_sin() };
+            let pm = Vec3 { x: r * tm.det_cos(), y: 0.0, z: r * tm.det_sin() };
+            let p1 = Vec3 { x: r * t1.det_cos(), y: 0.0, z: r * t1.det_sin() };
             sk.add_drawn_wire_in(&[p0, pm, p1], WireSpace::Component).unwrap();
         }
         let ps = find_planar_3d_profiles(&sk, Plane::XY);
@@ -297,8 +298,8 @@ fn tilted_non_circular_loop_with_many_curves_is_a_profile() {
             let pts: Vec<Vec3> = (0..5)
                 .map(|s| {
                     let t = t0 + (t1 - t0) * (s as f64) / 4.0;
-                    let r = 60.0 * (1.0 + 0.3 * (3.0 * t).cos());
-                    let (u, v) = (r * t.cos(), r * t.sin());
+                    let r = 60.0 * (1.0 + 0.3 * (3.0 * t).det_cos());
+                    let (u, v) = (r * t.det_cos(), r * t.det_sin());
                     x_dir * u + y_dir * v
                 })
                 .collect();
@@ -320,7 +321,7 @@ fn planar_loop_of_over_two_thousand_segments_is_a_profile() {
     let steps = curves * (fit - 1) * per_span;
     let at = |k: usize| {
         let t = 2.0 * std::f64::consts::PI * (k % steps) as f64 / steps as f64;
-        Vec3 { x: 50.0 * t.cos(), y: 0.0, z: 50.0 * t.sin() }
+        Vec3 { x: 50.0 * t.det_cos(), y: 0.0, z: 50.0 * t.det_sin() }
     };
     let per_curve = (fit - 1) * per_span;
     for c in 0..curves {
@@ -377,7 +378,7 @@ fn a_loop_after_a_long_open_wire_still_spans_its_plane() {
     let helix: Vec<Vec3> = (0..40)
         .map(|i| {
             let t = f64::from(i) * 0.3;
-            Vec3 { x: 10.0 * t.cos(), y: 10.0 * t.sin(), z: 2.0 * t }
+            Vec3 { x: 10.0 * t.det_cos(), y: 10.0 * t.det_sin(), z: 2.0 * t }
         })
         .collect();
     sk.wires.push(wire("helix", &helix));

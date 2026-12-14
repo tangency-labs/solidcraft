@@ -308,7 +308,7 @@ pub fn mesh_with_guides(
                 .ok_or_else(|| fail("invalid native parameter index"))?;
             let world =
                 fp.fixed.get(id).copied().unwrap_or_else(|| {
-                    kernel::record_vec3(surface.eval(native_uv[0], native_uv[1]).0)
+                    surface.eval(native_uv[0], native_uv[1]).0
                 });
             if same
                 .insert(key, (native_uv, world))
@@ -362,7 +362,7 @@ pub fn mesh_with_guides(
                             .ok_or_else(|| fail("guide node outside its face"))?;
                         let world =
                             fp.fixed.get(node).copied().unwrap_or_else(|| {
-                                kernel::record_vec3(surface.eval(uv[0], uv[1]).0)
+                                surface.eval(uv[0], uv[1]).0
                             });
                         if ![world.x, world.y, world.z].iter().all(|v| v.is_finite()) {
                             return Err(fail("nonfinite guide node"));
@@ -409,6 +409,7 @@ fn qualify(
                 .get(id)
                 .ok_or_else(|| fail("invalid constrained triangle index"))?;
             let (evaluated, n) = surface.eval(uv[0], uv[1]);
+            let (evaluated, n): (Vec3, Vec3) = (evaluated.into(), n.into());
             *point = face.fixed.get(id).copied().map_or(evaluated, kernel::vec3);
             *normal = n;
             if !point.is_finite() || !n.is_finite() {
@@ -439,7 +440,7 @@ fn qualify(
                 .zip(weights)
                 .fold(Vec3::ZERO, |sum, (&point, weight)| sum + point * weight);
             let (point, du, dv) = surface
-                .derivs(uv[0], uv[1])
+                .derivs(uv[0], uv[1]).map(crate::vec::k3)
                 .ok_or_else(|| fail("constrained cell derivatives failed"))?;
             let departure = du.cross(dv).normalized().map_or_else(
                 || point.dist(chord),

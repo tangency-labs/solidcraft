@@ -11,9 +11,9 @@ use super::flat::Flat;
 use super::strip::{Crossing, Cut, Run, cut_loop, runs_in, trace};
 use super::{Wrap, arr, fail, meets, refusal};
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
-use solidcore_record::brep::history::{Change, FaceProv};
-use solidcore_record::brep::{Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::history::{Change, FaceProv};
+use solidcraft_kernel::api::record::brep::{Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::{KernelError, Result};
 use solidcraft_math::numbered::NumberedRegion;
@@ -272,12 +272,12 @@ impl<'a> Chain<'a> {
                     let seg = &piece.seg;
                     let (base, top, face, exact) = match self.zone(piece.zone)? {
                         Zone::Wall if wall.exact(seg) => {
-                            let (b, t, f) = wall.exact_piece(asm, seg.start(), seg.end(), self.rr, v, shell)?;
+                            let (b, t, f) = wall.exact_piece(asm, seg.start(), seg.end(), self.rr, v, shell, 0.0)?;
                             (b, t, f, true)
                         }
                         Zone::Wall => {
                             wall.check_wall_form(selected, Some(seg))?;
-                            let (b, t, f) = wall.fitted(asm, seg, seg.end(), self.rr, v, shell)?;
+                            let (b, t, f) = wall.fitted(asm, seg, seg.end(), self.rr, v, shell, 0.0)?;
                             (b, t, f, false)
                         }
                         Zone::Flat(fk) => {

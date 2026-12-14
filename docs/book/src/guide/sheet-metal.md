@@ -409,10 +409,12 @@ and each corner a bend. The first line's angle to the sheet sets the first bend,
 turns set which way each later bend goes, so a jog is just a path that turns back. Changing the
 sketch changes the flap. It is one feature in the timeline and part of the same sheet. Lines
 that run straight on from each other count as one; a line that does not turn from the sheet is
-refused, and so is a line too short for its bend. Arcs are not supported yet.
+refused, and so is a line too short for its bend. Arcs are not supported yet. `curves` names the
+lines by their sketch ids: two lines drawn with one `sketch.line` call in an empty sketch are `l1`
+and `l2`.
 
 ```json
-{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["p1","p2"]}}
+{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["l1","l2"]}}
 ```
 
 **Tab** (`sheet.tab`) adds a flat piece of material to a sheet in its own plane: a mounting ear,
@@ -525,6 +527,15 @@ To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a 
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
+
+A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
+thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
+R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
+flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
+option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
+`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
+`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
+`new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}

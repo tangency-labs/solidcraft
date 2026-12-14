@@ -133,7 +133,7 @@
   },
   "ar": {
     "Ordering Code": "رمز الطلب",
-    "help.generator.insert": "ينشئ قطعة من رمز طلب الشركة المصنّعة باستخدام حزمة مولّد مثبّتة لديك. اكتب الرمز، وراجع ما قرأه SolidCraft منه، ثم أدرج القطعة كمكوّن مستقل. استخدمه بدلاً من البحث عن الأبعاد ونمذجة القطعة بنفسك.",
+    "help.generator.insert": "ينشئ قطعة من رمز طلب الشركة المصنّعة باستخدام حزمة مولّد مثبّتة لديك. اكتب الرمز، وراجع ما قرأه SolidCraft منه، ثم أدرج القطعة كمكوّن مستقل. استخدمه بدلًا من البحث عن الأبعاد ونمذجة القطعة بنفسك.",
     "ui.generator.code": "رمز الطلب",
     "ui.generator.code_hint": "مثال: TN20-M4",
     "ui.generator.configuration": "Configuration",
@@ -142,7 +142,7 @@
     "ui.generator.none": "No generators are installed. Put a generator folder (with a generator.toml) in {folder} and open this again.",
     "ui.generator.not_modelled": "لم تُنمذج بعد:",
     "ui.generator.parameters": "Parameters",
-    "ui.generator.pick": "اختر مولّدًا أولاً.",
+    "ui.generator.pick": "اختر مولّدًا أولًا.",
     "ui.generator.refused": "غير مقبول:",
     "ui.generator.source": "المصدر",
     "ui.generator.status.needs_review": "Needs review",

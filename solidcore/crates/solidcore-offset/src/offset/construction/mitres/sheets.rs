@@ -208,7 +208,7 @@ fn face_displacements(
 /// the exact offset surface when it is not `Spine`.
 ///
 /// `signed_surf_d` is the signed displacement along the surface's own natural normal.
-fn offset_analytic_surface(
+pub(crate) fn offset_analytic_surface(
     k: &Kernel,
     surface: &Surface,
     signed_surf_d: f64,

@@ -61,9 +61,9 @@ fn shell_options() -> ShellOptions {
 
 /// The frame shelled 0.5 inward open at the ring cut's outer wall (x = 18), under
 /// `fixes`: the shell's result.
-fn shell_result(fixes: &UpstreamFixes, ring_top: f64) -> (Kernel, solidcore::Result<Brep>) {
+fn shell_result(fixes: UpstreamFixes, ring_top: f64) -> (Kernel, solidcore::Result<Brep>) {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = frame(&mut k, ring_top);
     part.refresh_cached_topology();
     let open = planar_faces_at(&k, &part, 0, 18.0);
@@ -84,7 +84,7 @@ fn shell_result(fixes: &UpstreamFixes, ring_top: f64) -> (Kernel, solidcore::Res
 }
 
 /// [`shell_result`]'s body: whether it is a manifold solid, and its volume.
-fn shell(fixes: &UpstreamFixes, ring_top: f64) -> (bool, f64) {
+fn shell(fixes: UpstreamFixes, ring_top: f64) -> (bool, f64) {
     let (k, wall) = shell_result(fixes, ring_top);
     let mut wall = wall.unwrap();
     assert!(solidcore::topology::integrity::check(&wall).is_ok());
@@ -96,13 +96,13 @@ fn shell(fixes: &UpstreamFixes, ring_top: f64) -> (bool, f64) {
 /// at every level.
 #[test]
 fn keeps_only_the_cavity() {
-    let (mut k, wall) = shell_result(&UpstreamFixes::default(), 2.5);
+    let (mut k, wall) = shell_result(UpstreamFixes::default(), 2.5);
     let mut wall = wall.unwrap();
     for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
         let checked = check_brep(&mut k, &mut wall, level).unwrap();
         assert!(checked.is_valid(), "{level:?}: {:?}", checked.lines());
     }
-    let (manifold, v) = shell(&UpstreamFixes::default(), 2.5);
+    let (manifold, v) = shell(UpstreamFixes::default(), 2.5);
     assert!(manifold);
     assert!((v - 638.75).abs() <= 1e-9 * 638.75, "{v}");
 }
@@ -113,7 +113,7 @@ fn keeps_only_the_cavity() {
 /// z 2.5..4.5 over (0.5..19.5)^2 less the recess walls (240 x 2: 480), 691; a shell of 669.
 #[test]
 fn thicker_floor_is_the_closed_form() {
-    let (manifold, v) = shell(&UpstreamFixes::default(), 2.0);
+    let (manifold, v) = shell(UpstreamFixes::default(), 2.0);
     assert!(manifold);
     assert!((v - 669.0).abs() <= 1e-9 * 669.0, "{v}");
 }

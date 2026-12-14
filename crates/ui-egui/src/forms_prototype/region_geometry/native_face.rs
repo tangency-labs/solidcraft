@@ -1,11 +1,15 @@
 //! Convert viewport inputs and display-occlusion callbacks for the native-face query.
-use super::super::curves::projection;
 use crate::{selection::BoxSel, viewport::Proj};
 pub(super) use exact::{PreparedFace, QueryError};
 use solidcraft_engine::doc::kernel::Body;
 use solidcraft_kernel::{api::Vec3, services::forms_view_queries::native_face as exact};
 
 type Result<T> = std::result::Result<T, String>;
+/// The viewport's pick projection ([`super::super::curves::projection`]) as the native-face query
+/// takes it.
+pub(super) fn projection(proj: &Proj) -> solidcraft_kernel::services::forms_view_queries::Projection {
+    super::super::curves::projection(proj).into()
+}
 pub(super) fn prepare(body: &Body, native_face: usize, remaining: &mut usize) -> Result<PreparedFace> {
     exact::prepare(body.record(), native_face, remaining).map_err(|error| error.to_string())
 }

@@ -2018,6 +2018,11 @@ impl ClassGeometryMut<IntersectObject> for MergeCurvesWorld<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for MergeCurvesWorld<'_, '_> {
+    fn growth_is_bounded(&self) -> bool {
+        // this adapter also serves read-time healing of imported data, whose gap is the data's
+        // own error; the curve imprint keeps upstream's growth as it did before #23891
+        false
+    }
     fn merge_context(&mut self, o: IntersectObject) -> Option<MergeContext<'_, IntersectObject>> {
         let IntersectObject::Topology(target, side) = o else {
             return None;

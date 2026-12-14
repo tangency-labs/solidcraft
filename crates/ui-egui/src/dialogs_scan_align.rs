@@ -113,10 +113,11 @@ fn sel_point(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
         Sel::PointCloudPoint { point, .. } | Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => {
             Some([point.x, point.y, point.z])
         }
-        Sel::ConstructionPoint { name } => {
+        // The point picked, by its feature id when the pick carries one (#28984).
+        Sel::ConstructionPoint { name, feature } => {
             let st = crate::open_meshing::shown_world(app);
             st.construct.iter().find_map(|c| match &c.geom {
-                ConstructGeom::Point(p) if c.name == *name => Some([p.x, p.y, p.z]),
+                ConstructGeom::Point(p) if feature.map_or(c.name == *name, |id| c.feature == id) => Some([p.x, p.y, p.z]),
                 _ => None,
             })
         }
@@ -183,7 +184,7 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     }
     if plane_items.len() == 1 {
         match &plane_items[0] {
-            Sel::Plane { name } => p["plane"] = json!(name),
+            Sel::Plane { name, feature } => p["plane"] = json!(Sel::pick_key(name, *feature)),
             Sel::Face { point, .. } => p["plane"] = json!({"face": [point.x, point.y, point.z]}),
             _ => return Err(tr!("scan_align.err_need_three_points").to_string()),
         }
@@ -207,7 +208,7 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     }
     if dir_items.len() == 1 {
         match &dir_items[0] {
-            Sel::Axis { name } => p["direction"] = json!(name),
+            Sel::Axis { name, feature } => p["direction"] = json!(Sel::pick_key(name, *feature)),
             Sel::Edge { point, .. } => p["direction"] = json!({"edge": [point.x, point.y, point.z]}),
             _ => {
                 return Err(tr!("scan_align.err_need_two_dir_points").to_string());

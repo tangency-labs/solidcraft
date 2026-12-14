@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
@@ -372,7 +367,7 @@ pub enum Analytic {
 }
 
 impl Analytic {
-    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+    pub(crate) fn kernel(self) -> solidcore::query::same_surface::Analytic {
         use solidcore::query::same_surface::Analytic as K;
         let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
         match self {
@@ -482,6 +477,29 @@ pub fn analytic_on_written_form(
         Some(support) => support.build(k, form).map(Some),
         None => Ok(None),
     }
+}
+
+/// The cone of `placement`, `base_radius` and signed `semi_angle_deg` (degrees), a reader's own
+/// numbers for a face it wrote as a cone, on `form`, that face's NURBS as written: the kernel's
+/// `AnalyticSupport::build`, which proves that `form` lies on the cone and evaluates as it at its
+/// own parameters, and takes `form` as its NURB. For a form too narrow to give the cone back by
+/// recognition (#29944: a band 0.008 mm wide 14 m from the axis).
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn cone_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    placement: solidcore::geom::axis2_placement::Axis2Placement,
+    base_radius: f64,
+    semi_angle_deg: f64,
+) -> solidcore::Result<solidcore::surface::surface::Surface> {
+    solidcore::surface::implicit::AnalyticSupport::Cone {
+        placement,
+        base_radius,
+        semi_angle_deg,
+    }
+    .build(k, form)
 }
 
 use solidcore::query::walls_square::Wall;

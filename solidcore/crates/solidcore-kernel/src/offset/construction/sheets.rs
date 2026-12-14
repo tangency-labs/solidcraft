@@ -1097,24 +1097,33 @@ fn joint_pairs(
 /// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
 /// points is its first, and the joint where they meet, its last patches' high end against
 /// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
-/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
-/// continuous across that seam, as the offset of any other proved joint is, and
-/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
-/// not the surface's (a closed outline's sweep, drafted or not).
+/// interior one (to half `tol` at the distance `d`), with its two boundary curves within
+/// half `tol` of each other (`BSplineSurface::boundary_gap_bound`). Its offset is then
+/// closed and tangent continuous across that seam, as the offset of any other proved joint
+/// is, and [`certified_offset`] builds it so ([`close_seam`]): the seam is the
+/// parametrisation's, not the surface's (a closed outline's sweep or closed-form round,
+/// even when its endpoints differ by floating-point rounding, #29345).
 ///
 /// # Errors
 ///
-/// Those of the joint's test.
+/// Those of the closure bound and the joint's test.
 fn seam_meets(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<bool> {
-    let closed = if along_u {
-        match (s.rows().next(), s.rows().last()) {
-            (Some(first), Some(last)) => first == last,
-            _ => false,
-        }
+    if !positive(tol) {
+        return Ok(false);
+    }
+    let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(s.clone(), false);
+    let param = if along_u {
+        crate::nurbs::b_spline_surface::SurfParamType::U
     } else {
-        s.rows().all(|row| row.first() == row.last())
+        crate::nurbs::b_spline_surface::SurfParamType::V
     };
-    if !closed {
+    let Some(gap) = bs.boundary_gap_bound(param)? else {
+        return Ok(false);
+    };
+    if !matches!(
+        gap.partial_cmp(&(0.5 * tol)),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(false);
     }
     seam_normals_within(s, along_u, d, tol)
@@ -5422,6 +5431,64 @@ mod tests {
         .unwrap();
         assert!(!seam_normals_within(&sq_nurb, true, 0.25, 1e-4).unwrap());
         assert!(seam_normals_within(&sq_nurb, true, 0.0, 1e-4).unwrap());
+    }
+
+    /// Regression for solidcraft#29345: a smooth closed surface whose seam endpoints differ by
+    /// floating-point rounding (within `tol / 2`) still triggers `close_seam` during
+    /// `certified_offset`, closing the offset seam bit-for-bit so `AssertValid` Test #5 does not
+    /// read a tiny overshoot across the seam as a 180-degree reversal. A genuinely open seam
+    /// (gap > `tol / 2`) is not closed.
+    #[test]
+    fn seam_meets_closes_offset_when_base_seam_differs_by_rounding() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, c),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, c),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, c),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, c),
+            (1.0, 0.0, 1.0),
+        ];
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let mut net: Vec<Vec<CPoint>> = circle
+            .iter()
+            .map(|&(x, y, w)| vec![pt(x, y, 0.0, w), pt(x, y, 2.0, w)])
+            .collect();
+        // Perturb the last seam row by 1e-11 (well within tol / 2 = 5e-5, past bit equality).
+        net[8][1] = pt(1.0, 1.0e-11, 2.0, 1.0);
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cyl = Nurb::new(net.clone(), 2, 1, ku.clone(), kv.clone()).unwrap();
+        assert!(seam_meets(&cyl, true, -0.5, 1e-4).unwrap());
+
+        let k = Kernel::default();
+        let co = certified_offset(&k, &cyl, -0.5, 1e-4).unwrap();
+        assert_eq!(
+            co.surface.rows().next(),
+            co.surface.rows().last(),
+            "offset seam should be closed bit-for-bit"
+        );
+        let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(co.surface, false);
+        let cnet = bs.control_point_net().unwrap();
+        assert!(
+            !crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding(
+                &cnet.points,
+                cnet.v_count,
+                true,
+                false,
+            )
+            .unwrap()
+        );
+
+        // A genuinely open gap past tol / 2 must not be treated as closed.
+        net[8][1] = pt(1.0, 1.0e-3, 2.0, 1.0);
+        let open = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        assert!(!seam_meets(&open, true, -0.5, 1e-4).unwrap());
     }
 
     /// `boundary_lies_on_quadric` certifies a revolved boundary curve on its coaxial cylinder

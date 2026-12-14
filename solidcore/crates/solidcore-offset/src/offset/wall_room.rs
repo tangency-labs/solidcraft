@@ -18,7 +18,9 @@
 //! [`WallRoom::NotShown`] claims nothing (the capi refuses the shell then; C++ SMLib corrupts
 //! memory on a wall with no room, solidcore#380).
 
+use crate::error::native_failure;
 use crate::geom::certified::above;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::object::Shape;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
@@ -36,7 +38,11 @@ use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
-use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::{
+    p1::certified_uv_trim_domain,
+    p2::{interior_line_samples, outer_faceuse},
+};
+use crate::topology::trimming_tools::create_uv_trim_curves;
 use crate::topology::{Brep, BrepId, FaceId};
 use crate::{Result, SolidError};
 use std::collections::BTreeMap;
@@ -330,7 +336,7 @@ pub fn shell_wall_room(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, false, Margin::resolution)
+    wall_room(k, b, open, wall, false, false, Margin::resolution)
 }
 
 /// [`shell_wall_room`] asking whether a feature is one the wall fills (taken off a shell
@@ -348,7 +354,7 @@ pub(crate) fn feature_wall_room(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, false, Margin::wall_fraction)
+    wall_room(k, b, open, wall, false, false, Margin::wall_fraction)
 }
 
 /// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
@@ -364,10 +370,49 @@ pub fn shell_wall_room_of_proved(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, true, Margin::resolution)
+    wall_room(k, b, open, wall, true, false, Margin::resolution)
+}
+
+/// Room behind the selected faces of a face offset on a solid whose orientation the caller
+/// takes as given. A planar face can move inward along a thin wall even when the wall is too
+/// narrow for the usual first ball of the climb. Its trim can also be small compared to the
+/// UV domain of the plane it lies on.
+///
+/// # Errors
+/// As [`shell_wall_room_of_proved`].
+pub fn face_offset_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[FaceId],
+    wall: f64,
+) -> Result<WallRoom> {
+    let open: Vec<_> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|f| !picked.contains(f))
+        .collect();
+    let planar_face_offset = match picked {
+        [face] => b
+            .face(*face)?
+            .surface
+            .as_ref()
+            .is_some_and(|surface| matches!(surface.kind(), SurfaceKind::Plane(_))),
+        _ => false,
+    };
+    wall_room(
+        k,
+        b,
+        &open,
+        wall,
+        true,
+        planar_face_offset,
+        Margin::resolution,
+    )
 }
 
 /// [`shell_wall_room`]; `proved`: the caller has proved `b` a valid solid facing out;
+/// `planar_face_offset`: the search has one planar wall, for an inward face offset;
 /// `margin`: what a witness must show beyond the wall, from the wall and the body's tolerance.
 fn wall_room(
     k: &mut Kernel,
@@ -375,6 +420,7 @@ fn wall_room(
     open: &[FaceId],
     wall: f64,
     proved: bool,
+    planar_face_offset: bool,
     margin: fn(f64, f64) -> Margin,
 ) -> Result<WallRoom> {
     if !(wall.is_finite() && wall > 0.0) {
@@ -411,6 +457,14 @@ fn wall_room(
     }
     let tol = b.tolerance();
     let m = margin(wall, tol);
+    let min_seed = m.step - wall;
+    let initial_seed = min_seed.max(1e3 * tol);
+    if !m.step.is_finite() || !initial_seed.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the room search step must be finite",
+        ));
+    }
     let not_shown = |deepest: Option<f64>, unproved: bool| WallRoom::NotShown {
         needs: m.found,
         deepest,
@@ -442,44 +496,10 @@ fn wall_room(
             1.0
         };
         let dom = b.face(f)?.uv_domain;
-        // a narrow face (the rim of a shelled cup) can fall between the points of a grid:
-        // a face that gets none is sampled again on a grid twice as fine
         let first = samples.len();
-        let mut side = GRID;
-        'grids: while samples.len() == first && side <= FINEST {
-            for i in 0..side {
-                for j in 0..side {
-                    if samples.len() >= MAX_SAMPLES {
-                        break 'grids;
-                    }
-                    let uv = dom.evaluate(
-                        (i as f64 + 0.5) / side as f64,
-                        (j as f64 + 0.5) / side as f64,
-                    );
-                    match face_classify_uv(k, b, f, uv) {
-                        Ok(PointClassType::Face) => {}
-                        Ok(_) => continue,
-                        Err(e) if e.is_operation_failure() => continue,
-                        Err(e) => return Err(e),
-                    }
-                    let Some(surf) = b.face(f)?.surface.as_ref() else {
-                        break 'grids;
-                    };
-                    let at = surf.evaluate_point(k, uv);
-                    let n = surf.evaluate_normal(k, uv, Side::Left, Side::Left);
-                    let (at, n) = match (at, n) {
-                        (Ok(at), Ok(n)) => (at, n),
-                        (Err(e), _) | (_, Err(e)) if !e.is_operation_failure() => return Err(e),
-                        _ => continue,
-                    };
-                    let len = n.length();
-                    if !above(len, 0.0) || !len.is_finite() {
-                        continue;
-                    }
-                    samples.push((at, n * (inward / len), own));
-                }
-            }
-            side *= 2;
+        sample_wall(k, b, f, dom, inward, own, &mut samples)?;
+        if planar_face_offset && samples.len() == first {
+            sample_planar_trim(k, b, f, dom, inward, own, &mut samples)?;
         }
     }
     let query = BrepQuery::of_brep(b);
@@ -544,7 +564,15 @@ fn wall_room(
     // middle to well within the tolerance.
     let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
     for &(s, n, _) in &samples {
-        let (inside, mut c, mut r) = ball(s, n, (m.step - wall).max(1e3 * tol))?;
+        let mut seed = initial_seed;
+        let (mut inside, mut c, mut r) = ball(s, n, seed)?;
+        // The size of an inscribed ball across the part does not bound how far it extends
+        // along the move. Find a starting ball that fits before climbing along the part.
+        while planar_face_offset && !inside && seed > min_seed && min_seed > 0.0 {
+            k.check_cancelled(OP)?;
+            seed = (0.5 * seed).max(min_seed);
+            (inside, c, r) = ball(s, n, seed)?;
+        }
         if !inside {
             continue;
         }
@@ -597,6 +625,109 @@ fn wall_room(
         }
     }
     Ok(not_shown(deepest, unproved))
+}
+
+/// Sample the grid on one wall, refining it when no point lands inside the trim.
+fn sample_wall(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    domain: Extent2d,
+    inward: f64,
+    own: usize,
+    samples: &mut Vec<(Point3, Vec3, usize)>,
+) -> Result<()> {
+    let first = samples.len();
+    let mut side = GRID;
+    while samples.len() == first && side <= FINEST {
+        k.check_cancelled(OP)?;
+        for i in 0..side {
+            for j in 0..side {
+                if samples.len() >= MAX_SAMPLES {
+                    return Ok(());
+                }
+                let uv = domain.evaluate(
+                    (i as f64 + 0.5) / side as f64,
+                    (j as f64 + 0.5) / side as f64,
+                );
+                match face_classify_uv(k, b, f, uv) {
+                    Ok(PointClassType::Face) => {}
+                    Ok(_) => continue,
+                    Err(e) if e.is_operation_failure() => continue,
+                    Err(e) => return Err(e),
+                }
+                let Some(surf) = b.face(f)?.surface.as_ref() else {
+                    return Ok(());
+                };
+                let at = surf.evaluate_point(k, uv);
+                let n = surf.evaluate_normal(k, uv, Side::Left, Side::Left);
+                let (at, n) = match (at, n) {
+                    (Ok(at), Ok(n)) => (at, n),
+                    (Err(e), _) | (_, Err(e)) if !e.is_operation_failure() => return Err(e),
+                    _ => continue,
+                };
+                let len = n.length();
+                if !above(len, 0.0) || !len.is_finite() {
+                    continue;
+                }
+                samples.push((at, n * (inward / len), own));
+            }
+        }
+        side *= 2;
+    }
+    Ok(())
+}
+
+/// A cap can occupy a small portion of its plane's chart or have arms shorter across than
+/// the grid spacing even in its trim box. Classify whole isoparameter lines across the box
+/// and choose the midpoints of their interior intervals. Only candidate points leave the
+/// copy: the trim queries can adjust edge tolerances, and certification uses the input body.
+fn sample_planar_trim(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    dom: Extent2d,
+    inward: f64,
+    own: usize,
+    samples: &mut Vec<(Point3, Vec3, usize)>,
+) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    if native_failure(create_uv_trim_curves(k, &mut probe, f))?.is_none() {
+        return Ok(());
+    }
+    let domain = native_failure(certified_uv_trim_domain(k, &probe, f))?
+        .flatten()
+        .and_then(|trim| dom.intersect(&trim).ok());
+    let Some(domain) = domain else {
+        return Ok(());
+    };
+    let face = probe.face_mut(f)?;
+    face.uv_domain = domain;
+    let Some(surf) = face.surface.as_ref() else {
+        return Ok(());
+    };
+    // The normal of a plane is constant over its chart.
+    let Some(normal) =
+        native_failure(surf.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left))?
+    else {
+        return Ok(());
+    };
+    let len = normal.length();
+    if !above(len, 0.0) || !len.is_finite() {
+        return Ok(());
+    }
+    if let Some(points) = native_failure(interior_line_samples(k, &mut probe, f, 0.5))? {
+        let direction = normal * (inward / len);
+        let available = MAX_SAMPLES.saturating_sub(samples.len());
+        samples.extend(
+            points
+                .into_iter()
+                .take(available)
+                .map(|p| (p, direction, own)),
+        );
+    }
+    Ok(())
 }
 
 /// The part of a step of computed length `step` from the sample not proved free of the
@@ -773,6 +904,18 @@ mod tests {
                 (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_tolerance_that_overflows_the_first_climbing_step_is_refused() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let picked = top(&k, &b);
+        b.set_tolerance(1e306);
+        assert!(matches!(
+            face_offset_room_of_proved(&mut k, &mut b, &[picked], 0.02),
+            Err(SolidError::InvalidInput { .. })
+        ));
     }
 
     fn room(r: WallRoom) -> (Point3, f64) {

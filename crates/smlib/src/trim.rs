@@ -30,9 +30,11 @@ pub enum Holes<'a> {
 impl Brep {
     /// A copy trimmed by the complete bounded cutting sheet, retaining the connected regions
     /// nearest `points`. The kernel's intersection edges separate regions; picks use exact
-    /// trimmed faces. The operands and their provenance are preserved.
+    /// trimmed faces. The operands and their provenance are preserved. A cutter that separates no
+    /// region, and a pick on the cut, are [`crate::Error::Refused`] (`CurveDoesNotCut`,
+    /// `Unsupported`).
     pub fn trim_sheet(&self, sheet: &Brep, points: &[[f64; 3]]) -> Result<Brep> {
-        let r = core::call::ops_on("trim_sheet", &[("brep", self.core()), ("sheet", sheet.core())], || {
+        let r = core::call::ops_as("trim_sheet", &[("brep", self.core()), ("sheet", sheet.core())], trim_refusal, || {
             solidcore_ops::trim::trim_sheet(self.core(), sheet.core(), points)
         })
         .map(Brep::made_core);
@@ -97,12 +99,6 @@ impl Brep {
         core::trim::face_points(self.core())
     }
 
-    /// [`Brep::face_points`] for `faces` alone (indices in SMLib's face order), in their order: a
-    /// face SMLib finds no point inside refuses when it is one of them, and no other.
-    pub fn face_points_of(&self, faces: &[usize]) -> Result<Vec<[f64; 3]>> {
-        core::trim::face_points_of(self.core(), faces)
-    }
-
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its
     /// faces (each point of a curve to its foot on the face's surface, within `tolerance`), keeping
     /// the regions the faces nearest `points` lie in: solidcore's `trim::trim_by_dropped_curves`. A
@@ -125,8 +121,8 @@ impl Brep {
     }
 }
 
-/// A dropped-curve trim's refusals an application words itself, carried as solidcore-ops types
-/// them; any other error as every call's ([`core::call::error`]).
+/// A trim's refusals an application words itself (a dropped-curve or a whole-sheet trim's),
+/// carried as solidcore-ops types them; any other error as every call's ([`core::call::error`]).
 fn trim_refusal(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> crate::Error {
     match e {
         e @ (solidcore_ops::Error::CurveDoesNotCut | solidcore_ops::Error::Unsupported(_)) => crate::Error::Refused(e),

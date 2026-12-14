@@ -112,6 +112,11 @@ pub struct UndoParams {}
 pub struct UndoResult {
     /// The name of the step taken back, as the undo history labels it.
     pub undone: String,
+    /// How many commands this one step took back, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    /// `edit.redo` puts them all back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -127,6 +132,10 @@ pub struct RedoParams {}
 pub struct RedoResult {
     /// The name of the step done again, as the undo history labels it.
     pub redone: String,
+    /// How many commands this one step did again, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -506,7 +515,9 @@ pub struct TimelineComputeAllResult {
 
 /// Delete features, and the timeline folders given with their features, joints and nested
 /// folders, as one undo step. A sketch takes the features built on
-/// it with it, and a feature that owns a component takes the component's contents; later
+/// it with it. An inserted file's Import, or a linked design's, that is still in the component
+/// it made takes that component with it: its features, placements and joints. Moved into another
+/// component, it goes alone. Later
 /// features that fail without a deleted one stay and are named in `failing`. Give at least one of
 /// `feature`, `features` and `groups`.
 #[derive(Debug, Deserialize, JsonSchema)]

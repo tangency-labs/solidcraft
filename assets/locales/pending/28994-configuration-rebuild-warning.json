@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.config_rebuild_all": "Rebuild All Configurations",
+    "config.fails_to_rebuild": "Fails to rebuild: {features}",
+    "config.rebuild_all": "Rebuild All",
+    "config.rebuild_all_tip": "Rebuild every configuration, without changing the design, and mark the ones with features or sketches that fail or warn",
+    "config.rebuilt_with_warnings": "Rebuilt with warnings: {features}",
+    "config.sketches_not_solved": "Sketch not solved: {sketches}"
+  },
+  "ar": {
+    "cmd.config_rebuild_all": "إعادة بناء كل التكوينات",
+    "config.fails_to_rebuild": "تتعذّر إعادة البناء: {features}",
+    "config.rebuild_all": "إعادة بناء الكل",
+    "config.rebuild_all_tip": "إعادة بناء كل تكوين دون تغيير التصميم، وتمييز التكوينات التي تفشل فيها ميزات أو رسومات أو تُظهر تحذيرات",
+    "config.rebuilt_with_warnings": "أُعيد البناء مع تحذيرات: {features}",
+    "config.sketches_not_solved": "رسم لم يُحَل: {sketches}"
+  },
+  "de": {
+    "cmd.config_rebuild_all": "Alle Konfigurationen neu erstellen",
+    "config.fails_to_rebuild": "Neuerstellung fehlgeschlagen: {features}",
+    "config.rebuild_all": "Alle neu erstellen",
+    "config.rebuild_all_tip": "Jede Konfiguration neu erstellen, ohne das Design zu ändern, und die markieren, in denen Features oder Skizzen fehlschlagen oder warnen",
+    "config.rebuilt_with_warnings": "Mit Warnungen neu erstellt: {features}",
+    "config.sketches_not_solved": "Skizze nicht gelöst: {sketches}"
+  },
+  "he": {
+    "cmd.config_rebuild_all": "בנייה מחדש של כל התצורות",
+    "config.fails_to_rebuild": "הבנייה מחדש נכשלה: {features}",
+    "config.rebuild_all": "בנייה מחדש של הכול",
+    "config.rebuild_all_tip": "בנייה מחדש של כל תצורה בלי לשנות את התכן, וסימון התצורות שבהן תכונות או סקיצות נכשלות או מזהירות",
+    "config.rebuilt_with_warnings": "נבנה מחדש עם אזהרות: {features}",
+    "config.sketches_not_solved": "סקיצה לא נפתרה: {sketches}"
+  },
+  "ja": {
+    "cmd.config_rebuild_all": "すべてのコンフィギュレーションを再構築",
+    "config.fails_to_rebuild": "再構築に失敗: {features}",
+    "config.rebuild_all": "すべて再構築",
+    "config.rebuild_all_tip": "デザインを変更せずにすべてのコンフィギュレーションを再構築し、フィーチャーやスケッチが失敗または警告を出すものにマークを付けます",
+    "config.rebuilt_with_warnings": "警告ありで再構築: {features}",
+    "config.sketches_not_solved": "スケッチが解決されていません: {sketches}"
+  },
+  "ko": {
+    "cmd.config_rebuild_all": "모든 구성 다시 빌드",
+    "config.fails_to_rebuild": "다시 빌드 실패: {features}",
+    "config.rebuild_all": "모두 다시 빌드",
+    "config.rebuild_all_tip": "디자인을 변경하지 않고 모든 구성을 다시 빌드하고, 피처나 스케치가 실패하거나 경고하는 구성을 표시합니다",
+    "config.rebuilt_with_warnings": "경고와 함께 다시 빌드됨: {features}",
+    "config.sketches_not_solved": "스케치가 풀리지 않음: {sketches}"
+  },
+  "vi": {
+    "cmd.config_rebuild_all": "Dựng lại tất cả cấu hình",
+    "config.fails_to_rebuild": "Không dựng lại được: {features}",
+    "config.rebuild_all": "Dựng lại tất cả",
+    "config.rebuild_all_tip": "Dựng lại mọi cấu hình mà không thay đổi thiết kế, và đánh dấu những cấu hình có tính năng hoặc bản phác thảo bị lỗi hoặc có cảnh báo",
+    "config.rebuilt_with_warnings": "Đã dựng lại kèm cảnh báo: {features}",
+    "config.sketches_not_solved": "Bản phác thảo chưa giải được: {sketches}"
+  },
+  "zh": {
+    "cmd.config_rebuild_all": "重建所有配置",
+    "config.fails_to_rebuild": "重建失败：{features}",
+    "config.rebuild_all": "全部重建",
+    "config.rebuild_all_tip": "在不更改设计的情况下重建每个配置，并标记其中有特征或草图失败或出现警告的配置",
+    "config.rebuilt_with_warnings": "重建完成但有警告：{features}",
+    "config.sketches_not_solved": "草图未求解：{sketches}"
+  }
+}

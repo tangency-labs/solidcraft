@@ -615,6 +615,10 @@ pub struct CurveClassification<O> {
     /// where it meets a seam or a pole (docs/booleans.md, "Seams and poles"). `None` until
     /// it is set or first read ([`CurveClassification::source_reach_in`]).
     pub(super) source_reach: Option<SourceReach>,
+    /// Not upstream (#13645): the tolerance of the edge the classified curve copies, when
+    /// it is one (a coincident face pair's edge copy). A curve meets an edge of the face
+    /// within the sum of both edges' tolerances.
+    pub(super) source_edge_zone: Option<f64>,
     /// Not upstream: whether the face named here has a seam edge (an edge with the face
     /// on both sides, [`crate::topology::edge::face_on_both_sides`]), as found once by
     /// [`crate::query::face::p2::curve_on_classify_mut_with_seams`] for its run. Read only
@@ -627,6 +631,13 @@ pub struct CurveClassification<O> {
     /// witness ([`super::witness`]) make a range of the curve on a boundary edge a
     /// single point, where the two faces' surfaces show the contact is one point.
     pub(super) tangency_partner: Option<O>,
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here, as a topology handle. It is set only by
+    /// [`crate::query::face::p2::curve_on_classify_mut_with_seams_and_own_edge`] for its
+    /// run. It lets a run of the curve along another edge of the face, to the vertex the
+    /// two edges share, be the contact they have at that vertex
+    /// ([`super::shared_vertex_run`]).
+    pub(super) own_edge: Option<O>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,
     pub(super) native_foreign_support: Option<NativeForeignSupport<O>>,
@@ -780,8 +791,10 @@ impl<O: ClassObject> CurveClassification<O> {
             doing_fillets: false,
             ok_to_set_tolerance: true,
             source_reach: None,
+            source_edge_zone: None,
             seam_hint: None,
             tangency_partner: None,
+            own_edge: None,
             native_material_face: None,
             native_foreign_support: None,
             tgt_loops_only: false,
@@ -849,6 +862,7 @@ impl<O: ClassObject> CurveClassification<O> {
             doing_fillets: self.doing_fillets,
             ok_to_set_tolerance: self.ok_to_set_tolerance,
             source_reach: self.source_reach,
+            source_edge_zone: self.source_edge_zone,
             native_material_face: self.native_material_face.map(&mut *f).transpose()?,
             native_foreign_support: self
                 .native_foreign_support
@@ -865,6 +879,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 .map(|(h, s)| f(h).map(|h| (h, s)))
                 .transpose()?,
             tangency_partner: self.tangency_partner.map(&mut *f).transpose()?,
+            own_edge: self.own_edge.map(&mut *f).transpose()?,
             tgt_loops_only: self.tgt_loops_only,
             tgt_loops,
             other_classification: self.other_classification.map(&mut *f).transpose()?,
@@ -1195,12 +1210,30 @@ impl<O: ClassObject> CurveClassification<O> {
         self.tangency_partner = partner;
     }
 
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    #[must_use]
+    pub const fn own_edge(&self) -> Option<O> {
+        self.own_edge
+    }
+
+    /// Not upstream: sets the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    pub fn set_own_edge(&mut self, edge: Option<O>) {
+        self.own_edge = edge;
+    }
+
     /// Not upstream: whether the classification's face is known to have no seam edge, so
     /// that none of its edges is a seam and none of its vertices a pole (a pole's edges
     /// are all seams of the face).
     #[must_use]
     pub fn face_known_seam_free(&self) -> bool {
         matches!(self.seam_hint, Some((h, false)) if self.face == Some(h))
+    }
+
+    /// Not upstream (#13645): sets the tolerance of the edge the classified curve copies.
+    pub fn set_source_edge_zone(&mut self, zone: Option<f64>) {
+        self.source_edge_zone = zone;
     }
 
     /// Not upstream: sets how far across itself the classified curve is known.
@@ -1267,6 +1300,14 @@ impl<O: ClassObject> CurveClassification<O> {
         // make assignment
         self.curve = curve;
         self.is_curve_owned = is_curve_owned;
+        self.is_curve_current = true;
+    }
+
+    /// Replaces the curve handle with an identical snapshot copy without invalidating
+    /// retained native-material/support metadata (#28719).
+    pub(crate) fn replace_curve_snapshot(&mut self, curve: O) {
+        self.curve = Some(curve);
+        self.is_curve_owned = false;
         self.is_curve_current = true;
     }
 

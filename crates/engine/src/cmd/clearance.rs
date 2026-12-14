@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
     .output(output_schema_for::<ClearanceReply>)
     .params(
     "bodies?: [names] (default: every solid body, in world placement, but those in `against`; mesh bodies are not measured); against?: [names] (only pairs with one body in `bodies` and the other here); \
-     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near); \
+     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in overlaps and near either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]); \
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
@@ -75,11 +75,12 @@ struct PlacedMeshRef<'a> {
     mesh_bounds: Aabb3,
 }
 
-/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` when
-/// the command finishes or exits early, preserving any forms that were already cached beforehand.
-struct KernelFormGuard<'a> {
-    bodies: &'a [&'a solidcraft_doc::ModelBody],
-    initial: &'a [KernelFormMask],
+/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` (and
+/// `inspect.interference`) when the command finishes or exits early, preserving any forms that
+/// were already cached beforehand.
+pub(super) struct KernelFormGuard<'a> {
+    pub(super) bodies: &'a [&'a solidcraft_doc::ModelBody],
+    pub(super) initial: &'a [KernelFormMask],
 }
 
 impl Drop for KernelFormGuard<'_> {
@@ -756,11 +757,14 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(err);
     }
 
-    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked);
+    // one in a tapped hole of its size but of the other hand stays, with the hand as the reason.
     let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches =
+        engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -772,6 +776,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         overlaps,
         near,
         thread_engagements,
+        thread_hand_mismatches,
         nearest: summary.nearest,
         unchecked,
         unchecked_count,
@@ -966,14 +971,16 @@ fn measure_pair(
             return out;
         }
     }
-    if mesh.is_none() {
+    let Some(mesh) = mesh else {
         if incomplete_pair && gap > 0.0 {
             out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
         }
         return out;
-    }
-    match solidcraft_kernel::body_distance(a, b, gap) {
-        Ok(Some(mut d)) => {
+    };
+    // `mesh` is the nearest pair `body_distance(a, b, gap)` would look for first (same limit,
+    // `gap` is finite): measured from it, the meshes are not walked again.
+    match solidcraft_kernel::body_distance_from_mesh(a, b, mesh) {
+        Ok(mut d) => {
             if d.distance < tolerance {
                 d.distance = 0.0;
             }
@@ -981,11 +988,6 @@ fn measure_pair(
                 out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             } else {
                 out.distance = Some(d);
-            }
-        }
-        Ok(None) => {
-            if incomplete_pair && gap > 0.0 {
-                out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             }
         }
         Err(e) => out.unchecked = Some(e.to_string()),

@@ -1,0 +1,1 @@
+make: a cone whose top radius is zero steps its semi-angle by a few ulps so the radius there is not below zero, so a nearly flat revolved cone passes the check (tangency-labs/solidcore#3689)

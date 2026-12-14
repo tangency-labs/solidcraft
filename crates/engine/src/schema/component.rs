@@ -325,6 +325,11 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub flip: Option<bool>,
+    /// Line up two round sides (circle_center snaps) on the target's axis only, keeping the place
+    /// along it (default: `false`, the picked rims meet).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub coaxial: Option<bool>,
     /// Capture the aligned position immediately (default: `true`); `false` leaves it pending.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -2163,6 +2168,10 @@ pub struct MoveResult {
     /// With `reverted`: the joint that holds it and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
+    /// degrees, and how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2195,7 +2204,7 @@ pub struct DragKeys {
     #[serde(default, deserialize_with = "point_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point3")]
     pub point: Option<Point3>,
-    /// Turn the placement instead of moving it by `point - at` (the viewport's right-button
+    /// Turn the placement instead of moving it by `point - at` (Assemble mode's Alt + left
     /// drag): by `angle` radians about the world line through `origin` along `axis`. Not with
     /// `at` and `point`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

@@ -1095,16 +1095,26 @@ impl FilletSolver {
                         } else {
                             vec![Extent1d::from_min_max(d_leave, d_back)]
                         };
-                        // A stretch in span is passed only where one bound is the cross
-                        // section of an end E and the other the run's crossing of the face's
-                        // side edge at E heading out past it (or in from beyond it), which
-                        // `run_end_past` puts past E: the End at E judges what lies past the
-                        // crossing. A run with no stretch in span lies wholly past the ends,
-                        // which trim it. Any other stretch is off the face between the ends.
+                        // A stretch in span is passed where:
+                        // - one bound is the cross section of an end E and the other the
+                        //   run's crossing of the face's side edge at E heading out past
+                        //   it (or in from beyond it), which `run_end_past` puts past E:
+                        //   the End at E judges what lies past the crossing; or
+                        // - both bounds are the cross section of the same end E: the off-
+                        //   face loop beyond E dipped across E's normal plane and crossed
+                        //   back past E without touching the face or reaching the other
+                        //   end, so the corner at E trims it before the excursion.
+                        // A run with no stretch in span lies wholly past the ends, which
+                        // trim it. Any other stretch is off the face between the ends.
                         let mut judged = false;
                         for stretch in
                             in_span_stretches(solver.solver(), k, target, &curve, &pieces)?
                         {
+                            if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
+                                if a == b {
+                                    continue;
+                                }
+                            }
                             let crossing = match (stretch.from, stretch.to) {
                                 (None, Some(end)) => Some((end, d_leave, leave, true)),
                                 (Some(end), None) => Some((end, d_back, &last.end, false)),

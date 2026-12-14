@@ -330,6 +330,111 @@ mod exit_keeps_view {
     }
 }
 
+/// Owner, 2026-12-11: a pan while the view turned to face a new sketch stopped the turn half way,
+/// leaving the sketch seen at a slant. A pan or zoom now lets the turn finish exactly square on to
+/// the sketch, the pan and zoom kept; an orbit is the user turning the view, which stops the turn
+/// where it is.
+mod entry_turn_with_navigation {
+    use crate::prefs::NavButton;
+    use crate::scenario::Harness;
+    use egui::{Event, PointerButton, Pos2, vec2};
+    use serde_json::json;
+    use solidcraft_viewport::Camera;
+
+    /// A sketch just started on XY from the iso view, the middle button mapped to `middle`; the
+    /// view is still turning to face the sketch. With the camera the turn ends on, and a spot of
+    /// the view to navigate on.
+    fn turning(middle: &str) -> (Harness, Camera, Pos2) {
+        let mut h = Harness::new();
+        h.app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
+        h.call("ui.view", json!({"view": "iso"}));
+        h.settle();
+        // As the plane's click starts it, without the step's settling frames: the turn has
+        // not begun to move yet.
+        let before = h.app.cam;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(h.app.look_at_opened_sketch(before), "the view turns to face the sketch");
+        h.frames(10);
+        let facing = h.app.cam_anim.expect("the view is turning to face the sketch").to;
+        let at = h.app.viewport.rect.expect("the view is drawn").center() + vec2(-120.0, 60.0);
+        (h, facing, at)
+    }
+
+    fn middle(at: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// A middle drag from `at`, a frame each step.
+    fn drag(h: &mut Harness, at: Pos2) {
+        h.frame_with(vec![Event::PointerMoved(at), middle(at, true)]);
+        for step in 1..=4 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(15.0, 10.0) * step as f32)]);
+        }
+        h.frame_with(vec![middle(at + vec2(60.0, 40.0), false)]);
+    }
+
+    fn direction(cam: &Camera) -> (f64, f64, f64) {
+        (cam.yaw, cam.pitch, cam.roll)
+    }
+
+    /// Left alone, the turn ends on the camera facing the sketch, its view along the normal.
+    #[test]
+    fn the_turn_ends_square_on() {
+        let (mut h, facing, _) = turning("pan");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        assert_eq!(h.app.cam, facing);
+        let back = h.app.cam.back();
+        assert!(back.z > 0.0 && back.x.abs().max(back.y.abs()) < 1e-5, "{back:?}");
+    }
+
+    #[test]
+    fn a_pan_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_some(), "the pan does not stop the turn");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing), "square on to the sketch, exactly as without the pan");
+        assert_eq!(cam.distance, facing.distance, "a pan does not zoom");
+        // The pan is kept: the sketch moved across the screen, not toward it.
+        let moved = facing.frame_coords(cam.target);
+        assert!(moved.x.abs().max(moved.y.abs()) > 1.0 && moved.z.abs() < 1e-6, "{moved:?}");
+    }
+
+    #[test]
+    fn a_wheel_zoom_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with(vec![Event::PointerMoved(at), wheel]);
+        h.frames(2);
+        assert!(h.app.cam_anim.is_some(), "the zoom does not stop the turn");
+        h.frames(120);
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing));
+        assert!((cam.distance / facing.distance - 1.0).abs() > 0.01, "the zoom is kept: {} vs {}", cam.distance, facing.distance);
+    }
+
+    /// An orbit is the user turning the view: the turn stops and the view is theirs.
+    #[test]
+    fn an_orbit_while_turning_takes_the_view_over() {
+        let (mut h, facing, at) = turning("orbit");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_none(), "the orbit stops the turn");
+        let cam = h.app.cam;
+        h.frames(60);
+        assert_eq!(h.app.cam, cam, "and nothing turns the view back");
+        assert_ne!(direction(&cam), direction(&facing));
+    }
+}
+
 /// OK and Cancel in the view's corner (#6709): in a sketch without a dialog, the check is Finish
 /// Sketch and the cross Cancel Sketch, as on the ribbon; with a dialog open in the sketch, the pair
 /// answers the dialog and the sketch stays open.
@@ -1046,7 +1151,6 @@ mod remembered_sketch_views {
     use super::*;
     use crate::scenario::Harness;
     use crate::sketch_palette::SketchOpenView;
-    use solidcraft_engine::Session;
 
     #[test]
     fn three_modes_keep_the_old_default_and_distinguish_finish_from_cancel() {
@@ -1118,7 +1222,7 @@ mod remembered_sketch_views {
         h.app.finish_sketch();
         h.settle();
 
-        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert!(h.app.sketch_last_views.last.is_empty(), "another design has no remembered views");
         crate::documents::switch(&mut h.app, 0);
         assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&saved), "returning to the tab restores its own history");
@@ -1387,7 +1491,7 @@ fn malformed_explicit_sketch_view_is_never_replaced_by_a_fallback() {
     use solidcraft_engine::schema::ParamCheck;
     for check in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         for view in [json!("1"), json!(-1), json!(1.5)] {
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.param_check = check;
             let mut app = SolveApp::new(session, Default::default());
             let before = app.docs.views.to_json();
@@ -1746,7 +1850,7 @@ fn stopped_sketch_catch_up_rejects_even_an_already_finished_worker_result() {
 fn sketch_model_refreshes_are_bounded_and_current_design_gets_the_first_slot() {
     use serde_json::json;
     fn pending() -> solidcraft_engine::Session {
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
         // An empty sketch a person entered goes when it finishes, which the model must catch up on.
         session.mark_sketch_entered_by_person();
@@ -1948,6 +2052,16 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.label = None;
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
+    // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    let cut = app
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .unwrap();
+    let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
+    let drawing = app.session.drawing("drawing.inspect").unwrap();
+    let section = drawing.view(cut).unwrap();
+    assert_eq!(drawing.label_text(cut).as_deref(), Some("A-A"));
+    assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, section, 2), "A-A");
+    assert_eq!(crate::drawing_workspace::browser::name_of(&app, cut).as_deref(), Some("A-A"));
 }
 
 #[test]
@@ -2067,7 +2181,7 @@ fn ownerless_sheet_sketch_does_not_receive_hosted_tool_input() {
     use serde_json::json;
     // Headless callers legitimately own no UI tile. Importing that state into a
     // host must not treat the missing owner as permission for every tile.
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":5})).unwrap();
     let made = session.execute("drawing.create", &json!({})).unwrap();
     session.execute("drawing.sketch.create", &json!({"owner":made["sheets"][0]["id"]})).unwrap();
@@ -2138,7 +2252,6 @@ fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
 fn finish_sketch_adds_the_spline_still_being_placed() {
     use crate::scenario::Harness;
     use serde_json::json;
-    use solidcraft_engine::Session;
     use solidcraft_engine::doc::Document;
     use solidcraft_engine::sketch::CurveKind;
 
@@ -2171,7 +2284,7 @@ fn finish_sketch_adds_the_spline_still_being_placed() {
 
             // What the file holds, read back the way a reopened design reads it.
             let saved = h.app.session.doc.to_json();
-            let reopened = Session::new(Document::from_json(&saved).unwrap());
+            let reopened = solidcraft_engine_app::session_new(Document::from_json(&saved).unwrap());
             let state = reopened.model.state();
             let sk = &state.sketch(sid).unwrap().sketch;
             let spline = sk

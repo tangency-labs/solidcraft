@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -191,6 +192,20 @@ fn perforated_panel_expected() -> (f64, f64, [f64; 3]) {
     (volume, area, [(160.0 * 10.0 - removed * 7.0) / volume, (160.0 * 5.0 - removed * 2.0) / volume, 0.4])
 }
 
+/// Center of Mass takes a perforated sheet's holes off too, as Measure and Properties do.
+#[test]
+fn center_of_mass_of_a_perforated_sheet_includes_its_holes() {
+    let mut s = Session::default();
+    perforated_panel(&mut s);
+    let (volume, _, center) = perforated_panel_expected();
+    let r = run(&mut s, "inspect.center_of_mass", json!({}));
+    close(&r["volume"], volume);
+    close(&r["bodies"][0]["volume"], volume);
+    for (axis, want) in center.into_iter().enumerate() {
+        close(&r["center"][axis], want);
+    }
+}
+
 #[test]
 fn perforated_sheet_properties_include_holes_and_their_off_centre_volume_moment() {
     let mut s = Session::default();
@@ -370,7 +385,7 @@ fn perforated_sheet_inertia_removes_analytic_hole_cylinders_and_turns_with_the_s
     let mut expected = [[0.0; 3]; 3];
     let dimensions: [f64; 3] = [20.0, 10.0, 0.8];
     for i in 0..3 {
-        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].powi(2) + dimensions[(i + 2) % 3].powi(2)) / 12.0;
+        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].det_powi(2) + dimensions[(i + 2) % 3].det_powi(2)) / 12.0;
     }
     let hole_volume = std::f64::consts::PI * 0.8;
     let own = [hole_volume * (3.0 + 0.64) / 12.0, hole_volume * (3.0 + 0.64) / 12.0, hole_volume / 2.0];

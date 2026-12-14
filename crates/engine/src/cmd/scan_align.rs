@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
-     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name (projected into primary plane); \
+     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
@@ -137,8 +137,18 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         if let Some(vec) = axis {
             return Ok(DirectionInput::Vector(vec));
         }
+        // A construction axis as other commands find it: by its name or its id (a dialog's pick,
+        // #28984), read by its id (#28953). A name several axes hold is refused.
+        let feature = s
+            .doc
+            .find_one_feature_in(trimmed, Some(s.active_component), |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
+            .map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several construction axes are called `{trimmed}` (ids {ids}): give its id"))
+            })?
+            .map_or(0, |f| f.id);
         let world = s.world_state()?;
-        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
+        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(feature))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;
         return Ok(DirectionInput::Vector(to_arr(dir)));
     }
@@ -505,6 +515,7 @@ mod overlap_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
@@ -519,8 +530,8 @@ mod tests {
     fn tilt(p: Vec3) -> Vec3 {
         // Rotate 25° about X, then 35° about Y, then translate by (80, -40, 25).
         let (ax, ay) = (25.0_f64.to_radians(), 35.0_f64.to_radians());
-        let (sx, cx) = ax.sin_cos();
-        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.det_sin_cos();
+        let (sy, cy) = ay.det_sin_cos();
         let y1 = p.y * cx - p.z * sx;
         let z1 = p.y * sx + p.z * cx;
         let x2 = p.x * cy + z1 * sy;

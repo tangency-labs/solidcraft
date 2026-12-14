@@ -10,6 +10,7 @@
 //! - The kept side is a region of the parent's plane ([`CuttingLine::kept`]), the shape a cutting
 //!   tool is extruded from.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -295,7 +296,7 @@ impl CuttingLine {
         match (self.kind, self.points.as_slice()) {
             (SectionKind::Aligned, [first, centre, second]) => {
                 let (onto, arm) = (*centre - *first, *second - *centre);
-                Some(arm.cross(onto).atan2(arm.dot(onto)))
+                Some(arm.cross(onto).det_atan2(arm.dot(onto)))
             }
             _ => None,
         }

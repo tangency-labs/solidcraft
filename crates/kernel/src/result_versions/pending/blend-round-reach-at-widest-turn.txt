@@ -1,0 +1,1 @@
+blend: a round along a crease that fades to tangent is refused as too small only where it stays within tolerance at the crease's sharpest turn (#31046)

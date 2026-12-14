@@ -3,8 +3,8 @@
 use crate::hole_stacks::Bore;
 use crate::hole_stacks_api::HoleStacksRefused;
 use crate::hole_stacks_data::{Options, Stacks};
-use solidcore_record::brep::Brep;
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::Brep;
 
 /// The hole stacks among `records`: every set of coaxial holes through two or more touching
 /// bodies, and the holes in no stack, shaped by `o`.

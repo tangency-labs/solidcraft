@@ -11,6 +11,7 @@ pub mod b_spline_volume;
 pub mod b_spline_volume_n_lib;
 pub mod ball_patch;
 pub mod bend_volume;
+pub mod bspline_coincide;
 pub mod cone;
 pub mod continued;
 pub mod curve_bounded_surface;

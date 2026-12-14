@@ -1,0 +1,1 @@
+blend: a closed tangent-chain round that pinches to a point where its faces are split by smooth edges (a revolved boss's seam) builds, where it was refused as a corner of a kind not built (#31207)

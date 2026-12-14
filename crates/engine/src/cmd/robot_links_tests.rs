@@ -576,7 +576,9 @@ fn sdf_kinematics_without_expanding_welds_each_linked_design_and_refuses_what_it
     let model = d.dir.join("Plain");
     let r = run(&mut d.top, "file.export_sdf", json!({"path": model, "kinematics": true}));
     let sdf = std::fs::read_to_string(model.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(sdf.contains("<joint name=\"Hinge\" type=\"continuous\">") || sdf.contains("<joint name=\"Hinge\" type=\"revolute\">"), "{sdf}");
+    // A hinge with or without limits is a `revolute`: Gazebo Sim's DART physics builds a
+    // `continuous` joint as a fixed one.
+    assert!(sdf.contains("<joint name=\"Hinge\" type=\"revolute\">") && !sdf.contains("type=\"continuous\""), "{sdf}");
     assert!(!sdf.contains("Shoulder"), "{sdf}");
     assert_eq!(welded(&r["report"], "Arm", "expand_linked is off").len(), 1, "{r}");
     // A pose is for a model with joints; a list of bodies for the one link.

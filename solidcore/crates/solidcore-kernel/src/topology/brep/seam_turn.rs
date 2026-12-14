@@ -311,28 +311,24 @@ pub struct SeamSplit {
     pub turned: Surface,
 }
 
-/// Edge `e` of `b` as a seam split: an edge between two faces, neither of them `open`, on
-/// one closed cone or cylinder (the second face's surface the first's within the cones'
-/// tolerance), each bounded without a seam edge of its own (neither wraps the axis), the
-/// edge's two vertices on the first surface's seam ruling (within their tolerances), and
-/// the two faces' edges, each enclosed by its control points as an inner loop's are,
-/// leaving a gap round the axis. `None` for any other edge: that is not a failure.
-///
-/// Such a split is the surface's parameterisation, not a feature of the body (#2864): a face that
-/// crosses its surface's seam is split there. One piece can be a sliver beside the seam
-/// whose offset is empty, the other piece's offset running on past it, which the offset
-/// does not take out.
-///
-/// # Errors
-///
-/// Those of the queries of the edge, its faces, their surfaces, edges and vertices, of the
-/// edges' trimmed B-splines, and of placing the turned surface.
-pub fn seam_split(
+/// Validated pair of cone/cylinder faces sharing a seam-ruling edge.
+struct ConeSeamPair {
+    faces: [FaceId; 2],
+    ends: [VertexId; 2],
+    surface: Surface,
+    position: Axis2Placement,
+    seam: f64,
+}
+
+/// Shared validation for [`seam_split`] and [`wrapping_cone_seam_split`]: checks that `e` lies
+/// between two distinct faces `[f, g]` (neither in `open`) on one closed 360-degree cone or
+/// cylinder, with distinct endpoints `[s, z]` both on the seam ruling.
+fn cone_seam_split_pair(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     e: EdgeId,
     open: &[FaceId],
-) -> Result<Option<SeamSplit>> {
+) -> Result<Option<ConeSeamPair>> {
     let faces = edge::faces(b, e, None)?;
     let &[f, g] = faces.as_slice() else {
         return Ok(None);
@@ -363,7 +359,7 @@ pub fn seam_split(
         return Ok(None);
     }
     // the seam's ruling: u at the start of the domain, in degrees from the X axis
-    let seam = domain.min().to_radians();
+    let seam = (domain.min() * (PI / 180.0)).rem_euclid(TURN);
     let (sin, cos) = det::sin_cos(seam);
     let ruling = position.x_axis() * cos + position.y_axis() * sin;
     let across = position.z_axis().cross(ruling);
@@ -374,6 +370,47 @@ pub fn seam_split(
             return Ok(None);
         }
     }
+    Ok(Some(ConeSeamPair {
+        faces: [f, g],
+        ends: [s, z],
+        surface,
+        position,
+        seam,
+    }))
+}
+
+/// Edge `e` of `b` as a seam split: an edge between two faces, neither of them `open`, on
+/// one closed cone or cylinder (the second face's surface the first's within the cones'
+/// tolerance), each bounded without a seam edge of its own (neither wraps the axis), the
+/// edge's two vertices on the first surface's seam ruling (within their tolerances), and
+/// the two faces' edges, each enclosed by its control points as an inner loop's are,
+/// leaving a gap round the axis. `None` for any other edge: that is not a failure.
+///
+/// Such a split is the surface's parameterisation, not a feature of the body (#2864): a face that
+/// crosses its surface's seam is split there. One piece can be a sliver beside the seam
+/// whose offset is empty, the other piece's offset running on past it, which the offset
+/// does not take out.
+///
+/// # Errors
+///
+/// Those of the queries of the edge, its faces, their surfaces, edges and vertices, of the
+/// edges' trimmed B-splines, and of placing the turned surface.
+pub fn seam_split(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    open: &[FaceId],
+) -> Result<Option<SeamSplit>> {
+    let Some(ConeSeamPair {
+        faces: [f, g],
+        ends: [s, z],
+        surface,
+        position,
+        seam,
+    }) = cone_seam_split_pair(k, b, e, open)?
+    else {
+        return Ok(None);
+    };
     let mut windows = Vec::new();
     for face in [f, g] {
         for fe in face4::edges(b, face, None, false, None)? {
@@ -395,6 +432,91 @@ pub fn seam_split(
         faces: [f, g],
         ends: [s, z],
         turned: turned_by(k, &surface, &position, by)?,
+        was: surface,
+    }))
+}
+
+/// Closed 360-degree cone or cylinder `surface` turned about its axis so its seam lies in the
+/// middle of the widest angular gap between all vertices of `faces` (and the old seam angle),
+/// placing the new seam maximally far from every existing vertex and corner when the faces or
+/// chain wrap the full turn and leave no empty angular gap around the axis.
+///
+/// # Errors
+/// Those of walking the faces' edges and placing the turned surface.
+pub fn cone_seam_in_vertex_gap(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surface: &Surface,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    let rev = cone.rev();
+    let domain = rev.anal_uv_domain.u_interval();
+    if domain.length() < 360.0 {
+        return Ok(None);
+    }
+    let position = *rev.position();
+    let seam = (domain.min() * (PI / 180.0)).rem_euclid(TURN);
+    let mut windows = vec![(seam, 0.0)];
+    for &face in faces {
+        for fe in face4::edges(b, face, None, false, None)? {
+            let (s, z) = edge::start_end_vertices(b, fe)?;
+            for v in [s, z].into_iter().flatten() {
+                if let Some(a) = angle_about(&position, vertex::point(b, v)?) {
+                    windows.push((a, 0.0));
+                }
+            }
+        }
+    }
+    let Some(gap) = widest_gap(&mut windows) else {
+        return Ok(None);
+    };
+    let min_gap = 2.0 * (k.tolerances.ang_tol_deg * (PI / 180.0));
+    if gap.1 <= min_gap {
+        return Ok(None);
+    }
+    let by = (gap.0 + 0.5 * gap.1 - seam).rem_euclid(TURN);
+    Ok(Some(turned_by(k, surface, &position, by)?))
+}
+
+/// Edge `e` of `b` as a seam split between two faces on one closed 360-degree cone or cylinder
+/// that together wrap the full turn (so [`seam_split`] finds no empty gap around the axis, e.g.
+/// a cylinder split across its seam by a one-turn helical slot). Requires `e` to be the sole
+/// edge shared by the two faces so joining across `e` merges them cleanly into one face, and
+/// turns the surface into the widest angular gap between the two faces' vertices
+/// ([`cone_seam_in_vertex_gap`]).
+///
+/// # Errors
+/// Those of the topology walks and placing the turned surface.
+pub fn wrapping_cone_seam_split(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<SeamSplit>> {
+    let Some(ConeSeamPair {
+        faces: [f, g],
+        ends: [s, z],
+        surface,
+        ..
+    }) = cone_seam_split_pair(k, b, e, &[])?
+    else {
+        return Ok(None);
+    };
+    for fe in face4::edges(b, f, None, false, None)? {
+        if fe == e {
+            continue;
+        }
+        let on = edge::faces(b, fe, None)?;
+        if on.contains(&f) && on.contains(&g) {
+            return Ok(None);
+        }
+    }
+    let Some(turned) = cone_seam_in_vertex_gap(k, b, &[f, g], &surface)? else {
+        return Ok(None);
+    };
+    Ok(Some(SeamSplit {
+        edge: e,
+        faces: [f, g],
+        ends: [s, z],
+        turned,
         was: surface,
     }))
 }
@@ -744,6 +866,66 @@ mod tests {
         assert!(
             (s - 1.9).abs() < 1e-12 && (w - (TURN - 2.0)).abs() < 1e-12,
             "{s} {w}"
+        );
+    }
+
+    #[test]
+    fn cone_seam_in_vertex_gap_places_seam_opposite_clustered_vertices() {
+        use super::{cone_seam_in_vertex_gap, Surface, SurfaceKind};
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        let cyl_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        let surface = b.face(cyl_face).unwrap().surface.clone().unwrap();
+        let turned = cone_seam_in_vertex_gap(&k, &b, &[cyl_face], &surface)
+            .unwrap()
+            .expect("cylinder with vertices only on seam must turn by pi");
+        let SurfaceKind::Cone(old_c) = surface.kind() else {
+            panic!("expected cone");
+        };
+        let SurfaceKind::Cone(new_c) = turned.kind() else {
+            panic!("expected cone");
+        };
+        let dot = old_c
+            .rev()
+            .position()
+            .x_axis()
+            .dot(new_c.rev().position().x_axis());
+        assert!(
+            (dot + 1.0).abs() < 1e-12,
+            "seam must rotate by pi opposite the seam vertices, got dot={dot}"
+        );
+
+        let plane_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(_))
+                )
+            })
+            .unwrap();
+        let plane_surf = b.face(plane_face).unwrap().surface.clone().unwrap();
+        assert!(
+            cone_seam_in_vertex_gap(&k, &b, &[plane_face], &plane_surf)
+                .unwrap()
+                .is_none(),
+            "non-cone surface must return None"
         );
     }
 }

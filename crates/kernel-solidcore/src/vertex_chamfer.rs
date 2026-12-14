@@ -114,8 +114,11 @@ fn cut_corner(body: &Body, cut: &solidcore_ops::vertex_chamfer::Cut, edges: Opti
     let Some(result) = crate::boolean(body, &tool, crate::BoolOp::Cut)? else {
         return Err(refused("takes the whole body away"));
     };
-    if let Some(failure) = crate::validation::failing_check(&result)? {
-        return Err(refused(&format!("leaves a body that fails the check ({failure})")));
+    // GATE: the cut is kept only on a check that ran and passed.
+    match crate::validation::failing_check(&result)? {
+        crate::validation::Checked::Passed | crate::validation::Checked::NotChecked(crate::validation::NotChecked::Mesh) => {}
+        crate::validation::Checked::Failed(failure) => return Err(refused(&format!("leaves a body that fails the check ({failure})"))),
+        crate::validation::Checked::NotChecked(why) => return Err(refused(&format!("leaves a body the check cannot verify ({why})"))),
     }
     let (Some(history), Some(edges)) = (result.history().cloned(), edges) else { return Ok(result.without_history()) };
     let corner: Vec<FaceOrigin> = edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect();

@@ -475,7 +475,7 @@ fn cancelling_an_edit_restores_pinned_geometry_without_evaluating_an_evicted_suf
     let finish = hold_result(&mut h, false);
     *h.app.session.model.cache.lock().unwrap() = Default::default();
     // Picks are view state: cancellation keeps a newer selection.
-    h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
     let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     solidcraft_engine::doc::progress::watch(window.clone(), || {
         h.step(&json!({"key":"Escape"})).unwrap();
@@ -488,7 +488,7 @@ fn cancelling_an_edit_restores_pinned_geometry_without_evaluating_an_evicted_suf
     assert_eq!(h.app.session.doc.marker, None);
     assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
     assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.world_state().unwrap()));
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into() }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn a_section_stack_is_computed_beside_the_window() {
     h.app.start("mesh.section_stack");
     h.frames(2);
     let d = h.app.dialog.as_mut().expect("the Section Stack dialog");
-    d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
     if let crate::dialogs::Kind::MeshSectionStack { spacing, .. } = &mut d.kind {
         *spacing = "10 mm".into();
     }

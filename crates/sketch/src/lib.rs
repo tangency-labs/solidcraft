@@ -97,6 +97,7 @@ pub use dims::DimSizes;
 pub use dims::DimText;
 pub use dims::LinearAxis;
 pub use dims::chain_centres;
+pub use dims::circles_axis;
 pub use dims::clear_start;
 pub use dims::default_text;
 pub use dims::default_text_offset;
@@ -110,6 +111,10 @@ pub use dims::encode_text;
 pub use dims::extension_start;
 pub use dims::in_sector;
 pub use dims::linear_axis;
+pub use dims::picked_far_edge_from_point;
+pub use dims::picked_far_side;
+pub use dims::picked_far_side_along;
+pub use dims::settle_point_side;
 pub use dims::turned_back;
 pub use ends::END_TOL;
 pub use ends::EndReport;
@@ -161,6 +166,7 @@ pub use link::SketchPlacement;
 pub use link::SurfaceDirection;
 pub use link::TextExprs;
 pub use link::sketch_axis_geom;
+pub use model::AddedMark;
 pub use model::CEILING_CONSTRAINTS;
 pub use model::CEILING_CURVES;
 pub use model::CEILING_POINTS;
@@ -294,6 +300,7 @@ pub use text::text_geometry_styled;
 pub use thin::MAX_THIN_SEGMENTS;
 pub use thin::offset_owners;
 pub use thin::thin_wall_regions;
+pub use thin::thin_wall_regions_closed;
 pub use tolerance::DimensionRole;
 pub use tolerance::DimensionTolerance;
 pub use wire::DEFAULT_INK_DIAMETER;
@@ -346,6 +353,8 @@ mod degenerate_line_tests;
 mod ends_tests;
 #[cfg(test)]
 mod font_tests;
+#[cfg(test)]
+mod island_cache_drag_tests;
 #[cfg(test)]
 mod least_motion_tests;
 #[cfg(test)]

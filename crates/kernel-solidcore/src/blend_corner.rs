@@ -454,6 +454,7 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
 
@@ -480,7 +481,7 @@ mod tests {
             let dx = (i as f64 + 0.5) * hh;
             for j in 0..n {
                 let dy = (j as f64 + 0.5) * hh;
-                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).powi(2) + (rc - dy).powi(2) > rc * rc;
+                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).det_powi(2) + (rc - dy).det_powi(2) > rc * rc;
                 let (a, b) = (len(dx, ra).min(l), len(dy, rb).min(l));
                 union += if tc { l } else { a.max(b) };
                 sum += a + b + if tc { l } else { 0.0 };
@@ -505,7 +506,7 @@ mod tests {
             for k in 1..10 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 10.0).unwrap();
                 let (a, bb) = (rec.normal_at(f, p, 1e-3).unwrap(), rec.normal_at(g, p, 1e-3).unwrap());
-                worst = worst.max(a.dot(bb).abs().min(1.0).acos().to_degrees());
+                worst = worst.max(a.dot(bb).abs().min(1.0).det_acos().to_degrees());
             }
         }
         worst
@@ -695,7 +696,7 @@ mod tests {
             let want = 8000.0
                 - 20.0 * big_r * big_r * spandrel
                 - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
-                - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * pi));
+                - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
             assert!((vol(&r) - want).abs() < 1e-11 * want, "{} vs {want}", vol(&r));
         }
         // Three distinct radii `(2, 3, 4)`: SMLib's setback corner (SmBlendSetback.h), 6 planes,
@@ -736,7 +737,7 @@ mod tests {
         // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
         // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
         // along 20.
-        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).asin());
+        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
         let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
@@ -767,7 +768,7 @@ mod tests {
             assert!(!mesh.contains(Vec3::new(50.0, 3.9, 29.99)));
             // The small blend removes only a strip at the rim, and never escapes
             // the slab. Topology checks alone do not catch crossed faces.
-            assert!(vol(&basin) - vol(&result) < 2.0_f64.powi(2) * (60.0 + 46.0) * 2.0);
+            assert!(vol(&basin) - vol(&result) < 2.0_f64.det_powi(2) * (60.0 + 46.0) * 2.0);
             for p in vertices(&result) {
                 assert!(p.x >= 0.0 && p.x <= 100.0 && p.y >= 0.0 && p.y <= 60.0 && p.z >= 0.0 && p.z <= 30.0 + 1e-8);
             }
@@ -874,16 +875,16 @@ mod tests {
         let r = 2.0_f64;
         let a = 1.0 - FRAC_PI_4;
         let m = 5.0 / 6.0 - FRAC_PI_4;
-        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.powi(3) * m;
-        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.powi(3) * m;
-        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.powi(3);
-        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.powi(3);
+        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.det_powi(3) * m;
+        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.det_powi(3) * m;
+        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
+        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
 
         // Corner B at (15, 15), material bisector (-1/sqrt(2), -1/sqrt(2)), radial distance s = 1:
         let u = FRAC_1_SQRT_2;
         let (bx, by) = (15.0 - u, 15.0 - u);
         let top_swept_pt = Vec3::new(bx, by, 8.0 + 3.0_f64.sqrt());
-        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).powi(2)).sqrt());
+        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).det_powi(2)).sqrt());
         let bot_swept_pt = Vec3::new(bx, by, 2.0 - 3.0_f64.sqrt());
         let has_face_at = |b: &Body, p: Vec3| b.face_at_point(p).unwrap().is_some();
 

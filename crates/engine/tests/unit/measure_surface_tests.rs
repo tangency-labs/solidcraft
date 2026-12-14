@@ -2,6 +2,7 @@
 //! display mesh's triangles, which run inside a curve (#9086, #12372).
 #![allow(clippy::unwrap_used)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -41,7 +42,7 @@ fn measure(s: &mut Session, items: Vec<Value>) -> Value {
 /// run inside the curve (#9086, the report's own cylinder).
 #[test]
 fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let side = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-6));
     let r = measure(&mut s, vec![side]);
@@ -54,7 +55,7 @@ fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
 /// mesh's triangles, which run inside the curve (#9086).
 #[test]
 fn a_holes_wall_is_as_big_as_its_exact_lateral_area() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"}));
     let wall = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 3.0).abs() < 1e-6));
@@ -67,7 +68,7 @@ fn a_holes_wall_is_as_big_as_its_exact_lateral_area() {
 /// A sphere's area is its exact 4πr², not the area of the display mesh's triangles (#9086).
 #[test]
 fn a_sphere_is_as_big_as_its_exact_surface() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 10, "base": [0, 0, 0], "operation": "new"}));
     let ball = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Sphere { radius, .. } if (radius - 10.0).abs() < 1e-6));
     let r = measure(&mut s, vec![ball]);
@@ -81,7 +82,7 @@ fn a_sphere_is_as_big_as_its_exact_surface() {
 /// The face picked is the box's side at x = 40 (30 × 10).
 #[test]
 fn a_flat_face_keeps_its_area() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
     let st = s.model.state();
     let b = st.bodies.first().unwrap();
@@ -105,7 +106,7 @@ fn flat_face_at(s: &Session, z: f64) -> Value {
 /// face read 2293.875 mm² (#12372, the report's own plate).
 #[test]
 fn a_flat_face_with_round_holes_is_the_plate_less_its_exact_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [40, 20, -1], "operation": "cut"}));
@@ -120,7 +121,7 @@ fn a_flat_face_with_round_holes_is_the_plate_less_its_exact_holes() {
 /// A flat face whose outer edge is a circle is the exact disc, πr² (#12372).
 #[test]
 fn a_cylinders_end_is_its_exact_disc() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let face = flat_face_at(&s, 20.0);
     let r = measure(&mut s, vec![face]);
@@ -131,7 +132,7 @@ fn a_cylinders_end_is_its_exact_disc() {
 /// cut from a plate's corner leaves 60 × 40 − π·8²/4 (#12372).
 #[test]
 fn a_flat_face_with_an_arc_in_its_outline_is_exact() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 12, "base": [0, 0, -1], "operation": "cut"}));
     let face = flat_face_at(&s, 10.0);
@@ -147,7 +148,7 @@ fn a_flat_face_with_an_arc_in_its_outline_is_exact() {
 /// the hole's edges opposite ways round.
 #[test]
 fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
     run(&mut s, "sketch.ellipse", json!({"center": [30, 20], "major": [45, 20], "minor_radius": 8}));
@@ -167,7 +168,7 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
 /// The body's own volume is its exact πr²h, not the display mesh's (#9086).
 #[test]
 fn a_cylinders_volume_is_its_exact_value() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let name = s.model.state().bodies.first().unwrap().name.clone();
     let r = measure(&mut s, vec![json!({"type": "body", "name": name})]);
@@ -177,7 +178,7 @@ fn a_cylinders_volume_is_its_exact_value() {
 /// The body's bounding box is its exact one: the tessellation's runs inside a curve (#9086).
 #[test]
 fn a_cylinders_bounding_box_is_its_exact_one() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let r = run(&mut s, "inspect.measure", json!({}));
     let bb = &r["bodies"][0]["bbox"];
@@ -188,7 +189,7 @@ fn a_cylinders_bounding_box_is_its_exact_one() {
 /// The report's own cylinder, measured as the report measured it (#9086).
 #[test]
 fn the_reports_cylinder_measures_exactly() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let side = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-6));
     let r = measure(&mut s, vec![side]);
@@ -202,7 +203,7 @@ fn the_reports_cylinder_measures_exactly() {
 /// the uncut 2πrh, so the exact shortcut gives way to the mesh's measure.
 #[test]
 fn a_bore_through_the_wall_is_not_measured_as_the_uncut_band() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "operation": "new"}));
     run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 14, "base": [-7, 0, 10], "axis": [1, 0, 0], "operation": "cut"}));
     let side = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-6));
@@ -215,7 +216,7 @@ fn a_bore_through_the_wall_is_not_measured_as_the_uncut_band() {
 /// inner split (#12048).
 #[test]
 fn a_box_faces_perimeter_is_the_length_of_its_edges() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     let top = flat_face_at(&s, 20.0);
     let r = measure(&mut s, vec![top]);
@@ -228,7 +229,7 @@ fn a_box_faces_perimeter_is_the_length_of_its_edges() {
 /// its exact 2πr and not at the length of the polyline drawn for it (#12048).
 #[test]
 fn a_faces_perimeter_splits_into_its_outer_loop_and_its_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [40, 20, -1], "operation": "cut"}));
@@ -245,7 +246,7 @@ fn a_faces_perimeter_splits_into_its_outer_loop_and_its_holes() {
 /// long narrow slots in a small plate add up to more than the plate's outline (#12048).
 #[test]
 fn the_outer_loop_is_the_one_around_the_holes_not_the_longest() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 5}));
     for x in [5, 14, 23] {
         run(&mut s, "solid.box", json!({"corner": [x, 2, -1], "length": 2, "width": 26, "height": 7, "operation": "cut"}));
@@ -261,7 +262,7 @@ fn the_outer_loop_is_the_one_around_the_holes_not_the_longest() {
 /// no outer or inner rim. A cap: its one rim. A whole sphere has no edge around it (#12048).
 #[test]
 fn a_curved_faces_perimeter_counts_its_rims_and_not_its_seam() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
     let side = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { .. }));
     let r = measure(&mut s, vec![side]);
@@ -272,7 +273,7 @@ fn a_curved_faces_perimeter_counts_its_rims_and_not_its_seam() {
     let r = measure(&mut s, vec![cap]);
     assert!(close(&r["items"][0]["perimeter_mm"], TAU * 5.0, 1e-9), "the cap's rim: {r}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 5, "operation": "new"}));
     let ball = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Sphere { .. }));
     let r = measure(&mut s, vec![ball]);
@@ -282,7 +283,7 @@ fn a_curved_faces_perimeter_counts_its_rims_and_not_its_seam() {
 /// The curved face of the piece of a sphere of radius 50 at the origin kept by `cuts`, each a
 /// box cut away, as measured.
 fn sphere_piece_area(cuts: &[Value]) -> f64 {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 50, "base": [0, 0, 0], "operation": "new"}));
     for cut in cuts {
         run(&mut s, "solid.box", cut.clone());
@@ -358,7 +359,7 @@ fn a_piece_of_a_sphere_with_corners_is_its_exact_area() {
 /// (#22556, where the disc at z = 37.5 read 3413.946 for 3436.117).
 #[test]
 fn model_faces_lists_a_sliced_spheres_faces_at_their_exact_areas() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 50, "base": [0, 0, 0], "operation": "new"}));
     run(&mut s, "solid.box", cut_at(0.0, false));
     run(&mut s, "solid.box", cut_at(12.5, true));
@@ -378,7 +379,7 @@ fn model_faces_lists_a_sliced_spheres_faces_at_their_exact_areas() {
 /// axis or into a tangent run-off. The extra 5 mm of arc subtends 0.5 rad at radius 10.
 #[test]
 fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
     let a = 10.0 / 2.0_f64.sqrt();
     run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [0, 10], "through": [a, a]}));
@@ -391,7 +392,7 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     assert_eq!(b["closed"], false, "{r}");
     assert_eq!(b["face_types"]["cylinder"], 1, "{r}");
     assert!(close(&b["area_mm2"], (10.0 * TAU / 4.0 + 5.0) * 20.0, 1e-5), "{r}");
-    assert!(close(&b["bbox"]["min"][0], -10.0 * 0.5_f64.sin(), 1e-6), "{r}");
+    assert!(close(&b["bbox"]["min"][0], -10.0 * 0.5_f64.det_sin(), 1e-6), "{r}");
     assert!(close(&b["bbox"]["min"][2], 0.0, 1e-6), "{r}");
     assert!(close(&b["bbox"]["max"][2], 20.0, 1e-6), "{r}");
     let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));

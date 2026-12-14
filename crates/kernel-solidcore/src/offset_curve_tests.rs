@@ -2,6 +2,7 @@
 //! spline extrusion (all developable: the offset unrolled) and a sphere (along its meridians), the
 //! deviation reported on a ruled loft, the cut at a face's boundary, and the refusals.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3, brep};
@@ -58,7 +59,7 @@ fn offset_of_a_discs_rim_is_the_smaller_circle() {
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - TAU * 7.0).abs() < 1e-4, "{total}");
     for c in &r.curves {
-        assert!(points(c, 64).iter().all(|p| (p.x.hypot(p.y) - 7.0).abs() < TOL && p.z.abs() < 1e-9));
+        assert!(points(c, 64).iter().all(|p| (p.x.det_hypot(p.y) - 7.0).abs() < TOL && p.z.abs() < 1e-9));
     }
     assert!(r.deviation <= TOL, "{r:?}");
 }
@@ -72,7 +73,7 @@ fn offset_past_the_radius_inward_folds_and_is_refused() {
 
 /// The scratch sheet: an arc 40 wide rising 8 (radius 29, centre (20, −21)), extruded 30 along z.
 fn scratch_sheet() -> Body {
-    let start = 21f64.atan2(20.0);
+    let start = 21f64.det_atan2(20.0);
     let arc = Seg2::Arc { center: Vec2::new(20.0, -21.0), radius: 29.0, start, sweep: PI - 2.0 * start };
     extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 30.0).unwrap()
 }
@@ -83,8 +84,8 @@ fn offset_on_the_scratch_sheet_is_the_unrolled_offset_not_the_projection() {
     assert_eq!(body.record().faces.len(), 1);
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 15.0)), 10.0, Vec3::new(20.0, 8.0, 15.0), TOL).unwrap();
     // 10 mm along the arc from (0, 0): the angle from the centre turns by 10/29.
-    let phi = 21f64.atan2(-20.0) - 10.0 / 29.0;
-    let (x, y) = (20.0 + 29.0 * phi.cos(), -21.0 + 29.0 * phi.sin());
+    let phi = 21f64.det_atan2(-20.0) - 10.0 / 29.0;
+    let (x, y) = (20.0 + 29.0 * phi.det_cos(), -21.0 + 29.0 * phi.det_sin());
     assert!((x - 8.276).abs() < 1e-3, "{x}");
     // The projection along the sketch normal would put it at x = 10: 1.724 mm off.
     assert!((10.0 - x - 1.724).abs() < 1e-3, "{x}");
@@ -94,9 +95,9 @@ fn offset_on_the_scratch_sheet_is_the_unrolled_offset_not_the_projection() {
     assert!(same_ends(ends(&r.curves[0]), Vec3::new(x, y, 0.0), Vec3::new(x, y, 30.0), 1e-6));
     // The arc edge at z = 0, by 12: the same arc at z = 12, 29 × 1.52205 = 44.139 mm long.
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(Vec3::new(20.0, 8.0, 0.0)), 12.0, Vec3::new(20.0, 8.0, 15.0), TOL).unwrap();
-    let sweep = PI - 2.0 * 21f64.atan2(20.0);
+    let sweep = PI - 2.0 * 21f64.det_atan2(20.0);
     assert!((length(&r.curves[0]) - 29.0 * sweep).abs() < 1e-3, "{}", length(&r.curves[0]));
-    assert!(points(&r.curves[0], 64).iter().all(|p| (p.z - 12.0).abs() < 1e-6 && ((p.x - 20.0).hypot(p.y + 21.0) - 29.0).abs() < TOL));
+    assert!(points(&r.curves[0], 64).iter().all(|p| (p.z - 12.0).abs() < 1e-6 && ((p.x - 20.0).det_hypot(p.y + 21.0) - 29.0).abs() < TOL));
 }
 
 #[test]
@@ -109,12 +110,12 @@ fn offset_of_a_cylinders_rim_is_the_circle_up_its_side() {
         .enumerate()
         .find(|(_, f)| !matches!(f.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. }))
         .unwrap();
-    let rim = Vec3::new(5.0 * 2f64.cos(), 5.0 * 2f64.sin(), 0.0);
+    let rim = Vec3::new(5.0 * 2f64.det_cos(), 5.0 * 2f64.det_sin(), 0.0);
     let r = offset_on_face(&body, face, OffsetFrom::Edge(rim), 6.0, Vec3::new(rim.x, rim.y, 10.0), TOL).unwrap();
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - TAU * 5.0).abs() < 1e-3, "{total}");
     for c in &r.curves {
-        assert!(points(c, 16).iter().all(|p| (p.z - 6.0).abs() < 1e-6 && (p.x.hypot(p.y) - 5.0).abs() < TOL));
+        assert!(points(c, 16).iter().all(|p| (p.z - 6.0).abs() < 1e-6 && (p.x.det_hypot(p.y) - 5.0).abs() < TOL));
     }
 }
 
@@ -127,8 +128,8 @@ fn spline_sheet() -> (Body, Seg2) {
 /// The point at arc length `s` along the cubic from its start (Simpson's rule, bisection).
 fn cubic_at_length(c: Seg2, s: f64) -> Vec2 {
     let Seg2::Cubic { p0, p1, p2, p3 } = c else { panic!() };
-    let at = |t: f64| p0 * (1.0 - t).powi(3) + p1 * (3.0 * t * (1.0 - t).powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.powi(3);
-    let speed = |t: f64| ((p1 - p0) * (3.0 * (1.0 - t).powi(2)) + (p2 - p1) * (6.0 * t * (1.0 - t)) + (p3 - p2) * (3.0 * t * t)).len();
+    let at = |t: f64| p0 * (1.0 - t).det_powi(3) + p1 * (3.0 * t * (1.0 - t).det_powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.det_powi(3);
+    let speed = |t: f64| ((p1 - p0) * (3.0 * (1.0 - t).det_powi(2)) + (p2 - p1) * (6.0 * t * (1.0 - t)) + (p3 - p2) * (3.0 * t * t)).len();
     let len = |b: f64| {
         let n = 2000;
         let h = b / n as f64;
@@ -172,16 +173,16 @@ fn offset_on_a_sphere_runs_down_the_meridians() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.2, sweep: 1.0 };
     let body = revolve_sheet(&Plane::XY, &[vec![arc]], Vec2::ZERO, Vec2::Y, 0.0, TAU).unwrap();
     // Picked opposite the profile (the seam).
-    let low = Vec3::new(-20.0 * 0.2f64.cos(), 20.0 * 0.2f64.sin(), 0.0);
-    let toward = Vec3::new(-20.0 * 0.7f64.cos(), 20.0 * 0.7f64.sin(), 0.0);
+    let low = Vec3::new(-20.0 * 0.2f64.det_cos(), 20.0 * 0.2f64.det_sin(), 0.0);
+    let toward = Vec3::new(-20.0 * 0.7f64.det_cos(), 20.0 * 0.7f64.det_sin(), 0.0);
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(low), 5.0, toward, TOL).unwrap();
     // Latitude 0.2 + 5/20: a circle of radius 20 cos 0.45 at height 20 sin 0.45.
-    let (rad, h) = (20.0 * 0.45f64.cos(), 20.0 * 0.45f64.sin());
+    let (rad, h) = (20.0 * 0.45f64.det_cos(), 20.0 * 0.45f64.det_sin());
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - TAU * rad).abs() < 1e-3, "{total} vs {}", TAU * rad);
     for c in &r.curves {
         for p in points(c, 32) {
-            assert!((p.y - h).abs() < TOL && (p.x.hypot(p.z) - rad).abs() < TOL, "{p:?}");
+            assert!((p.y - h).abs() < TOL && (p.x.det_hypot(p.z) - rad).abs() < TOL, "{p:?}");
         }
     }
     assert!(r.deviation <= TOL, "{r:?}");
@@ -190,7 +191,7 @@ fn offset_on_a_sphere_runs_down_the_meridians() {
 #[test]
 fn offset_on_a_ruled_loft_reports_its_deviation() {
     // An arc at z = 0 lofted to a line at z = 30: a ruled surface that twists.
-    let arc = Seg2::Arc { center: Vec2::new(20.0, -21.0), radius: 29.0, start: 21f64.atan2(20.0), sweep: PI - 2.0 * 21f64.atan2(20.0) };
+    let arc = Seg2::Arc { center: Vec2::new(20.0, -21.0), radius: 29.0, start: 21f64.det_atan2(20.0), sweep: PI - 2.0 * 21f64.det_atan2(20.0) };
     let top = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
     let body = loft_sheet(&[(Plane::XY, vec![arc]), (top, vec![Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(0.0, 0.0) }])]).unwrap();
     let s = ExactSurface::new(body.record().faces[0].parameters()).unwrap();

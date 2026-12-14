@@ -262,6 +262,19 @@ pub struct EdgeTaper {
     pub law: RadiusLaw,
 }
 
+/// How a tangent chain walks ([`HeldBody::edge_chain`]), angles in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainAngles {
+    /// Edges meeting at a shared vertex at less than this continue one another.
+    pub join: f64,
+    /// An edge whose faces meet at less than this all along it is smooth, with nothing to round:
+    /// it ends a chain. It also decides an edge's convexity at a vertex.
+    pub smooth: f64,
+    /// Whether the chain stops at a vertex where the crease of two curved faces closes (two
+    /// tubes mitred meet along an ellipse whose crease closes where they are tangent).
+    pub stop_where_creases_close: bool,
+}
+
 /// How a morph carries a body from one surface onto another ([`HeldKernel::morph`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldMorph {
@@ -562,6 +575,40 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     fn prove(&self, _faces: Option<&[u64]>) -> Option<Result<Vec<(u64, Certainty)>, BackendError>> {
         None
     }
+
+    /// For each of `edges` (its [`HeldTopology`] ids, in order), whether its two faces meet
+    /// within `angle` radians (in `(0, π/2)`) all along it, exactly: `Some(true)` a smooth join
+    /// (a fillet's boundary, a plane tangent to a cylinder), `Some(false)` a crease somewhere along
+    /// it (or a cusp, or an edge with other than two uses), `None` one the kernel leaves
+    /// undecided, which is then not taken as smooth. A fillet or chamfer asks it of the edges
+    /// picked, to refuse rounding a join with nothing to round. `None`: the router reads the
+    /// record's.
+    fn edges_within(&self, _edges: &[u64], _angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        None
+    }
+
+    /// The tangent chain of `seeds` (its [`HeldTopology`] edge ids, each once): the seeds first,
+    /// in order, then every other edge that continues one of them tangentially at a shared
+    /// vertex (within `angles.join`), until no more do. An edge only one face uses ends a chain,
+    /// and so do a seam and a smooth edge (within `angles.smooth`); a chain does not run on into
+    /// an edge of the other convexity, nor (with `angles.stop_where_creases_close`) past a vertex
+    /// where the crease of its two curved faces closes, nor into an edge of `passed_over` (one a
+    /// pick passed over: a seam or a smooth join at a rim's vertex). What a fillet run along a
+    /// chain asks. `None`: the router reads the record's.
+    fn edge_chain(&self, _seeds: &[u64], _passed_over: &[u64], _angles: ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
+        None
+    }
+
+    /// The body with the two faces either side of each of `edges` (its [`HeldTopology`] ids:
+    /// edges between two faces of one shell on one plane) joined into one face, those edges and
+    /// the vertices left on no other edge taken away, every other edge kept as it is. What a
+    /// boolean or a shell asks after it splits a plane into faces it need not keep apart (the
+    /// faces of one construction plane). Held by this kernel, with its history over `[self]`
+    /// (each face from the faces it is made of). `Ok(None)` when it joins nothing (the edges
+    /// cannot be told from the ones kept). `None`: the router merges the record's faces.
+    fn merge_faces(&self, _edges: &[u64]) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
 }
 
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
@@ -600,6 +647,14 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _b: &dyn HeldBody,
         _op: crate::BoolOp,
     ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The union of `bodies` (two or more, all this kernel's) in one operation, held by this
+    /// kernel, with its history over `bodies` in order, which the router renumbers and checks: a
+    /// feature that unites many bodies at once (the copies of a pattern that meet, say) asks this
+    /// instead of one boolean after another. `None`: the router runs solidcore's.
+    fn union_all(&self, _bodies: &[&dyn HeldBody]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -652,6 +707,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _side: crate::ChamferSide,
         _flip: bool,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A thread's end chamfered on `body` ([`crate::EndChamfer`]), held by this kernel. `None`:
+    /// the router runs solidcore's.
+    fn chamfer_end(&self, _body: &dyn HeldBody, _end: &crate::EndChamfer) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -859,6 +920,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// working tolerance when not positive): one body, a solid when the faces close up, held by
     /// this kernel, with its history over `bodies`. `None`: the router runs solidcore's.
     fn stitch(&self, _bodies: &[&dyn HeldBody], _tol: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `bodies` (two or more, all this kernel's, each apart from the others: no two meet or
+    /// touch) as one body of several pieces, nothing merged or cut: every face is a face of one
+    /// of them, as it was. Held by this kernel, with its history over `bodies` (each face from
+    /// the face of the piece it is). A pattern of separate copies or a grid of cells is joined
+    /// this way. `None`: the router runs solidcore's.
+    fn join_pieces(&self, _bodies: &[&dyn HeldBody]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -1205,6 +1275,55 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _tool: &HeldSplitTool<'_>,
         _keep: crate::TrimKeep<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The closed `profile` (curves in space) turned `angle` (radians) about the line through
+    /// `origin` along `axis`, `cap` closing the ends of a turn short of a whole one, then moved by
+    /// `place` when given ([`crate::profiles::Profiles::revolve_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn revolve_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _origin: [f64; 3],
+        _axis: [f64; 3],
+        _angle: f64,
+        _cap: bool,
+        _place: Option<&crate::affine::Matrix>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The closed `profile` moved `distance` along `direction`, its walls straight, `cap`
+    /// closing both ends ([`crate::profiles::Profiles::extrude_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    fn extrude_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _direction: [f64; 3],
+        _distance: f64,
+        _cap: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A sheet of planar faces bounded by the closed `loops`
+    /// ([`crate::profiles::Profiles::planar_faces`]). Held by this kernel, with its history over
+    /// no operands. `None`: the router runs solidcore's.
+    fn planar_faces(&self, _loops: &[crate::profiles::ProfileCurve]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A ball of `radius` about `center`, moved by `place` when given
+    /// ([`crate::profiles::Profiles::ball`]). Held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn ball(
+        &self,
+        _center: [f64; 3],
+        _radius: f64,
+        _place: Option<&crate::affine::Matrix>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

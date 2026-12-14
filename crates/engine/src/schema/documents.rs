@@ -67,7 +67,7 @@ pub struct DocumentActivateResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Close the active clean design tab without discarding unsaved changes.
+/// Close the active design tab. Unsaved changes are refused unless `discard` is `true`.
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentCloseParams {
@@ -75,6 +75,16 @@ pub struct DocumentCloseParams {
     /// `document.revision`). Refused if another design is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// Optional `document_id` of another open design to make active after closing. When omitted,
+    /// closing the active tab returns to the most recently active remaining tab (falling back to
+    /// a neighbour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_activate: Option<String>,
+    /// `true` closes the design even with unsaved changes and throws them away: they cannot be
+    /// recovered (for example an edited read-only design, or an import never saved). The window's
+    /// Assistant asks the user first. Default `false`: a design with unsaved changes is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard: Option<bool>,
 }
 
 /// What `document.close` returns: the closed design's id, the design now active, and how many tabs remain.
@@ -84,6 +94,8 @@ pub struct DocumentCloseResult {
     pub closed_document_id: String,
     /// The `document_id` of the design now active.
     pub document_id: String,
+    /// The `document_id` of the design now active (matching `document.list`).
+    pub active_document_id: String,
     /// How many design tabs remain open.
     pub documents: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

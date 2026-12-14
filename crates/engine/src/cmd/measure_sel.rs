@@ -4,6 +4,7 @@
 //! distance from a round item's centre or axis (see [`super::measure_shape`]) and, where both
 //! have a direction (planar faces, straight edges), the angle.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::mesh_distance::TriangleSet;
@@ -16,6 +17,8 @@ use crate::schema::inspect::{
     MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
 };
 use crate::{Result, Sel, Session};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
+use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
 /// Geometry of a picked item, as points or triangles.
 enum Geo {
@@ -73,12 +76,16 @@ struct Item {
     exact: Option<Exact>,
 }
 
-/// A picked item's record edges or faces, point, or bounded sketch line.
+/// A picked item's record edges or faces, whole body, point, bounded sketch line, sketch arc
+/// (where a sketch ellipse is measured against it), or sketch ellipse (as an ellipse record).
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
+    Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
+    Arc { center: Vec3, axis: Vec3, start: Vec3, radius: f64, angle: f64 },
+    Ellipse(Curve),
 }
 
 /// The circle through a polyline's points (all on one within `tol`): a fallback for edges the
@@ -143,6 +150,29 @@ fn curve_len(shape: &Shape, exact: bool, polyline: f64) -> f64 {
     }
 }
 
+/// The length of body edge `index`, drawn as the polyline `pts`: an exact circle's or arc's own
+/// ([`curve_len`]), else its exact curve's, as `model.edges` lists it (#25739), when the kernel
+/// has the curve and it is the same edge (its ends on the polyline's); else the polyline's, which
+/// runs inside a curve.
+fn body_edge_len(b: &solidcraft_doc::ModelBody, index: usize, pts: &[Vec3], round: Option<(Shape, bool)>, tol: f64) -> f64 {
+    let polyline = polyline_len(pts);
+    if let Some((shape @ Shape::Round { .. }, true)) = round {
+        return curve_len(&shape, true, polyline);
+    }
+    let exact = || -> Option<f64> {
+        let edge = b.body.edge_exact(index)?;
+        let interval = Some(edge.interval);
+        let curve = edge.form.unwrap_or(edge.curve);
+        let length = solidcraft_kernel::curves::arc_length(&curve, interval).ok()?;
+        let end = |from_end: bool| solidcraft_kernel::curves::point_at_arc_length(&curve, interval, from_end, 0.0).ok().map(|p| Vec3::from(p.point));
+        let (start, end) = (end(false)?, end(true)?);
+        let ends = [pts.first(), pts.last()].into_iter().flatten().all(|p| p.dist(start).min(p.dist(end)) <= tol * 10.0);
+        // A polyline through points of a curve is never longer than the curve.
+        (ends && length.is_finite() && length >= polyline - tol).then_some(length)
+    };
+    exact().unwrap_or(polyline)
+}
+
 /// Points along a circle or arc (`angle` from `start` about `axis`).
 fn arc_points(center: Vec3, axis: UnitVec3, start: Vec3, angle: f64) -> Vec<Vec3> {
     let x = start - center;
@@ -151,7 +181,7 @@ fn arc_points(center: Vec3, axis: UnitVec3, start: Vec3, angle: f64) -> Vec<Vec3
     (0..=n)
         .map(|i| {
             let t = angle * f64::from(i) / f64::from(n);
-            center + x * t.cos() + y * t.sin()
+            center + x * t.det_cos() + y * t.det_sin()
         })
         .collect()
 }
@@ -173,6 +203,23 @@ pub(super) fn sketch_of<'a>(
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
 }
 
+/// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
+/// circle and arc), so the refusal can name it.
+fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
+    use solidcraft_sketch::CurveKind;
+    let (ss, id) = match sel {
+        Sel::SketchCurve { id, sketch } => (sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some())?, id),
+        Sel::ExternalSketchCurve { sketch, id } => (sketch_of(s, st, Some(*sketch), |_| true)?, id),
+        _ => return None,
+    };
+    match ss.sketch.curves.get(ss.sketch.curve_index(id)?)?.kind {
+        CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => None,
+        CurveKind::Ellipse { .. } => Some("ellipse"),
+        CurveKind::Spline { .. } => Some("spline"),
+        CurveKind::Conic { .. } => Some("conic"),
+    }
+}
+
 fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
     use solidcraft_sketch::CurveKind;
     let sk = &ss.sketch;
@@ -180,6 +227,7 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
     let c = sk.curves.get(index)?;
     let at = |i: usize| sk.points.get(i).map(|p| ss.plane.to_world(p.pos));
     let normal = ss.plane.normal().unit()?;
+    let mut arc_exact = None;
     let (shape, pts) = match c.kind {
         CurveKind::Circle { c, r } => {
             let center = at(c)?;
@@ -190,16 +238,30 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
             let (center, a, b) = (at(c)?, at(a)?, at(b)?);
             let radius = center.dist(a);
             let (x, y) = ((a - center).normalized()?, normal.cross((a - center).normalized()?));
-            let mut angle = (b - center).dot(y).atan2((b - center).dot(x));
+            let mut angle = (b - center).dot(y).det_atan2((b - center).dot(x));
             if angle <= 0.0 {
                 angle += std::f64::consts::TAU;
             }
             let shape = Shape::Round { center, axis: normal, radius, angle, planar: true, lo: 0.0, hi: 0.0 };
+            arc_exact = Some(Exact::Arc { center, axis: normal.vec(), start: x, radius, angle });
             (shape, arc_points(center, normal, a, angle))
         }
         CurveKind::Line { a, b } => {
             let (a, b) = (at(a)?, at(b)?);
             (Shape::Line { a, b }, densify(&[a, b]))
+        }
+        // An ellipse measures its exact length, not its drawn polyline's (#21129).
+        CurveKind::Ellipse { c, m, r } => {
+            let (center, major) = (at(c)?, at(m)?);
+            let length = solidcraft_kernel::curves::ellipse_length_in_plane(center.into(), major.into(), (*normal).into(), r).ok()?;
+            let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
+            let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
+            // Its distance to other items is found on the ellipse itself, not on the polyline
+            // drawn through it (#22981): the kernel's ellipse query on its record.
+            let exact = cad_geom::frame::ellipse_axes(center.into(), major.into(), (*normal).into()).map(|(x_axis, y_axis, major)| {
+                Exact::Ellipse(Curve::Ellipse { frame: Frame { origin: center.into(), x_axis, y_axis }, radii: [major, r] })
+            });
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
         }
         _ => return None,
     };
@@ -213,7 +275,7 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
             // A sketch's circle or arc is exact.
             json["length_mm"] = json!(curve_len(&shape, true, polyline_len(&pts)));
             add_round(&mut json, &shape);
-            (None, None)
+            (None, arc_exact)
         }
     };
     Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact })
@@ -228,7 +290,7 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
     if let Some(arc) = w.arc {
         let axis = arc.normal.unit()?;
         let (x, y) = ((arc.start - arc.center).normalized()?, axis.cross((arc.start - arc.center).normalized()?));
-        let mut angle = (arc.end - arc.center).dot(y).atan2((arc.end - arc.center).dot(x));
+        let mut angle = (arc.end - arc.center).dot(y).det_atan2((arc.end - arc.center).dot(x));
         if angle <= 0.0 {
             angle += std::f64::consts::TAU;
         }
@@ -236,7 +298,8 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
         json["length_mm"] = json!(curve_len(&shape, true, 0.0));
         add_round(&mut json, &shape);
         let pts = arc_points(arc.center, axis, arc.start, angle);
-        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None, exact: None });
+        let exact = Some(Exact::Arc { center: arc.center, axis: axis.vec(), start: x, radius: arc.radius, angle });
+        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None, exact });
     }
     match w.pts.as_slice() {
         [] | [_] => None,
@@ -335,10 +398,9 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
     match sel {
-        Sel::Plane { name } => {
-            let (point, normal) = plane_named(s, name)?;
+        Sel::Plane { name, feature } => {
+            let (point, normal) = plane_named(s, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![point]),
                 dir: Some(normal),
@@ -348,8 +410,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 exact: None,
             })
         }
-        Sel::Axis { name } => {
-            let (origin, dir) = axis_named(s, name)?;
+        Sel::Axis { name, feature } => {
+            let (origin, dir) = axis_named(s, name, *feature)?;
             let (a, b) = (origin - dir * 1e6, origin + dir * 1e6);
             Some(Item {
                 geo: Geo::Points(vec![origin, a, b]),
@@ -360,12 +422,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 exact: None,
             })
         }
-        Sel::ConstructionPoint { name } => {
-            let p = if let Some(p) = s.origin_point(name) {
-                Some(p)
-            } else {
-                crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)
-            }?;
+        Sel::ConstructionPoint { name, feature } => {
+            let p = construction_point_at(s, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![p]),
                 dir: None,
@@ -413,7 +471,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Some(_) => (Shape::Line { a, b: z }, false),
                 None => edge_round(b, &m, index, false).unwrap_or((Shape::Other, false)),
             };
-            let mut json = json!({"type": "edge", "length_mm": curve_len(&shape, exact, polyline_len(pts))});
+            let length = if straight.is_some() { polyline_len(pts) } else { body_edge_len(b, index, pts, Some((shape, exact)), edge_tolerance(&m)) };
+            let mut json = json!({"type": "edge", "length_mm": length});
             add_round(&mut json, &shape);
             let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
             Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact })
@@ -434,8 +493,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             // Each border edge counts for what Measure shows for that edge on its own.
             let tol = edge_tolerance(&m);
             let edge_len = |edge: usize| {
-                let polyline = m.edges.get(edge).map_or(0.0, |pts| polyline_len(pts));
-                edge_round_within(b, &m, edge, false, tol).map_or(polyline, |(shape, exact)| curve_len(&shape, exact, polyline))
+                let pts = m.edges.get(edge).map_or(&[][..], Vec::as_slice);
+                body_edge_len(b, edge, pts, edge_round_within(b, &m, edge, false, tol), tol)
             };
             if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len) {
                 json["perimeter_mm"] = json!(perimeter.total);
@@ -482,7 +541,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Err(_) if !perforated => m.measure().volume,
                 Err(_) => return None,
             };
-            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
+            let exact = Some(Exact::Body { body: name.clone() });
+            Some(Item {
+                geo: Geo::Tris(tris),
+                dir: None,
+                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}),
+                shape: Shape::Other,
+                slot: None,
+                exact,
+            })
         }
         Sel::SketchCurve { id, sketch } => {
             sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
@@ -548,21 +615,36 @@ fn sample<T: Copy>(v: &[T], max: usize) -> Vec<T> {
 }
 
 /// An origin plane (XY, XZ, YZ) or a construction plane's point and normal.
-pub(super) fn plane_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
-    match name {
-        "XY" => Some((Vec3::ZERO, Vec3::Z)),
-        "XZ" => Some((Vec3::ZERO, Vec3::Y)),
-        "YZ" => Some((Vec3::ZERO, Vec3::X)),
-        _ => crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
+pub(super) fn plane_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+    match (name, feature) {
+        ("XY", None) => Some((Vec3::ZERO, Vec3::Z)),
+        ("XZ", None) => Some((Vec3::ZERO, Vec3::Y)),
+        ("YZ", None) => Some((Vec3::ZERO, Vec3::X)),
+        // The construction plane picked, by its id: another can share its name (#28984).
+        _ => crate::view::construction_planes(s)
+            .into_iter()
+            .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
+            .map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
     }
 }
 
+/// Where a construction point pick sits: the picked feature by its id (another can share its
+/// name, #28984), else a component origin's point or a construction point by name.
+pub(super) fn construction_point_at(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+    if let Some(id) = feature {
+        return crate::view::construction_points(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, p)| p);
+    }
+    s.origin_point(name).or_else(|| crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p))
+}
+
 /// An origin axis (X, Y, Z) or a construction axis's point and unit direction.
-pub(super) fn axis_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
-    match name {
-        "X" => Some((Vec3::ZERO, Vec3::X)),
-        "Y" => Some((Vec3::ZERO, Vec3::Y)),
-        "Z" => Some((Vec3::ZERO, Vec3::Z)),
+pub(super) fn axis_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+    match (name, feature) {
+        // The construction axis picked, by its id: another can share its name (#28984).
+        (_, Some(id)) => crate::view::construction_axes(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, origin, dir)| (origin, dir)),
+        ("X", None) => Some((Vec3::ZERO, Vec3::X)),
+        ("Y", None) => Some((Vec3::ZERO, Vec3::Y)),
+        ("Z", None) => Some((Vec3::ZERO, Vec3::Z)),
         _ => crate::view::construction_axes(s).into_iter().find(|(_, n, _, _)| n == name).map(|(_, _, origin, dir)| (origin, dir)),
     }
 }
@@ -605,6 +687,45 @@ fn exact_min(a: &Shape, b: &Shape, anchor: Option<Vec3>, unbounded: (bool, bool)
     }
 }
 
+/// How short of a full turn a round item without an arc's ends may be and still be measured
+/// against an ellipse as its whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an
+/// arc whose missing piece is where the circle comes nearest read the whole circle's distance.
+const WHOLE_CIRCLE_SLACK: f64 = 1e-9;
+
+/// What a sketch ellipse is measured against exactly: a point, a straight line, a sketch arc, a
+/// whole planar circle, a datum plane or another ellipse. `None` for anything else (a face, a
+/// body, an edge arc whose ends it doesn't have).
+fn ellipse_target(item: &Item, unbounded: bool) -> Option<EllipseTarget> {
+    match &item.exact {
+        Some(Exact::Ellipse(e)) => return Some(EllipseTarget::Ellipse { curve: e.clone() }),
+        Some(Exact::Arc { center, axis, start, radius, angle }) => {
+            return Some(EllipseTarget::Arc {
+                center: (*center).into(),
+                normal: (*axis).into(),
+                start: (*start).into(),
+                radius: *radius,
+                angle: *angle,
+            });
+        }
+        _ => {}
+    }
+    match item.shape {
+        Shape::Point(p) => Some(EllipseTarget::Point { point: p.into() }),
+        Shape::Line { a, b } => Some(EllipseTarget::Segment { start: a.into(), end: b.into() }),
+        Shape::Round { center, axis, radius, angle, planar: true, .. } if angle >= std::f64::consts::TAU - WHOLE_CIRCLE_SLACK => {
+            Some(EllipseTarget::Arc {
+                center: center.into(),
+                normal: axis.vec().into(),
+                start: axis.vec().any_perp().into(),
+                radius,
+                angle: std::f64::consts::TAU,
+            })
+        }
+        Shape::Plane { point, normal } if unbounded => Some(EllipseTarget::Plane { point: point.into(), normal: normal.vec().into() }),
+        _ => None,
+    }
+}
+
 /// An item's geometry as triangles for [`TriangleSet::closest`]: a straight edge or axis is one
 /// flat triangle along it, so it is measured as the whole segment, and a point is a triangle with
 /// all three corners at it.
@@ -626,8 +747,9 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, and bounded sketch lines against trimmed body faces.
-/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
+/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
+/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -660,6 +782,13 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
+        // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
+        (Some(Exact::Body { body: x }), Some(Exact::Body { body: y })) => {
+            let (a, b) = (body(x)?, body(y)?);
+            let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+            faces_closest(a, &faces, b, &to)
         }
         _ => Ok(None),
     };
@@ -823,10 +952,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(
-            describe(s, &world, x)
-                .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"))?,
-        );
+        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
+            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        })?);
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
@@ -891,6 +1020,47 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         {
             out.set_closest(d, p, q);
         }
+        // A sketch ellipse comes nearest where the ellipse itself does (#22981), by the kernel's
+        // ellipse query. The answer is exact where it is proved closest; where the search stopped
+        // at its split limit first, or against an item the query doesn't take (the answer then
+        // stays the polyline's), it is marked approximate. A cancelled search cancels the measure.
+        let ellipse = |x: &Item| if let Some(Exact::Ellipse(e)) = &x.exact { Some(e.clone()) } else { None };
+        let whole = [0.0, std::f64::consts::TAU];
+        let found = match (ellipse(a), ellipse(b)) {
+            (Some(e), _) => ellipse_target(b, unbounded(1)).map(|t| solidcraft_kernel::curves::ellipse_closest(&e, whole, &t)),
+            (None, Some(e)) => ellipse_target(a, unbounded(0)).map(|t| {
+                solidcraft_kernel::curves::ellipse_closest(&e, whole, &t).map(|c| EllipseClosest {
+                    on_ellipse: c.on_target,
+                    on_target: c.on_ellipse,
+                    ..c
+                })
+            }),
+            (None, None) => None,
+        };
+        let has_ellipse = ellipse(a).is_some() || ellipse(b).is_some();
+        match found {
+            Some(Ok(c)) => {
+                out.set_closest(c.distance, c.on_ellipse.into(), c.on_target.into());
+                if c.certified {
+                    out.closest_exact = None;
+                    out.closest_note = None;
+                } else {
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some(format!(
+                        "approximate: the search over the ellipse stopped before it could prove this closest; the true distance is at most {:.3e} mm less",
+                        c.gap
+                    ));
+                }
+            }
+            Some(Err(e)) if solidcraft_kernel::watch::cancelled() || e.0.to_lowercase().contains("cancel") => {
+                return Err(crate::EngineError::Cancelled("measure".into()));
+            }
+            _ if has_ellipse && out.distance_mm.is_some() => {
+                out.closest_exact = Some(false);
+                out.closest_note = Some("approximate, from the ellipse's drawn polyline".into());
+            }
+            _ => {}
+        }
         if let (Some((p, q)), Some(d)) = (far, max) {
             out.max = Some(d);
             out.max_from = Some(p.into());
@@ -907,7 +1077,13 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
-            out.angle_deg = Some(json!(cos.clamp(-1.0, 1.0).acos().to_degrees()));
+            let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
+            // A face's, a plane's or a profile's direction is its normal, an edge's or a line's
+            // runs along it: a line and a plane meet at the angle between the line and the plane,
+            // which is what is left of a right angle after the angle to the normal.
+            let normal = |sel: Option<&Sel>| matches!(sel, Some(Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. }));
+            let angle = if normal(sels.first()) == normal(sels.get(1)) { to_normal } else { 90.0 - to_normal };
+            out.angle_deg = Some(json!(angle));
         }
     }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))

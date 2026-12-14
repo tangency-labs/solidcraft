@@ -151,6 +151,7 @@ use crate::error::{ignore_status, Failure, Result, SolidError};
 use crate::geom::assert_array::labels::POLAR_CONVERSION_TYPE;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     circle_coplanar_circle_intersect_in_contact, line_coplanar_circle_intersect_distinct,
     line_coplanar_ellipse_touch, line_plane_intersect, point_project_to_plane,
@@ -171,6 +172,7 @@ use crate::math::{
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 
 /// Only a private query Kernel has an owner; source-frame observers do not.
@@ -1308,6 +1310,84 @@ impl Ellipse {
         (max_radius < tol / 2.0) || (arc_length < tol)
     }
 
+    /// Interval-aware degeneracy check for [`crate::curve::curve::Curve::is_degenerate`].
+    ///
+    /// - For `None` or the full natural interval, delegates to [`Self::is_degenerate`].
+    /// - For a proper sub-interval `[u0, u1]` inside the underlying NURBS domain, extracts
+    ///   the exact rational B-spline segment over `[u0, u1]` by knot insertion and proves
+    ///   degeneracy from its control-polygon convex-hull enclosure: every control point must
+    ///   have finite positive weight (guaranteeing convex-hull containment of the entire
+    ///   sub-arc) and the Euclidean control-polygon bounding-box diagonal must be strictly
+    ///   below `max(tol3d, SM_EFF_ZERO * (1 + max |coord|))`.
+    /// - Returns `Ok(false)` conservatively when no valid NURB enclosure is available or the
+    ///   interval is invalid or outside the curve's natural domain.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation or [`SolidError::Unported`] from the NURB operations.
+    pub fn is_degenerate_on_interval(
+        &self,
+        tol3d: f64,
+        interval: Option<&Extent1d>,
+    ) -> Result<bool> {
+        if self.is_degenerate(tol3d) {
+            return Ok(true);
+        }
+        let Some(ivl) = interval else {
+            return Ok(false);
+        };
+        if ivl.are_equal(&self.base.natural_interval(), 0.0) {
+            return Ok(false);
+        }
+        let cur = match self.base.nurb_ref() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let (u_min, u_max) = cur.param_bounds();
+        let (u0, u1) = (ivl.min(), ivl.max());
+        if !u0.is_finite() || !u1.is_finite() || u0 > u1 || u0 < u_min || u1 > u_max {
+            return Ok(false);
+        }
+        if u0 == u1 {
+            return Ok(true);
+        }
+        // Fast O(1) lower-bound reject without allocating a trimmed NURB: the chord between
+        // the sub-arc's endpoints cannot exceed its diameter, so endpoints separated by at
+        // least `tol_hi` prove the sub-arc is not degenerate.
+        if let (Ok(p0), Ok(p1)) = (cur.eval(u0, Side::Left), cur.eval(u1, Side::Left)) {
+            let scaled_zero = EFF_ZERO * (1.0 + max2(p0.max_dimension(), p1.max_dimension())) * 2.0;
+            let tol_hi = max2(tol3d, scaled_zero);
+            if p0.distance_squared(p1) >= tol_hi * tol_hi {
+                return Ok(false);
+            }
+        }
+        let seg = match cur.extract_seg(u0, u1) {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        if seg.cpts().is_empty() {
+            return Ok(false);
+        }
+        for cp in seg.cpts() {
+            if cp.w != NOW && !(cp.w.is_finite() && cp.w > 0.0) {
+                return Ok(false);
+            }
+            let p = cp.to_euclid();
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Ok(false);
+            }
+        }
+        let b = match seg.bbox() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let bx = Extent3d::from_bounds(b.xl, b.yb, b.zn, b.xr, b.yt, b.zf);
+        let scaled_zero = EFF_ZERO * (1.0 + bx.max_dimension());
+        let tol = max2(tol3d, scaled_zero);
+        let diag = b.diagonal();
+        Ok(diag.is_finite() && diag < tol)
+    }
+
     // ---- comparison -------------------------------------------------------------------
 
     /// `operator==`: equal B-spline bases, placements equal within the scaled zero,
@@ -1523,10 +1603,14 @@ impl Ellipse {
             + self.radius_x * cos_u * self.position.x_axis()
             + self.radius_y * sin_u * self.position.y_axis();
 
-        // return min seam values for closed ellipses
+        // return min seam values for closed ellipses (only when min and max actually coincide
+        // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
+        // wider than scaled zero, #30054)
+        let scale =
+            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
         if is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && are_same_to_tol(self.anal_domain.length(), 360.0, EFF_ZERO_DEG)
+            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
         {
             angular_param = self.anal_domain.min();
         }
@@ -4234,5 +4318,32 @@ mod tests {
         assert_eq!(actual.natural_knots, expected.natural_knots);
         assert_eq!(actual.angles, expected.angles);
         assert_eq!(actual.exact_conversion, expected.exact_conversion);
+    }
+
+    /// Regression for #30054: `step_inversion` at the end of an open `[0, 359.9999]` deg arc
+    /// (radius 38 -> slit 6.63e-5 mm) must NOT wrap `angular_param` to `0.0`, while a genuinely
+    /// closed `[0, 360]` deg circle still wraps to `0.0`.
+    #[test]
+    fn step_inversion_does_not_wrap_open_near_full_arc_to_start() {
+        let k = kernel();
+        let open = circle(&k, 0.0, 359.9999, 38.0, false);
+        let end_pt = open.step_point(359.9999);
+        let (ang, _) = open.step_inversion(&k, end_pt, false, 0.0);
+        assert!(
+            (ang - 359.9999).abs() < 1e-9,
+            "open near-full arc end must invert to 359.9999, got {ang}"
+        );
+        let round_trip = open.step_point(ang);
+        assert!(
+            round_trip.distance(end_pt) < 1e-11,
+            "round-trip gap {} at angle {ang}",
+            round_trip.distance(end_pt)
+        );
+
+        let closed = circle(&k, 0.0, 360.0, 38.0, false);
+        let seam_pt = closed.step_point(360.0);
+        let (seam_ang, loc) = closed.step_inversion(&k, seam_pt, true, 0.0);
+        assert_eq!(seam_ang, 0.0, "closed circle end must wrap to 0.0");
+        assert_eq!(loc, Some(CurveLocationType::Seam));
     }
 }

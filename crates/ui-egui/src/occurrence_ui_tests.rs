@@ -188,9 +188,9 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
     assert!(!crate::viewport::construction_points(&h.app).iter().any(|(n, _)| n.starts_with(&hidden_prefix)));
     // The preview lights the shown plane, and refuses the disabled one (selected, or hovered as
     // its browser row).
-    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: hidden_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_none(), "a disabled origin plane does not preview");
-    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone() }];
+    h.app.session.selection = vec![Sel::Plane { name: shown_plane.clone(), feature: None }];
     assert!(crate::viewport::previewed_sketch_plane(&h.app).is_some(), "the shown origin plane previews");
     h.app.session.selection.clear();
     // Starting the sketch on the hidden plane (its browser row stays a way in) does not turn the
@@ -250,7 +250,7 @@ fn component_origin_picks_label_the_placement() {
     // Anything else labels itself (`select_other::label` falls back to the name).
     assert_eq!(label("no/such/key"), None);
     assert_eq!(
-        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::select_other::label(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         format!("{placement} · {}", names.label("Y"))
     );
 }
@@ -1124,14 +1124,14 @@ fn resolver_order_is_feature_first_at_every_site() {
     h.app.run("construct.plane.offset", json!({"base":"XY","offset":"2 mm","name":plane_key})).unwrap();
     // A feature first: the axis where the feature is now (the root origin), the plane the feature
     // makes - not the placement's datum of the same key.
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key, feature: None }), Some((Vec3::ZERO, Vec3::X)));
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
     // Without the feature, the same key is the component origin's, at the placement.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &solidcraft_engine::origins::key(&[occurrence], "XZ")).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
     assert_eq!(
-        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y") }),
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "Y"), feature: None }),
         Some((Vec3::new(100., 0., 0.), Vec3::Y))
     );
 }
@@ -1169,10 +1169,14 @@ fn case_only_name_collisions_keep_the_feature_first() {
     assert_eq!(crate::viewport::component_origin_item(&h.app, &axis_key), None, "{axis_key}: the case-variant feature keeps construction styling");
     assert_eq!(crate::dialogs::component_origin_label(&h.app.session, names, &plane_key), None, "{plane_key}: the chip keeps the feature's name");
     assert!(crate::dialogs::plane_by_name(&h.app.session, &plane_key).is_none(), "{plane_key}: the datum does not shadow the feature");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone() }), None, "{axis_key}: the datum does not shadow the feature");
+    assert_eq!(
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone(), feature: None }),
+        None,
+        "{axis_key}: the datum does not shadow the feature"
+    );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
     // A key no feature collides with is the datum at the placement, under either spelling.
     let pl = crate::dialogs::plane_by_name(&h.app.session, &free_key).unwrap();
     assert!(pl.origin.dist(Vec3::new(100., 0., 0.)) < 1e-8, "{pl:?}");
@@ -1190,7 +1194,7 @@ fn case_only_name_collisions_keep_the_feature_first() {
     );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase() }), Some((Vec3::ZERO, Vec3::X)));
+    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));
 }
 
 /// A construction feature keeps its own label and styling when its name shares a datum key's
@@ -1483,4 +1487,52 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![empty] });
     assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
     assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
+}
+
+/// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off
+/// (as it is by default), drives the sketch Mirror, the sketch Rectangular Pattern and the
+/// Rectangular Pattern of bodies. The part is turned a quarter about Z, so its X axis runs along
+/// the world's Y and the sketch's own x.
+#[test]
+fn a_parts_hidden_origin_axis_mirrors_and_patterns() {
+    use crate::dialogs::apply_commands;
+    let mut h = Harness::new();
+    let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[60,40,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let axis = |item: &str| Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], item), feature: None };
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,3],[15,8]],"ids":["source"]})).unwrap();
+    let source = Sel::SketchCurve { id: "source".into(), sketch: None };
+    let picked = |h: &mut Harness, command: &str, items: Vec<Vec<Sel>>| {
+        h.app.start(command);
+        h.frames(1);
+        let d = h.app.dialog.as_mut().expect("the dialog");
+        for (input, items) in d.inputs.iter_mut().zip(items) {
+            input.items = items;
+        }
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        h.app.dialog = None;
+        commands
+    };
+    // Mirror about the part's Y axis: the command brings it into the sketch.
+    let (command, params) = picked(&mut h, "sketch.mirror", vec![vec![source.clone()], vec![axis("Y")]]).unwrap().remove(0);
+    assert_eq!((command.as_str(), &params["line"]), ("sketch.mirror", &json!({"axis": solidcraft_engine::origins::key(&[occurrence], "Y")})));
+    let out = h.app.run(&command, params).unwrap();
+    assert_eq!(out["curves"].as_array().map(Vec::len), Some(1), "{out}");
+    // The sketch pattern along the part's X axis: the sketch's own x.
+    let (command, params) = picked(&mut h, "sketch.pattern.rectangular", vec![vec![source], vec![axis("X")]]).unwrap().remove(0);
+    assert_eq!(command, "sketch.pattern.rectangular");
+    let dir = params["dir"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!((dir[0] - 1.0).abs() < 1e-9 && dir[1].abs() < 1e-9, "{params}");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // The bodies' pattern along the part's X axis: the world's Y.
+    let body = h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap()["bodies"][0].as_str().unwrap().to_string();
+    let (command, params) = picked(&mut h, "solid.pattern.rectangular", vec![vec![Sel::Body { name: body }], vec![axis("X")]]).unwrap().remove(0);
+    assert_eq!(command, "solid.pattern.rectangular");
+    let dir = params["dir1"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(dir[0].abs() < 1e-9 && (dir[1] - 1.0).abs() < 1e-9 && dir[2].abs() < 1e-9, "{params}");
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the folder stays off");
 }

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_feature_drawing::gdt_leader::{datum_triangle, foot_on_line};
@@ -48,6 +49,14 @@ pub fn tolerance_text(value: f64) -> gdt::Result<(String, f64)> {
 /// corner at the origin: for a preview, or a picker's symbol.
 pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
     frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, tolerance_text)
+}
+
+/// [`frame_items`] with its numbers in `units`, a drawing's length unit: a tolerance and a projected
+/// height are kept in millimetres, and a sheet writes them in the units its dimensions read in. The
+/// sheet and the tool's preview of a frame on it both draw it so.
+pub fn frame_items_in(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
+    let (per_mm, _) = unit_scale(units);
+    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| tolerance_text(value * per_mm))
 }
 
 fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
@@ -88,11 +97,12 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
 /// Every frame and datum feature in the views of `frames`, by kind then id.
 pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<Mark> {
     let standard = drawing.gdt_standard_in_use();
+    let units = s.doc.drawing_units(drawing);
     let mut out = Vec::new();
     for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
         let Some((view, at)) = frames.get(&f.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let layout = frame_items(&f.frame(standard)).map_err(|e| e.0.to_owned())?;
+            let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
             let corner = Vec2::new(f.at[0], f.at[1]) + *at;
             let mut items = shifted(layout.items, corner);
             if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {

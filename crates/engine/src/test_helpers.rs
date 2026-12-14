@@ -1,0 +1,192 @@
+//! Helpers the engine's tests share (`Folder`, `image_file`, `imported_box`, ...). They use only
+//! the engine's public API, so the tests in src/ (as `crate::tests::...`) and the ones in
+//! tests/unit/ (the same path there, from tests/integration.rs) build this one file. Each build
+//! uses only some of them.
+#![allow(dead_code)]
+
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_doc::{Document, FeatureKind, MeshData};
+
+use crate::Session;
+
+/// A folder of the test's own, removed when dropped.
+pub(crate) struct Folder(pub std::path::PathBuf);
+
+impl Folder {
+    pub(crate) fn new(name: &str) -> Folder {
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+    pub(crate) fn path(&self, file: &str) -> String {
+        self.0.join(file).to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes `bytes` to an image file for a test and returns its path: an image is given to
+/// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
+/// one folder every test process shares: the same picture is one file however many tests use it,
+/// and a test run no longer leaves a folder of its own per test process in the temporary folder.
+pub(crate) fn image_file(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("{:016x}-{}", hasher.finish(), bytes.len());
+    let dir = solidcraft_io::vfs::temp_dir().join("solidcraft-test-images");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.img"));
+    let in_place = || std::fs::read(&path).is_ok_and(|kept| kept == bytes);
+    if !in_place() {
+        // Written beside it and moved into place, so a test in another process reading the same
+        // picture never sees half a file; one put in place by another process meanwhile stays. A
+        // virus scanner can hold the new file for a moment: a few tries before giving up.
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{}-{n}.part", std::process::id()));
+        std::fs::write(&part, bytes).unwrap();
+        let mut failed = None;
+        for _ in 0..20 {
+            failed = match std::fs::rename(&part, &path) {
+                Ok(()) => None,
+                Err(_) if in_place() => None,
+                Err(e) => Some(e),
+            };
+            if failed.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&part);
+        if let Some(e) = failed {
+            panic!("test image {}: {e}", path.display());
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// A PNG's width and height (its IHDR).
+pub(crate) fn png_size(png: &[u8]) -> (u32, u32) {
+    let be = |i: usize| u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]);
+    (be(16), be(20))
+}
+
+pub(crate) fn hostile_values() -> Vec<Value> {
+    vec![
+        Value::Null,
+        json!(true),
+        json!(-1),
+        json!(0),
+        json!(1e308),
+        json!(-1e308),
+        json!(""),
+        json!("nope"),
+        json!("1/0"),
+        json!("((((((((((1"),
+        json!("w = 20"),
+        json!("w ="),
+        json!("= 20"),
+        json!("mm = 5"),
+        json!("w = w"),
+        json!("w == 1/0"),
+        // Every value input reads `name = expression` (#4071).
+        json!("a = = 3"),
+        json!("é = 1e308 * 10"),
+        json!(format!("{} = 1", "n".repeat(5000))),
+        json!("7.85 g/cm³ * 1 kg^17"),
+        json!([]),
+        json!([1e308, -1e308]),
+        json!([0, 0, 0]),
+        json!([[0, 0], [0, 0]]),
+        json!(["origin", "origin"]),
+        json!({}),
+        json!({"x": 1}),
+        json!([{"point": [0, 0]}]),
+        json!([{"body": "Body1", "index": 999999}]),
+    ]
+}
+
+/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
+/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
+/// returned by that step, so all four suites use one set of names and results.
+/// `cfg(test)`, so the package-includes check passes over it: the fixture is outside the crate.
+#[cfg(test)]
+pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
+    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let mut session = Session::default();
+    let results = session.run_script(&script).unwrap();
+    let mut occurrences = std::collections::BTreeMap::new();
+    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
+        if let Some(name) = command["as"].as_str() {
+            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
+            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
+        }
+    }
+    (session, occurrences)
+}
+
+/// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The
+/// schema tests (`schema/mesh_tests.rs`) convert it too.
+pub(crate) fn imported_box() -> Session {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: Some([0.2, 0.5, 0.8]),
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// A closed box with planar grids dense enough to have interior collapsible edges.
+pub(crate) fn subdivided_box() -> Session {
+    let mut s = imported_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let mesh = &mut meshes[0];
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    let faces = [
+        ([0., 0., 0.], [0., 3., 0.], [3., 0., 0.]),
+        ([0., 0., 12.], [3., 0., 0.], [0., 3., 0.]),
+        ([0., 0., 0.], [3., 0., 0.], [0., 0., 3.]),
+        ([0., 12., 0.], [0., 0., 3.], [3., 0., 0.]),
+        ([0., 0., 0.], [0., 0., 3.], [0., 3., 0.]),
+        ([12., 0., 0.], [0., 3., 0.], [0., 0., 3.]),
+    ];
+    for (origin, u, v) in faces {
+        let base = (positions.len() / 3) as u32;
+        for y in 0..=4 {
+            for x in 0..=4 {
+                positions.extend((0..3).map(|i| origin[i] + u[i] * f64::from(x) + v[i] * f64::from(y)));
+            }
+        }
+        for y in 0..4 {
+            for x in 0..4 {
+                let a = base + y * 5 + x;
+                triangles.extend([a, a + 1, a + 6, a, a + 6, a + 5]);
+            }
+        }
+    }
+    mesh.positions = positions.into();
+    mesh.triangles = triangles.into();
+    s.refresh();
+    s
+}

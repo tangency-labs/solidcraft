@@ -1,4 +1,5 @@
 use crate::{Document, ModelBody, ModelState, PlaneRef};
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource, Sketch};
@@ -1100,7 +1101,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
     let mut sketch = Sketch::default();
     let at = |radius, turn: f64| {
         let angle = turn * std::f64::consts::TAU;
-        Vec2::new(angle.cos(), angle.sin()) * radius
+        Vec2::new(angle.det_cos(), angle.det_sin()) * radius
     };
     let mut sources = Vec::new();
     let mut outputs = Vec::new();
@@ -1254,7 +1255,7 @@ fn a_drafted_face_projects_its_edge_as_one_ellipse() {
     let lean = faces.iter().filter_map(|f| f.plane_normal).find(|n| n.z > 0.9).unwrap();
     let angle = 3f64.to_radians();
     let lean_sign = if lean.y >= 0.0 { 1.0 } else { -1.0 };
-    let normal = Vec3::new(0.0, lean_sign * angle.sin(), angle.cos());
+    let normal = Vec3::new(0.0, lean_sign * angle.det_sin(), angle.det_cos());
     let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 30.0), normal).unwrap();
     let mut body = ModelBody::new("Drafted".into(), drafted, 1);
     body.names = crate::naming::NameCell::known(Arc::new(vec![String::new(); faces.len()]));
@@ -1265,7 +1266,7 @@ fn a_drafted_face_projects_its_edge_as_one_ellipse() {
     // The edge comes to the sketch as one ellipse, not as the point set of a spline.
     let [LinkGeom::Ellipse { c, major, minor }] = resolved.geom.as_slice() else { panic!("{:?}", resolved.geom) };
     assert!(c.len() < 1e-10);
-    assert!((major.dist(*c) - 20.0 / angle.cos()).abs() < 1e-10);
+    assert!((major.dist(*c) - 20.0 / angle.det_cos()).abs() < 1e-10);
     assert!((minor - 20.0).abs() < 1e-10);
     assert!(
         resolved.geom.iter().any(|g| matches!(g, LinkGeom::Ellipse { .. })),
@@ -1481,7 +1482,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         &st,
         &Plane::XY,
         LinkKind::Project,
-        &LinkSource::Plane { name: "Mid".into() },
+        &LinkSource::ConstructionPlane { feature: mid },
         Some(&(7, PART_FRAME)),
     )
     .unwrap();
@@ -1694,7 +1695,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
             });
         }
         let mut target = solidcraft_sketch::ModelPlane {
-            source: LinkSource::Plane { name: "Shelf".into() },
+            source: LinkSource::ConstructionPlane { feature: id },
             face_name: None,
             resolved: None,
             resolved_face: None,

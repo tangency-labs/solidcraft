@@ -27,7 +27,7 @@ use goldens::case::repo_root;
 use goldens::{registry, CaseContext, RunOptions};
 
 const USAGE: &str = "usage: goldens [--unit <id>]... [--all] (--goldens [--bless] [--reverse] [--goldens-dir <dir>] | --digest-dir <dir> [--digest-debug])
-       [--seeds N] [--filter <substr>] [--dump-smb <dir>] [--jobs N] [--report-dir <dir>] [--no-report]
+       [--seeds N] [--filter <substr>] [--dump-smb <dir>] [--soundness] [--jobs N] [--report-dir <dir>] [--no-report]
        goldens --list [--seeds N]
        goldens --ssi-corpus [--tol 1e-6|default] [--jobs N] [--report-dir <dir>] [--no-report] [case-glob]
        goldens --solidcraft-cases [--report-dir <dir>] [--no-report] [case-glob]
@@ -69,6 +69,8 @@ struct Args {
     reverse: bool,
     /// `--dump-smb`: where to write the bodies each case measures.
     dump_smb: Option<PathBuf>,
+    /// `--soundness`: record each case's result-body soundness in its line.
+    soundness: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -105,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--goldens-dir" => a.goldens_dir = Some(PathBuf::from(val("--goldens-dir")?)),
             "--reverse" => a.reverse = true,
+            "--soundness" => a.soundness = true,
             "--dump-smb" => a.dump_smb = Some(PathBuf::from(val("--dump-smb")?)),
             "-h" | "--help" => return Err(String::new()),
             other
@@ -236,6 +239,7 @@ fn main() -> ExitCode {
     let opts = RunOptions {
         filter: args.filter.clone(),
         dump_smb: args.dump_smb.clone(),
+        soundness: args.soundness,
     };
 
     let jobs = goldens::jobs::resolve(args.jobs.unwrap_or(1)).min(wanted.len());

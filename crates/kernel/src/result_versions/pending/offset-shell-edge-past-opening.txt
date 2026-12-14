@@ -1,0 +1,1 @@
+offset: a shell whose inset passes an edge beyond its open face's plane (a cylinder joined across a notch's end wall, below the opening) now builds where it was refused (solidcore#3454)

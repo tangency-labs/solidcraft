@@ -399,10 +399,17 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             // will take their results, so "nothing to repair" is said only when it passes.
             // A heal that failed inside the kernel might have fixed what the check fails: the
             // repair says that, not that it has nothing for the part.
+            // "Nothing to repair" says the part is sound, so it is said only on a check that ran
+            // and passed: a part SMLib refuses is not called sound (the check did not run).
             return Err(match (crate::validation::failing_check(&current)?, report.heal_failed.take()) {
-                (None, _) => RepairRefusal::NothingToRepair.into(),
-                (Some(_), Some(e)) => KernelError::Internal(format!("the tolerance heal failed: {e}")),
-                (Some(check), None) => {
+                (crate::validation::Checked::Passed | crate::validation::Checked::NotChecked(crate::validation::NotChecked::Mesh), _) => {
+                    RepairRefusal::NothingToRepair.into()
+                }
+                (crate::validation::Checked::NotChecked(crate::validation::NotChecked::Refused(why)), _) => {
+                    KernelError::Failed(format!("the repair found nothing to change, but the part is not checked: SMLib refuses it ({why})"))
+                }
+                (crate::validation::Checked::Failed(_), Some(e)) => KernelError::Internal(format!("the tolerance heal failed: {e}")),
+                (crate::validation::Checked::Failed(check), None) => {
                     if gap_unchanged
                         && gap_refused.is_empty()
                         && let Some(summary) = crate::tolerance_heal::gap_or_trim_failure_summary(&check)
@@ -439,7 +446,8 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
                 .or_else(|| report.healed.as_ref().map(|h| h.check.clone()))
                 .flatten()
         } else {
-            crate::validation::failing_check(&current)?
+            // SMLib takes the part here (`modelling`), so its check runs on it.
+            crate::validation::failing_check(&current)?.into_failure()
         };
     }
     Ok((current, report))
@@ -455,6 +463,20 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
 /// its volume proved positive), which proves the body's volume negative. Known limit: a solid with
 /// voids (several shells) is left as it is.
 fn turned_outward(body: &Body) -> Option<Body> {
+    // Tried on this record before and not turned: a function of the record alone
+    // (`crate::validation::Known`).
+    if crate::validation::tried(body).outward {
+        return None;
+    }
+    let turned = turned_outward_of(body);
+    if turned.is_none() && crate::validation::settled(body) {
+        crate::validation::know(body, |k| k.tried.outward = true);
+    }
+    turned
+}
+
+/// [`turned_outward`], run.
+fn turned_outward_of(body: &Body) -> Option<Body> {
     let r = body.record();
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
@@ -990,6 +1012,7 @@ fn patch_holes(body: Body, holes: &mut [Hole], repair_gap: f64) -> Result<(Body,
 mod tests {
     use super::*;
     use crate::{box_solid, copy_faces, measure, stitch, transform};
+    use cad_geom::det::DetMath;
 
     /// The six faces of a 10 × 20 × 30 box, each its own surface body: bottom, top, then the sides.
     fn box_faces() -> Vec<Body> {
@@ -1062,6 +1085,19 @@ mod tests {
         assert!(report.closed && report.modelling, "{report:?}");
         assert_eq!(report.faces, [5, 6]);
         assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+    }
+
+    /// Repair Part says "nothing to repair" only of a part SMLib's check ran on and passed: a
+    /// part the check does not run on (SMLib refuses it) is said to be not checked instead, and
+    /// is still left as it is.
+    #[test]
+    fn a_part_the_check_does_not_run_on_is_not_called_sound() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        let err = crate::validation::with_check_refused(|| repair(&b, &opts)).unwrap_err();
+        let why = err.to_string();
+        assert!(!why.contains("nothing to repair"), "{why}");
+        assert!(why.contains("the part is not checked: SMLib refuses it (refused for a test)"), "{why}");
     }
 
     #[test]
@@ -1149,14 +1185,14 @@ mod tests {
             panic!("expected box line edge");
         }
         let bad = Body::from_record(record).unwrap();
-        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "check fails before repair");
+        assert!(crate::validation::failing_check(&bad).unwrap().failure().is_some(), "check fails before repair");
 
         let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep.grown_edges >= 1, "{gap_rep:?}");
         assert_eq!(gap_rep.failed[1], 0, "{gap_rep:?}");
         assert!(report.closed && report.modelling, "{report:?}");
-        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after repair");
+        assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "check passes after repair");
         assert!((measure(&repaired).unwrap().volume - 1000.0).abs() < 1e-3);
 
         // 2. Displaced vertex (0.015 mm, fails check on main and after #19593, within gap = 0.2 mm)
@@ -1164,12 +1200,12 @@ mod tests {
         let mut record2 = good.record().clone();
         record2.vertices[0].point[2] += 1.5e-2;
         let bad2 = Body::from_record(record2).unwrap();
-        assert!(crate::validation::failing_check(&bad2).unwrap().is_some(), "check fails before vertex repair");
+        assert!(crate::validation::failing_check(&bad2).unwrap().failure().is_some(), "check fails before vertex repair");
         let (repaired2, report2) = repair(&bad2, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep2.moved_vertices >= 1, "{gap_rep2:?}");
         assert!(report2.check.is_none(), "check passes after vertex repair: {:?}", report2.check);
-        assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "check passes after vertex repair");
+        assert!(crate::validation::failing_check(&repaired2).unwrap().passed(), "check passes after vertex repair");
     }
 
     #[test]
@@ -1193,19 +1229,19 @@ mod tests {
             .replace(",#441,", ",");
         let imp = crate::step_import_shared(&step).unwrap();
         let bad = imp.bodies[0].body.clone();
-        assert!(crate::validation::failing_check(&bad).unwrap().is_some());
+        assert!(crate::validation::failing_check(&bad).unwrap().failure().is_some());
 
         // Partial repair: 0.002 mm fixes the 4e-4 mm vertex gap while leaving the 8e-3 mm corner gap.
         let (partial, report) = repair(&bad, &RepairOptions { gap: 0.002, patch_holes: false, heal_first: true }).unwrap();
         assert!(report.modelling);
         assert!(report.check.is_some(), "partial repair must preserve remaining check failure: {report:?}");
-        assert_eq!(report.check, crate::validation::failing_check(&partial).unwrap());
+        assert_eq!(report.check, crate::validation::failing_check(&partial).unwrap().into_failure());
 
         // Full repair: 0.2 mm resolves the remaining 8e-3 mm corner gap.
         let (full, full_report) = repair(&partial, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         assert!(full_report.modelling);
         assert!(full_report.check.is_none(), "full repair clears check failure: {:?}", full_report.check);
-        assert!(crate::validation::failing_check(&full).unwrap().is_none());
+        assert!(crate::validation::failing_check(&full).unwrap().passed());
     }
 
     #[test]
@@ -1569,7 +1605,7 @@ mod tests {
                 let iy = k / cols;
                 let x = ix as f64 * 10.0 + (iy % 5) as f64 * 0.3;
                 let y = iy as f64 * 10.0 + (ix % 7) as f64 * 0.3;
-                let z = 2.0 * (ix as f64 * 0.1).sin() + 1.5 * (iy as f64 * 0.1).cos();
+                let z = 2.0 * (ix as f64 * 0.1).det_sin() + 1.5 * (iy as f64 * 0.1).det_cos();
                 if k.is_multiple_of(16) && k + 1 < n {
                     // Genuine gap pair within 0.1 mm across two distinct faces.
                     edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
@@ -1707,7 +1743,7 @@ mod tests {
                     face.domain = [[u0, u1], [v0, v1]];
                     let uv0 = project(a);
                     let uv1 = project(b);
-                    let len = ((uv1[0] - uv0[0]).powi(2) + (uv1[1] - uv0[1]).powi(2)).sqrt();
+                    let len = ((uv1[0] - uv0[0]).det_powi(2) + (uv1[1] - uv0[1]).det_powi(2)).sqrt();
                     let nu = [-(uv1[1] - uv0[1]) / len, (uv1[0] - uv0[0]) / len];
                     let lerp = |s: f64| [uv0[0] + s * (uv1[0] - uv0[0]), uv0[1] + s * (uv1[1] - uv0[1])];
                     let spike = |s: f64, d: f64| {
@@ -1759,7 +1795,7 @@ mod tests {
         };
 
         let bad_2d = box_with_2d_cusp();
-        let before_2d = crate::validation::failing_check(&bad_2d).unwrap().expect("Test #13 fails before repair");
+        let before_2d = crate::validation::failing_check(&bad_2d).unwrap().into_failure().expect("Test #13 fails before repair");
         assert!(before_2d.tests.iter().any(|t| t.number == Some(13)), "{before_2d:?}");
 
         // With `heal_first: false`, the cusp heal is skipped cleanly.
@@ -1772,7 +1808,7 @@ mod tests {
         assert!(ch.healed_trims >= 1, "{ch:?}");
         assert_eq!(rep_2d.largest_edge_tolerance[0], rep_2d.largest_edge_tolerance[1]);
         assert!(rep_2d.closed && rep_2d.modelling);
-        assert_eq!(crate::validation::failing_check(&healed_2d).unwrap(), None);
+        assert_eq!(crate::validation::failing_check(&healed_2d).unwrap(), crate::validation::Checked::Passed);
 
         // 3D curve cusp (#14) healed cleanly through `repair`.
         let mut rec_3d = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
@@ -1849,13 +1885,13 @@ mod tests {
             }
         }
         let bad_3d = Body::from_record(rec_3d).unwrap();
-        let before_3d = crate::validation::failing_check(&bad_3d).unwrap().expect("Test #14 fails before repair");
+        let before_3d = crate::validation::failing_check(&bad_3d).unwrap().into_failure().expect("Test #14 fails before repair");
         assert!(before_3d.tests.iter().any(|t| t.number == Some(14)), "{before_3d:?}");
         let (healed_3d, rep_3d) = repair(&bad_3d, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         assert!(rep_3d.cusp_healed.is_some(), "{rep_3d:?}");
         assert_eq!(rep_3d.largest_edge_tolerance[0], rep_3d.largest_edge_tolerance[1]);
         assert!(rep_3d.closed && rep_3d.modelling);
-        assert_eq!(crate::validation::failing_check(&healed_3d).unwrap(), None);
+        assert_eq!(crate::validation::failing_check(&healed_3d).unwrap(), crate::validation::Checked::Passed);
     }
 
     #[test]
@@ -1903,14 +1939,14 @@ mod tests {
         assert_eq!(pulled, 2);
 
         let bad = Body::from_record(rec).unwrap();
-        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "expected failures before repair");
+        assert!(crate::validation::failing_check(&bad).unwrap().failure().is_some(), "expected failures before repair");
 
         let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep.snapped_edges >= 2, "{gap_rep:?}");
         assert_eq!(gap_rep.failed[1], 0, "{gap_rep:?}");
         assert!(report.closed && report.modelling, "{report:?}");
-        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "expected 0 SMLib failures after repair");
+        assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "expected 0 SMLib failures after repair");
         assert!((measure(&repaired).unwrap().volume - expected_vol).abs() < 1e-3);
 
         // 2. Cylinder with a stale UV trim endpoint failing SmTrimmingTools::Test #0/#1 while 3D edges meet.
@@ -1929,12 +1965,12 @@ mod tests {
             panic!("expected edge loop");
         }
         let stale = Body::from_record(stale_rec).unwrap();
-        assert!(crate::validation::failing_check(&stale).unwrap().is_some(), "expected trimming failure before repair");
+        assert!(crate::validation::failing_check(&stale).unwrap().failure().is_some(), "expected trimming failure before repair");
         let (repaired2, report2) = repair(&stale, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep2.rebuilt_trims >= 1, "{gap_rep2:?}");
         assert!(report2.closed && report2.modelling, "{report2:?}");
-        assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "expected 0 SMLib failures after trim rebuild");
+        assert!(crate::validation::failing_check(&repaired2).unwrap().passed(), "expected 0 SMLib failures after trim rebuild");
         assert!((measure(&repaired2).unwrap().volume - cyl_vol).abs() < 1e-2);
     }
 
@@ -1983,7 +2019,7 @@ mod tests {
         }
 
         let shift_rad = -0.0005_f64;
-        let (s, c) = shift_rad.sin_cos();
+        let (s, c) = shift_rad.det_sin_cos();
         for f in &mut record.faces {
             if !matches!(f.surface, Surface::Cylinder { .. }) {
                 continue;
@@ -2012,7 +2048,7 @@ mod tests {
                 (0.0, std::f64::consts::TAU, 0.0, 20.0)
             };
             let uv_of = |p: [f64; 3]| -> [f64; 2] {
-                let a = (p[1].atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+                let a = (p[1].det_atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
                 [u_min + a * (u_period / std::f64::consts::TAU), v_min + (p[2] / 20.0) * v_period]
             };
             f.surface = surf;
@@ -2034,7 +2070,7 @@ mod tests {
         }
 
         let bad = Body::from_record(record).unwrap();
-        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "expected check failure before seam repair");
+        assert!(crate::validation::failing_check(&bad).unwrap().failure().is_some(), "expected check failure before seam repair");
         let before_vol = measure(&bad).unwrap().volume;
 
         let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
@@ -2044,7 +2080,7 @@ mod tests {
         assert!(report.closed && report.modelling, "{report:?}");
         assert!(report.check.is_none(), "{:?}", report.check);
         assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-12);
-        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after seam repair");
+        assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "check passes after seam repair");
         assert!((measure(&repaired).unwrap().volume - before_vol).abs() < 1e-3);
     }
 
@@ -2076,7 +2112,7 @@ mod tests {
         let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired recorded");
         assert!(gap_rep.grown_edges >= 1, "{gap_rep:?}");
         // Only tolerance-bound tests (#59/#82 from the 0.03 mm sewn gap) may remain.
-        if let Some(fail) = crate::validation::failing_check(&fixed).unwrap() {
+        if let Some(fail) = crate::validation::failing_check(&fixed).unwrap().into_failure() {
             assert!(
                 fail.tests.iter().all(|t| t.number.is_some_and(|n| TOLERANCE_BOUND_TESTS.contains(&n))),
                 "unexpected non-tolerance-bound failures: {fail:?}"
@@ -2116,7 +2152,7 @@ mod tests {
         let y_rot = [-x_rot[1], x_rot[0], 0.0];
 
         let pt_at = |ang: f64, w: f64| -> [f64; 4] {
-            let (c, s) = (ang.cos(), ang.sin());
+            let (c, s) = (ang.det_cos(), ang.det_sin());
             let p = [
                 frame.origin[0] + (radius / w) * (c * x_rot[0] + s * y_rot[0]),
                 frame.origin[1] + (radius / w) * (c * x_rot[1] + s * y_rot[1]),
@@ -2139,7 +2175,7 @@ mod tests {
             let (a, b) = (arc[0], arc[1]);
             let mid = 0.5 * (a + b);
             let half = 0.5 * (b - a);
-            bad_h.push(pt_at(mid, half.cos()));
+            bad_h.push(pt_at(mid, half.det_cos()));
             bad_h.push(pt_at(b, 1.0));
         }
         let [t0, t1] = rec.edges[ei].interval;
@@ -2153,7 +2189,7 @@ mod tests {
         rec.vertices[v_idx].tolerance = 1e-4;
 
         let bad = Body::from_record(rec).unwrap();
-        let pre_fail = crate::validation::failing_check(&bad).unwrap().expect("expected check failure before repair");
+        let pre_fail = crate::validation::failing_check(&bad).unwrap().into_failure().expect("expected check failure before repair");
         assert!(pre_fail.failures >= 3, "{pre_fail:?}");
 
         let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
@@ -2161,7 +2197,7 @@ mod tests {
         let healed = report.healed.as_ref().expect("healed report populated");
         assert_eq!(healed.failed[1], 0, "{healed:?}");
         assert!(healed.cut_pieces >= 1, "{healed:?}");
-        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after repair");
+        assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "check passes after repair");
         let vol = measure(&repaired).unwrap().volume;
         assert!((vol - want_vol).abs() <= 1e-4 * want_vol, "{vol} vs {want_vol}");
     }

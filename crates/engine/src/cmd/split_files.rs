@@ -38,7 +38,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExtractResult>)
         .params(
             "component: id or name of a component that is not linked; path?: the part file to write (default: the component's name \
-             with .scprt, in the design's folder; any design file name, .scprt as a rule) → its history, sketches, the parameters it \
+             with .scprt, in the design's folder, refused when that file is already there; any design file name, .scprt as a rule) → its history, \
+             sketches, the parameters it \
              uses, its materials and looks, its subcomponents and their joints move to that file, and the component links it at the \
              same placement, so joints and references to its faces and edges keep working (a Linked design). One undo step; the file \
              written stays. Returns as component.extract",
@@ -49,19 +50,31 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SplitAllResult>)
         .params(
             "folder?: where the part files go (default: the design's folder); overwrite?: bool (default false: refused, with nothing \
-             written, when a part file is already there) → every component at the top of the design that is not linked becomes a \
+             written, when a part file is already there; the design's own file and a file it links are never written over, \
+             that part gets a ` (2)` name) → every component at the top of the design that is not linked becomes a \
              part file named after it (.scprt) and a link to it, as component.save_part makes each, as one undo step; parts: \
              [{component, name, path}], kept: [{component, name, why}] (the components that can't go, with the reason), assembly: \
              the .scasm file to save this design as with file.save_as, so the split design is a Linked design, warnings",
         ),
 ];
 
-/// The component's name as a file name: what a file system refuses in one is a `_`.
+/// The component's name as a file name, as Insert STEP's split names its files
+/// ([`super::file::split_step::sanitize_stem`]): what a file system refuses in one is a `_`, a long
+/// name is cut short, and a Windows device name (`AUX`, `nul`) gets a leading `_`. A name with
+/// nothing to keep is `Untitled`.
 fn file_stem(name: &str) -> String {
-    let stem: String =
-        name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let stem = stem.trim().trim_end_matches('.').trim().to_string();
-    if stem.is_empty() { "Untitled".to_string() } else { stem }
+    if name.trim().trim_end_matches('.').trim().is_empty() {
+        return "Untitled".to_string();
+    }
+    super::file::split_step::sanitize_stem(name)
+}
+
+/// Whether something is at `file`: in the storage the save writes to (browser storage too), or a
+/// link there, even a dangling one.
+fn already_there(file: &Path) -> bool {
+    let path = file.to_string_lossy();
+    solidcraft_io::vfs::exists(&path)
+        || (cfg!(not(target_arch = "wasm32")) && solidcraft_io::vfs::check(&path).is_ok() && std::fs::symlink_metadata(file).is_ok())
 }
 
 /// The folder new files go in: `folder` when given, else the design's own; refused for a design
@@ -85,7 +98,12 @@ fn save_part(s: &mut Session, p: &Value) -> Result<Value> {
         Some(given) => given.to_string(),
         None => {
             let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
-            folder_for(s, cmd, None)?.join(format!("{}.{}", file_stem(&name), solidcraft_io::PART_EXT)).to_string_lossy().into_owned()
+            let file = folder_for(s, cmd, None)?.join(format!("{}.{}", file_stem(&name), solidcraft_io::PART_EXT));
+            // The caller never saw this name: whatever is there is not theirs to have replaced.
+            if already_there(&file) {
+                return Err(bad(cmd, format!("{} is already there (nothing was written; give `path` to write it, or another name)", file.display())));
+            }
+            file.to_string_lossy().into_owned()
         }
     };
     super::component_link::extract_component(s, &json!({"component": comp, "path": path})).map_err(|e| renamed(e, cmd))
@@ -131,7 +149,8 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
         let file = loop {
             let name = if n == 1 { format!("{stem}.{}", solidcraft_io::PART_EXT) } else { format!("{stem} ({n}).{}", solidcraft_io::PART_EXT) };
             let file = folder.join(name);
-            if taken.insert(file.to_string_lossy().to_lowercase()) && own.as_ref() != Some(&file) {
+            // Never the design's own file, nor one it links: those get another name.
+            if taken.insert(file.to_string_lossy().to_lowercase()) && super::component_link::file_in_use(s, &file).is_none() {
                 break file;
             }
             n += 1;
@@ -147,17 +166,32 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     if !overwrite {
-        let there: Vec<String> = chosen.iter().filter(|(_, _, f)| f.exists()).map(|(_, _, f)| f.display().to_string()).collect();
+        let there: Vec<String> = chosen.iter().filter(|(_, _, f)| already_there(f)).map(|(_, _, f)| f.display().to_string()).collect();
         if !there.is_empty() {
             return Err(bad(cmd, format!("already there (nothing was written; overwrite: true replaces them): {}", there.join(", "))));
         }
     }
     let mut parts = Vec::new();
     let mut warnings = Vec::new();
+    // A part that fails puts the design back as it was: the part files written before it go too,
+    // so trying again is not refused as "already there" (as a split STEP import does).
+    let (mut created, mut replaced) = (Vec::new(), Vec::new());
     for (component, name, file) in chosen {
         let path = file.to_string_lossy().into_owned();
-        let done = super::component_link::extract_component(s, &json!({"component": component, "path": path}))
-            .map_err(|e| bad(cmd, format!("{name}: {}", message(e))))?;
+        // Listed before the save: a failed write can still leave a partial file. Only a file
+        // surely absent is the run's own to take back: one in the storage the save writes to
+        // (browser storage too), a link there (even a dangling one), or a lookup that fails is
+        // left alone.
+        let absent = !solidcraft_io::vfs::exists(&path)
+            && (cfg!(target_arch = "wasm32") || matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        if absent {
+            created.push(file)
+        } else {
+            replaced.push(file)
+        }
+        // The reply has no copies: they are not searched for (#28831).
+        let done = super::component_link::extract_for_split(s, &json!({"component": component, "path": path}))
+            .map_err(|e| super::file::split_step::with_rollback(&created, &replaced, bad(cmd, format!("{name}: {}", message(e)))))?;
         warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
         parts.push(SplitPart { component, name, path });
     }

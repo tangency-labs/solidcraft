@@ -248,9 +248,17 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
+    body_distance_from_mesh(a, b, m).map(Some)
+}
+
+/// [`body_distance`] once its mesh query has found `m`, for a caller that already holds it: `m`
+/// is what `a.mesh_closest(b, limit + 2 * (a.chord() + b.chord()))` returned (`f64::INFINITY`
+/// for any limit), so the meshes are not walked again for the nearest pair.
+pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest) -> Result<BodyDistance> {
+    let slack = 2.0 * (a.chord + b.chord);
     let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
     if a.body.is_mesh() || b.body.is_mesh() {
-        return Ok(Some(mesh));
+        return Ok(mesh);
     }
     // The face pairs near the nearest mesh points, each with its nearest triangle pair.
     let mut seeds: HashMap<(u32, u32), MeshClosest> = HashMap::new();
@@ -292,10 +300,10 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
-    Ok(Some(match best {
+    Ok(match best {
         Some(e) if e.distance <= m.distance + chords && e.distance >= m.distance - chords => e,
         _ => mesh,
-    }))
+    })
 }
 
 /// Exact point witness proving two closed solids share interior volume, for catching a boolean
