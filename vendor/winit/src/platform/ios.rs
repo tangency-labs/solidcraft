@@ -80,6 +80,8 @@
 
 /// Native clipboard integration.
 pub mod clipboard;
+/// Native document pickers and sharing.
+pub mod documents;
 
 use std::os::raw::c_void;
 

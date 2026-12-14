@@ -6,6 +6,7 @@
 mod agent;
 #[cfg(any(target_os = "ios", test))]
 mod embedded;
+mod files;
 
 use solidcraft_engine::Session;
 use solidcraft_ui_egui::SolveApp;
@@ -16,23 +17,25 @@ struct IpadApp {
     app: Box<SolveApp>,
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     ctx: egui::Context,
+    files: files::Files,
     checkpoint: Option<solidcraft_ui_egui::recovery_ui::Checkpoint>,
 }
 
 impl IpadApp {
-    fn new(cc: &eframe::CreationContext<'_>, _documents: std::path::PathBuf, recovery: &std::path::Path) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, documents: std::path::PathBuf, recovery: &std::path::Path) -> Self {
         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
+        let files = files::Files::new(documents, cc.egui_ctx.clone());
         #[allow(unused_mut)]
-        let mut services = solidcraft_ui_egui::Services::default();
+        let mut services = files.services();
         #[cfg(target_os = "ios")]
         {
             services.agent_http = Some(std::sync::Arc::new(agent::http));
             services.agent_mcp = Some(std::sync::Arc::new(embedded::transport));
             services.secrets = Some(std::sync::Arc::new(agent::Keychain));
-            services.clipboard_image_png = Some(Box::new(winit::platform::ios::clipboard::image_png));
             services.new_window = Some(Box::new(winit::platform::ios::request_new_scene));
         }
-        let session = Session::default();
+        let mut session = Session::default();
+        files.configure_session(&mut session);
         let mut app = Box::new(SolveApp::new(session, services));
         let prefs = cc.storage.and_then(|storage| solidcraft_ui_egui::prefs::stored(|key| storage.get_string(key)));
         if let Some(prefs) = prefs.as_ref() {
@@ -68,7 +71,7 @@ impl IpadApp {
             app.set_wgpu_split(rs, 24, 0, requested);
             app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
         }
-        Self { app, ctx: cc.egui_ctx.clone(), checkpoint: None }
+        Self { app, ctx: cc.egui_ctx.clone(), files, checkpoint: None }
     }
 
     #[cfg(target_os = "ios")]
@@ -91,7 +94,9 @@ impl eframe::App for IpadApp {
         {
             self.checkpoint = None;
         }
+        self.files.guard_session(&mut self.app.session);
         self.app.logic(ctx);
+        self.files.guard_session(&mut self.app.session);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -103,6 +108,10 @@ impl eframe::App for IpadApp {
             self.app.ui(ui);
         });
         self.app.retain_view_pictures(frame.wgpu_render_state());
+        self.files.show();
+        if let Some(error) = self.files.take_error() {
+            self.app.set_status(error, true);
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -205,6 +214,7 @@ fn main() -> eframe::Result {
         options.ios_scene_app_creator = Some(std::sync::Arc::new(move |scene, cc| {
             let scene_recovery = recovery.join(winit::platform::ios::scene_storage_key(scene));
             let mut app = IpadApp::new(cc, documents.clone(), &scene_recovery);
+            app.files.set_scene(scene.to_owned());
             solidcraft_ui_egui::recovery_ui::discover_scene_recovery(&mut app.app, &recovery);
             Ok(Box::new(app))
         }));

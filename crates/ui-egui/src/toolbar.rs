@@ -782,6 +782,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
+    if app.services.new_window.is_some() {
+        rows.push(row("new_window", tr!(app, "ipad.files.new_window"), "", "new", true));
+    }
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
     // Linked design: parts, assemblies and drawings in files of their own.
@@ -818,6 +821,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
+    }
+    if app.services.share_file.is_some() {
+        rows.push(row("share", tr!(app, "ipad.files.share"), "", "export", shown && !app.file_picker_busy()));
     }
     rows.push(Item::sep());
     let sub = |id: &str, label: &str, icon: &str, rows| Item::submenu(id, label, icon, rows);
@@ -1017,6 +1023,14 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
         "download" => download_design(app),
+        "share" => crate::save_job::share_design(app),
+        "new_window" => {
+            if let Some(open) = &app.services.new_window
+                && let Err(error) = open()
+            {
+                app.set_status(error, true);
+            }
+        }
         "browser_files" => {
             if let Some(show) = &app.services.browser_files {
                 show();
