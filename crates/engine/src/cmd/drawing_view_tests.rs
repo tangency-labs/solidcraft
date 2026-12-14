@@ -81,6 +81,7 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         id
     };
@@ -215,6 +216,31 @@ fn an_edit_is_one_undo_step_and_names_its_followers() {
     assert_eq!(edit_view(&mut s, front, json!({"scale": "1:5"}))["changed"], json!([]));
     assert_eq!(s.undo.len(), steps, "no change, no step");
     assert_eq!(s.evaluations, evaluations, "no model is evaluated");
+}
+
+/// A view's name is its own (#24734): an edit sets it, trimmed, as one undo step that changes
+/// nothing else, and "" takes it off; inspect gives it back; a view projected from it doesn't take
+/// it; a name of more than one line or longer than its limit is refused and changes nothing.
+#[test]
+fn a_view_is_named_by_an_edit_and_the_name_is_its_own() {
+    let (mut s, [front, right, _]) = three_views();
+    assert!(inspect_view(&mut s, front).get("name").is_none(), "no name until one is given");
+    let steps = s.undo.len();
+    let named = edit_view(&mut s, front, json!({"name": "  Lifting beam side  "}));
+    assert_eq!((named["changed"].clone(), named["followers"].clone()), (json!(["name"]), json!([])));
+    assert_eq!(s.undo.len(), steps + 1, "one step");
+    assert_eq!(inspect_view(&mut s, front)["name"], "Lifting beam side");
+    assert!(inspect_view(&mut s, right).get("name").is_none(), "a projected view doesn't take its parent's name");
+    assert_eq!(edit_view(&mut s, front, json!({"name": "Lifting beam side"}))["changed"], json!([]), "the same name is no change");
+    assert_eq!(s.undo.len(), steps + 1, "and no step");
+    let too_long = "x".repeat(solidcraft_doc::drawing::view::MAX_VIEW_NAME_BYTES + 1);
+    for bad in ["two\nlines", "a\ttab", too_long.as_str()] {
+        assert!(edit_refused(&mut s, front, json!({"name": bad})).contains("name"), "{bad:?}");
+    }
+    assert!(edit_refused(&mut s, front, json!({"name": null})).contains("name"), "null is no name: \"\" takes it off");
+    assert_eq!(inspect_view(&mut s, front)["name"], "Lifting beam side", "a refused name changes nothing");
+    assert_eq!(edit_view(&mut s, front, json!({"name": ""}))["changed"], json!(["name"]));
+    assert!(inspect_view(&mut s, front).get("name").is_none(), "\"\" takes it off");
 }
 
 /// An edit that moves a view or changes its size lists it, and the views lined up with it, when
@@ -4423,6 +4449,7 @@ fn section_of(
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -6854,6 +6881,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     s.doc_mut().put_drawing(Arc::new(d));
     let before = s.drawing("test").unwrap().to_json().unwrap();

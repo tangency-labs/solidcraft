@@ -558,6 +558,9 @@ fn partials_on(
             }),
         ));
     }
+    // the net's piece that holds the part: the caller names the piece its own box's middle is
+    // in, and a box across a knot of the net puts a part of it on the next piece
+    let kk = holding_piece(d, net, kk, s);
     let piece = def_piece_at(k, d, net, kk)?;
     // the feet over s, guessed at its ends from the piece's middle
     let [x0, x1, x2] = piece.ax;
@@ -610,12 +613,18 @@ fn partials_on(
                 on_piece = Some(p);
                 e
             }
-            None => {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
-                ))
-            }
+            None => match reseeded(k, d, net, kk, &piece, &at, lk, use_lk)? {
+                Some((e, p)) => {
+                    on_piece = p;
+                    e
+                }
+                None => {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                    ))
+                }
+            },
         },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
@@ -719,6 +728,121 @@ fn partials_on(
         }
     }
     Ok((out, crossed, held))
+}
+
+/// The net's piece (by its knot span along s) that holds the part `s` of the definition:
+/// `kk` where the part's middle lies in its span (to the stations' placement tolerance, as
+/// [`on_the_held_pieces`] reads it), else the span of positive length the middle lies in.
+///
+/// The caller names the piece its feet's box's middle is in (`span_at`'s reading). A box
+/// across a knot of the net, cut at the leader's knots ([`leader_parts`]), puts a part on
+/// the next piece, where the feet are on the faces' pieces that piece holds, not `kk`'s.
+/// Seeded from `kk`'s middle station, that part's guesses are `kk`'s series carried across
+/// the knot, and [`on_the_held_pieces`] declines it (its middle is outside `kk`'s span), so
+/// across a face's knot line below `C^2` it was never proved, however far it was halved
+/// (#27669: a round of 2 on a closed-form round of 10, whose net's knot sits where the
+/// round's wall foot crosses the wall's `C^0` line at u = 1; its parts beside the knot,
+/// 5e-9 to 4e-7 wide, were seeded from the piece on the knot's other side, 1.2 to 1.7
+/// away). Any piece's middle is a valid seed (Krawczyk's operator proves what it proves);
+/// the held pieces need the piece that holds the part.
+fn holding_piece(d: &GnDefFace<'_>, net: &Nurbs, kk: usize, s: Ivl) -> usize {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let at = |i: usize| knots.get(i).map(|&x| d.a[0] + d.b[0] * x);
+    let m = s.mid();
+    let holds = |i: usize| match (at(i), at(i + 1)) {
+        (Some(e0), Some(e1)) if e1 != e0 => {
+            let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+            let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+            m >= lo - pad && m <= hi + pad
+        }
+        _ => false,
+    };
+    if holds(kk) {
+        return kk;
+    }
+    (0..knots.len().saturating_sub(1))
+        .find(|&i| {
+            matches!((at(i), at(i + 1)), (Some(e0), Some(e1)) if e1 != e0
+                && m >= cmin(e0, e1) && m <= cmax(e0, e1))
+        })
+        .unwrap_or(kk)
+}
+
+/// [`partials_on`]'s enclosure of the part `at` tried again where neither its guesses nor the
+/// held pieces prove it, with the feet at the part's ends solved there ([`solve_piece`]) as
+/// the guesses instead of the piece's middle station's second-order series: over the feet's
+/// box (the held flags `None`), then on the held pieces (their flags). `None` where a solve
+/// fails, the guesses do not change, or neither proves it. The guesses only centre the box
+/// Krawczyk's operator is tried on, so a better guess changes what is proved, never what a
+/// proof means. The middle's series is good on a traced net's short pieces; a closed-form
+/// net's pieces are the offset fit's long spans (#27669), where a part 1.2 to 1.7 from its
+/// piece's middle is guessed 2e-4 to 1.2e-3 off while its box is about 3e-7 wide, and
+/// halving the part does not shrink that miss.
+#[allow(clippy::too_many_arguments)]
+fn reseeded(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+    use_lk: usize,
+) -> Result<Option<(Enclosure, Option<[bool; 2]>)>> {
+    // a stop the caller asked for (a cancel, the work budget spent) passes through, even as
+    // the cause of a station that did not solve; any other failed solve is no better guess
+    let (xa, xb) = match (solve_piece(k, d, at.s.lo), solve_piece(k, d, at.s.hi)) {
+        (Ok([xa, _, _]), Ok([xb, _, _])) => (xa, xb),
+        (Err(pair), _) | (_, Err(pair)) => {
+            let (now, _) = *pair;
+            return match stop_in(&now) {
+                Some(stop) => Err(stop),
+                None => Ok(None),
+            };
+        }
+    };
+    if xa == at.xa && xb == at.xb {
+        return Ok(None);
+    }
+    let mut at = *at;
+    at.xa = xa;
+    at.xb = xb;
+    let [n0, n1] = &d.sup_n;
+    match gn_enclose_over_using(
+        k,
+        [n0, n1],
+        &d.leader,
+        &at,
+        d.r,
+        d.side,
+        0,
+        lk,
+        None,
+        None,
+        d.ends,
+        use_lk,
+    ) {
+        Ok(Some(e)) => Ok(Some((e, None))),
+        Err(e) if is_foot_past_domain_end(&e) => Err(e),
+        Err(e @ SolidError::Unsupported { .. }) => Err(e),
+        Err(e) if stop_in(&e).is_some() => Err(e),
+        Ok(None) | Err(_) => {
+            Ok(on_the_held_pieces(k, d, net, kk, piece, &at, lk)?.map(|(e, p)| (e, Some(p))))
+        }
+    }
+}
+
+/// The stop the caller asked for ([`SolidError::is_cancelled`]: a cancel, or the work budget
+/// spent) in `e` or its chain of causes, as it was raised; `None` where there is none.
+fn stop_in(e: &SolidError) -> Option<SolidError> {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.is_cancelled() {
+            return Some(x.clone());
+        }
+        at = x.cause();
+    }
+    None
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
@@ -1093,4 +1217,42 @@ fn centred_on_with(
         v_mid,
     });
     Ok((out, extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancel or the work budget spent is found in a failure's chain of causes and comes out
+    /// as it was raised, so [`reseeded`] passes it through rather than reading it as "not
+    /// proved"; any other failure has none.
+    #[test]
+    fn a_stop_is_found_in_a_failures_causes_and_nothing_else_is() {
+        let cancel = SolidError::cancelled("blend::station");
+        let spent = SolidError::OutOfFuel {
+            operation: "blend::station",
+            spent: 10,
+            limit: 10,
+        };
+        let failed = |cause: Option<SolidError>| {
+            let f = Failure::new(
+                "blend::fillet_section::definition_box",
+                BlendFailure::Defect {
+                    why: "the station did not solve",
+                },
+            );
+            match cause {
+                Some(c) => f.caused_by(c).into_error(),
+                None => f.into_error(),
+            }
+        };
+        for stop in [cancel, spent] {
+            assert_eq!(stop_in(&stop), Some(stop.clone()));
+            assert_eq!(stop_in(&failed(Some(stop.clone()))), Some(stop.clone()));
+            let deeper = failed(Some(failed(Some(stop.clone()))));
+            assert_eq!(stop_in(&deeper), Some(stop));
+        }
+        assert_eq!(stop_in(&failed(None)), None);
+        assert_eq!(stop_in(&failed(Some(failed(None)))), None);
+    }
 }

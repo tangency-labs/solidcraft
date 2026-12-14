@@ -557,6 +557,10 @@ fn run_side_edge_on_along_its_line(
     solver: &FilletSolver,
     intervals: &mut ExtentNd,
 ) -> Result<bool> {
+    // The continued foot already has its own bounded parameter interval.
+    if solver.foot_trims.contains_key(&side_eu) {
+        return Ok(false);
+    }
     let Some(side_3d) = edge::curve(b, side_edge)?.cloned() else {
         return Ok(false);
     };
@@ -1242,11 +1246,20 @@ impl FilletSolver {
     /// With equal setbacks the control triangle is isosceles, so the middle weight
     /// sin(wedge / 2) makes the ordinary circular section. Scaling each setback along
     /// its ray is an affine map of that circle and preserves the rational weights.
+    ///
+    /// `center` is the offsets' meeting point, whose feet are the rails. In an acute wedge
+    /// with unequal setbacks it lies past one face (a negative offset, #31223), and the
+    /// direction from that face's rail to it points out of the wedge. The tangent lines and
+    /// their corner do not depend on that direction's sense, but the weight does, so each
+    /// direction is turned to point inside the wedge, towards the other rail: the weight is
+    /// then sin(wedge / 2) on every wedge. Inside the wedge nothing is turned, and the
+    /// section is the same as before, bit for bit.
     fn tangent_conic(center: Point3, first: Point3, second: Point3) -> Result<BSplineCurve> {
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 
-        let n0 = (center - first).unitize()?;
-        let n1 = (center - second).unitize()?;
+        let inward = |n: Vec3, towards: Vec3| if n.dot(towards) < 0.0 { -n } else { n };
+        let n0 = inward((center - first).unitize()?, second - first);
+        let n1 = inward((center - second).unitize()?, first - second);
         let tangent = n0.cross(n1).cross(n0).unitize()?;
         let divisor = tangent.dot(n1);
         let weight = (0.5 * (1.0 + n0.dot(n1))).sqrt();
@@ -2811,11 +2824,16 @@ impl FilletSolver {
         let side_edge = eu::edge(b, side_eu)?;
 
         // let edgeuse->Surface UV guess = edgeuse->UVTrimCurve(GuessEdgeParameter)
-        get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
-        let mut uv_trim = eu::uv_trim_curve(b, side_eu)?
-            .0
-            .cloned()
-            .ok_or_else(|| invalid("no UV trim curve"))?;
+        let foot = ops.solver().foot_trims.get(&side_eu);
+        let mut uv_trim = if let Some(trim) = foot {
+            trim.clone()
+        } else {
+            get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
+            eu::uv_trim_curve(b, side_eu)?
+                .0
+                .cloned()
+                .ok_or_else(|| invalid("no UV trim curve"))?
+        };
         check_uv_bspline_kind(&uv_trim)?;
         let p2d = uv_trim.evaluate_point(k, guess_edge_parameter)?;
         let uv_guess = Point2::new(p2d.x, p2d.y);

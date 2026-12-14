@@ -470,11 +470,14 @@ impl Painter {
 
         let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
+        let extent = window.inner_size();
+        let can_present = window_can_present(extent.width, extent.height, window.is_minimized());
 
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
         // below set `needs_recreate`. Recreate the surface now, before re-borrowing
         // `self.render_state` / `self.surfaces` for the rest of the paint.
-        if self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate)
+        if can_present
+            && self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate)
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
@@ -491,66 +494,79 @@ impl Painter {
         }
 
         let mut render_queue_guard = RendererQueueGuard { queue: &render_state.queue, commands_submitted: false };
-        // a minimized native window may retain a clamped 1x1 surface.
-        if let Some(effect) = &compositor {
-            let extent = window.inner_size();
-            if extent.width == 0 || extent.height == 0 {
-                effect.suspend();
-                return vsync_sec;
-            }
+        // Upload shared egui textures (including font-atlas updates) before skipping a minimized
+        // or zero-sized window, so visible viewports do not sample stale glyphs or textures.
+        // A minimized or zero-sized native window may retain a non-zero surface, and on Windows
+        // OpenGL (Intel Broadwell `ig8icd64.dll`), blitting to a minimized window's default
+        // framebuffer faults inside the driver (#20556). Offscreen captures still run below.
+        if sync_textures_and_skip_present(
+            render_state,
+            &mut self.shadow,
+            &mut self.restore_textures,
+            textures_delta,
+            compositor.as_ref(),
+            can_present,
+            capture,
+        ) {
+            render_queue_guard.commands_submitted = true;
+            return vsync_sec;
         }
 
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
 
-        if surface_state.needs_reconfigure || surface_state.config_failed {
-            let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
-            surface_state.needs_reconfigure = false;
-            if !frame_allowed {
-                return vsync_sec;
-            }
-        }
-
-        let output_frame = {
-            // This is what vsync-waiting happens on my Mac.
-            let start = web_time::Instant::now();
-            let output_frame = surface_state.surface.get_current_texture();
-            vsync_sec += start.elapsed().as_secs_f32();
-            output_frame
-        };
-
-        // `None` when there is no frame to present to. A capture is rendered to its own
-        // texture and copied back to the cpu, so it is served even then — that is how a hidden
-        // window, which the compositor gives no surface texture, is screenshotted at all.
-        let output_frame = match output_frame {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
-                Some(frame)
-            }
-            other => {
-                match (*self.config.on_surface_status)(&other) {
-                    SurfaceErrorAction::Reconfigure => {
-                        Self::configure_surface(surface_state, render_state, &self.config.surface);
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::RecreateSurface => {
-                        // Because of ownership, I could not find an easy way to do a full recovery here,
-                        // as that would involve dropping the old surface and creating a new one.
-                        // For now, we defer the recreation to the beginning of the next frame (which
-                        // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
-                        // to untangle the ownership of `RenderState`.
-                        surface_state.needs_recreate = true;
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::SkipFrame => {}
-                }
-                if !capture {
+        let output_frame = if can_present {
+            if surface_state.needs_reconfigure || surface_state.config_failed {
+                let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
+                surface_state.needs_reconfigure = false;
+                if !frame_allowed {
                     return vsync_sec;
                 }
-                None
             }
+
+            let output_frame = {
+                // This is what vsync-waiting happens on my Mac.
+                let start = web_time::Instant::now();
+                let output_frame = surface_state.surface.get_current_texture();
+                vsync_sec += start.elapsed().as_secs_f32();
+                output_frame
+            };
+
+            // `None` when there is no frame to present to. A capture is rendered to its own
+            // texture and copied back to the cpu, so it is served even then — that is how a hidden
+            // window, which the compositor gives no surface texture, is screenshotted at all.
+            match output_frame {
+                wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    surface_state.needs_reconfigure = true;
+                    Some(frame)
+                }
+                other => {
+                    match (*self.config.on_surface_status)(&other) {
+                        SurfaceErrorAction::Reconfigure => {
+                            Self::configure_surface(surface_state, render_state, &self.config.surface);
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::RecreateSurface => {
+                            // Because of ownership, I could not find an easy way to do a full recovery here,
+                            // as that would involve dropping the old surface and creating a new one.
+                            // For now, we defer the recreation to the beginning of the next frame (which
+                            // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
+                            // to untangle the ownership of `RenderState`.
+                            surface_state.needs_recreate = true;
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::SkipFrame => {}
+                    }
+                    if !capture {
+                        return vsync_sec;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
         };
         // acquire the drawable before preparing callbacks. Preparation can
         // cache GPU resources whose initialization is recorded into `encoder` (such as
@@ -567,25 +583,6 @@ impl Painter {
 
         let user_cmd_bufs = {
             let mut renderer = render_state.renderer.write();
-            // A new device first gets every texture the lost one had (`reset_device`).
-            if std::mem::take(&mut self.restore_textures) {
-                for (id, image_delta) in self.shadow.full() {
-                    renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
-                }
-            }
-            // The copy is kept first: a device lost during the uploads (#14544) leaves the new
-            // device the frame's textures all the same.
-            let set: Vec<_> = textures_delta.set.drain().collect();
-            for (id, image_deltas) in &set {
-                for image_delta in image_deltas {
-                    self.shadow.set(*id, image_delta);
-                }
-            }
-            for (id, image_deltas) in set {
-                for image_delta in image_deltas {
-                    renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
-                }
-            }
             // The compositor sees the frame's real size before callbacks are prepared.
             if let Some(effect) = &compositor {
                 effect.screen(&screen_descriptor, &mut renderer.callback_resources);
@@ -596,11 +593,7 @@ impl Painter {
         // The device is lost (#25217): nothing of this frame can be drawn. The app is told by the
         // device's own loss and asks for a new one (`reset_device`); until then frames are skipped.
         let Some(user_cmd_bufs) = user_cmd_bufs else {
-            let mut renderer = render_state.renderer.write();
-            for id in textures_delta.free.drain() {
-                renderer.free_texture(&id);
-                self.shadow.free(&id);
-            }
+            free_textures(&mut render_state.renderer.write(), &mut self.shadow, textures_delta);
             return vsync_sec;
         };
 
@@ -721,13 +714,7 @@ impl Painter {
         // Free textures marked for destruction **after** queue submit since they might still be used in the current frame.
         // Calling `wgpu::Texture::destroy` on a texture that is still in use would invalidate the command buffer(s) it is used in.
         // However, once we called `wgpu::Queue::submit`, it is up for wgpu to determine how long the underlying gpu resource has to live.
-        {
-            let mut renderer = render_state.renderer.write();
-            for id in textures_delta.free.drain() {
-                renderer.free_texture(&id);
-                self.shadow.free(&id);
-            }
-        }
+        free_textures(&mut render_state.renderer.write(), &mut self.shadow, textures_delta);
 
         if let Some(capture_buffer) = capture_buffer
             && let Some(screen_capture_state) = &mut self.screen_capture_state
@@ -847,6 +834,117 @@ pub(crate) fn survive_lost_release(release: impl FnOnce()) -> bool {
         log::warn!("graphics: releasing the lost device's surfaces failed; releasing the rest anyway");
     }
     released
+}
+
+/// Whether a window has a drawable client area to acquire a swapchain frame and present to.
+/// A minimized or zero-sized window has no visible target on screen; presenting to it on Windows
+/// OpenGL (Intel Broadwell `ig8icd64.dll`) calls `glBlitFramebuffer` onto a null default
+/// framebuffer backing allocation and faults in the driver (#20556).
+pub(crate) fn window_can_present(width: u32, height: u32, minimized: Option<bool>) -> bool {
+    width > 0 && height > 0 && minimized != Some(true)
+}
+
+/// Releases textures marked for destruction from `renderer` and `shadow`.
+pub(crate) fn free_textures(
+    renderer: &mut egui_wgpu::Renderer,
+    shadow: &mut crate::recovery::TextureShadow,
+    textures_delta: &mut epaint::textures::TexturesDelta,
+) {
+    free_textures_with(shadow, textures_delta, |id| renderer.free_texture(id));
+}
+
+fn upload_textures_with(
+    shadow: &mut crate::recovery::TextureShadow,
+    restore_textures: &mut bool,
+    textures_delta: &mut epaint::textures::TexturesDelta,
+    mut update_texture: impl FnMut(epaint::TextureId, &epaint::ImageDelta),
+) {
+    // A new device first gets every texture the lost one had (`reset_device`).
+    if std::mem::take(restore_textures) {
+        for (id, image_delta) in shadow.full() {
+            update_texture(id, &image_delta);
+        }
+    }
+    // The copy is kept first: a device lost during the uploads (#14544) leaves the new
+    // device the frame's textures all the same.
+    let set: Vec<_> = textures_delta.set.drain().collect();
+    for (id, image_deltas) in &set {
+        for image_delta in image_deltas {
+            shadow.set(*id, image_delta);
+        }
+    }
+    for (id, image_deltas) in set {
+        for image_delta in image_deltas {
+            update_texture(id, &image_delta);
+        }
+    }
+}
+
+fn free_textures_with(
+    shadow: &mut crate::recovery::TextureShadow,
+    textures_delta: &mut epaint::textures::TexturesDelta,
+    mut free_texture: impl FnMut(&epaint::TextureId),
+) {
+    for id in textures_delta.free.drain() {
+        free_texture(&id);
+        shadow.free(&id);
+    }
+}
+
+/// Syncs shared egui textures and decides whether this frame must skip surface acquisition,
+/// rendering, and presentation (a minimized or zero-sized window with no screenshot capture).
+///
+/// When returning `true`, staged texture writes have already been submitted to `queue` and
+/// textures marked for destruction have been freed.
+pub(crate) fn sync_textures_and_skip_present(
+    render_state: &RenderState,
+    shadow: &mut crate::recovery::TextureShadow,
+    restore_textures: &mut bool,
+    textures_delta: &mut epaint::textures::TexturesDelta,
+    compositor: Option<&Arc<dyn crate::FrameCompositor>>,
+    can_present: bool,
+    capture: bool,
+) -> bool {
+    sync_textures_and_skip_present_with(
+        shadow,
+        restore_textures,
+        textures_delta,
+        compositor,
+        can_present,
+        capture,
+        |id, delta| render_state.renderer.write().update_texture(&render_state.device, &render_state.queue, id, delta),
+        || {
+            render_state.queue.submit([]);
+        },
+        |id| render_state.renderer.write().free_texture(id),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn sync_textures_and_skip_present_with(
+    shadow: &mut crate::recovery::TextureShadow,
+    restore_textures: &mut bool,
+    textures_delta: &mut epaint::textures::TexturesDelta,
+    compositor: Option<&Arc<dyn crate::FrameCompositor>>,
+    can_present: bool,
+    capture: bool,
+    update_texture: impl FnMut(epaint::TextureId, &epaint::ImageDelta),
+    submit_queue: impl FnOnce(),
+    free_texture: impl FnMut(&epaint::TextureId),
+) -> bool {
+    upload_textures_with(shadow, restore_textures, textures_delta, update_texture);
+    if !can_present {
+        if let Some(effect) = compositor {
+            effect.suspend();
+        }
+        if !capture {
+            // Submit staged texture writes before destroying any freed texture.
+            submit_queue();
+            free_textures_with(shadow, textures_delta, free_texture);
+            return true;
+        }
+    }
+    false
 }
 
 /// Records the outcome of a configure in the surface's `config_failed` flag: a refused one

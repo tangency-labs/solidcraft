@@ -804,6 +804,47 @@ fn least_crossing_sine(
     Ok((least.is_finite() && least > 0.0).then_some(least))
 }
 
+/// How far across itself the intersection of `s1` and `s2` is known at a point `centre`,
+/// each surface known to `tolerance`: `tolerance / sin theta`, `theta` an enclosed lower
+/// bound of the angle between the two surfaces across a ball of radius `rho` about `centre`
+/// widened until the proved reach lies inside the ball. `None` where either surface has no
+/// analytic cone here, the surfaces are tangent or nearly so at `centre`, or an input is
+/// not finite.
+#[must_use]
+pub(crate) fn intersection_reach_at_point(
+    s1: &Surface,
+    s2: &Surface,
+    centre: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    if !(tolerance > 0.0
+        && tolerance.is_finite()
+        && centre.x.is_finite()
+        && centre.y.is_finite()
+        && centre.z.is_finite())
+    {
+        return None;
+    }
+    let sources = [ConeSource::of(s1, false), ConeSource::of(s2, false)];
+    if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
+        return None;
+    }
+    let mut rho = 4.0 * tolerance;
+    for _ in 0..REACH_WINDOWS {
+        let crossing = crossing_over_ball(&sources[0], &sources[1], centre, rho)?;
+        let sine = det::sin(crossing.theta) * (1.0 - gamma(4));
+        if !(sine.is_finite() && sine > 0.0) {
+            return None;
+        }
+        let reach = tolerance / sine * (1.0 + gamma(4));
+        if reach <= rho {
+            return Some(reach);
+        }
+        rho *= 4.0;
+    }
+    None
+}
+
 /// How far across itself the intersection curve `curve` of `s1` and `s2` is known over
 /// `interval`, each surface known to `tolerance`: tolerance / sin `theta`, `theta` an
 /// enclosed lower bound of the angle between the two surfaces wherever the exact curve
@@ -1482,5 +1523,33 @@ mod tests {
         };
         assert!(tube_within_band(&k, &plane, flat(1.5e-5), 0.0, 2e-5).unwrap());
         assert!(!tube_within_band(&k, &plane, flat(2.5e-5), 0.0, 2e-5).unwrap());
+    }
+
+    /// #31831: a Viviani-style cylinder shifted slightly past a sphere's pole crosses the
+    /// sphere nearly tangentially at the equator, so whole-curve reach is unbounded, yet right
+    /// at the sphere pole the two surfaces meet orthogonally (`reach ≈ tol`).
+    #[test]
+    fn intersection_reach_at_point_is_local_at_sphere_pole() {
+        let mut k = Kernel::default();
+        let sphere_brep = api::create_sphere(&mut k, Point3::ZERO, 10_000.0).unwrap();
+        let sphere = of_kind(&sphere_brep, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let cyl_brep = api::create_cylinder(
+            &mut k,
+            Point3::new(5_000.0 + 2e-5, 0.0, -11_000.0),
+            5_000.0,
+            22_000.0,
+        )
+        .unwrap();
+        let cyl = of_kind(&cyl_brep, |s| matches!(s, SurfaceKind::Cone(_)));
+        let tol = 1e-5;
+        let reach = intersection_reach_at_point(&sphere, &cyl, Vec3::new(0.0, 0.0, 10_000.0), tol)
+            .expect("orthogonal at sphere pole");
+        assert!(reach >= tol && reach < 1.01 * tol, "reach={reach}");
+        // At the equator tangency point (10_000, 0, 0) the surfaces are tangent -> None.
+        let eq = intersection_reach_at_point(&sphere, &cyl, Vec3::new(10_000.0, 0.0, 0.0), tol);
+        assert!(
+            eq.is_none(),
+            "expected unbounded at equator tangency, got {eq:?}"
+        );
     }
 }

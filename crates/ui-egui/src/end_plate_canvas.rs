@@ -433,9 +433,9 @@ fn label_rect(d: &Dim, view: &View) -> Rect {
 }
 
 /// How far `p` is from the segment `a`–`b` on screen (the kernel's
-/// [`pixel_segment_distance`](solidcraft_kernel::services::forms_view_queries::pixel_segment_distance)).
+/// [`pixel_segment_distance`](solidcraft_kernel::form_maths::pixel_segment_distance)).
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    solidcraft_kernel::services::forms_view_queries::pixel_segment_distance(p.into(), a.into(), b.into())
+    solidcraft_kernel::form_maths::pixel_segment_distance(p.into(), a.into(), b.into())
 }
 
 /// What `at` (screen) is on: a dimension's value, then a hole (the last drawn first), then a

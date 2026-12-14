@@ -1060,6 +1060,12 @@ pub struct Stitch<'c> {
     /// When true, vertex/edge matching uses `tol_3d` directly instead of widening to
     /// `max(tol_3d, tol_a + tol_b)` (for sweeps whose walls and caps share exact curves).
     pub(crate) strict_tolerance: bool,
+    /// Not upstream: a pair of vertices within their two tolerances added and not within
+    /// `tol_3d`, where an edge longer than its own tolerance runs from the place of one to the
+    /// place of the other, is not glued (`edge_joins`; default `FALSE`, and only where small
+    /// edges are not squeezed). For sheets that are each the image of a face of one valid
+    /// body (the offset executive's), whose vertices an edge joins are two by construction.
+    pub(crate) keep_edge_ends: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1319,11 +1325,15 @@ impl<'c> Stitch<'c> {
                 }
             }
         }
+        // (not upstream: the faces' bounds the covers take, worked out ahead beside each other
+        // on the B-rep as the covers start; a cover takes one only where its edge's tolerance
+        // and fit are still those it was taken at, so it takes the bound it would work out)
+        let mut ahead = crate::topology::edgeuse::p3::JoinedBoundsAhead::new(k, b, &edges);
         // (a cover that fails keeps the raises it made before the failure, each to a proved
         // bound, and leaves the rest as upstream leaves it)
         for (e, faces) in &edges {
             ignored(crate::topology::edgeuse::p3::cover_joined_faces(
-                k, b, *e, faces,
+                k, b, *e, faces, &mut ahead,
             ))?;
         }
         outcome
@@ -1436,6 +1446,7 @@ impl<'c> Stitch<'c> {
             making_manifold_solid: true,
             remove_laminar_slivers: false,
             strict_tolerance: false,
+            keep_edge_ends: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }
