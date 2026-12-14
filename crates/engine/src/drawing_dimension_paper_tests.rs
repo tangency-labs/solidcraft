@@ -27,6 +27,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         decimals: 2,
         override_text: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
         tolerance: None,
         last_good: None,
@@ -1516,4 +1517,65 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     let on = paper_group(&d, &parallel, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
+}
+
+/// A length, an angle and a diameter, each with what it measures and its text.
+fn gap_cases() -> Vec<(DimensionKind, Vec<[f64; 2]>, &'static str)> {
+    vec![
+        (length(LinearDirection::Horizontal), vec![[0.0, 0.0], [40.0, 0.0]], "40.00"),
+        (
+            DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false },
+            vec![[0.0, 0.0], [30.0, 0.0], [0.0, 0.0], [20.0, 20.0]],
+            "45.00\u{b0}",
+        ),
+        (DimensionKind::Radial { edge: edge(), diameter: true }, vec![[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]], "\u{d8}12.00"),
+    ]
+}
+
+/// A dimension that sets no text gap draws item for item as one that sets the gap every dimension
+/// keeps, 1 mm, on each kind and in both text directions: a drawing saved before a dimension could
+/// set its own gap draws as it did (#32090).
+#[test]
+fn a_dimension_without_its_own_text_gap_draws_as_one_at_the_usual_gap() {
+    assert!(close(GAP_MM, 1.0) && close(SIZES.gap, 1.0), "the gaps every drawing was drawn with");
+    for (kind, points, text) in gap_cases() {
+        let r = read(&points, text);
+        let follows = dimension(kind, 10.0, TextPlace::Centred);
+        let own = Dimension { text_gap_mm: Some(1.0), ..follows.clone() };
+        for direction in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            let a = laid_as(&follows, &r, &view_at("1:1"), 0.0, direction).unwrap();
+            let b = laid_as(&own, &r, &view_at("1:1"), 0.0, direction).unwrap();
+            assert_eq!(a.group, b.group, "{text} {direction:?}");
+            assert_eq!(a.layout, b.layout, "{text} {direction:?}");
+        }
+    }
+}
+
+/// A dimension's own text gap never moves its extension lines: they keep their gap from what they
+/// measure, on each kind and in both text directions. Above an unbroken line only the text moves,
+/// by the gap's change (#32090).
+#[test]
+fn a_dimensions_text_gap_moves_its_text_and_never_its_extension_lines() {
+    let extensions = |on: &OnPaper| on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).cloned().collect::<Vec<_>>();
+    for (kind, points, text) in gap_cases() {
+        let r = read(&points, text);
+        let at = |gap, direction| {
+            let d = Dimension { text_gap_mm: Some(gap), ..dimension(kind.clone(), 10.0, TextPlace::Centred) };
+            laid_as(&d, &r, &view_at("1:1"), 0.0, direction).unwrap()
+        };
+        for direction in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            assert_eq!(extensions(&at(1.0, direction)), extensions(&at(5.0, direction)), "{text} {direction:?}");
+        }
+    }
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let at = |gap| {
+        laid(&Dimension { text_gap_mm: Some(gap), ..dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred) }, &r, &view_at("1:1"))
+            .unwrap()
+    };
+    let (near, far) = (at(1.0), at(5.0));
+    assert_eq!(extensions(&near).len(), 2);
+    assert_eq!((&near.layout.lines, &near.layout.arrows), (&far.layout.lines, &far.layout.arrows));
+    assert_eq!(near.layout.painted_dimension_lines, far.layout.painted_dimension_lines);
+    let (a, b) = (near.layout.text_boxes[0], far.layout.text_boxes[0]);
+    assert!(a.iter().zip(&b).all(|(p, q)| close(q.x, p.x) && close(q.y, p.y + 4.0)), "4 mm higher: {a:?} {b:?}");
 }

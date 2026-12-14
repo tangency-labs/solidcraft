@@ -89,6 +89,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_gap_mm: None,
             length_format: None,
         })]);
     }
@@ -134,6 +135,49 @@ fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
     for hostile in [json!("7"), json!([7.0])] {
         assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
     }
+}
+
+/// A dimension saves its own gap between its text and its line (#32090) only when it sets one, and
+/// reads it back; an older dimension has no key. A gap outside 0.1 to 10 mm, one that isn't a
+/// number, and an ordinate set's are refused, from a file or an edit alike.
+#[test]
+fn a_dimensions_text_gap_is_saved_only_when_it_sets_one_and_kept_in_range() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("text_gap_mm").is_none(), "unset keeps the usual gap");
+    for gap in [0.1, 2.5, 10.0] {
+        let mut own = d.clone();
+        Arc::make_mut(&mut own.dimensions[0]).text_gap_mm = Some(gap);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["text_gap_mm"], json!(gap));
+        assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), own, "{gap} reads back");
+    }
+    let range = format!("damaged drawing: dimension {id}: its text gap is 0.1 to 10 mm");
+    for hostile in [json!(0.0), json!(0.09), json!(-1.0), json!(10.01)] {
+        assert_eq!(refused(&d, |v| dim(v, &id)["text_gap_mm"] = hostile.clone()), range, "{hostile}");
+    }
+    // A huge number may meet the file's number budget first; refused either way.
+    for hostile in [json!(1e300), json!("2"), json!([2.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_gap_mm"] = hostile.clone()), "read", "{hostile}");
+    }
+    // A file can't hold NaN or infinity, but an edit could ask for them.
+    for hostile in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut own = d.clone();
+        Arc::make_mut(&mut own.dimensions[0]).text_gap_mm = Some(hostile);
+        let why = own.validate().map_or_else(|e| e.to_string(), |()| "valid".into());
+        assert!(why.contains("its text gap is 0.1 to 10 mm"), "{hostile}: {why}");
+    }
+    let mut set = d.clone();
+    let ordinate = Arc::make_mut(&mut set.dimensions[0]);
+    ordinate.kind = DimensionKind::Ordinate {
+        origin: corner(&["F1:front|F1:bottom", "F1:front|F1:left"]),
+        targets: vec![corner(&["F1:front|F1:bottom", "F1:front|F1:right"])],
+        direction: LinearDirection::Horizontal,
+    };
+    set.validate().unwrap();
+    Arc::make_mut(&mut set.dimensions[0]).text_gap_mm = Some(2.0);
+    let why = set.validate().map_or_else(|e| e.to_string(), |()| "valid".into());
+    assert!(why.contains("an ordinate set's numbers stand at their leaders' ends"), "{why}");
 }
 
 /// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
@@ -399,6 +443,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -442,6 +487,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -499,6 +545,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -561,6 +608,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -614,6 +662,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_gap_mm: None,
             length_format: None,
         })]);
         d.validate().unwrap();
@@ -758,6 +807,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -1428,6 +1478,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
     })]);
     d.validate().unwrap();

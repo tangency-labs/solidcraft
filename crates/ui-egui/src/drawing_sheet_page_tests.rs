@@ -6613,6 +6613,30 @@ fn the_dimension_windows_apply_is_one_undo_step_and_ok_closes_it() {
     assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "Cancel closes the window");
 }
 
+/// The window's Gap to line can be changed (#32090): a gap picked from its list goes to the
+/// dimension through `drawing.dimension.edit` on Apply, one undo step, and the field then holds what
+/// was saved, so Apply again sends nothing.
+#[test]
+fn the_dimension_windows_gap_to_line_runs_the_edit() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    assert_eq!(dimension_record(&mut h, id).get("text_gap_mm"), None, "the usual gap, saved as no key");
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "dimension_window:gap:arrow"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dimension_window:gap:preset:3"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["text_gap_mm"], json!(2.0), "the 2 mm preset");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "Apply keeps the window");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the field holds the gap saved: nothing left to apply");
+}
+
 /// A double-click on a one-line dimension text still edits it where it is drawn; on a text of
 /// several lines, which that box can't hold, it opens the Edit Dimension window (#32090).
 #[test]

@@ -371,6 +371,11 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// The gap between its text and its line on paper, in millimetres, when it sets its own
+    /// (#32090), 0.1 to 10 ([`super::TEXT_GAP_MM`]); otherwise the gap every dimension keeps. An
+    /// ordinate set has none: its numbers stand at their leaders' ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_gap_mm: Option<f64>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
     /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
     /// always a decimal.
@@ -604,6 +609,12 @@ impl Drawing {
         require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
             format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())
         })?;
+        // `contains` is false for NaN, so a gap that isn't a number is refused here too.
+        require(d.text_gap_mm.is_none_or(|gap| super::TEXT_GAP_MM.contains(&gap)), || {
+            format!("its text gap is {} to {} mm", super::TEXT_GAP_MM.start(), super::TEXT_GAP_MM.end())
+        })?;
+        let ordinate = matches!(d.kind, DimensionKind::Ordinate { .. });
+        require(!ordinate || d.text_gap_mm.is_none(), || "an ordinate set's numbers stand at their leaders' ends, never a text gap".into())?;
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;

@@ -1,7 +1,8 @@
 //! A dimension's Edit Dimension window (#32090): its text round the measured number (notes above and
-//! below the number's line, and the words before and after the number on it), its text height and
-//! its decimals, with a preview of the dimension as OK would leave it. Hosted like the revision
-//! table's window ([`super::table_window`]): the kit's centred card, in the app window it opened in.
+//! below the number's line, and the words before and after the number on it), its text height, the
+//! gap between its text and its line and its decimals, with a preview of the dimension as OK would
+//! leave it. Hosted like the revision table's window ([`super::table_window`]): the kit's centred
+//! card, in the app window it opened in.
 //!
 //! The state is apart from the looks: a [`Draft`] of the fields, the one `drawing.dimension.edit` it
 //! makes ([`command`]), and the preview, worked out again only when the draft or the design changes.
@@ -12,6 +13,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, TEXT_TOKENS, VALUE_TOKEN};
 use solidcraft_engine::doc::ids;
+use solidcraft_engine::drawing_dimension_paper::{self as paper, GAP_MM};
 
 use crate::drawing_sheet_page::Marks;
 use crate::{SolveApp, ui_kit};
@@ -23,7 +25,7 @@ const EDIT: &str = "drawing.dimension.edit";
 const PREVIEW_TOLERANCE_MM: f64 = 0.01;
 
 /// What the window can change, apart from how it shows it: the three parts of the dimension's text,
-/// its text height in millimetres and its decimals.
+/// its text height and the gap between its text and its line in millimetres, and its decimals.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Draft {
     /// Lines of notes above the number's line.
@@ -34,11 +36,18 @@ pub(super) struct Draft {
     /// Lines of notes below the number's line.
     pub(super) below: ui_kit::TokenText,
     pub(super) text_height: f64,
+    /// The gap between the text and its line: the usual one ([`GAP_MM`]) until [`Draft::with_gap`].
+    pub(super) gap: f64,
     /// A whole number of decimals; a field's in-between value rounds ([`whole_decimals`]).
     pub(super) decimals: f64,
 }
 
 impl Draft {
+    /// The draft with the gap `gap` between its text and its line.
+    fn with_gap(self, gap: f64) -> Draft {
+        Draft { gap, ..self }
+    }
+
     /// The draft of a dimension whose text is `text` (`{value}` alone when it has none of its own).
     fn of(text: &str, text_height: f64, decimals: u8) -> Draft {
         let lines: Vec<&str> = text.split('\n').collect();
@@ -52,7 +61,7 @@ impl Draft {
             }
             None => (part(&[]), part(lines.as_slice()), part(&[])),
         };
-        Draft { above, line, below, text_height, decimals: f64::from(decimals) }
+        Draft { above, line, below, text_height, gap: GAP_MM, decimals: f64::from(decimals) }
     }
 
     /// The dimension's text: the parts that hold anything, a line apart.
@@ -82,6 +91,9 @@ fn command(dimension: u64, saved: &Draft, draft: &Draft) -> Option<Value> {
     if draft.text_height.is_finite() && (draft.text_height - saved.text_height).abs() > 1e-9 {
         set.insert("text_height".into(), json!(draft.text_height));
     }
+    if draft.gap.is_finite() && (draft.gap - saved.gap).abs() > 1e-9 {
+        set.insert("text_gap_mm".into(), json!(draft.gap));
+    }
     (!set.is_empty()).then(|| json!({"dimension": ids::encode(dimension), "set": set}))
 }
 
@@ -97,8 +109,8 @@ struct Read {
 fn read(app: &SolveApp, dimension: u64) -> Option<Read> {
     let drawing = app.session.drawing("drawing.inspect").ok()?;
     let d = drawing.dimension(dimension).filter(|d| d.kind.takes_text())?;
-    let height = solidcraft_engine::drawing_dimension_paper::text_height_mm(drawing, d);
-    let saved = Draft::of(d.override_text.as_deref().unwrap_or(VALUE_TOKEN), height, d.decimals);
+    let height = paper::text_height_mm(drawing, d);
+    let saved = Draft::of(d.override_text.as_deref().unwrap_or(VALUE_TOKEN), height, d.decimals).with_gap(paper::text_gap_mm(d));
     Some(Read { saved, tolerance_decimals: dim::tolerance_decimals(d, app.session.doc.drawing_units(drawing)) })
 }
 
@@ -194,7 +206,6 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let context = layout::Context {
         id: egui::Id::new(("sc_drawing_dimension_window", open.dimension)),
         changed: open.draft != open.read.saved,
-        gap_mm: solidcraft_engine::drawing_dimension_paper::GAP_MM,
         tolerance_decimals: open.read.tolerance_decimals,
         preview,
         refused,
@@ -243,6 +254,7 @@ fn follow(draft: &mut Draft, was: &Draft, now: &Draft) {
     take(&mut draft.line, &was.line, &now.line);
     take(&mut draft.below, &was.below, &now.below);
     take(&mut draft.text_height, &was.text_height, &now.text_height);
+    take(&mut draft.gap, &was.gap, &now.gap);
     take(&mut draft.decimals, &was.decimals, &now.decimals);
 }
 
@@ -343,6 +355,19 @@ mod tests {
         }
         d.text_height = f64::NAN;
         assert_eq!(command(7, &saved, &d), Some(json!({"dimension": id, "set": {"decimals": 3}})));
+    }
+
+    /// A changed gap between the text and its line goes in the edit as `text_gap_mm`, alone; a gap
+    /// that isn't a number never does; a gap changed elsewhere reaches a draft that left it (#32090).
+    #[test]
+    fn the_command_holds_a_changed_gap() {
+        let saved = draft("{value}");
+        let id = ids::encode(7);
+        assert_eq!(command(7, &saved, &saved.clone().with_gap(2.5)), Some(json!({"dimension": id, "set": {"text_gap_mm": 2.5}})));
+        assert_eq!(command(7, &saved, &saved.clone().with_gap(f64::NAN)), None);
+        let mut d = saved.clone();
+        follow(&mut d, &saved, &saved.clone().with_gap(4.0));
+        assert_eq!(d, saved.clone().with_gap(4.0));
     }
 
     /// A change made elsewhere reaches each field the draft left as it was, and no other.

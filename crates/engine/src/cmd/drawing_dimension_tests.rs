@@ -489,6 +489,39 @@ fn an_edit_names_what_it_changed_and_the_same_again_changes_nothing() {
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80.0");
 }
 
+/// A dimension's own gap between its text and its line (#32090) is set as one undo step, kept
+/// through a save and reopen, and taken off by `null`. A gap of 0, below 0, over 10 mm or huge is
+/// refused in words that say the range, and the drawing stays as it was.
+#[test]
+fn an_edit_sets_a_dimensions_text_gap_and_refuses_one_out_of_range() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    let id = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let gap = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}))["record"].get("text_gap_mm").cloned();
+    assert_eq!(gap(&mut s), None, "a new dimension keeps the usual gap and saves no key");
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &id, json!({"text_gap_mm": 2.5}))["changed"], json!(["text_gap_mm"]));
+    assert_eq!((s.undo.len(), gap(&mut s)), (steps + 1, Some(json!(2.5))), "one undo step");
+    let mut opened = reopened(&mut s, drawing, "text-gap.sc");
+    assert_eq!(gap(&mut opened), Some(json!(2.5)), "kept through a save and reopen");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for bad in [json!(0.0), json!(-1.0), json!(10.01)] {
+        let p = json!({"dimension": id, "set": {"text_gap_mm": bad}});
+        let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains("its text gap is 0.1 to 10 mm"), "{p}: {e}");
+    }
+    // A huge number may meet the parameters' number budget first; refused either way.
+    for bad in [json!(1e300), json!("2.5")] {
+        assert!(s.execute(EDIT, &json!({"dimension": id, "set": {"text_gap_mm": bad}})).is_err(), "{bad}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "nothing refused was kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(gap(&mut s), None, "undo takes the gap off again");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(edit(&mut s, &id, json!({"text_gap_mm": null}))["changed"], json!(["text_gap_mm"]));
+    assert_eq!(gap(&mut s), None, "null keeps the usual gap again");
+}
+
 /// A radial dimension on a hole through the box is a diameter by default (its rim is two halves,
 /// each half a turn), and on a fillet's quarter arc a radius; as asked, the hole reads its radius,
 /// and an edit turns one into the other and back. It takes no direction, reading or side.

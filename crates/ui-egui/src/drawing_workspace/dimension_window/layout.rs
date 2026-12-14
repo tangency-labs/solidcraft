@@ -14,8 +14,6 @@ pub(super) struct Context<'a> {
     pub(super) id: egui::Id,
     /// Whether the draft differs from the dimension as it is.
     pub(super) changed: bool,
-    /// The gap between the text and its line, in millimetres: the same for every dimension for now.
-    pub(super) gap_mm: f64,
     pub(super) tolerance_decimals: Option<u8>,
     /// The dimension as the draft would draw it, or why its edit is refused; none before the first.
     pub(super) preview: Option<Result<&'a Marks, &'a str>>,
@@ -51,6 +49,8 @@ const SYMBOLS: [(&str, &str); 13] = [
 
 /// Text heights offered, in millimetres: ISO 3098's.
 const TEXT_HEIGHTS: [f64; 6] = [1.8, 2.5, 3.5, 5.0, 7.0, 10.0];
+/// Gaps between a text and its line offered, in millimetres: the usual 1 and a step either side.
+const GAPS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 /// Decimals offered: every count a dimension shows.
 const DECIMALS: [f64; 7] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 /// The most points a paper millimetre takes in the preview, so a short dimension isn't blown up.
@@ -107,16 +107,14 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
             .show(ui, &mut draft.text_height);
     });
     ui_kit::row(ui, tr("ui.drawing_dimension_window.gap"), |ui| {
-        // Every dimension keeps the one gap for now: shown, not changed.
-        let mut gap = context.gap_mm;
-        ui.add_enabled_ui(false, |ui| {
-            ui_kit::ValueCombo::new("dimension_window:gap", &[])
-                .suffix(" mm")
-                .decimals(1)
-                .width(width)
-                .hover(tr("ui.drawing_dimension_window.gap_fixed"))
-                .show(ui, &mut gap)
-        });
+        ui_kit::ValueCombo::new("dimension_window:gap", &GAPS)
+            .range(solidcraft_engine::doc::drawing::TEXT_GAP_MM)
+            .speed(0.05)
+            .suffix(" mm")
+            .decimals(1)
+            .width(width)
+            .hover(tr("ui.drawing_dimension_window.gap_hint"))
+            .show(ui, &mut draft.gap);
     });
     ui_kit::row(ui, tr("ui.drawing_dimension_window.precision"), |ui| {
         ui_kit::ValueCombo::new("dimension_window:decimals", &DECIMALS)
