@@ -2184,6 +2184,33 @@ fn linked_configurations_do_not_follow_a_row_made_again_after_undo() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A source that deletes the row a link selected is told apart from one that made the row again
+/// (a recycled id): Update Links used to call both "replaced". The link keeps its row and values.
+#[test]
+fn update_links_says_a_row_the_source_deleted_was_deleted() {
+    let dir = folder("configuration-deleted");
+    let file = dir.join("family.sc");
+    let (mut source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": long}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    assert_variant_length(&mut s, occurrence, 30.0);
+    run(&mut source, "config.row", json!({"name": "Long", "delete": true}));
+    run(&mut source, "file.save", json!({"path": file}));
+    let before = s.doc.clone();
+    let error = s.execute("component.update_links", &json!({"component": component})).unwrap_err().to_string();
+    assert!(error.contains("was deleted from the source design"), "{error}");
+    assert!(!error.contains("replaced"), "{error}");
+    assert_eq!(s.doc, before, "the link keeps its row and values");
+    assert_variant_length(&mut s, occurrence, 30.0);
+    // Break Link keeps the bodies and says the same in its warning about the history.
+    let broken = run(&mut s, "component.break_link", json!({"component": component}));
+    let warnings = broken["warnings"].to_string();
+    assert!(warnings.contains("was deleted from the source design") && !warnings.contains("replaced"), "{warnings}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
