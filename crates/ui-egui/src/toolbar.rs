@@ -4323,7 +4323,8 @@ mod header_report_tests {
 
         let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
         h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
-        for (width, height, checked) in [(1280, 720, true), (640, 480, false)] {
+        for (width, height, lang, checked) in [(1280, 720, "en", true), (640, 480, "de", false)] {
+            h.app.preferences.language = lang.into();
             h.call("ui.resize", json!({"width":width,"height":height}));
             run_file_row(&mut h.app, "file.export_step");
             h.frames(3);
