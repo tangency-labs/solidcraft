@@ -1146,6 +1146,11 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
     }
+    // Drive Joints in All-joints mode can drive several joints at once (#27124): coalesce into
+    // one Undo step so one Undo restores the whole mechanism pose.
+    if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::Drive { all_joints: true, .. })) {
+        prepared.coalesce_undo("Drive Joints");
+    }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     app.big_operation = true;
     let made = crate::hole_place::holes_made(&replies);
