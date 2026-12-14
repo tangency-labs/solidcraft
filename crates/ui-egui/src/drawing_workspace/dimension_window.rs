@@ -11,7 +11,7 @@
 //! Notes above and below stay in the dimension's own text, as lines round the line that holds
 //! `{value}`: the text is the one place they are kept, and the sheet draws it as it is.
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, TEXT_TOKENS, VALUE_TOKEN};
+use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, VALUE_TOKEN};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_dimension_paper::{self as paper, GAP_MM};
 use solidcraft_engine::geom::gdt::{self, Characteristic};
@@ -50,9 +50,11 @@ impl Draft {
     }
 
     /// The draft of a dimension whose text is `text` (`{value}` alone when it has none of its own).
+    /// Each part holds as a token what the dimension's text does: `{value}`, `{qty}` and each field
+    /// its sheet has ([`dim::is_text_token`]).
     fn of(text: &str, text_height: f64, decimals: u8) -> Draft {
         let lines: Vec<&str> = text.split('\n').collect();
-        let part = |lines: &[&str]| ui_kit::TokenText::new(&lines.join("\n"), TEXT_TOKENS, MAX_TEXT_BYTES);
+        let part = |lines: &[&str]| ui_kit::TokenText::ruled(&lines.join("\n"), dim::is_text_token, MAX_TEXT_BYTES);
         let (above, line, below) = match lines.iter().position(|line| dim::text_shows_value(line)) {
             Some(at) => {
                 let (above, rest) = lines.split_at(at);
@@ -319,6 +321,7 @@ fn reason(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_engine::doc::drawing::dimension::TEXT_TOKENS;
 
     fn draft(text: &str) -> Draft {
         Draft::of(text, 3.5, 2)
@@ -384,5 +387,19 @@ mod tests {
         let now = Draft::of("{value} TYP", 5.0, 1);
         follow(&mut d, &was, &now);
         assert_eq!((d.line.text(), d.text_height, d.decimals), ("{value} TYP", 5.0, 4.0));
+    }
+
+    /// A field of its sheet the text names is a token in the window's fields as `{value}` is
+    /// (#32090), so it shows as a chip and goes whole. A name its sheet has no field for stays
+    /// words, which the edit then refuses, naming it; doubled braces stay words.
+    #[test]
+    fn a_field_the_text_names_is_a_token_like_the_number() {
+        let d = draft("DWG {drawing.number}\n{value} ({sheet.name}) {{sheet.name}}");
+        assert_eq!(d.above.spans(), [std::ops::Range { start: 4, end: 20 }]);
+        assert_eq!(d.line.spans(), [0..7, 9..21]);
+        assert_eq!(draft("{value} {sheet.nmber}").line.spans(), [std::ops::Range { start: 0, end: 7 }], "no such field: words");
+        let mut line = d.line.clone();
+        egui::TextBuffer::delete_char_range(&mut line, egui::text::CharIndex(12)..egui::text::CharIndex(13));
+        assert_eq!(line.text(), "{value} () {{sheet.name}}", "a deletion inside the field takes it whole");
     }
 }

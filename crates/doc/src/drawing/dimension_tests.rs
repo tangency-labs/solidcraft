@@ -1607,3 +1607,74 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
+
+/// A dimension's text may name a field of its sheet as `{source.key}` (#32090), checked by the one
+/// rule a note's fields are ([`fields::sheet_field`]): a key its source lacks, a source no text on a
+/// sheet reads (a placed symbol's prompt, a table's row) and a source there is none of are refused,
+/// naming it, and so is a drawing whose file holds one. A name with no dot is refused as before.
+#[test]
+fn a_dimensions_text_names_only_fields_its_sheet_has() {
+    for (name, why) in [
+        ("sheet.nmber", "the sheet has no field `nmber`"),
+        ("sheet.", "the sheet has no field ``"),
+        ("drawing.properties.", "the drawing has no field `properties.`"),
+        ("prompt.size", "not `prompt`"),
+        ("row.qty", "not `row`"),
+        ("part.name", "not `part`"),
+    ] {
+        let text = format!("{{value}} {{{name}}}");
+        let e = text_pieces(&text).unwrap_err();
+        assert!(e.contains(&format!("`{{{name}}}` is not something a dimension's text can show")) && e.contains(why), "{text}: {e}");
+        assert!(!is_text_token(name), "{name}");
+    }
+    assert!(text_pieces("{count} {value}").unwrap_err().contains("`{count}` is not something a dimension's text can show"));
+    let (d, [linear, ..]) = measured();
+    let id = ids::encode(linear);
+    let why = refused(&d, |v| dim(v, &id)["override_text"] = json!("{value} {sheet.nmber}"));
+    assert!(why.contains(&id) && why.contains("the sheet has no field `nmber`"), "{why}");
+}
+
+/// The fields a dimension's text names are written in as its sheet reads them
+/// ([`text_with_fields`]), the rest kept a template: `{value}` and `{qty}` still fill after, a
+/// value's braces stay braces and doubled braces stay words. Not written in, a field reads `?`, as
+/// an uncounted `{qty}` does. [`text_fields`] lists them for the sheet's values to read.
+#[test]
+fn a_dimensions_text_writes_in_the_fields_it_names() {
+    let read = |source: FieldSource, key: &str| match (source, key) {
+        (FieldSource::Sheet, "number") => "2".to_owned(),
+        (FieldSource::Drawing, "number") => "D-{7}".to_owned(),
+        _ => String::new(),
+    };
+    let text = "SHEET {sheet.number} {{sheet.number}}\n{qty}× {value} ({drawing.number})";
+    let filled = text_with_fields(text, read);
+    assert_eq!(filled, "SHEET 2 {{sheet.number}}\n{qty}× {value} (D-{{7}})");
+    assert_eq!(text_shown(&text_with_quantity(&filled, Some(3)), Some("Ø6.00")), "SHEET 2 {sheet.number}\n3× Ø6.00 (D-{7})");
+    assert_eq!(text_shown(text, Some("6")), "SHEET ? {sheet.number}\n?× 6 (?)", "nothing written in");
+    assert_eq!(text_with_quantity(text, Some(3)), "SHEET {sheet.number} {{sheet.number}}\n3× {value} ({drawing.number})", "a count keeps the fields");
+    let field = |source, key: &str| Part::Field { source, key: key.into(), format: Default::default() };
+    assert_eq!(text_fields(text), Content(vec![field(FieldSource::Sheet, "number"), field(FieldSource::Drawing, "number")]));
+    assert_eq!(text_fields("{value} {{sheet.number}}"), Content::default());
+    assert_eq!(text_fields("{value} {sheet.nmber}"), Content::default(), "a text that can't be read names none");
+    for name in ["value", "qty", "sheet.number", "drawing.name", "component.material", "component.properties.Finish", "revision.revision"] {
+        assert!(is_text_token(name), "{name}");
+    }
+    assert!(!text_shows_value("{sheet.number}"), "a field alone still hides the number");
+}
+
+/// A dimension whose text names something only a newer build knows sets that dimension aside
+/// (#32090): the drawing still opens, says what it couldn't read, and saves the dimension back as
+/// it was. So this build reads a text naming a field a later build adds.
+#[test]
+fn a_newer_dimension_text_is_set_aside_and_kept() {
+    let (d, [linear, ..]) = measured();
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["override_text"] = json!("{value} {sheet.future_key}");
+    assert!(Drawing::from_value(future.clone()).is_err(), "this build's own file refuses a name it doesn't know");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_value(future.clone()).unwrap_or_else(|why| panic!("{why}"));
+    assert!(opened.dimension(linear).is_none(), "the dimension is set aside");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    let saved: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+    assert_eq!(saved["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}

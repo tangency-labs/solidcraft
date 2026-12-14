@@ -85,7 +85,10 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use solidcraft_geom::cell::{Content, Part, Source as FieldSource};
+
 use super::coverage::{edge_makers, face_maker};
+use super::fields;
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
@@ -221,7 +224,8 @@ pub const QUANTITY_TOKEN: &str = "{qty}";
 /// The names of the tokens a dimension's text can hold, as a template field takes them: `value`
 /// ([`VALUE_TOKEN`]), `qty` ([`QUANTITY_TOKEN`]), then each GD&T characteristic's symbol (#32090),
 /// by the name a feature control frame saves it under, in [`Characteristic::ALL`]'s order
-/// ([`symbol_name`]).
+/// ([`symbol_name`]). A field's name (`sheet.number`) is no fixed name: [`is_text_token`] checks it,
+/// and takes these too.
 pub const TEXT_TOKENS: &[&str] = &[
     "value",
     "qty",
@@ -324,6 +328,12 @@ pub fn readable(shown: &str) -> String {
     out
 }
 
+/// Whether `{name}` is a token a dimension's text can hold: `value`, `qty`, a field the notes on its
+/// sheet can read, written `source.key` ([`fields::sheet_field`]), or a GD&T symbol's name.
+pub fn is_text_token(name: &str) -> bool {
+    piece_named(name).is_ok()
+}
+
 /// The text a dimension keeps for `template`: none (its number, measured) for an empty one or
 /// `{value}` alone, which say nothing the number doesn't, else the template as it is.
 pub fn own_text(template: &str) -> Option<&str> {
@@ -331,19 +341,42 @@ pub fn own_text(template: &str) -> Option<&str> {
 }
 
 /// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, the measured
-/// number, the hole's count, or a GD&T symbol.
+/// number, the hole's count, a field of its sheet by its name as written (`sheet.number`), or a
+/// GD&T symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TextPiece {
     Words(String),
     Value,
     Quantity,
+    Field { source: FieldSource, name: String },
     Symbol(Characteristic),
 }
 
+/// The piece `{name}` is, or why a dimension's text can't hold it.
+fn piece_named(name: &str) -> std::result::Result<TextPiece, String> {
+    let refused = |why: &str| format!("`{{{name}}}` is not something a dimension's text can show: {why}");
+    match name {
+        "value" => Ok(TextPiece::Value),
+        "qty" => Ok(TextPiece::Quantity),
+        // A field, as a note on its sheet reads it; refused naming the source or key it lacks.
+        _ if name.contains('.') => match fields::sheet_field(name) {
+            Ok((source, _)) => Ok(TextPiece::Field { source, name: name.to_owned() }),
+            Err(why) => Err(refused(&why)),
+        },
+        _ => symbol_named(name).map(TextPiece::Symbol).ok_or_else(|| {
+            refused(
+                "`{value}` is its measured number, `{qty}` its hole's count, `{source.key}` a field of its sheet, \
+                 `{straightness}` to `{total_runout}` a GD&T symbol by its feature control frame's name",
+            )
+        }),
+    }
+}
+
 /// A dimension's text read as a template: `{value}` is the measured number, `{qty}` the count of
-/// the hole it measures, `{flatness}` and the other names of [`TEXT_TOKENS`] a GD&T symbol, `{{` and
-/// `}}` are a brace each, everything else is itself. A brace on its own, or a name in braces that
-/// isn't one of [`TEXT_TOKENS`], is refused, saying which.
+/// the hole it measures, `{source.key}` a field of its sheet as its notes read it (`{sheet.number}`),
+/// `{flatness}` and the other GD&T names of [`TEXT_TOKENS`] a symbol, `{{` and `}}` are a brace
+/// each, everything else is itself. A brace on its own, or a name in braces it can't show, is
+/// refused, saying which.
 fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
     let mut pieces = Vec::new();
     let mut words = String::new();
@@ -358,19 +391,7 @@ fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
             return Err("a `}` on its own: write `}}` for a brace".into());
         } else {
             let end = tail.find('}').ok_or("a `{` on its own: write `{{` for a brace, or `{value}` for the measured number")?;
-            let piece = match &tail[1..end] {
-                "value" => TextPiece::Value,
-                "qty" => TextPiece::Quantity,
-                name => match symbol_named(name) {
-                    Some(symbol) => TextPiece::Symbol(symbol),
-                    None => {
-                        return Err(format!(
-                            "`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number, `{{qty}}` its hole's count, \
-                             `{{straightness}}` to `{{total_runout}}` a GD&T symbol by its feature control frame's name"
-                        ));
-                    }
-                },
-            };
+            let piece = piece_named(&tail[1..end])?;
             if !words.is_empty() {
                 pieces.push(TextPiece::Words(std::mem::take(&mut words)));
             }
@@ -392,9 +413,9 @@ pub fn text_shows_value(text: &str) -> bool {
 }
 
 /// `text` as a dimension shows it, with `number` where it says `{value}` (a question mark while
-/// there is nothing measured to show), a question mark where it says `{qty}` and no count was
-/// written in ([`text_with_quantity`]), and each GD&T symbol as its mark ([`shown_pieces`]). A text
-/// that can't be read as a template is shown as typed.
+/// there is nothing measured to show), a question mark where it says `{qty}` or names a field
+/// and nothing was written in ([`text_with_quantity`], [`text_with_fields`]), and each GD&T
+/// symbol as its mark ([`shown_pieces`]). A text that can't be read as a template is shown as typed.
 pub fn text_shown(text: &str, number: Option<&str>) -> String {
     match text_pieces(text) {
         Ok(pieces) => shown_text(&pieces, number),
@@ -411,11 +432,53 @@ fn shown_text(pieces: &[TextPiece], number: Option<&str>) -> String {
         match piece {
             TextPiece::Words(words) => out.extend(words.chars().map(unmarked)),
             TextPiece::Value => out.push_str(number.unwrap_or("?")),
-            TextPiece::Quantity => out.push('?'),
+            TextPiece::Quantity | TextPiece::Field { .. } => out.push('?'),
             TextPiece::Symbol(symbol) => out.push(symbol_mark(*symbol)),
         }
     }
     out
+}
+
+/// The fields `text` names, as a cell's content holds them, in order: what a sheet's fields are read
+/// for ([`fields::Values`]). Empty for a text that names none or can't be read.
+pub fn text_fields(text: &str) -> Content {
+    let field = |piece: TextPiece| match piece {
+        TextPiece::Field { source, name } => Some(Part::Field { source, key: field_key(&name).to_owned(), format: Default::default() }),
+        _ => None,
+    };
+    Content(text_pieces(text).map(|pieces| pieces.into_iter().filter_map(field).collect()).unwrap_or_default())
+}
+
+/// `text` with each field it names written in as `read` gives it (its source and key), the rest
+/// kept as a template, so `{value}` and `{qty}` are still filled after. A text that can't be read
+/// as a template is kept as it is.
+pub fn text_with_fields(text: &str, read: impl Fn(FieldSource, &str) -> String) -> String {
+    let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
+    rewritten(&pieces, |piece| match piece {
+        TextPiece::Field { source, name } => Some(read(*source, field_key(name))),
+        _ => None,
+    })
+}
+
+/// A field's key, from its name as a text writes it (`sheet.number`: `number`).
+fn field_key(name: &str) -> &str {
+    name.split_once('.').map_or("", |(_, key)| key)
+}
+
+/// `pieces` written back as a template, with each piece `fill` gives words for written in as those
+/// very words: the one way a text is filled in part ([`text_with_quantity`], [`text_with_fields`]).
+fn rewritten(pieces: &[TextPiece], fill: impl Fn(&TextPiece) -> Option<String>) -> String {
+    let piece = |piece: &TextPiece| match fill(piece) {
+        Some(words) => text_literal(&words),
+        None => match piece {
+            TextPiece::Words(words) => text_literal(words),
+            TextPiece::Value => VALUE_TOKEN.to_owned(),
+            TextPiece::Quantity => QUANTITY_TOKEN.to_owned(),
+            TextPiece::Field { name, .. } => format!("{{{name}}}"),
+            TextPiece::Symbol(symbol) => format!("{{{}}}", symbol_name(*symbol)),
+        },
+    };
+    pieces.iter().map(piece).collect()
 }
 
 /// Whether `text` shows the count of the hole it measures somewhere ([`QUANTITY_TOKEN`]).
@@ -429,15 +492,7 @@ pub fn text_shows_quantity(text: &str) -> bool {
 pub fn text_with_quantity(text: &str, count: Option<usize>) -> String {
     let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
     let count = count.map_or_else(|| "?".to_owned(), |n| n.to_string());
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            TextPiece::Words(words) => text_literal(words),
-            TextPiece::Value => VALUE_TOKEN.to_owned(),
-            TextPiece::Quantity => count.clone(),
-            TextPiece::Symbol(symbol) => format!("{{{}}}", symbol_name(*symbol)),
-        })
-        .collect()
+    rewritten(&pieces, |piece| (*piece == TextPiece::Quantity).then(|| count.clone()))
 }
 
 /// `text` written so that a template reads it back as these very characters: each brace doubled.
@@ -513,6 +568,21 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
+}
+
+/// A dimension of a drawing a newer build saved, read only when this build can read its text too:
+/// one whose text names a token or a field only a newer build knows is set aside whole, as a record
+/// with a field this build doesn't know is ([`super::newer`]), and the rest of the drawing opens.
+pub(super) struct Readable(pub(super) Dimension);
+
+impl<'de> Deserialize<'de> for Readable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let d = Dimension::deserialize(deserializer)?;
+        if let Some(text) = &d.override_text {
+            text_pieces(text).map_err(serde::de::Error::custom)?;
+        }
+        Ok(Readable(d))
+    }
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
@@ -1664,8 +1734,15 @@ impl Document {
     /// design's) has them now: what each measures found again by name, measured on its view, and
     /// the text it shows. A body is looked up and its edge names worked out once for the call,
     /// however many dimensions name it; a body none names isn't touched. `Err` only for an id the
-    /// drawing doesn't have, or a damaged record.
+    /// drawing doesn't have, or a damaged record. A field a text names reads `?`: the sheet's fields
+    /// are read where the design's other files are ([`Document::resolve_dimensions_with`]).
     pub fn resolve_dimensions(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
+        self.resolve_dimensions_with(model, drawing, wanted, &BTreeMap::new())
+    }
+
+    /// [`Document::resolve_dimensions`], each dimension in `texts` showing that text in place of its
+    /// own: its own with its sheet's fields written in ([`text_with_fields`]).
+    pub fn resolve_dimensions_with(&self, model: &Model, drawing: &Drawing, wanted: &[u64], texts: &BTreeMap<u64, String>) -> Result<Vec<Resolved>> {
         let units = self.drawing_units(drawing);
         let number = drawing.dimension_number_format(units);
         let mut lookup = Lookup::new(self, model);
@@ -1674,7 +1751,8 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units, d.length_format.unwrap_or(drawing.length_format), number))
+                let format = d.length_format.unwrap_or(drawing.length_format);
+                Ok(lookup.resolve(d, texts.get(id).map(String::as_str), &basis, units, format, number))
             })
             .collect()
     }
@@ -2034,7 +2112,8 @@ impl<'a> Lookup<'a> {
         counted
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
+    /// `d` as the model has it now, showing `text` (its own with its fields written in) when given.
+    fn resolve(&mut self, d: &Dimension, text: Option<&str>, basis: &Plane, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
         let (status, found) = match self.measure(d, basis) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
@@ -2045,13 +2124,14 @@ impl<'a> Lookup<'a> {
         };
         // `{qty}` is counted only for a text that shows it; one that can't be counted reads `?` and
         // says why, as a number that can't be measured does.
-        let quantity = d.override_text.as_deref().filter(|text| text_shows_quantity(text)).map(|_| self.quantity(d));
+        let own = text.or(d.override_text.as_deref());
+        let quantity = own.filter(|text| text_shows_quantity(text)).map(|_| self.quantity(d));
         let status = match (status, &quantity) {
             (Status::Ok | Status::Overridden, Some(Err(why))) => Status::Failed(format!("its quantity can't be counted: {why}")),
             (status, _) => status,
         };
-        let filled = quantity.as_ref().zip(d.override_text.as_deref()).map(|(count, text)| text_with_quantity(text, count.as_ref().ok().copied()));
-        let template = filled.as_deref().or(d.override_text.as_deref());
+        let filled = quantity.as_ref().zip(own).map(|(count, text)| text_with_quantity(text, count.as_ref().ok().copied()));
+        let template = filled.as_deref().or(own);
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);

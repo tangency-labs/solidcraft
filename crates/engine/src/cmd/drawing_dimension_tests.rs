@@ -6138,3 +6138,65 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
         assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
     }
 }
+
+/// Whether a dimension's group (as JSON) sets each of `lines` on paper, whatever runs set them and
+/// in whatever order its lines come, and no token or `?` besides.
+fn sets_lines(group: &Value, lines: &[&str]) -> bool {
+    let words: String = group["items"].as_array().into_iter().flatten().filter_map(|item| item["text"].as_str()).collect::<String>().replace(' ', "");
+    lines.iter().all(|line| words.contains(&line.replace(' ', ""))) && !words.contains(['{', '}', '?'])
+}
+
+/// A field of its sheet a dimension's text names (#32090), `{sheet.name}` and `{drawing.number}`
+/// here, reads as a note on that sheet reads it: in inspect's text, on the sheet and in an edit's
+/// preview, and it follows a change of the sheet's name and of the drawing's part number. The
+/// template is what is saved. (With parameters as a field source, the same for `{value}` beside a
+/// parameter's field, following the parameter's edit.)
+#[test]
+fn a_dimensions_text_shows_the_fields_of_its_sheet_and_follows_them() {
+    let (mut s, view) = holed_front_view();
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
+    let added = add(&mut s, view, json!({"radial": {"edge": hole}}));
+    run(&mut s, "drawing.properties.set", json!({"key": "part_number", "value": "D-2"}));
+    let text = "DWG {drawing.number}\n{value} ({sheet.name})";
+    let p = json!({"dimension": added["dimension"], "set": {"override_text": text}});
+    let request: EditParams = crate::schema::read(EDIT, &p).unwrap();
+    let preview = edit_preview_scene(&s, &request).unwrap_or_else(|e| panic!("edit_preview_scene: {e}"));
+    let previewed = serde_json::to_value(&preview.groups[0]).unwrap();
+    assert!(sets_lines(&previewed, &["DWG D-2", "Ø12.00 (Sheet 1)"]), "the preview reads the fields: {previewed}");
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &added["dimension"], json!({"override_text": text}))["changed"], json!(["override_text"]));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("DWG D-2\nØ12.00 (Sheet 1)")), "{read}");
+    assert_eq!(read["record"]["override_text"], text, "the template is what is saved");
+    let drawn = lines_of(&sheet_now(&s), &added).unwrap_or_else(|| panic!("{added} isn't drawn"));
+    assert!(sets_lines(&drawn, &["DWG D-2", "Ø12.00 (Sheet 1)"]), "the sheet reads the fields: {drawn}");
+
+    // The sheet renamed and the part number changed: the text follows both, on paper too.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "name": "Plan"}));
+    run(&mut s, "drawing.properties.set", json!({"key": "part_number", "value": "D-3"}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": added["dimension"]}))["text"], "DWG D-3\nØ12.00 (Plan)");
+    let drawn = lines_of(&sheet_now(&s), &added).unwrap_or_else(|| panic!("{added} isn't drawn"));
+    assert!(sets_lines(&drawn, &["DWG D-3", "Ø12.00 (Plan)"]), "{drawn}");
+}
+
+/// A field its sheet doesn't have is refused by edit, add and an edit's preview alike, naming the
+/// key or the source (#32090), and changes nothing.
+#[test]
+fn a_field_its_sheet_doesnt_have_is_refused_naming_it() {
+    let (mut s, view) = holed_front_view();
+    let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
+    let added = add(&mut s, view, json!({"radial": {"edge": hole.clone()}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (text, why) in [("{value} {sheet.nmber}", "the sheet has no field `nmber`"), ("{value} {prompt.size}", "not `prompt`")] {
+        let p = json!({"dimension": added["dimension"], "set": {"override_text": text}});
+        let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains("is not something a dimension's text can show") && e.contains(why), "{text}: {e}");
+        let request: EditParams = crate::schema::read(EDIT, &p).unwrap();
+        let previewed = edit_preview_scene(&s, &request).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("previewed: {p}"));
+        assert_eq!(previewed, e, "{text}");
+        let e = refused(&mut s, json!({"view": ids::encode(view), "kind": {"radial": {"edge": hole.clone()}}, "override_text": text}));
+        assert!(e.contains(why), "{text}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refused text changes nothing");
+}

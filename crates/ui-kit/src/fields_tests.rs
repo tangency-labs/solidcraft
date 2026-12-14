@@ -2644,3 +2644,18 @@ fn arrow_keys_step_over_a_token() {
     field.at(3, 3, vec![]);
     assert_eq!(field.caret(), Some((1, 1)), "a caret put inside goes to the nearer edge");
 }
+
+/// A token text can take its names by a rule (#32090): a template's fields can't be listed, so each
+/// name the rule takes is a token, and only those. A name ends at the next brace, which must close
+/// it, and doubled braces stay words. Equal texts are equal however their tokens are told.
+#[test]
+fn a_ruled_token_text_takes_each_name_its_rule_takes() {
+    let dotted = |name: &str| name == "value" || name.starts_with("sheet.");
+    let text = TokenText::ruled("{value} {sheet.number} {other} {sheet.{x}} {{sheet.name}}", dotted, 1024);
+    assert_eq!(text.spans(), [0..7, 8..22]);
+    let mut taken = text.clone();
+    egui::TextBuffer::delete_char_range(&mut taken, egui::text::CharIndex(12)..egui::text::CharIndex(13));
+    assert_eq!(taken.text(), "{value}  {other} {sheet.{x}} {{sheet.name}}", "a deletion inside a field takes it whole");
+    assert_eq!(TokenText::ruled("{value}", dotted, 1024), TokenText::new("{value}", TEMPLATE_TOKENS, 1024));
+    assert_eq!(TokenText::ruled("{sheet.number}", dotted, 5).text(), "", "the cap falls before the field it would split");
+}

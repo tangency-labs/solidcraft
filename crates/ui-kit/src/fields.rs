@@ -2893,22 +2893,59 @@ pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, row
 }
 
 /// A template text for [`token_text_area`]. `{name}` is a token for each name the caller gives
-/// (a dimension's `{value}`, `{qty}`), and `{{` and `}}` are literal braces, as the template
-/// reads them. Every edit egui makes goes through this buffer: typing, Backspace and Delete, word
-/// deletes, cut, paste, middle-click paste, input methods and undo. So each keeps tokens whole: a
-/// deletion that touches a token takes all of it, and text put inside one goes after it. The text
-/// never grows past `max_bytes` (the template's cap); an insert that would pass it is cut before
-/// any token it would split.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// (a dimension's `{value}`, `{qty}`), or each name the caller's rule takes (its fields, such as
+/// `{sheet.number}`), and `{{` and `}}` are literal braces, as the template reads them. Every edit
+/// egui makes goes through this buffer: typing, Backspace and Delete, word deletes, cut, paste,
+/// middle-click paste, input methods and undo. So each keeps tokens whole: a deletion that touches a
+/// token takes all of it, and text put inside one goes after it. The text never grows past
+/// `max_bytes` (the template's cap); an insert that would pass it is cut before any token it would
+/// split. Two are equal when they hold the same text under the same cap: the tokens say how it is
+/// edited, not what it says.
+#[derive(Clone, Debug)]
 pub struct TokenText {
     text: String,
-    tokens: &'static [&'static str],
+    tokens: TokenNames,
     max_bytes: usize,
+}
+
+impl PartialEq for TokenText {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.text, self.max_bytes) == (&other.text, other.max_bytes)
+    }
+}
+
+impl Eq for TokenText {}
+
+/// Which `{name}`s a [`TokenText`] holds as tokens: the caller's names, or each name its rule takes.
+/// A name never holds a brace.
+#[derive(Clone, Copy, Debug)]
+enum TokenNames {
+    Listed(&'static [&'static str]),
+    Ruled(fn(&str) -> bool),
+}
+
+impl TokenNames {
+    fn take(self, name: &str) -> bool {
+        match self {
+            TokenNames::Listed(names) => names.contains(&name),
+            TokenNames::Ruled(rule) => rule(name),
+        }
+    }
 }
 
 impl TokenText {
     /// `text`, cut to `max_bytes`, whose `{name}` for each of `tokens` is a token.
     pub fn new(text: &str, tokens: &'static [&'static str], max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Listed(tokens), max_bytes)
+    }
+
+    /// `text`, cut to `max_bytes`, whose `{name}` is a token for each name `rule` takes: names the
+    /// caller can't list, such as a template's fields.
+    pub fn ruled(text: &str, rule: fn(&str) -> bool, max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Ruled(rule), max_bytes)
+    }
+
+    fn with(text: &str, tokens: TokenNames, max_bytes: usize) -> Self {
         let mut this = Self { text: String::new(), tokens, max_bytes };
         egui::TextBuffer::insert_text(&mut this, text, egui::text::CharIndex(0));
         this
@@ -2981,19 +3018,24 @@ impl TokenText {
     }
 }
 
-/// Where each `{name}` of `tokens` is in `text`, in bytes, read as a template reads it: `{{` and
-/// `}}` are literal braces, and a brace that starts no token is plain text. One look per brace
-/// and token name, so a hostile run of braces costs no more than plain text.
-fn token_bytes(text: &str, tokens: &[&str]) -> Vec<std::ops::Range<usize>> {
+/// Where each `{name}` `tokens` takes is in `text`, in bytes, read as a template reads it: `{{` and
+/// `}}` are literal braces, and a brace that starts no token is plain text. A name runs to the next
+/// brace, which must close it, and is looked at once, so a hostile run of braces costs no more than
+/// reading the text twice.
+fn token_bytes(text: &str, tokens: TokenNames) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(brace) = text.get(at..).and_then(|rest| rest.find(['{', '}'])) {
         let start = at + brace;
         let tail = text.get(start..).unwrap_or_default();
-        let named = |name: &str| tail.strip_prefix('{').and_then(|t| t.strip_prefix(name)).is_some_and(|t| t.starts_with('}'));
+        // The name after an opening brace, when the next brace closes it.
+        let name = tail.strip_prefix('{').and_then(|rest| {
+            let end = rest.find(['{', '}'])?;
+            (rest.as_bytes().get(end) == Some(&b'}')).then(|| rest.get(..end)).flatten()
+        });
         at = if tail.starts_with("{{") || tail.starts_with("}}") {
             start + 2
-        } else if let Some(name) = tokens.iter().find(|name| named(name)) {
+        } else if let Some(name) = name.filter(|name| tokens.take(name)) {
             found.push(start..start + name.len() + 2);
             start + name.len() + 2
         } else {
@@ -3004,7 +3046,7 @@ fn token_bytes(text: &str, tokens: &[&str]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The longest head of `text` within `max_bytes` that splits none of its tokens.
-fn head_within<'t>(text: &'t str, max_bytes: usize, tokens: &[&str]) -> &'t str {
+fn head_within<'t>(text: &'t str, max_bytes: usize, tokens: TokenNames) -> &'t str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -3142,7 +3184,7 @@ pub fn token_text_area(ui: &mut Ui, label: &str, id: egui::Id, text: &mut TokenT
 
 /// `text` as a layout job with each token drawn as a chip. Every character stays, so the caret and
 /// the selection are the editor's own.
-fn token_job(text: &str, tokens: &[&str], plain: &egui::TextFormat, chip: &egui::TextFormat, wrap_width: f32) -> egui::text::LayoutJob {
+fn token_job(text: &str, tokens: TokenNames, plain: &egui::TextFormat, chip: &egui::TextFormat, wrap_width: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     job.keep_trailing_whitespace = true;
