@@ -1,0 +1,1 @@
+offset: keep standalone closed edges whole when mating closed intersection curves and evaluate closed-curve tangent orientation independent of seam phase (#32528)

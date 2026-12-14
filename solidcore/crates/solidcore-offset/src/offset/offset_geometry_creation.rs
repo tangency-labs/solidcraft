@@ -5049,8 +5049,32 @@ impl OffsetGeometryCreation {
                 }
             };
 
-            // input 3DCurve midPoint
-            let pv2 = curve_of(brep, c3)?.evaluate(k, c3_ivl.evaluate(0.5), 1, true, true)?;
+            // input 3DCurve evaluation point: for a closed curve whose seam may be rotated
+            // relative to the old edge's seam, evaluate at the point nearest the old midpoint
+            // so the tangent comparison is independent of seam phase (solidcraft#32528).
+            let c3_param = {
+                let c3_curve = curve_of(brep, c3)?;
+                if c3_curve.is_closed(k, &c3_ivl, edge_tol)? {
+                    let orig_mid = pv.first().copied().ok_or(dangling("midpoint missing"))?;
+                    let dropped = c3_curve.drop_point(
+                        k,
+                        &c3_ivl,
+                        orig_mid,
+                        None,
+                        edge_tol,
+                        None,
+                        SolverOperation::Minimize,
+                    )?;
+                    if dropped.success {
+                        dropped.parameter
+                    } else {
+                        c3_ivl.evaluate(0.5)
+                    }
+                } else {
+                    c3_ivl.evaluate(0.5)
+                }
+            };
+            let pv2 = curve_of(brep, c3)?.evaluate(k, c3_param, 1, true, true)?;
 
             // when input and existing edge curves run in opposite directions - reverse 3DCurve and UVCurve
             let t1 = pv.get(1).copied().ok_or(dangling("tangent missing"))?;
@@ -5984,6 +6008,30 @@ impl OffsetGeometryCreation {
         if let Some(whole) =
             self.whole_across_open_lens(k, brep, executive, base_edgeuse, curve_3d)?
         {
+            return Ok(Some(TrimmedEdge {
+                interval: whole,
+                inverted: false,
+                unreached: false,
+                periodic_ends: Vec::new(),
+                periodic_corner: None,
+                dropped: 0,
+                dropped_vertices: Vec::new(),
+                across_seam: false,
+            }));
+        }
+
+        // A standalone closed edge whose single vertex meets no other edge has no neighbour
+        // to pin its seam vertex; any closed candidate curve is kept whole over its natural
+        // interval rather than failing when the old vertex drops away from the new curve's
+        // seam (solidcraft#32528).
+        if let Some(whole) = self.whole_standalone_closed_edge(
+            k,
+            brep,
+            executive,
+            base_edge,
+            base_edgeuse,
+            curve_3d,
+        )? {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
                 inverted: false,
@@ -7119,6 +7167,34 @@ impl OffsetGeometryCreation {
             || !executive.is_open_lens_vertex(start)
             || !executive.is_open_lens_vertex(end)
         {
+            return Ok(None);
+        }
+        let curve = curve_of(brep, curve_3d)?;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, self.this_approx_tol_3d)? {
+            return Ok(None);
+        }
+        Ok(Some(whole))
+    }
+
+    /// Whole natural interval of a closed candidate curve when `base_edge` is a standalone
+    /// closed edge whose single vertex has no other incident edges (solidcraft#32528).
+    fn whole_standalone_closed_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        base_edge: O,
+        base_edgeuse: O,
+        curve_3d: O,
+    ) -> Result<Option<Extent1d>> {
+        if !brep.edge_is_closed(base_edge)? {
+            return Ok(None);
+        }
+        let vertex = brep
+            .edgeuse_vertex(base_edgeuse)?
+            .ok_or(dangling("edge use without vertex"))?;
+        if executive.is_kept_pinch(vertex) || brep.vertex_edges(vertex)?.len() != 1 {
             return Ok(None);
         }
         let curve = curve_of(brep, curve_3d)?;
@@ -9180,11 +9256,29 @@ impl OffsetGeometryCreation {
                 // when there is more than 1 intersection curve to check
                 if curves_3d.len() > 1 {
                     // save the trimmed XSectCurve that has the smallest change from the original 3DCurve.
-                    let mid_pnt = curve_of(brep, c3)?.evaluate_point(k, my_trim.evaluate(0.5))?;
                     let orig_mid =
                         edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?; // FALSE = 3d Eval
+                    let curve = curve_of(brep, c3)?;
+                    let sample_pnt = if curve.is_closed(k, &my_trim, ssi_tol)? {
+                        let dropped = curve.drop_point(
+                            k,
+                            &my_trim,
+                            orig_mid,
+                            None,
+                            ssi_tol,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                        if dropped.success {
+                            curve.evaluate_point(k, dropped.parameter)?
+                        } else {
+                            curve.evaluate_point(k, my_trim.evaluate(0.5))?
+                        }
+                    } else {
+                        curve.evaluate_point(k, my_trim.evaluate(0.5))?
+                    };
 
-                    let dist = distance(mid_pnt, orig_mid);
+                    let dist = distance(sample_pnt, orig_mid);
 
                     // Not upstream: a curve the neighbours' offsets bound at more of its ends
                     // comes first. An end no neighbour bounds is the base vertex dropped onto

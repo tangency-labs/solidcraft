@@ -515,6 +515,53 @@ fn issue_32528_offset_flat_face_of_cut_ball_every_orientation() {
         }
     }
 
+    // Off-origin ball cut on +Y (one of the failing orientations) with smaller radius.
+    {
+        let r2 = 7.5_f64;
+        let h2 = 2.5_f64;
+        let d2 = 1.0_f64;
+        let ball = make_sphere([17.0, -23.0, 9.0], r2).unwrap();
+        let cutter = make_box([0.0, -23.0 + h2, -10.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[17.0, -23.0 + h2, 9.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        let h_new = h2 + d2;
+        let want = PI * (2.0 * r2 * r2 * r2 / 3.0 + r2 * r2 * h_new - h_new * h_new * h_new / 3.0);
+        match offset_faces(&body, &order, &flat, d2) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                let got = body.volume(1e-7).unwrap();
+                if !report.is_valid() || !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                    failures.push(format!(
+                        "off-origin +Y: valid={} vol={got:.6} vs want={want:.6}",
+                        report.is_valid()
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("off-origin +Y failed: {e:?}")),
+        }
+    }
+
+    // Refusal controls: moving the flat face completely past the sphere's bounds must refuse.
+    for &(label, h, d) in &[
+        ("+Y past top", 5.0_f64, 6.0_f64),
+        ("+Y past bottom", -3.0_f64, -8.0_f64),
+    ] {
+        let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+        let cutter = make_box([-20.0, h, -20.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[0.0, h, 0.0]], 1e-2).unwrap().unwrap();
+        let order = body.own_order();
+        if offset_faces(&body, &order, &flat, d).is_ok() {
+            failures.push(format!("{label}: expected refusal, got Ok"));
+        }
+    }
+
     assert!(
         failures.is_empty(),
         "#32528 failures ({}):\n{}",
