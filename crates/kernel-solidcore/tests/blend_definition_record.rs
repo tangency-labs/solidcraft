@@ -77,37 +77,51 @@ fn a_ray_onto_the_round_meets_its_blend_face_with_its_normal() {
 #[test]
 fn issue_32292_fillet_small_shelled_cylinder_far_from_origin() {
     let pi = std::f64::consts::PI;
-    let r = 0.2_f64;
-    let h = 0.3_f64;
-    let w = 0.05_f64;
-    let rf = 0.02_f64;
-    // Outer cylinder minus inner cavity minus outer-base fillet torus ring:
-    // fillet corner cross-section area A = rf^2 * (1 - pi/4), centroid distance from
-    // the outer wall c = rf * (1 - 2 / (3 * (4 - pi)))? Even simpler: exact Pappus
-    // integral of (r - rf + rf*cos t)^2 or direct formula:
-    // V_removed = 2*pi * int_0^rf (r - x) * (rf - sqrt(rf^2 - (rf - x)^2)) dx
-    //           = pi * rf^2 * ((2 - pi/2) * r - (2/3 - pi/6?)...)
-    // Exact formula: A = rf^2 * (1 - pi/4), centroid from outer corner:
-    //   int_0^rf x * (rf - sqrt(2*rf*x - x^2)) dx = rf^3 * (1/6 - (pi/4 - 2/3)) = rf^3 * (5/6 - pi/4)
-    //   => V_removed = 2*pi * (r * A - rf^3 * (5/6 - pi/4))
-    let area = rf * rf * (1.0 - pi / 4.0);
-    let moment = rf * rf * rf * (5.0 / 6.0 - pi / 4.0);
-    let removed = 2.0 * pi * (r * area - moment);
-    let want_vol = pi * r * r * h - pi * (r - w) * (r - w) * (h - w) - removed;
+    // Closed-form fillet removal for an outer base round of radius `rf` on a cylinder of
+    // radius `r`: cross-section area A = rf^2 * (1 - pi/4), radial moment about outer wall
+    // M = rf^3 * (5/6 - pi/4), so by Pappus V_removed = 2*pi * (r*A - M).
+    let fillet_removed = |r: f64, rf: f64| -> f64 {
+        let area = rf * rf * (1.0 - pi / 4.0);
+        let moment = rf * rf * rf * (5.0 / 6.0 - pi / 4.0);
+        2.0 * pi * (r * area - moment)
+    };
+    let cup_expected = |r: f64, h: f64, w: f64| -> f64 { pi * r * r * h - pi * (r - w) * (r - w) * (h - w) };
     // Sanity-check the analytical formula against the issue's closed form (~0.01992219200254764).
-    assert!((want_vol - 0.019_922_192_002_547_64).abs() < 1e-14, "{want_vol}");
+    let issue_want = cup_expected(0.2, 0.3, 0.05) - fillet_removed(0.2, 0.02);
+    assert!((issue_want - 0.019_922_192_002_547_64).abs() < 1e-14, "{issue_want}");
 
-    let bases = [
-        ("origin", Vec3::new(0.0, 0.0, 0.0)),
-        ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0)),
-        ("far_xy", Vec3::new(100_000.0, -200_000.0, 0.0)),
+    let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    // Unit tilted axis (1, 2, 2)/3 and an orthogonal unit radial direction (2, -2, 1)/3.
+    let tilted_axis = Vec3::new(1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0);
+    let tilted_rad = Vec3::new(2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0);
+    let z_rad = Vec3::new(0.6, 0.8, 0.0);
+
+    let cases = [
+        ("origin", Vec3::new(0.0, 0.0, 0.0), Vec3::Z, z_rad, 0.2, 0.3, 0.05, 0.02),
+        ("far", far, Vec3::Z, z_rad, 0.2, 0.3, 0.05, 0.02),
+        ("far_xy", Vec3::new(100_000.0, -200_000.0, 0.0), Vec3::Z, z_rad, 0.2, 0.3, 0.05, 0.02),
+        ("far_tilted", far, tilted_axis, tilted_rad, 0.2, 0.3, 0.05, 0.02),
+        ("far_smaller", far, Vec3::Z, z_rad, 0.05, 0.08, 0.01, 0.005),
     ];
     let mut failures = Vec::new();
-    for (label, base) in bases {
-        let cyl = cylinder(base, Vec3::Z, r, h).unwrap();
-        let top = base + Vec3::new(0.0, 0.0, h);
+    for (label, base, axis, rad_dir, r, h, w, rf) in cases {
+        let removed = fillet_removed(r, rf);
+        let cup_vol = cup_expected(r, h, w);
+        let want_vol = cup_vol - removed;
+        let matches_removed = |got: f64| got.is_finite() && ((cup_vol - got) - removed).abs() <= 1e-6 * removed;
+        // Sanity-check that an un-filleted cup fails the removed-volume check.
+        assert!(!matches_removed(cup_vol), "{label}: un-filleted cup must fail removal check");
+
+        let cyl = cylinder(base, axis, r, h).unwrap();
+        let top = base + axis * h;
         let cup = shell(&cyl, &[top], w).unwrap();
-        let edge_pt = base + Vec3::new(0.12, 0.16, 0.0);
+        let cup_sb = smlib_body(&cup).unwrap();
+        let cup_report = cup_sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !cup_report.is_valid() {
+            failures.push(format!("{label}: cup check failed: {}", cup_report.text));
+            continue;
+        }
+        let edge_pt = base + rad_dir * r;
         let rounded = match fillet(&cup, &[edge_pt], rf) {
             Ok(b) => b,
             Err(e) => {
@@ -122,8 +136,8 @@ fn issue_32292_fillet_small_shelled_cylinder_far_from_origin() {
             continue;
         }
         let got = sb.volume(1e-9).unwrap();
-        if !got.is_finite() || (got - want_vol).abs() > 1e-6 * removed {
-            failures.push(format!("{label}: vol={got:.15} vs want={want_vol:.15}"));
+        if !matches_removed(got) || (got - want_vol).abs() > 1e-6 * removed {
+            failures.push(format!("{label}: vol={got:.15} vs want={want_vol:.15} (removed={:.15} vs {removed:.15})", cup_vol - got));
         }
     }
     assert!(failures.is_empty(), "#32292 failures:\n{}", failures.join("\n"));
