@@ -16,16 +16,20 @@
 //!   them without building the weld again (#24180 W19).
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
 //!   weld with a pick that names no part (a fixed point) is built again when any part changes.
+//!   Parts that only moved, all by one rigid motion (a weldment moved as one, #24180), carry its
+//!   beads by that motion instead ([`carried_motion`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use solidcraft_kernel::Body;
 
-use crate::weld::WeldRecord;
+use cad_values::Vec3;
+
+use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_build::WeldNotice;
 use crate::weld_follow::{WeldStatus, follow_weld};
-use crate::{Document, ModelBody, ModelState};
+use crate::{Document, Mat, ModelBody, ModelState};
 
 /// The colour a weld bead is shown and exported in when the design gives it no look of its own
 /// (sRGB, 0–1): a dark bronze, apart from the default grey of the parts.
@@ -52,6 +56,8 @@ struct Laid {
 #[derive(Clone, Debug)]
 struct Built {
     settings: crate::weld::WeldSettings,
+    /// The final state they were built on (or carried to).
+    on: Arc<ModelState>,
     parts: Vec<Body>,
     beads: Arc<[Body]>,
     /// What the weld's builder said of it; none when it does not build.
@@ -88,9 +94,13 @@ impl Beads {
         // a suppressed weld lays no bead (W87)
         for record in doc.welds.iter().filter(|w| !w.suppressed) {
             let read = parts_read(record, base);
-            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read));
+            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings);
             let (beads, notices) = match kept {
-                Some(b) => (b.beads, b.notices),
+                Some(b) if same_parts(&b.parts, &read) => (b.beads, b.notices),
+                Some(b) => match carried_motion(&record.settings, &b.on, base).and_then(|m| moved(&b.beads, &m)) {
+                    Some(beads) => (beads, b.notices),
+                    None => build(record, &parts),
+                },
                 None => build(record, &parts),
             };
             let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
@@ -99,7 +109,7 @@ impl Beads {
                 taken.insert(name.clone());
                 bodies.push(ModelBody::new(name, bead.clone(), record.id));
             }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices });
+            built.insert(record.id, Built { settings: record.settings.clone(), on: base.clone(), parts: read, beads, notices });
         }
         let shown = Arc::new(base.with_bodies(bodies));
         self.built = built;
@@ -126,6 +136,58 @@ fn parts_read(record: &WeldRecord, base: &ModelState) -> Vec<Body> {
     }
     let names: BTreeSet<&str> = picks().filter_map(|p| p.body.as_deref()).collect();
     base.bodies.iter().filter(|b| names.contains(b.name.as_str())).map(|b| b.body.clone()).collect()
+}
+
+/// The one rigid motion that took every part weld `settings` names from `was` to `now`, each the
+/// same part moved and its shape as it was: the weld's beads moved by it are its beads on `now`,
+/// with no build (#24180: a weldment moved as one). `None` when a pick names no part, a part is
+/// missing or changed, or the parts moved apart.
+pub fn carried_motion(settings: &WeldSettings, was: &ModelState, now: &ModelState) -> Option<Mat> {
+    let names: BTreeSet<&str> = settings.picks.values().flatten().map(|p| p.body.as_deref()).collect::<Option<_>>()?;
+    let mut motion: Option<Mat> = None;
+    for name in names {
+        let m = moved_from(now.body(name)?, was.body(name)?)?;
+        match &motion {
+            None => motion = Some(m),
+            Some(first) if same_motion(first, &m) => {}
+            Some(_) => return None,
+        }
+    }
+    motion
+}
+
+/// The rigid motion that takes part `was` to `now` when `now` is `was` moved and nothing else: a
+/// placement of the same solid elsewhere ([`ModelBody::display_moved_from`]), or a body a Move
+/// moved in place (the Move carries its support frame), every vertex checked to lie where the
+/// motion takes `was`'s.
+fn moved_from(now: &ModelBody, was: &ModelBody) -> Option<Mat> {
+    if let Some(m) = now.display_moved_from(was) {
+        return Some(m);
+    }
+    let m = crate::mat_mul(&now.support_frame(), &crate::mat_inverse(&was.support_frame())?);
+    let (a, b) = (&was.body, &now.body);
+    let n = a.vertex_count();
+    if n == 0 || n != b.vertex_count() || a.face_count() != b.face_count() {
+        return None;
+    }
+    let lies_at = |p: Vec3, q: Vec3| {
+        let p = crate::apply_point(&m, p);
+        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].iter().all(|(u, v)| (u - v).abs() <= SAME * (1.0 + v.abs()))
+    };
+    (0..n).all(|i| a.vertex_point(i).zip(b.vertex_point(i)).is_some_and(|(p, q)| lies_at(p, q))).then_some(m)
+}
+
+/// How near two coordinates or matrix entries count as the same, relative to their size: rounding
+/// of one rigid motion worked out two ways, far below any bead's accuracy.
+const SAME: f64 = 1e-9;
+
+fn same_motion(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
+}
+
+/// `beads` moved by `m`, in [`BEAD_COLOR`]; `None` when one cannot be placed.
+fn moved(beads: &[Body], m: &Mat) -> Option<Arc<[Body]>> {
+    beads.iter().map(|b| crate::kernel::place_matrix(b, *m).ok().map(|b| b.with_color(Some(BEAD_COLOR)))).collect()
 }
 
 fn same_parts(a: &[Body], b: &[Body]) -> bool {

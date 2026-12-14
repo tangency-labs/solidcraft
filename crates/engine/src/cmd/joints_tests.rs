@@ -5054,6 +5054,46 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
     assert_eq!(r["conflicts"][0]["why"], "both its parts are held in place (the root, A:1), so it can move neither", "{r}");
 }
 
+/// Welded parts act as one fixed joint (#24180). Plate (100 x 60 x 8) and Stem (100 x 8 x 40,
+/// standing on it) are parts of their own, neither grounded, welded by a fillet along the stem's
+/// front foot (W1): a drag of the stem takes the plate; with the plate grounded the stem cannot
+/// be dragged, and a joint that would lay the stem flat on the plate is refused, naming the weld.
+#[test]
+fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}}));
+    let (plate, stem) = (occ(&s, "Plate"), occ(&s, "Stem"));
+
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&plate)), "the plate goes with the stem: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let why = s.drag_group(&[stem]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+
+    let before = s.doc.clone();
+    let flat =
+        json!({"type": "rigid", "name": "Flat", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, -4, 20]}});
+    let err = s.execute("joint.create", &flat).unwrap_err().to_string();
+    assert!(err.contains("Flat would pull apart the parts W1 welds"), "{err}");
+    assert_eq!(s.doc, before, "the design is as it was");
+}
+
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at
 /// the pose it had, the error stays on the rigid joint, and a revolute from that part to a leaf
 /// turns only the leaf: the part is not cut from the grounded base (#16139).

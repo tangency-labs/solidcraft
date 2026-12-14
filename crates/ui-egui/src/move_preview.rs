@@ -300,6 +300,15 @@ impl MovePreview {
         if !components.is_empty() && !copy {
             return None;
         }
+        // Welded parts move as one (#24180): the bodies welded to those moved move too, as the
+        // move made at OK moves them.
+        let bodies = if copy || app.session.doc.welds.is_empty() {
+            bodies
+        } else {
+            let world = crate::open_meshing::session_world(&app.session);
+            let welded = app.session.doc.welded_to(&bodies).into_iter().map(|(b, _)| b).filter(|b| world.body(b).is_some());
+            bodies.iter().cloned().chain(welded).collect()
+        };
         let mut names = bodies.clone();
         for path in &components {
             names.extend(app.session.occurrence_bodies(path, true).ok()?);

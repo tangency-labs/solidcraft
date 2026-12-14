@@ -36,7 +36,7 @@ pub struct WeldBeads {
 }
 
 struct Built {
-    /// The session's model the beads were built on (held: a later model is compared with it).
+    /// The world the beads were built on or carried to (held: a later world is compared with it).
     model: Arc<ModelState>,
     settings: WeldSettings,
     name: String,
@@ -60,19 +60,60 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     if Arc::ptr_eq(&built.model, now) {
         return true;
     }
-    let before = &built.model;
-    let changed: Vec<&Body> = now
-        .bodies
-        .iter()
-        .filter(|b| before.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body)))
-        .chain(before.bodies.iter().filter(|b| now.body(&b.name).is_none_or(|new| !new.body.same_shape(&b.body))))
-        .map(|b| &b.body)
-        .collect();
+    let changed = changed(&built.model, now);
     if changed.is_empty() {
         return true;
     }
     let Some(region) = &built.region else { return false };
-    changed.iter().all(|c| c.exact_bounds().ok().is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM))))
+    changed.iter().all(|c| clear(&c.body, region))
+}
+
+/// The bodies that changed from `before` to `now` (moved, edited, added, removed): each as it is
+/// now, or as it was where it is gone.
+fn changed<'a>(before: &'a ModelState, now: &'a ModelState) -> Vec<&'a ModelBody> {
+    now.bodies
+        .iter()
+        .filter(|b| before.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body)))
+        .chain(before.bodies.iter().filter(|b| now.body(&b.name).is_none_or(|new| !new.body.same_shape(&b.body))))
+        .collect()
+}
+
+/// Whether `body` stands more than [`CLEAR_MM`] clear of every box of `region`.
+fn clear(body: &Body, region: &[Aabb3]) -> bool {
+    body.exact_bounds().ok().is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM)))
+}
+
+/// `built` carried to `now` (#24180, a weldment moved as one): where every part its weld names
+/// moved by one rigid motion ([`solidcraft_doc::weld_beads::carried_motion`]) and every other part
+/// that changed stands clear of the weld both where it stood and where it goes, its beads moved
+/// by that motion, with no build. `None`: build it.
+fn carry(built: &Built, now: &Arc<ModelState>) -> Option<Built> {
+    let m = solidcraft_doc::weld_beads::carried_motion(&built.settings, &built.model, now)?;
+    let (Some(was), Ok(beads)) = (&built.region, &built.beads) else { return None };
+    let region: Vec<Aabb3> = was.iter().map(|r| moved_box(r, &m)).collect();
+    let parts: BTreeSet<&str> = built.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    let others = changed(&built.model, now);
+    if !others.iter().filter(|b| !parts.contains(b.name.as_str())).all(|b| clear(&b.body, was) && clear(&b.body, &region)) {
+        return None;
+    }
+    let moved = |b: &ModelBody| {
+        solidcraft_kernel::place_matrix(&b.body, m).ok().map(|body| ModelBody::new(b.name.clone(), body.with_color(Some(WELD_BLUE)), 0))
+    };
+    let beads = beads.iter().map(moved).collect::<Option<Vec<_>>>()?;
+    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), region: Some(region) })
+}
+
+/// The box round box `b` moved by `m`.
+fn moved_box(b: &Aabb3, m: &Mat) -> Aabb3 {
+    let mut out = Aabb3::EMPTY;
+    for x in [b.min.x, b.max.x] {
+        for y in [b.min.y, b.max.y] {
+            for z in [b.min.z, b.max.z] {
+                out.add(apply_point(m, Vec3::new(x, y, z)));
+            }
+        }
+    }
+    out
 }
 
 /// The boxes a weld of `settings` with `beads` takes on `model`: each picked part's, each fixed
@@ -328,11 +369,11 @@ impl Session {
     /// Keep `beads`, built on `world` as weld `id` was placed, as its beads in the view: they are
     /// drawn as they are, and stay when a later rebuild on the view's model fails (weld playground:
     /// the bead seen at OK is the bead drawn).
-    pub(crate) fn keep_weld_beads(&self, id: u64, _world: &Arc<ModelState>, beads: Vec<Body>) {
+    pub(crate) fn keep_weld_beads(&self, id: u64, world: &Arc<ModelState>, beads: Vec<Body>) {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
         let beads = Ok(named(&name, &weld.settings.weld_type, beads));
-        let model = self.model.state();
+        let model = world.clone();
         let region = region(&weld.settings, &model, &beads);
         if let Ok(mut held) = self.weld_beads.lock() {
             held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, region });
@@ -415,9 +456,11 @@ impl Session {
         let Ok(mut held) = self.weld_beads.lock() else { return world };
         let held = &mut *held;
         held.built.retain(|id, _| self.doc.welds.iter().any(|w| w.id == *id));
-        // beads are current while the session's model is the one they were built on (the view may
-        // draw a copy of it, an opened design's picture: no reason to build them again)
-        let model = self.model.state();
+        // beads are current while the world they were built on is unchanged where they are (the
+        // view may draw a copy of it, an opened design's picture: no reason to build them again);
+        // the world, not the model, since a weld reads its parts where they are placed
+        let model = world.clone();
+        let mut rebuilt = false;
         let stale: Vec<Stale> = self
             .doc
             .welds
@@ -426,11 +469,17 @@ impl Session {
             .filter(|weld| !weld.suppressed)
             .filter_map(|weld| {
                 let name = weld.name();
-                let current = held.built.get(&weld.id).is_some_and(|b| b.settings == weld.settings && b.name == name && untouched(b, &model));
+                let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
+                let current = kept.is_some_and(|b| untouched(b, &model));
+                // a weldment moved as one carries its beads, built again only when a part changed
+                if !current && let Some(carried) = kept.and_then(|b| carry(b, &model)) {
+                    held.built.insert(weld.id, carried);
+                    rebuilt = true;
+                    return None;
+                }
                 (!current).then(|| Stale { id: weld.id, settings: weld.settings.clone(), name })
             })
             .collect();
-        let mut rebuilt = false;
         // one build runs off the window thread at a time: until it is done the welds are drawn as
         // they are, and what is stale when it ends is built after it
         let waits = soon && held.building;
