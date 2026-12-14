@@ -782,6 +782,7 @@ pub fn radial_sector_classify_at_edge(
 
 /// A point of an edge the sector classifications read at, with where the classified edge
 /// passes it: the parameters on both edges and the sum of their tolerances.
+#[derive(Clone, Copy)]
 struct EdgePoint {
     start_point: Point3,
     this_param: f64,
