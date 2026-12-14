@@ -11304,3 +11304,23 @@ fn a_pattern_cannot_copy_a_pattern_of_faces() {
         assert_eq!(s.doc.to_json(), before, "{command}");
     }
 }
+
+/// Faces picked on a body of a moved component, with that component or the root active.
+#[test]
+fn a_face_pattern_copies_faces_of_a_body_in_a_moved_component() {
+    for active in ["Part", "root"] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [40, 0], "corner": [50, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 4, "direction": "reverse", "operation": "cut", "name": "Pocket"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [200, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": active}));
+        let faces = json!([[240, 0, 6], [230, 0, 8], [250, 0, 8], [240, -5, 8], [240, 5, 8]]);
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"faces": faces, "dir1": [-1, 0, 0], "count1": 3, "spacing1": 30}));
+        assert!(r["warning"].is_null(), "{active}: {r}");
+        assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
+    }
+}

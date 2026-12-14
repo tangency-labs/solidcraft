@@ -6047,7 +6047,10 @@ fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
             let saved = |app: &SolveApp| {
                 let axis_ref = match &app.session.doc.feature(id).unwrap().kind {
                     solidcraft_engine::doc::FeatureKind::Pattern {
-                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, ..
+                        faces: _,
+                        faces_body: _,
+                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. },
+                        ..
                     } => axis_ref.clone(),
                     other => panic!("{other:?}"),
                 };
