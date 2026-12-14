@@ -626,6 +626,23 @@ mod mapped_tests {
         }
     }
 
+    /// A short edge whose interval, 2e-9 of its parameter, is still wider than the remap's rounding
+    /// (1e-9 of it): the trim maps as it did before the cap, which only binds where that rounding
+    /// leaves the trim no domain. An interior knot 0.5e-9 of the parameter from the start is that
+    /// start, its span dropped with its control point (the trim begins at [0, 1]), and a trim
+    /// starting 0.4 of the interval before the edge, within the rounding, still maps onto it.
+    #[test]
+    fn a_short_edge_wider_than_the_rounding_maps_its_trim_as_before() {
+        let (t0, t1) = (10000.0, 10000.00002);
+        let m = t0 + 0.000005;
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 1.0], [1.0, 0.0]] });
+        let line = b::Curve2::Spline { knots: vec![t0 - 0.000008, t0 - 0.000008, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        let out = mapped(&line, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, b::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![[0.0, 0.0], [1.0, 0.0]] });
+    }
+
     /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
     /// SMLib's check takes its trim's end knots for one ("Bad Knot Count") and its mass properties
     /// find a trim of fewer than two knots. Such a trim is refused, its interval named, even when
