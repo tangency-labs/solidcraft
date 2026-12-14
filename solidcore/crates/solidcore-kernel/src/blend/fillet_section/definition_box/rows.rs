@@ -55,8 +55,8 @@ use super::super::station::{knot, span, Nurbs, Partials};
 use super::super::tay::{TayN, TayScalar};
 use super::super::taylor_model::TmN;
 use super::{
-    bern_taylor_over, box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on,
-    DefPiece, GnDefFace, OP,
+    bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at, definition_partials_naive,
+    leader_parts, partials_on, DefPiece, GnDefFace, OP,
 };
 use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
@@ -614,7 +614,7 @@ impl Proved {
         };
         let st = match (&local, form) {
             (Section::Arc(rows), _) => quotient(rows, t, lk),
-            (Section::Form(jets), Some(form)) => form_quotient(jets, form, t, lk),
+            (Section::Form(jets), Some(form)) => form_quotient(jets, &centre, form, t, lk),
             (Section::Form(_), None) => None,
         };
         Ok(st.and_then(|st| scaled(&centre, &st, lk, b, swapped)))
@@ -843,9 +843,15 @@ fn quotient(rows: &Rows<OVER>, t: Ivl, lk: usize) -> Option<[[[Ivl; 3]; OVER]; O
 /// with `phi_ik = G_ik / W`, whose coefficients in t over `t` follow from the form's rows'
 /// and weights' ([`super::bern_taylor_over`]) by the recursion `W phi = G` (Piegl and
 /// Tiller, A4.4), in interval arithmetic. The form is fixed, so `phi` depends on t alone
-/// and the product separates. `None` where `W` is not proved positive over `t`.
+/// and the product separates. The feet are taken about the centre `m` since their weights
+/// add up to `W`; in doubles they do so only to a few roundings, so the rows hold the
+/// section as `EvaluateDefinition` makes it plus `m R / W`, `R = W - G_00 - G_10`, which is
+/// taken off, `R`'s Bernstein coefficients enclosed as differences of the form's doubles
+/// (a quotient of each foot's `phi` would lose what the two share, times the centre's size).
+/// `None` where `W` is not proved positive over `t`.
 fn form_quotient(
     jets: &[Jet<OVER>],
+    centre: &Centre<OVER>,
     form: &GnSectionForm,
     t: Ivl,
     lk: usize,
@@ -861,9 +867,8 @@ fn form_quotient(
     if rows.len() != jets.len() {
         return None;
     }
-    let mut out = [[[z; 3]; OVER]; OVER];
-    for (jet, gk) in jets.iter().zip(rows) {
-        let g = bern_taylor_over(gk, t, lt);
+    // the quotient by W of a polynomial's Taylor coefficients over t (W phi = G)
+    let over_w = |g: &[Ivl]| -> Option<[Ivl; OVER]> {
         let mut phi = [z; OVER];
         for j in 0..=lt {
             let mut x = *g.get(j)?;
@@ -872,12 +877,38 @@ fn form_quotient(
             }
             *phi.get_mut(j)? = x / w0;
         }
+        Some(phi)
+    };
+    let mut out = [[[z; 3]; OVER]; OVER];
+    for (jet, gk) in jets.iter().zip(rows) {
+        let phi = over_w(&bern_taylor_over(gk, t, lt))?;
         for i in 0..=lt {
             for j in 0..=(lk - i).min(AT) {
                 let (p, slot) = (*phi.get(j)?, out.get_mut(i)?.get_mut(j)?);
                 for (x, c) in slot.iter_mut().zip(jet) {
                     *x = *x + *c.get(i)? * p;
                 }
+            }
+        }
+    }
+    // R / W, R = W - G_00 - G_10 coefficient by coefficient
+    let (g00, g10) = (form.g.first()?.first()?, form.g.get(1)?.first()?);
+    let r: Vec<Ivl> = form
+        .w
+        .iter()
+        .zip(g00)
+        .zip(g10)
+        .map(|((&wq, &a), &b)| Ivl::from(wq) - Ivl::from(a) - Ivl::from(b))
+        .collect();
+    if r.len() != form.w.len() {
+        return None;
+    }
+    let rho = over_w(&bern_taylor_ivl_over(&r, t, lt))?;
+    for i in 0..=lt {
+        for j in 0..=(lk - i).min(AT) {
+            let (f, slot) = (*rho.get(j)?, out.get_mut(i)?.get_mut(j)?);
+            for (x, c) in slot.iter_mut().zip(centre) {
+                *x = *x - *c.get(i)? * f;
             }
         }
     }

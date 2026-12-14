@@ -463,8 +463,16 @@ fn solve_piece(
 /// coefficients `b`, at every t in `t`.
 #[must_use]
 pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
+    let d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    bern_taylor_ivl_over(&d, t, lj)
+}
+
+/// Not the fork's (#13644): [`bern_taylor_over`] of Bernstein coefficients each known only
+/// within an interval, at every t in `t`.
+#[must_use]
+pub fn bern_taylor_ivl_over(b: &[Ivl], t: Ivl, lj: usize) -> Vec<Ivl> {
     let mut out = vec![Ivl::from(0.0); lj + 1];
-    let mut d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    let mut d = b.to_vec();
     let mut fact = 1.0_f64;
     let mut j_fact = 1.0_f64;
     let mut j = 0;
