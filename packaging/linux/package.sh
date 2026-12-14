@@ -186,7 +186,8 @@ if has appimage; then
 fi
 
 if [ -n "${CROSS_TARGET:-}" ] && [ -n "${CROSS_RUNNER:-}" ]; then
-  "$CROSS_RUNNER" "$STAGE/usr/bin/solidcraft-cli" --version
+  # The launcher would exec the app outside the runner. Pass its arguments to the app directly.
+  "$CROSS_RUNNER" "$STAGE/usr/bin/solidcraft" --cli --version
 else
   "$STAGE/usr/bin/solidcraft-cli" --version
 fi
