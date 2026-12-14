@@ -3457,6 +3457,7 @@ impl OffsetExecutive {
                 self.offset_distance(),
                 self.tangency_tol_degrees(),
                 &unmoved,
+                self.merge_results(),
             )? {
                 self.collapsed_faces.push(id);
                 if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {

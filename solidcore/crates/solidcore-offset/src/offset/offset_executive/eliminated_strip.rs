@@ -48,7 +48,8 @@
 //! face, its rails' offsets on N1' and N2' are mated across it and its end edges squeezed
 //! out, as for a round inset by its radius or more.
 //! Where another bevel clips an end, the straight-edged strip can have more than four edges.
-//! Its rails are the unique pair that passes the same wedge test and bounds all its vertices.
+//! Its rails are the unique edge pair that bounds the trimmed loop and whose offset
+//! wedge lies inside the strip's inset over the body's box.
 //! An end on a surviving face can leave an edge on a rail neighbour's inset. The ordinary
 //! offset merge clips that end run along the intersection of the two surviving planes.
 //!
@@ -98,7 +99,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
-use crate::query::api_queries::brep_bounding_box;
+use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::brep::local_operation::Meridian;
 use crate::topology::edge;
@@ -106,6 +107,8 @@ use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use solidcore_kernel::eval::ray_tensor::Interval;
+
+const OP: &str = "offset::eliminated_strip";
 
 /// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
 /// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
@@ -188,6 +191,13 @@ fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
         })
 }
 
+fn line_trim(b: &Brep, e: EdgeId) -> Result<Option<[(Point3, f64); 2]>> {
+    let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(|c| c.kind()) else {
+        return Ok(None);
+    };
+    Ok(line.segment_over(&edge::interval(b, e)?))
+}
+
 /// Bound the strip's plane value by a nonnegative combination of the two rails' values.
 /// Interval arithmetic retains the normal component along the ridge, even on a long body
 /// whose three normals are coplanar only to rounding.
@@ -217,8 +227,7 @@ fn wedge_closes_in_box(p: Plane, n1: Plane, n2: Plane, d: f64, bounds: Extent3d,
 }
 
 /// A planar chamfer whose end was cut by other faces can keep its two rails even when
-/// the loop is no longer a quadrilateral. Its boundary is linear between the vertices,
-/// so checking that every vertex lies between the rail planes bounds the whole strip.
+/// the loop is no longer a quadrilateral. Check both ends of each straight trim.
 fn clipped_plane_rails(
     k: &Kernel,
     b: &mut Brep,
@@ -231,22 +240,16 @@ fn clipped_plane_rails(
     let Some(strip) = plane(b, p)? else {
         return Ok(None);
     };
-    let mut vertices = Vec::with_capacity(uses.len());
+    let mut trim_ends = Vec::new();
     let mut candidates = Vec::new();
     for &u in uses {
         let Some((id, adjacent)) = neighbour(b, p, u)? else {
             return Ok(None);
         };
-        if !edge::curve(b, id)?.is_some_and(|curve| matches!(curve.kind(), CurveKind::Line(_))) {
-            return Ok(None);
-        }
-        let Some(vertexuse) = eu::vertexuse(b, u)? else {
+        let Some(segment) = line_trim(b, id)? else {
             return Ok(None);
         };
-        let Some(vertex) = b.vertexuse(vertexuse)?.vertex else {
-            return Ok(None);
-        };
-        vertices.push(b.vertex(vertex)?.point);
+        trim_ends.extend(segment.map(|(point, error)| point_box(point, error)));
         if unmoved.contains(&adjacent) {
             continue;
         }
@@ -259,14 +262,14 @@ fn clipped_plane_rails(
     }
     let tol = b.tolerance();
     let parallel = det::sin(tan_tol_deg.to_radians());
-    let mut bounds = None;
     let mut result = None;
+    let mut bounds = None;
     for (i, &(e1, n1)) in candidates.iter().enumerate() {
-        k.check_cancelled("offset::eliminated_strip::clipped_plane_rails")?;
+        k.check_cancelled(OP)?;
         for &(e2, n2) in candidates.iter().skip(i + 1) {
             if !plane_pair_closes(strip, n1, n2, d, tol, parallel)
-                || !vertices.iter().all(|&v| {
-                    n1.normal.dot(v - n1.origin) <= tol && n2.normal.dot(v - n2.origin) <= tol
+                || !trim_ends.iter().all(|&point| {
+                    plane_value(n1, point).hi <= tol && plane_value(n2, point).hi <= tol
                 })
             {
                 continue;
@@ -328,6 +331,7 @@ pub(super) enum Eliminated {
 /// surviving rail faces that could bound it.
 struct StripEnd {
     points: [Point3; 2],
+    trim: [Interval; 3],
     normal: Vec3,
     rails: Vec<FaceId>,
 }
@@ -346,13 +350,16 @@ impl OffsetExecutive {
         if self.eliminated_strips.is_empty() || !self.merge_results() {
             return Ok(keep);
         }
+        if !crate::topology::brep::p2::is_manifold_solid(original)? {
+            return Ok(keep);
+        }
         let offset = self.required_offset_brep()?;
         let tolerance = original.tolerance().max(offset.tolerance());
         let mut ends = BTreeMap::new();
         let mut loops = BTreeSet::new();
         for &u in mapped {
-            k.check_cancelled("offset::eliminated_strip::strip_ends_to_merge")?;
-            let Some(end) = self.planar_strip_end(original, offset, u, tolerance)? else {
+            k.check_cancelled(OP)?;
+            let Some(end) = self.planar_strip_end(k, original, offset, u, tolerance)? else {
                 continue;
             };
             let Some(lu) = eu::loopuse(original, u)? else {
@@ -383,6 +390,7 @@ impl OffsetExecutive {
 
     fn planar_strip_end(
         &self,
+        k: &Kernel,
         original: &Brep,
         offset: &Brep,
         u: EdgeuseId,
@@ -418,10 +426,24 @@ impl OffsetExecutive {
         let (Some(from), Some(to)) = (end_point(offset, off)?, end_point(offset, mate)?) else {
             return Ok(None);
         };
+        let Some(off_edge) = eu::edge(offset, off)? else {
+            return Ok(None);
+        };
         let points = [from, to];
+        let inset = Interval::point(self.offset_distance());
         if !points.iter().all(|&p| {
-            (end_plane.normal.dot(p - end_plane.origin) + self.offset_distance()).abs() <= tolerance
+            within_plane(
+                plane_value(end_plane, point_box(p, 0.0)).add(inset),
+                tolerance,
+            )
         }) {
+            return Ok(None);
+        }
+        // The provisional trim can still run along the old, displaced strip instead of
+        // through its new topological ends. Its whole curve must be outside the rail plane
+        // where the merge cuts the end face, not just its end vertices.
+        let trim = position_box(edge_bounding_box(k, offset, off_edge, false)?);
+        if !trim.iter().all(|i| i.is_finite()) {
             return Ok(None);
         }
         let mut neighbours = Vec::new();
@@ -437,6 +459,7 @@ impl OffsetExecutive {
         }
         Ok(Some(StripEnd {
             points,
+            trim,
             normal: end_plane.normal,
             rails: neighbours,
         }))
@@ -451,6 +474,10 @@ fn end_point(b: &Brep, u: EdgeuseId) -> Result<Option<Point3>> {
         return Ok(None);
     };
     Ok(Some(b.vertex(vertex)?.point))
+}
+
+fn within_plane(value: Interval, tolerance: f64) -> bool {
+    value.lo >= -tolerance && value.hi <= tolerance
 }
 
 fn retains_end_run(
@@ -479,14 +506,26 @@ fn retains_end_run(
         let Some(wall) = plane(original, rail)? else {
             continue;
         };
-        let signed = |p| wall.normal.dot(p - wall.origin) + d;
-        if first.normal.cross(wall.normal).length() > gamma(64)
-            && signed(from).abs() <= tol
-            && signed(to).abs() <= tol
-            && run
-                .iter()
-                .all(|(_, end)| end.points.iter().all(|&p| signed(p) >= -tol))
+        let signed = |p| plane_value(wall, p).add(Interval::point(d));
+        if first.normal.cross(wall.normal).length() <= gamma(64)
+            || !within_plane(signed(point_box(from, 0.0)), tol)
+            || !within_plane(signed(point_box(to, 0.0)), tol)
         {
+            continue;
+        }
+        let mut outside = true;
+        for (_, end) in run {
+            if signed(end.trim).lo < -tol
+                || !end
+                    .points
+                    .iter()
+                    .all(|&p| signed(point_box(p, 0.0)).lo >= -tol)
+            {
+                outside = false;
+                break;
+            }
+        }
+        if outside {
             return Ok(true);
         }
     }
@@ -508,6 +547,7 @@ pub(super) fn rails(
     d: f64,
     tan_tol_deg: f64,
     unmoved: &[FaceId],
+    merge_results: bool,
 ) -> Result<Option<Eliminated>> {
     // the face is on the body's outside: `plane` gives its normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
@@ -526,7 +566,7 @@ pub(super) fn rails(
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
     let [u0, u1, u2, u3] = uses.as_slice() else {
-        if uses.len() > 4 {
+        if uses.len() > 4 && merge_results {
             return clipped_plane_rails(k, b, p, &uses, d, tan_tol_deg, unmoved);
         }
         return Ok(None);
