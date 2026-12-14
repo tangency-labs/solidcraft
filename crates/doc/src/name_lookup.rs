@@ -348,7 +348,9 @@ pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Re
 pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     locate_edge(b, name, near).or_else(|miss| {
         recover_numbered_projected_edge(b, name, near)
+            .or_else(|| recover_numbered_blend_edge(b, name, near))
             .or_else(|| recover_blend_numbered_edge(b, name, near))
+            .or_else(|| recover_old_copied_blend_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
             .or_else(|| recover_misnumbered_side_edge(b, name, near))
             .or_else(|| recover_numbered_edge_of_split_face(b, name, near))
@@ -628,6 +630,46 @@ fn recover_blend_numbered_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
+/// Before parentheses delimited blend names, a copy suffix was attributed by feature id.
+/// Inserting a chamfer before an existing mirror gives the chamfer a *larger* id: the
+/// mirror suffix then reads as belonging to the blend's last input face (#9596).
+/// Move only that suffix, requiring the other edge face to carry the identical copy,
+/// and verify the corrected exact name and the saved point against the B-rep.
+fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, Rounds, Suffix};
+    if b.body.is_mesh() || !near.is_finite() || !crate::persistent_name::in_old_form(name) {
+        return None;
+    }
+    let read = EdgeName::parse(name).ok()?;
+    if read.tie.is_some() || read.faces.len() != 2 {
+        return None;
+    }
+    let mut found = None;
+    for index in 0..2 {
+        let mut candidate = read.clone();
+        let other = candidate.faces.get(1 - index)?.suffixes.clone();
+        let face = candidate.faces.get_mut(index)?;
+        if !face.suffixes.is_empty() {
+            continue;
+        }
+        let Base::Blend { feature, rounds: Rounds::Edge(edge) } = &mut face.base else { continue };
+        let Some(last) = edge.faces.last_mut() else { continue };
+        let Some(suffix @ Suffix::Copy { feature: copy, .. }) = last.suffixes.last().cloned() else { continue };
+        if copy > *feature || other.last() != Some(&suffix) {
+            continue;
+        }
+        last.suffixes.pop();
+        face.suffixes.push(suffix);
+        let Some(hit) = locate_edge(b, &candidate.to_string(), near).ok().filter(|hit| hit.verified && hit.on_point) else { continue };
+        // More than one interpretation is never silently resolved by candidate order.
+        if found.is_some() {
+            return None;
+        }
+        found = Some(hit);
+    }
+    found
+}
+
 fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
@@ -637,6 +679,65 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     // Each face it separates is whole: no other piece of it is left to be the one picked. The
     // edge is verified by that name, so the faces it separates are the `whole` stems.
     whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+}
+
+/// Pre-format-14 round walls were split into numbered halves, including in the
+/// edge a chamfer names. Read the nesting before removing those obsolete numbers:
+/// splitting on `|` cannot distinguish the chamfer's edge from the projected edge.
+fn recover_numbered_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Rounds, Suffix};
+    fn whole(b: &ModelBody, face: &mut FaceName, changed: &mut bool) -> Option<()> {
+        if let Base::Blend { rounds: Rounds::Edge(edge), .. } = &mut face.base {
+            for nested in &mut edge.faces {
+                whole(b, nested, changed)?;
+            }
+        }
+        if face.suffixes.iter().any(|s| matches!(s, Suffix::Numbered(_))) {
+            // Only numbered halves, never neighbour-qualified pieces or copies.
+            if !face.suffixes.iter().all(|s| matches!(s, Suffix::Numbered(_))) {
+                return None;
+            }
+            face.suffixes.clear();
+            let candidates = faces_with_stem(b, &face.to_string());
+            let &[index] = candidates.as_slice() else { return None };
+            if !naming::face_name_exact(b, index)
+                || !matches!(
+                    b.body.face_exact(index)?.surface,
+                    solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+                )
+            {
+                return None;
+            }
+            *changed = true;
+        }
+        Some(())
+    }
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let mut edge = EdgeName::parse(name).ok()?;
+    if !edge.faces.iter().any(|face| matches!(face.base, Base::Blend { .. })) {
+        return None;
+    }
+    let mut changed = false;
+    for face in &mut edge.faces {
+        whole(b, face, &mut changed)?;
+    }
+    if !changed {
+        return None;
+    }
+    // The exact name must identify the rebuilt edge, and the saved spatial pick
+    // must lie on it. No nearest edge or ordinal substitution is permitted.
+    let mut hit = locate_edge(b, &edge.to_string(), near).ok().filter(|hit| hit.verified)?;
+    // `on_point` uses the interactive picking reach and display polyline. A saved
+    // reference must instead lie on the exact curve within rounding tolerance.
+    let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok()??;
+    if distance > saved_point_tolerance(b) {
+        return None;
+    }
+    hit.point = near;
+    hit.on_point = true;
+    Some(hit)
 }
 
 pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {

@@ -103,7 +103,7 @@ fn insunits_mm(code: i32) -> Option<f64> {
     })
 }
 
-fn units_scale(p: &[(i32, String)]) -> f64 {
+pub(crate) fn units_scale(p: &[(i32, String)]) -> f64 {
     // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
     i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
