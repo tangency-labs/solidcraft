@@ -1189,6 +1189,13 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// Whether blends made in one call on `before` kept to their copies: never in the stub
+    /// build, so the copies are blended one by one.
+    #[must_use]
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+        unanswered("Body::blends_kept_apart_from", false)
+    }
+
     /// The face within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {
@@ -2137,7 +2144,8 @@ pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// The stub build's face offsets, as `solidcraft_kernel::surfaces` in the solidcore build.
 pub mod surfaces {
-    use super::{Body, Result, refused};
+    use super::{Body, Plane, Region2, Result, Vec3, refused};
+    use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
     /// Faces `picked` of `body` offset by `distance`, stitched within `tolerance`.
     ///
@@ -2145,6 +2153,22 @@ pub mod surfaces {
     /// Always, in the stub build.
     pub fn offset_faces(_body: &Body, _picked: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
         refused("offset")
+    }
+
+    /// The slab between offsets `lo` and `hi` of the part of face `face` under the profiles.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn emboss_slab_under(
+        _body: &Body,
+        _face: usize,
+        _at: Vec3,
+        _plane: &Plane,
+        _regions: &[Region2],
+        _lo: f64,
+        _hi: f64,
+    ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
+        refused("emboss")
     }
 }
 
