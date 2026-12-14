@@ -1004,6 +1004,63 @@ fn center_of_mass_sent_alone_reflects_motion_preview() {
     }
 }
 
+/// `inspect.where_used` and `assembly.propagate` read the designs under a folder (a real
+/// propagation saves those above the changed one), never the design open here: on a large folder
+/// each call held the window thread 14 to 21 s. They run on a copy, answer as they do here, and the
+/// copy still leaves the design open here alone.
+#[test]
+fn where_used_and_propagate_run_beside_the_window() {
+    let send = |h: &mut Harness, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+    let dir = std::env::temp_dir().join(format!("solidcraft-where-used-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, sub, master) = (dir.join("child.sc"), dir.join("sub.sc"), dir.join("master.sc"));
+    let save = |path: &std::path::Path, id: &str, params: serde_json::Value| {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute(id, &params).unwrap();
+        s.execute("file.save", &json!({"path": path})).unwrap();
+    };
+    save(&child, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    save(&sub, "component.insert_design", json!({"path": child}));
+    save(&master, "component.insert_design", json!({"path": sub}));
+    // The child gets taller; nothing above it knows yet.
+    save(&child, "solid.box", json!({"length": 10, "width": 20, "height": 45}));
+
+    let mut h = Harness::new();
+    h.app.open_path(&master.to_string_lossy());
+    assert!(h.app.session.path.is_some(), "the master is open here");
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let master_before = std::fs::read(&master).unwrap();
+
+    for (command, params) in
+        [("inspect.where_used", json!({"path": child, "root": dir})), ("assembly.propagate", json!({"path": child, "root": dir}))]
+    {
+        let (left, reply) = send(&mut h, &json!({"command": command, "params": params}));
+        assert!(left.is_none(), "{command} runs beside the window");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, params).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}: {beside}");
+    }
+
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, &json!({"command": "assembly.propagate", "params": {"path": child, "root": dir, "dry_run": false}}));
+    assert!(left.is_none(), "a real propagation runs beside the window too");
+    let r = answered(&mut h, &reply);
+    let steps = r["result"]["steps"].as_array().cloned().unwrap_or_default();
+    let statuses: Vec<&str> = steps.iter().map(|step| step["status"].as_str().unwrap_or_default()).collect();
+    assert_eq!(statuses, ["updated", "skipped"], "{r}");
+    assert!(steps[1]["error"].as_str().is_some_and(|e| e.contains("open in the session")), "{r}");
+    assert_eq!(std::fs::read(&master).unwrap(), master_before, "the design open here is not written");
+    assert!(*base == *h.app.session.doc, "the design open here is unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// When the first reading of a batch fails on the copy, `ReadAnswers::compute` and the ahead
 /// evaluation after it stop right there without running later steps, and the window produces the
 /// same failure reply as a synchronous run.
