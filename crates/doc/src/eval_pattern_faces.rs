@@ -36,7 +36,7 @@ pub(super) fn evaluate(
     }
     let all = kernel::with_same_surface(&mb.body, &picked);
     let set = kernel::face_set_tool(&mb.body, &all).map_err(|why| match why {
-        kernel::FaceSetRefusal::Open(e) => {
+        kernel::FaceSetRefusal::Open(e @ kernel::KernelError::Invalid(_)) => {
             let reason = e.to_string();
             let reason = reason.split_once("Delete Face: ").map_or(reason.as_str(), |(_, r)| r);
             DocError::Invalid(format!(
@@ -49,7 +49,8 @@ pub(super) fn evaluate(
         kernel::FaceSetRefusal::Mixed => {
             DocError::Invalid("the picked faces are partly a recess and partly a raised shape: pattern them in two patterns".into())
         }
-        kernel::FaceSetRefusal::Kernel(e) => e.into(),
+        // A stopped build or a kernel failure is not the picks' fault.
+        kernel::FaceSetRefusal::Open(e) | kernel::FaceSetRefusal::Kernel(e) => e.into(),
     })?;
     match set.added.len() {
         0 => {}
