@@ -2002,8 +2002,8 @@ mod tests {
     /// doubled) at 0.5 in U, in V or in both, the full square as the loop and one point of the
     /// surface as a vertex loop. Upstream gave the point to the first face made, the piece
     /// below 0.5, so a point past the crease became a vertex of a face whose surface does not
-    /// reach it, and the check's `Bad Vertex Gap` refused the B-rep (crease_u and crease_uv at
-    /// uv (0.8, 0.5), crease_v at (0.5, 0.8)). Now every point is a vertex of the B-rep and it
+    /// reach it, and the check's `Bad Vertex Gap` refused the B-rep (`crease_u` and `crease_uv`
+    /// at uv (0.8, 0.5), `crease_v` at (0.5, 0.8)). Now every point is a vertex of the B-rep and it
     /// passes the check, wherever the point lies. A point off the surface is refused, the
     /// sentence naming it.
     #[test]
