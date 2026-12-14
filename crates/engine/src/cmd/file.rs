@@ -1605,10 +1605,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
-        let design = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| ["sc", "solidcraft", "json"].iter().any(|d| e.eq_ignore_ascii_case(d)));
+        let design = solidcraft_io::is_design_path(path);
         let message = "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted";
         return Err(bad(
             cmd,
@@ -11122,6 +11119,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(failed.execute("file.save_as", &json!({"path":dir.join("missing-dir").join("plate.solidcraft")})).is_err());
         assert_eq!(failed.doc.name, "Untitled");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A part or assembly file given to Insert STEP is refused as `.sc` is: it is a design, and
+    /// no importer plugin is needed to read it.
+    #[test]
+    fn insert_step_does_not_ask_for_an_importer_plugin_for_a_design_file() {
+        let dir = name_dir("insert-design-kinds");
+        let mut s = Session::default();
+        for name in ["block.sc", "block.scprt", "block.scasm", "BLOCK.SCPRT"] {
+            let message = match s.execute("file.insert_step", &json!({"path": dir.join(name)})) {
+                Ok(reply) => panic!("{name}: {reply}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(message.contains("only STEP, IGES") && !message.contains("plugin"), "{name}: {message}");
+        }
     }
 
     /// `.scprt` and `.scasm` are the `.sc` design file under another name (a Linked design's
