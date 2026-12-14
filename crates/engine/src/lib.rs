@@ -7631,8 +7631,9 @@ impl Session {
     /// [`Session::ahead_for`] for the steps of a batch that this session runs as
     /// `control::batch_steps` does: first its own checkpoint when it goes back to it on a failing
     /// step (`rollback`), then `taken` more (its `edit.checkpoint` steps before `commands`). The
-    /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here and
-    /// a restore of it later in the batch is evaluated ahead too. With `rollback`, the copy goes
+    /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here,
+    /// unless a deferred run of `timeline.edit` steps comes before it, and a restore of it later in
+    /// the batch is evaluated ahead too. With `rollback`, the copy goes
     /// back to that checkpoint when a command fails ([`Ahead::evaluate_counting`]), so the
     /// batch's own restore finds the design it goes back to evaluated.
     pub fn ahead_for_batch(&self, commands: &[(String, Value)], rollback: bool, taken: u64) -> Ahead {
