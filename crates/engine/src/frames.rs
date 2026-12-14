@@ -12,7 +12,6 @@
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
-use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -525,22 +524,7 @@ fn frame_at(
     let mut placements: Vec<String> = Vec::new();
     for wb in &world.bodies {
         let Some((_, own, m)) = f.bodies(s).iter().find(|(w, _, _)| *w == wb.name) else { continue };
-        let mesh = wb.mesh();
-        let bb = mesh.bounds();
-        let tol = (bb.diagonal() * 1e-3).max(1e-3);
-        if p.x < bb.min.x - tol
-            || p.y < bb.min.y - tol
-            || p.z < bb.min.z - tol
-            || p.x > bb.max.x + tol
-            || p.y > bb.max.y + tol
-            || p.z > bb.max.z + tol
-        {
-            continue;
-        }
-        let d = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).map(|[a, b, c]| tri_dist(p, a, b, c)).fold(f64::INFINITY, f64::min);
-        if d > tol {
-            continue;
-        }
+        let Some(d) = body_distance(wb, p) else { continue };
         // Bodies whose faces are as near the point as the nearest one meet there: two of them
         // make the pick ambiguous. The same body placed twice is one body, not a tie.
         let as_near = best.as_ref().is_some_and(|(bd, _, _)| (d - *bd).abs() <= 1e-8);
@@ -566,13 +550,21 @@ fn frame_at(
     best.map(|(_, m, names)| (m, names))
 }
 
-fn tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return p.dist_to_segment(a, b).min(p.dist_to_segment(b, c)) };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
+/// How far `p` is from the faces of `b`, when it lies on them: within a thousandth of the body's
+/// size (at least 1 µm). A B-rep body's distance is to its exact trimmed faces, never to its
+/// display mesh; a mesh body has no exact faces, so its nearest facet answers. `None` when the
+/// point is further, outside the body's box grown by that much, or not finite.
+fn body_distance(b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let bb = b.body.exact_bounds().ok()?;
+    let tol = (bb.diagonal() * 1e-3).max(1e-3);
+    if p.x < bb.min.x - tol || p.y < bb.min.y - tol || p.z < bb.min.z - tol || p.x > bb.max.x + tol || p.y > bb.max.y + tol || p.z > bb.max.z + tol {
+        return None;
+    }
+    let d = if b.body.is_mesh() { crate::cmd::nearest_facet(b, p)?.1 } else { b.body.face_and_dist_at(p, tol)?.0 };
+    (d <= tol).then_some(d)
 }
 
 struct Mapper<'a> {

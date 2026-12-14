@@ -601,13 +601,8 @@ crates/engine/src/cmd/drawing_view.rs:looking cross=1
 crates/engine/src/cmd/drawing_view.rs:snapshot cross=1
 crates/engine/src/cmd/edit.rs:redefine components=3
 crates/engine/src/cmd/face.rs:circumcircle components=18
-crates/engine/src/cmd/face.rs:face_at_state triangles=1
 crates/engine/src/cmd/face.rs:face_groups dot=1
-crates/engine/src/cmd/face.rs:face_is_planar cross=1,dot=1,normalized=1,triangles=1
-crates/engine/src/cmd/face.rs:face_normal_in cross=1,normalized=1,triangles=1
-crates/engine/src/cmd/face.rs:face_normal_world cross=1,normalized=1,triangles=1
-crates/engine/src/cmd/face.rs:mesh_facet cross=1,normalized=1,triangles=1
-crates/engine/src/cmd/face.rs:point_triangle_dist cross=2,dot=2,normalized=1
+crates/engine/src/cmd/face.rs:face_is_planar dot=1
 crates/engine/src/cmd/face.rs:sketch_of_face cross=4,dot=1,normalized=2,triangles=1
 crates/engine/src/cmd/face.rs:sketch_of_faces cross=2,dot=1,triangles=1
 crates/engine/src/cmd/features.rs:Session::mirror_meets cross=2,dot=1,normalized=2
@@ -656,6 +651,9 @@ crates/engine/src/cmd/measure_shape.rs:parallel cross=1
 crates/engine/src/cmd/measure_shape.rs:plane_plane components=1,cross=2,dot=4
 crates/engine/src/cmd/measure_shape.rs:slot_from_faces cross=1,dot=5,normalized=1
 crates/engine/src/cmd/measure_shape.rs:slot_outline cross=2,normalized=1
+crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
+crates/engine/src/cmd/mesh.rs:nearest_facet triangles=1
+crates/engine/src/cmd/mesh.rs:point_triangle_dist cross=2,dot=2,normalized=1
 crates/engine/src/cmd/mesh.rs:section_stack components=8
 crates/engine/src/cmd/motion.rs:Surface::new cross=2,dot=5
 crates/engine/src/cmd/motion.rs:closest dot=6
@@ -736,8 +734,6 @@ crates/engine/src/cmd/sketch_import.rs:drawing_bounds components=2
 crates/engine/src/cmd/sketch_import.rs:drawing_box components=2
 crates/engine/src/cmd/sketch_import.rs:insert components=4
 crates/engine/src/cmd/sketch_import.rs:placement components=6
-crates/engine/src/cmd/sketch_inspect.rs:closest_on_triangle components=1,cross=2,dot=6
-crates/engine/src/cmd/sketch_inspect.rs:face_at closest_on_triangle=1,triangles=1
 crates/engine/src/cmd/sketch_inspect.rs:face_min_radius dot=2,triangles=1
 crates/engine/src/cmd/sketch_inspect.rs:seg_curvature cross=1
 crates/engine/src/cmd/sketch_modify.rs:Walked::nearest dot=1
@@ -799,8 +795,6 @@ crates/engine/src/drawing_view_lines.rs:meshed triangles=1
 crates/engine/src/drawing_view_lines.rs:on_arc atan2=1,components=2
 crates/engine/src/drawing_view_lines.rs:within components=8
 crates/engine/src/forms_prototype/extrusion_preview.rs:ExtrusionResponse::preview components=2
-crates/engine/src/frames.rs:frame_at triangles=1
-crates/engine/src/frames.rs:tri_dist cross=2,dot=2,normalized=1
 crates/engine/src/lib.rs:SectionPlane::clip dot=1
 crates/engine/src/lib.rs:SectionPlane::keeps dot=1
 crates/engine/src/mesh_lines/coincide.rs:Grid::new components=4
