@@ -573,17 +573,24 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
     let names = face_names(b);
     // A face as the pick named it, whatever later split or copied it.
     let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
-    let mesh = b.mesh();
-    let beside: Vec<String> = mesh
-        .edge_faces
-        .iter()
-        .zip(b.body.tangent_joins(&mesh))
-        .filter(|(_, tangent)| *tangent)
-        .filter_map(|(faces, _)| match faces.as_slice() {
-            [f, g] if *f as usize == face => names.get(*g as usize),
-            [f, g] if *g as usize == face => names.get(*f as usize),
-            _ => None,
-        })
+    let topology = b.body.topology();
+    // Whether the face and `other` share a tangent plane half way along `edge`.
+    let tangent = |edge: usize, other: usize| {
+        let Some(curve) = b.body.edge_curve(edge) else { return false };
+        let [t0, t1] = curve.interval();
+        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
+        // Parallel within about half a degree.
+        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+    };
+    let beside: Vec<String> = topology
+        .face_edge_loops(face)?
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e as usize)
+        .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
+        .filter(|(e, f)| *f != face && tangent(*e, *f))
+        .filter_map(|(_, f)| names.get(f))
         .map(|n| plain(n))
         .collect();
     let mut found = edge_names
