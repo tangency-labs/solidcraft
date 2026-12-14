@@ -282,7 +282,7 @@ pub(super) fn round_past_opening(
         Ok(Ok::<_, Error>(()))
     })??;
     // each picked edge on the filled part (including a far span rejoined across a splitting
-    // pocket, as on straight edges), plus any separate run-on edge inside the columns
+    // pocket, as `blend_running_out` does where it applies), plus any separate run-on edge inside the columns
     let tolerance = plans.iter().map(|p| p.tolerance).fold(0.0_f64, f64::max);
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
