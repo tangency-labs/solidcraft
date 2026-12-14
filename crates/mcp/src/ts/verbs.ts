@@ -152,6 +152,11 @@
     const pl = typeof plane === "string" && ORIGIN_PLANES[plane] ? { name: plane, type: "origin" } : plane;
     const ids = Object.keys(d.points ?? {});
     const fixed = new Set<string>(d.fixed ?? []);
+    // An offset's output points are held by the offset (stored fixed), not written as fixed.
+    for (const o of d.offsets ?? []) for (const out of o.outputs ?? []) {
+      const m = /^(~?)([A-Za-z0-9]+)-([A-Za-z0-9]+)/.exec((d.lines ?? [])[+String(out).slice(1) - 1] ?? "");
+      if (m) { fixed.add(m[2]); fixed.add(m[3]); }
+    }
     const plinks = d.pointLinks ?? {};
     const points: any[] = [{ fixed: true, id: "origin", pos: [0, 0] }];
     for (const id of ids) { const p: any = { fixed: fixed.has(id), id, pos: d.points[id] }; if (plinks[id]) p.link = plinks[id]; points.push(p); }
@@ -315,10 +320,15 @@
     for (const p of f.__params ?? []) { exprOf[p.name] = p.expression; unitOf[p.name] = p.unit; }
     const pid = (i: number) => sk.points[i]?.id, cid = (i: number) => sk.curves[i]?.id;
     const pts: string[] = [], fixed: string[] = [], plinks: Record<string, string> = {};
+    const byOffset = new Set<string>();
+    for (const o of sk.offsets ?? []) for (const out of o.outputs ?? []) {
+      const c = sk.curves.find((x: any) => x.id === out);
+      if (c) { byOffset.add(pid(c.a)); byOffset.add(pid(c.b)); }
+    }
     for (const p of sk.points.slice(1)) {
       if (!only(p, ["fixed", "id", "pos", "link"])) return null;
       pts.push(`${p.id}: ${lit(p.pos.map(fmt))}`);
-      if (p.fixed) fixed.push(p.id);
+      if (p.fixed && !byOffset.has(p.id)) fixed.push(p.id);
       if (p.link) plinks[p.id] = p.link;
     }
     const lines = sk.curves.map((c: any, i: number) =>
