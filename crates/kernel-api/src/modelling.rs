@@ -217,6 +217,15 @@ impl DraftCorner {
     pub const ALL: [DraftCorner; 3] = [DraftCorner::PreserveCurvature, DraftCorner::Tangent, DraftCorner::Round];
 }
 
+/// The inner loops (holes) Untrim takes away from a face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UntrimHoles<'a> {
+    /// Every inner loop of the face.
+    All,
+    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
+    At(&'a [Vec3]),
+}
+
 /// A tapered extrusion of one region: from `from` to `to` along `dir_sign` × the plane's normal,
 /// the region being the section at 0, its sides sloping by `angle` (radians, positive grows the
 /// section). With a `foot` (a height, less than `to - from`) the sides stand straight for that
