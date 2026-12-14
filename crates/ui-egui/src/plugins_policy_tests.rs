@@ -184,7 +184,7 @@ fn a_folder_spelt_another_way_is_copied() {
 /// or `FileGrant` stops this test from building, until it is checked there too.
 #[test]
 fn same_grants_knows_every_field() {
-    let Grants { programs: Vec::new(), package_hash: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
+    let Grants { programs: _, package_hash: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
     let FileGrant { name: _, folder: _, read: _, write: _ } = FileGrant { name: String::new(), folder: PathBuf::new(), read: true, write: false };
     let grants = BTreeMap::from([("gears".to_string(), approved(&["file"], &std::env::temp_dir()))]);
     assert!(super::same_grants(&grants, &grants));
