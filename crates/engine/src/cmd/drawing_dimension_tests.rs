@@ -507,7 +507,7 @@ fn each_end_of_a_dimension_ends_as_its_sheet_does_or_as_it_is_told() {
     assert!(dotted["record"].get("second_end").is_none(), "{dotted}");
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": "oblique"}));
     let (plain_id, dotted_id) = (plain["dimension"].clone(), dotted["dimension"].clone());
-    let mut inspected = |s: &mut Session, id: &Value| ends(&run(s, INSPECT, json!({"dimension": id})));
+    let inspected = |s: &mut Session, id: &Value| ends(&run(s, INSPECT, json!({"dimension": id})));
     assert_eq!(inspected(&mut s, &plain_id), ["oblique", "oblique"], "the sheet's");
     assert_eq!(inspected(&mut s, &dotted_id), ["dot", "oblique"], "its own first end, the sheet's second");
     let steps = s.undo.len();
