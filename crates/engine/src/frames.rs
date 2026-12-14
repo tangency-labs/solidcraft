@@ -32,6 +32,10 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
+    /// on a part whose move is not captured goes from where the part is shown to where the design
+    /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
+    Object,
     /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
     /// and takes into its sheet's component itself, as the design places the two (a fold's or a
     /// jog's line and fixed point, `relative_transform` in the doc): into the frame of the body
@@ -140,13 +144,13 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("face", Pick),
             ("faces", Picks),
             ("face_body", Body),
-            ("from", Make),
-            ("to", Make),
-            ("to2", Make),
+            ("from", Object),
+            ("to", Object),
+            ("to2", Object),
             ("targets", Body),
             ("participants", Body),
         ],
-        "solid.revolve" => &[("face", Pick), ("axis", Axis), ("to", Make), ("targets", Body), ("participants", Body)],
+        "solid.revolve" => &[("face", Pick), ("axis", Axis), ("to", Object), ("targets", Body), ("participants", Body)],
         // A sweep profile given as a body face: the face point, in the frame of the body under it.
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
@@ -353,15 +357,69 @@ fn pending_component_frame(s: &Session, owner: u64) -> Option<Mat> {
     (!is_identity(&m)).then_some(m)
 }
 
+/// Whether an extrude or a revolve with `params` takes a body face as its profile. It captures
+/// the positions of the face's part before it reads the points it runs to or from, so those stay
+/// where they are shown.
+fn face_profile(params: &Map<String, Value>) -> bool {
+    ["face", "faces"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+}
+
 /// The component of the sketch an extrude or a revolve with `params` takes its profile from, by
 /// the constructor's own rule ([`crate::cmd::feature_sketch`]: the one named, else the active,
 /// the just finished or the last one). `None` when the profile is a face.
 fn sketch_component(s: &Session, params: &Map<String, Value>) -> Option<u64> {
-    if ["face", "faces"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
+    if face_profile(params) {
         return None;
     }
     let sketch = crate::cmd::feature_sketch(s, &Value::Object(params.clone()), "").ok()?;
     s.doc.feature(sketch).map(|f| f.component)
+}
+
+/// World names of the bodies whose pending moves a face-profile extrude or revolve captures before
+/// reading its Object points (the face body's occurrence path and the active author path), or
+/// `None` when the profile is not a face. A point on another body whose move stays pending still
+/// goes through [`pending_pick_frame`].
+fn face_captured_bodies(
+    s: &Session,
+    world: &solidcraft_doc::ModelState,
+    f: &Frames,
+    params: &Map<String, Value>,
+) -> Option<std::collections::BTreeSet<String>> {
+    if !face_profile(params) {
+        return None;
+    }
+    if s.pending_moves.is_empty() {
+        return Some(std::collections::BTreeSet::new());
+    }
+    let placed = s.placed_document();
+    let records = placed.body_frames_with_source(&s.model.state());
+    let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| placed.first_path(s.active_component));
+    let mut captured: std::collections::BTreeSet<u64> = author_path.into_iter().collect();
+    let face_point = params
+        .get("face")
+        .and_then(crate::params::vec3)
+        .or_else(|| params.get("faces").and_then(Value::as_array).and_then(|faces| faces.first()).and_then(crate::params::vec3));
+    let face_body = params.get("face_body").and_then(Value::as_str);
+    if let Some(p) = face_point {
+        let mut shown = Vec::new();
+        frame_at(s, world, f, p, face_body, Some(&mut shown));
+        for name in shown {
+            if let Some((_, _, _, path, _)) = records.iter().find(|(world, ..)| world == &name) {
+                captured.extend(path.iter().copied());
+            }
+        }
+    } else if let Some(body) = face_body
+        && let Some((_, _, _, path, _)) = records.iter().find(|(world, own, ..)| world.as_str() == body || own.as_str() == body)
+    {
+        captured.extend(path.iter().copied());
+    }
+    Some(
+        records
+            .into_iter()
+            .filter(|(_, _, _, path, _)| path.iter().filter(|id| s.pending_moves.contains_key(id)).all(|id| captured.contains(id)))
+            .map(|(world, ..)| world)
+            .collect(),
+    )
 }
 
 /// `active shown * inverse(active designed) * designed * inverse(shown)`, `None` for the identity.
@@ -531,6 +589,9 @@ struct Mapper<'a> {
     /// For an extrude or a revolve whose sketch is in a part with moves not captured: where a
     /// point in the air or a plane goes from where the part is shown to where the design has it.
     design: Option<Mat>,
+    /// For a face-profile extrude or revolve: the bodies whose pending moves its capture clears,
+    /// whose Object points stay where shown. `None` for every other command.
+    face_captured_bodies: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Mapper<'_> {
@@ -572,6 +633,28 @@ impl Mapper<'_> {
         let inv = mat_inverse(m)?;
         self.changed = true;
         Some(pt(apply_point(&inv, p)))
+    }
+
+    /// A point on a body whose pending move a face-profile capture clears stays where it is shown.
+    fn on_face_captured_body(&self, p: Vec3) -> bool {
+        let Some(captured) = &self.face_captured_bodies else { return false };
+        let mut placements = Vec::new();
+        frame_at(self.s, self.world, &self.f, p, None, Some(&mut placements));
+        !placements.is_empty() && placements.iter().all(|name| captured.contains(name))
+    }
+
+    /// [`K::Object`]: a point on a body goes to where the design has it, then as [`Self::make`].
+    /// For a face profile, a point on a body its capture clears stays where it is shown.
+    fn object_point(&mut self, v: &Value, face: bool) -> Option<Value> {
+        let xyz = xyz_array(v);
+        let at = vec3(xyz.as_ref().unwrap_or(v));
+        if face && at.is_some_and(|p| self.on_face_captured_body(p)) {
+            return self.make(v);
+        }
+        let Some((p, m)) = at.and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) else { return self.make(v) };
+        let q = pt(apply_point(&m, p));
+        self.changed = true;
+        Some(self.make_in(&q, false).unwrap_or(q))
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
@@ -2071,10 +2154,14 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design: None };
-    if matches!(id, "solid.extrude" | "solid.revolve") {
-        m.design = sketch_component(s, obj).and_then(|c| pending_component_frame(s, c));
-    }
+    let face_captures = if matches!(id, "solid.extrude" | "solid.revolve") { face_captured_bodies(s, world, &command_frames, obj) } else { None };
+    let design = if matches!(id, "solid.extrude" | "solid.revolve") && !face_profile(obj) {
+        sketch_component(s, obj).and_then(|c| pending_component_frame(s, c))
+    } else {
+        None
+    };
+    let mut m =
+        Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
@@ -2182,6 +2269,8 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Object if face_profile(obj) => m.object_point(v, true),
+                Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
                 PendingPicks => m.pending_points(v),
