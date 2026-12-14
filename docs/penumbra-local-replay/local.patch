@@ -1,0 +1,152 @@
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+index 7fc695a..c48b59e 100644
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -784,7 +784,9 @@ fn private_rt_geometry(gpu:&Device,geo:&[u8])->Result<wgpu::Tlas> {
+     eprintln!("private_rt_geometry triangles={count} mode={} build_us={}",gpu.private_rt_mode,started.elapsed().as_micros());
+     Ok(tlas)
+ }
++pub fn dual()->bool{CONFIG.load(Ordering::SeqCst)&8!=0}
+ struct RunPipelines {
++    single:Option<wgpu::ComputePipeline>,
+     layout: wgpu::BindGroupLayout,
+     primary: wgpu::ComputePipeline,
+     intersect: wgpu::ComputePipeline,
+@@ -844,7 +846,8 @@ impl RunPipelines {
+         let sum = pipe("accumulate");
+         super::film::stage_stamp("validation-fence");
+
+-        Self{layout,primary,intersect,replay,shade,shadow,sum}
++        let single=(dual() && replay_enabled && rt_active).then(||pipe("single_intersect"));
++        Self{layout,primary,intersect,replay,shade,shadow,sum,single}
+     }
+ }
+
+@@ -857,6 +860,8 @@ impl Drop for Run {
+  }
+ }
+ pub(super) struct Run {
++    single:Option<wgpu::ComputePipeline>,
++    probe:[u128;4],
+     paths:wgpu::Buffer,keep:bool,batch:bool,
+     read:std::sync::atomic::AtomicU64,calls:std::sync::atomic::AtomicU64,micros:std::sync::atomic::AtomicU64,snap:std::sync::atomic::AtomicU64,
+     _private_rt:Option<Arc<wgpu::Tlas>>,
+@@ -1083,21 +1088,23 @@ impl Run {
+             let body=if CONFIG.load(std::sync::atomic::Ordering::SeqCst)&2!=0 {
+                 let mut src=body;
+                 for fun in ["trace_filtered","fast_filtered"] {
+-                    if fun=="trace_filtered" && src.contains("fn fast_filtered(") {continue;}
++                    if fun=="trace_filtered" && src.contains("fn fast_filtered(") && !dual() {continue;}
+                     let needle=format!("var h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);");
+                     if src.contains(&needle) {
+                         eprintln!("rt nearest hook {fun}");
++                        let guard=if CONFIG.load(Ordering::SeqCst)&4!=0 {"ray.state.y!=MISS && "} else {""};
++                        eprintln!("primary protection={guard}");
+                         if fun=="fast_filtered" {
+-                            src=src.replacen(&needle,r#"
++                            let code=r#"
+                             var h=Hit(FAR,MISS,1u);
+                             if ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {
+                                 h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);
+                             }
+-                            if h.error!=0u {h=fast_filtered(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}"#,1);
++                            if h.error!=0u {h=fast_filtered(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}"#;
++                            let code=code.replacen("if ray.medium.w",&format!("if {guard}ray.medium.w"),1);
++                            src=src.replacen(&needle,&code,1);
+                             continue;
+                         }
+-                        let guard=if CONFIG.load(std::sync::atomic::Ordering::SeqCst)&4!=0 {"ray.state.y!=MISS && "} else {""};
+-                        eprintln!("primary protection={guard}");
+                         src=src.replacen(&needle,&format!("var h=Hit(FAR,MISS,0u); if {guard}ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {{h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);}} else {{h.error=1u;}} if h.error!=0u {{h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}}"),1);
+                     }
+                 }
+@@ -1155,7 +1162,7 @@ impl Run {
+         let bind_entries=8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some());
+         let replay_enabled=retained_crossing && super::core::replay_on();
+         // The layout count has no bits outside the low byte.
+-        let recipe=bind_entries | (u32::from(replay_enabled)<<8);
++        let recipe=bind_entries | (u32::from(replay_enabled)<<8) | (u32::from(dual())<<9);
+         let clk=std::time::Instant::now();
+         let hit=gpu.private_pipeline_reuse.then(||gpu.private_pipeline_last.find(source.as_ref(),recipe)).flatten();
+         let missing=hit.is_none();
+@@ -1200,7 +1207,7 @@ impl Run {
+             film_bytes,
+             even,
+             odd,
+-            primary: pipes.primary.clone(),
++            single:pipes.single.clone(),probe:[0;4],primary: pipes.primary.clone(),
+             intersect: pipes.intersect.clone(),
+             replay: pipes.replay.clone(),
+             shade: pipes.shade.clone(),
+@@ -1222,7 +1229,7 @@ impl Run {
+         encoder.clear_buffer(&self.film, 0, None);
+         self.gpu.queue.write_buffer(&self.params, 0, camera);
+         self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+-        self.pixels = pixels;
++        self.probe=[0;4]; self.pixels = pixels;
+         self.sample = 0;
+         Ok(())
+     }
+@@ -1247,6 +1254,10 @@ impl Run {
+     fn pass_inner(&mut self, tape: Option<&private_timestamp::Tape>) -> Result<()> {
+         self.gpu.ensure_available()?;
+         let block_count = self.pixels.div_ceil(64);
++        let started=std::time::Instant::now();
++        let best=(self.probe[1]+self.probe[2])*105<(self.probe[0]+self.probe[3])*100;
++        let one=self.single.is_some() && (matches!(self.sample,1|2) || (self.sample>=4 && best));
++        if self.single.is_some() && self.sample==4 {eprintln!("tile decision single={one} probe_us={:?}",self.probe);}
+         let mut pass_index = 0;
+         let mut dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
+             let mut pass =
+@@ -1269,14 +1280,16 @@ impl Run {
+         for b in 0..self.depth {
+             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+             encoder.clear_buffer(next, 0, Some(if self.indirect.is_some(){8}else{4}));
+-            dispatch(&mut encoder, bind, &self.intersect);
++            let hit=if one {self.single.as_ref().unwrap_or(&self.intersect)} else {&self.intersect};
++            dispatch(&mut encoder, bind, hit);
+             if let Some(dst)=&self.diag {
+                 let src=if b%2==0{&self.q0}else{&self.q1};
+                 encoder.copy_buffer_to_buffer(src,0,dst,u64::from(b)*8,4);
+                 encoder.copy_buffer_to_buffer(next,0,dst,u64::from(b)*8+4,4);
+             }
+             if let Some(args)=&self.indirect {encoder.copy_buffer_to_buffer(next,4,args,0,12);}
+-            dispatch(&mut encoder,bind,self.replay.as_ref().unwrap_or(&self.intersect));
++            let retry=if one {&self.intersect} else {self.replay.as_ref().unwrap_or(&self.intersect)};
++            dispatch(&mut encoder,bind,retry);
+             if self.diag.is_some() || self.indirect.is_some(){encoder.clear_buffer(next,0,Some(4));}
+             dispatch(&mut encoder, bind, &self.shade);
+             dispatch(&mut encoder, bind, &self.shadow);
+@@ -1288,7 +1301,7 @@ impl Run {
+         let mark = tape.map(|_| std::time::Instant::now());
+         let index = queue.submit([encoder.finish()]);
+         let submit_us = mark.map(|t| t.elapsed().as_micros());
+-        if !self.batch || tape.is_some() || self.diag.is_some() || self.sample%8==7 {
++        if (self.single.is_some() && self.sample<4) || !self.batch || tape.is_some() || self.diag.is_some() || self.sample%8==7 {
+         let start=std::time::Instant::now();
+         self.wait(index)?;
+         self.calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+@@ -1315,6 +1328,7 @@ impl Run {
+                 complete_us.unwrap()
+             );
+         }
++        if self.single.is_some() && self.sample<4 {self.probe[self.sample as usize]=started.elapsed().as_micros();}
+         self.sample += 1;
+         Ok(())
+     }
+diff --git a/crates/gpu/src/wavefront/retained_crossing.rs b/crates/gpu/src/wavefront/retained_crossing.rs
+index 3171abb..de76c4d 100644
+--- a/crates/gpu/src/wavefront/retained_crossing.rs
++++ b/crates/gpu/src/wavefront/retained_crossing.rs
+@@ -160,6 +160,11 @@ fn split(s: &mut String) -> Result<()> {
+     let b=s[a..].find("// Compensated F32 pairs").ok_or("missing intersect end")?+a;
+     let mut fast=s[a..b].to_owned();
+     let mut replay=fast.clone();
++    if super::core::dual(){
++        let one=fast.replacen("fn intersect(","fn single_intersect(",1);
++        s.push_str("\n@compute @workgroup_size(64)\n");
++        s.push_str(&one);
++    }
+     let read="let i=incoming.ids[id.x]; var ray=rays[i];";
+     replace_once(&mut replay, "fn intersect(", "fn replay_intersect(")?;
+     replace_once(&mut replay,read,
