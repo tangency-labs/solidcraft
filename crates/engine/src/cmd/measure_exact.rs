@@ -1,9 +1,9 @@
 //! What a face measures on the surface behind it (#9086), and around it (#12048).
 //!
 //! A curved face's area is the area of the surface it lies on: a cylinder's band is
-//! r·θ·h and a whole sphere 4πr². A face on a sphere, cut or whole, and a cylinder face
-//! that is no plain band take the kernel's exact face area (#22556, #32385). The display
-//! mesh's triangles run inside a curve, so their sum falls short of it.
+//! r·θ·h and a whole sphere 4πr². A face on a sphere, cone or torus, cut or whole, and a
+//! cylinder face that is no plain band take the kernel's exact face area (#22556, #32385).
+//! The display mesh's triangles run inside a curve, so their sum falls short of it.
 //!
 //! A flat face's area is the area its exact edges enclose (#12372): its outer loop's area
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
@@ -18,18 +18,19 @@ use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
-/// them: a flat patch, a cylinder's band, or a sphere. A cylinder patch that is no band
-/// between two rims (a hole split out of it, a bore through the wall) is the sum of its
-/// faces' exact areas (#32385). `None` where the surface does not give one, and the caller
-/// keeps the measure of the mesh.
+/// them: a flat patch, a cylinder's band, or on a sphere, cone or torus the sum of the faces'
+/// exact areas. A cylinder patch that is no band between two rims (a hole split out of it, a
+/// bore through the wall) is that sum as well (#32385). `None` where the surface does not
+/// give one, and the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
     match solidcraft_kernel::face_surface(body, *patch.first()?)? {
         FaceSurface::Plane { normal, point } => flat_patch(body, patch, normal, point),
         FaceSurface::Cylinder { origin, axis, radius } => {
-            cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| cylinder_faces(body, patch, origin, axis, radius))
+            cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| surface_faces(body, patch, radius * 1e-6))
         }
-        FaceSurface::Sphere { center, radius } => sphere(body, patch, center, radius),
-        _ => None,
+        FaceSurface::Sphere { radius, .. } => surface_faces(body, patch, radius * 1e-6),
+        FaceSurface::Cone { .. } => surface_faces(body, patch, body.size() * 1e-6),
+        FaceSurface::Torus { major, minor, .. } => surface_faces(body, patch, (major + minor) * 1e-6),
     }
 }
 
@@ -329,39 +330,41 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
     Some(radius * low_turn * height)
 }
 
-/// The area of a patch of faces on one cylinder that is no plain band: the sum of its faces'
-/// exact areas, each from the kernel ([`face_area`]), as on a sphere. The display mesh's
-/// chords run inside the curve, so its sum falls short (#32385).
-fn cylinder_faces(body: &Body, patch: &[usize], origin: Vec3, axis: UnitVec3, radius: f64) -> Option<f64> {
-    if !(radius.is_finite() && radius > 0.0) {
+/// The area of a patch of faces on one curved surface: the sum of its faces' exact areas, each
+/// from the kernel ([`face_area`]). Every face must lie on the first face's surface, to `tol` in
+/// length ([`same_surface`]); `None` otherwise, or where the kernel gives a face no area. The
+/// display mesh's chords run inside the curve, so its sum falls short (#22556, #32385).
+fn surface_faces(body: &Body, patch: &[usize], tol: f64) -> Option<f64> {
+    if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
-    let tol = radius * 1e-6;
+    let first = solidcraft_kernel::face_surface(body, *patch.first()?)?;
     let mut total = 0.0;
     for &face in patch {
-        match solidcraft_kernel::face_surface(body, face)? {
-            FaceSurface::Cylinder { origin: o, axis: a, radius: r }
-                if (r - radius).abs() <= tol && o.dist(origin) <= tol && a.vec().dot(axis.vec()).abs() >= 1.0 - 1e-9 => {}
-            _ => return None,
+        if !same_surface(first, solidcraft_kernel::face_surface(body, face)?, tol) {
+            return None;
         }
         total += face_area(body, face)?;
     }
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
-/// The area of a patch of faces on one sphere: the sum of its faces' exact areas, each from
-/// the kernel ([`face_area`]).
-fn sphere(body: &Body, patch: &[usize], center: Vec3, radius: f64) -> Option<f64> {
-    if !(radius.is_finite() && radius > 0.0) {
-        return None;
-    }
-    let mut total = 0.0;
-    for &face in patch {
-        match solidcraft_kernel::face_surface(body, face)? {
-            FaceSurface::Sphere { center: c, radius: r } if (r - radius).abs() <= radius * 1e-6 && c.dist(center) <= radius * 1e-6 => {}
-            _ => return None,
+/// Whether `s` is the same cylinder, cone, sphere or torus as `first`: its points and radii
+/// within `tol`, its axis and half-angle within 1e-9. A plane, or two kinds, is never the same.
+fn same_surface(first: FaceSurface, s: FaceSurface, tol: f64) -> bool {
+    let along = |a: UnitVec3, b: UnitVec3| a.vec().dot(b.vec()).abs() >= 1.0 - 1e-9;
+    match (first, s) {
+        (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Cylinder { origin: o, axis: a, radius: r }) => {
+            (r - radius).abs() <= tol && o.dist(origin) <= tol && along(a, axis)
         }
-        total += face_area(body, face)?;
+        // A cone's axis points into it: the two must point the same way, not only lie along.
+        (FaceSurface::Cone { apex, axis, half_angle }, FaceSurface::Cone { apex: p, axis: a, half_angle: h }) => {
+            p.dist(apex) <= tol && a.vec().dot(axis.vec()) >= 1.0 - 1e-9 && (h - half_angle).abs() <= 1e-9
+        }
+        (FaceSurface::Sphere { center, radius }, FaceSurface::Sphere { center: c, radius: r }) => (r - radius).abs() <= tol && c.dist(center) <= tol,
+        (FaceSurface::Torus { center, axis, major, minor }, FaceSurface::Torus { center: c, axis: a, major: big, minor: small }) => {
+            c.dist(center) <= tol && along(a, axis) && (big - major).abs() <= tol && (small - minor).abs() <= tol
+        }
+        _ => false,
     }
-    (total.is_finite() && total > 0.0).then_some(total)
 }
