@@ -1583,14 +1583,14 @@ mod tests {
         cancelled.cancel = Some(token);
         let refused = make_trim_srf_cache::<i64>(&cancelled, &surface, Some(7));
         assert!(refused.is_err_and(|e| e.is_cancelled()));
-        // a token that counts its polls sees the build's polls, whatever is kept
+        // a kernel that counts its polls takes the kept tree as any other, and polls for it
         let mut counting = Kernel::default();
         let token = crate::kernel::CancelToken::after_polls(u64::MAX);
         counting.cancel = Some(token.clone());
-        let fresh = make_trim_srf_cache::<i64>(&counting, &surface, Some(7)).unwrap();
-        assert_eq!(counting.work_counters.derived_cache_tree_builds(), 1);
+        let kept = make_trim_srf_cache::<i64>(&counting, &surface, Some(7)).unwrap();
+        assert_eq!(counting.work_counters.derived_cache_tree_builds(), 0);
         assert!(token.polls().is_some_and(|n| n > 0));
-        assert_eq!(format!("{fresh:?}"), third);
+        assert_eq!(format!("{kept:?}"), third);
     }
 
     fn translated_plane(x: f64) -> Surface {

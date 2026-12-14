@@ -2477,19 +2477,15 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
 
     /// The key of this cache's base tree in its surface's [`BaseTreeMemo`], with the
     /// surface handle; `None` when the build must not be memoised: the memo is off
-    /// ([`Kernel::memoize_curve_caches`]), a proof is counting work or the kernel's
-    /// cancel token counts its polls (the build's polls would be made or not by what
-    /// the memo holds), the surface is not a pure value ([`polar_memo_kind`]) or has
-    /// no handle, or the cache is not as [`SurfaceCache::new`] left it in something
-    /// the key does not hold.
+    /// ([`Kernel::memoize_curve_caches`]) or a proof is counting work, the surface is
+    /// not a pure value ([`polar_memo_kind`]) or has no handle, or the cache is not as
+    /// [`SurfaceCache::new`] left it in something the key does not hold. A cancel token
+    /// that counts its polls keeps the memo, as it keeps the surface's other memos: a
+    /// kernel counting its polls does the work, and counts the work, of one that does
+    /// not.
     fn base_tree_key(&self, k: &Kernel) -> Option<(BaseTreeKey, O)> {
         let handle = self.surface_handle?;
-        if k.context.proof_work().is_some()
-            || k.cancel
-                .as_ref()
-                .is_some_and(crate::kernel::CancelToken::counts_polls)
-            || !polar_memo_kind(&self.surface)
-        {
+        if k.context.proof_work().is_some() || !polar_memo_kind(&self.surface) {
             return None;
         }
         let as_made = self.tree.is_none()
