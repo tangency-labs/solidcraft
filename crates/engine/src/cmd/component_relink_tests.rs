@@ -4938,3 +4938,41 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A body the linked design renamed is another body to the link, and what was set on it here
+/// goes with the old one. Update Links and Relink say so, naming the body and what was lost, and
+/// say nothing about a body nothing was set on.
+#[test]
+fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
+    for relink in [false, true] {
+        let dir = folder(&format!("lost-overrides-{relink}"));
+        let file = dir.join("src.sc");
+        let mut source = Session::default();
+        for (i, name) in ["Pin", "Cap", "Nut"].into_iter().enumerate() {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "body_name": name}));
+        }
+        run(&mut source, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": file}))["component"].clone();
+        run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Brass"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Pin"], "color": "#010203"}));
+
+        run(&mut source, "body.rename", json!({"body": "Pin", "name": "Stud"}));
+        run(&mut source, "body.rename", json!({"body": "Cap", "name": "Lid"}));
+        let changed = dir.join(if relink { "changed.sc" } else { "src.sc" });
+        run(&mut source, "file.save", json!({"path": changed}));
+        let reply = if relink {
+            run(&mut s, "component.relink", json!({"component": component, "path": changed}))
+        } else {
+            run(&mut s, "component.update_links", json!({}))
+        };
+        let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
+        assert_eq!(lost.len(), 1, "relink {relink}: {warnings:?}");
+        assert!(
+            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here was removed"),
+            "relink {relink}: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
