@@ -26,9 +26,10 @@ pub fn patch_outline(points: &[[f64; 2]], reach: f64) -> Option<[[f64; 2]; 4]> {
 /// Of the pieces of a face inside boxes from [`patch_outline`] on a sketch plane (`frame`: its
 /// origin and unit axes x and y), each given by a point `inside` it, the `group` of pieces
 /// joined edge to edge it belongs to and its `distance` from the pick, those an emboss raises:
-/// under each box (within `tol`), the group nearest the pick. The pieces on the far side of a
-/// closed body are left out. Indices into `inside`, ascending, each once; `None` where two
-/// groups under a box are as near the pick, within `tol`.
+/// under each set of boxes that meet (within `tol`), which are cut as one outline, the group
+/// nearest the pick. The pieces on the far side of a closed body are left out. Indices into
+/// `inside`, ascending, each once; `None` where two groups under a set are as near the pick,
+/// within `tol`.
 #[must_use]
 pub fn picked_pieces(
     frame: [[f64; 3]; 3],
@@ -47,14 +48,42 @@ pub fn picked_pieces(
             .filter_map(|j| distance.get(j).copied())
             .fold(f64::INFINITY, f64::min)
     };
+    let meet = |[a_lo, _, a_hi, _]: &[[f64; 2]; 4], [b_lo, _, b_hi, _]: &[[f64; 2]; 4]| {
+        a_lo[0] - tol <= b_hi[0]
+            && b_lo[0] - tol <= a_hi[0]
+            && a_lo[1] - tol <= b_hi[1]
+            && b_lo[1] - tol <= a_hi[1]
+    };
+    // Each box's set: the lowest index among the boxes it meets, directly or through others.
+    let mut set: Vec<usize> = (0..boxes.len()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, a) in boxes.iter().enumerate() {
+            for (j, b) in boxes.iter().enumerate() {
+                let lower = set.get(j).copied().filter(|_| meet(a, b));
+                if let (Some(lower), Some(label)) = (lower, set.get_mut(i))
+                    && lower < *label
+                {
+                    *label = lower;
+                    changed = true;
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
-    for [lo, _, hi, _] in boxes {
+    for root in 0..boxes.len() {
+        // A label that is not its own set's root has no boxes and takes nothing.
         let mut under: Vec<(f64, usize)> = inside
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 let (u, v) = (dot(sub(**p, origin), x), dot(sub(**p, origin), y));
-                (lo[0] - tol..=hi[0] + tol).contains(&u) && (lo[1] - tol..=hi[1] + tol).contains(&v)
+                boxes.iter().zip(&set).any(|([lo, _, hi, _], s)| {
+                    *s == root
+                        && (lo[0] - tol..=hi[0] + tol).contains(&u)
+                        && (lo[1] - tol..=hi[1] + tol).contains(&v)
+                })
             })
             .filter_map(|(i, _)| group.get(i).copied())
             .map(|g| (group_distance(g), g))

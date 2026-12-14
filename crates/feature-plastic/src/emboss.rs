@@ -54,6 +54,7 @@ fn refuse(s: &str) -> KernelError {
 }
 /// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
 /// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+/// A freeform face's pole and two-sides refusals count too.
 #[must_use]
 pub fn refused_by_picked_face(error: &str) -> bool {
     error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
