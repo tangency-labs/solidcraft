@@ -5239,8 +5239,10 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let mut paths = occurrence_paths(s, sels(d, 0));
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
+        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
-            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
         } else {
             crate::occurrence_drag::placement_of(app, &body)
         };
