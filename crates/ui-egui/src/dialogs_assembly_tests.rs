@@ -6085,13 +6085,19 @@ fn interference_window_copies_its_results() {
 /// picked on, in a moved or turned component: OK on an unchanged form took the shown points for
 /// points of the component. Offset, Extend, Untrim, Blend, Patch, Fillet, Chamfer and Pipe were
 /// refused ("no face of PB at [70, 35, 25]"), and Unstitch and Reverse Normal kept the shown
-/// points as their picks. So did the stored points the form shows no pick for: a Blend's seam and
+/// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
+/// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
         h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    fn line(h: &mut crate::scenario::Harness, name: &str, plane: &str, points: [[i32; 2]; 2]) {
+        h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
+        h.app.run("sketch.line", json!({"points": points, "ids": ["a"]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
     }
     fn patch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2], body: &str) {
@@ -6227,6 +6233,80 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.ruled face",
+            Box::new(move |h| {
+                block(h);
+                let rim = json!([[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]]);
+                run("surface.ruled", json!({"body": "PB", "edges": rim, "distance": 2, "mode": "tangent", "face": [30, 20, 20]}))(h)
+            }),
+        ),
+        (
+            "surface.ruled direction",
+            Box::new(move |h| {
+                block(h);
+                run("surface.ruled", json!({"body": "PB", "edges": [[30, 0, 20]], "distance": 2, "mode": "direction", "direction": [0, -1, 1]}))(h)
+            }),
+        ),
+        (
+            "surface.match",
+            Box::new(move |h| {
+                two_sheets(h);
+                run("surface.match", json!({"body": "Srf3", "faces": [[70, 20, 0]], "target": "Srf", "edges": [[40, 20, 0]], "order": "g1"}))(h)
+            }),
+        ),
+        (
+            "surface.fair",
+            Box::new(move |h| {
+                h.app.run("solid.box", json!({"length": 28, "width": 28, "height": 20, "corner": [-14, -14, 0], "body_name": "Saddle"})).unwrap();
+                h.app
+                    .run(
+                        "solid.cylinder",
+                        json!({"radius": 40, "height": 120, "base": [0, -60, 50], "axis": "Y", "operation": "cut", "targets": ["Saddle"]}),
+                    )
+                    .unwrap();
+                // Where the cylinder's underside is at x.
+                let z = |x: f64| 50.0 - (1600.0 - x * x).sqrt();
+                let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)]]);
+                h.app.run("surface.patch", json!({"edges": rim, "body": "Saddle", "body_name": "Shell"})).unwrap();
+                run("surface.fair", json!({"body": "Shell", "faces": [[14, 0, z(14.0)]], "tolerance": 1.0, "iterations": 3}))(h)
+            }),
+        ),
+        (
+            "surface.morph",
+            Box::new(move |h| {
+                patch(h, "S", json!("XY"), [0, 0], [10, 10], "Base");
+                h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Low"})).unwrap();
+                h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "High"})).unwrap();
+                patch(h, "T", json!("Low"), [2, 2], [8, 8], "Target");
+                patch(h, "C", json!("High"), [0, 0], [10, 10], "Control");
+                run(
+                    "surface.morph",
+                    json!({"body": "Target", "faces": [[5, 5, 2]], "base": "Base", "base_face": [5, 5, 0], "control": "Control",
+                        "control_face": [5, 5, 5], "projection": "direction", "direction": [0.25, 0, 1]}),
+                )(h)
+            }),
+        ),
+        (
+            "surface.sweep edges",
+            Box::new(move |h| {
+                block(h);
+                line(h, "Prof", "YZ", [[0, 0], [0, 2]]);
+                run("surface.sweep", json!({"sketch": "Prof", "curves": ["a"], "path_body": "PB", "path_edges": [[30, 0, 20]], "body_name": "Swept"}))(
+                    h,
+                )
+            }),
+        ),
+        (
+            "surface.sweep direction",
+            Box::new(move |h| {
+                line(h, "Prof", "XY", [[0, 0], [2, 0]]);
+                line(h, "Path", "XZ", [[0, 0], [0, 30]]);
+                let params =
+                    json!({"sketch": "Prof", "curves": ["a"], "path_sketch": "Path", "path": ["a"], "orientation": [0, 1, 1], "body_name": "Swept"});
+                run("surface.sweep", params)(h)
             }),
         ),
         (

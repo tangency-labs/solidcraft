@@ -270,6 +270,11 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
     matches!(
         id,
         "surface.offset"
+            | "surface.sweep"
+            | "surface.ruled"
+            | "surface.match"
+            | "surface.fair"
+            | "surface.morph"
             | "surface.extend"
             | "surface.untrim"
             | "surface.blend"
