@@ -1931,6 +1931,20 @@ mod tests {
         app.run("form.prototype.tool.cancel", json!({})).unwrap();
         app.run("form.prototype.make_circular", reopened).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
+        // The Form's Z axis the other way round turns the other way: it is not the choice "Z".
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let line = json!({"origin":[0.0,0.0,0.0],"dir":[0.0,0.0,-1.0]});
+        app.run("form.prototype.make_circular", json!({"line":line,"sectors":2})).unwrap();
+        let symmetry = app.session.forms_prototype.as_ref().unwrap().symmetry.clone();
+        assert_eq!(symmetry.as_ref().and_then(|s| s.circular).map(|c| (c.point, c.direction)), Some((Vec3::ZERO, -Vec3::Z)));
+        start(&mut app, Mode::MakeCircular);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let reopened = params(&app, &state).unwrap()["make_circular"].clone();
+        assert_eq!((&reopened["line"], reopened.get("axis")), (&line, None));
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_circular", reopened).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
     }
     /// A construction plane called "1" in a design whose feature 1 is a box: a command given that
     /// name finds the box, so the panel gives the plane's feature id.
@@ -1981,7 +1995,9 @@ mod tests {
         app.run("form.prototype.tool.cancel", json!({})).unwrap();
         app.run("form.prototype.make_circular", given.clone()).unwrap();
         assert_eq!(given, json!({"line":upright.to_string(),"sectors":2,"keep":"average"}));
-        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.own_axis()), Some(2));
+        // The design's Z axis, whichever way round that construction axis runs.
+        let circular = app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.circular);
+        assert_eq!(circular.map(|c| (c.point, c.direction.z.abs())), Some((Vec3::ZERO, 1.0)));
     }
     #[test]
     fn late_results_cannot_replace_a_cancelled_and_reopened_tool() {

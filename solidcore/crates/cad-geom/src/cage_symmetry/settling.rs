@@ -127,8 +127,9 @@ fn beside(
     Some(back(*group.get(k)?) + *by)
 }
 
-/// Whether a face points the other way than every copy of it did, or an edge runs across the axis and
-/// so crosses its own turned copies. A face whose corners are the copies of one control is a regular
+/// Whether a face points the other way than every copy of it did, an edge runs across the axis and
+/// so crosses its own turned copies, or the axis passes through a face that is not its own copy, so
+/// that its copies lie in each other. A face whose corners are the copies of one control is a regular
 /// polygon around the axis wherever that control is: it cannot fold, and it points the other way
 /// than before only where a control had turned it over.
 pub(super) fn folded(
@@ -157,6 +158,23 @@ pub(super) fn folded(
                 .map(copies)
                 .is_some_and(|c| c.count() == face.len())
     };
+    // The axis passes through the face, clear of its edges: its corners lead once around the axis.
+    // Every turned copy then passes through the same point of the axis, so the face has to be
+    // its own copy.
+    let pierced = |face: &[usize]| {
+        let SymmetryMap::Circular(axis) = map else {
+            return false;
+        };
+        let corners: Vec<Vec3> = face.iter().filter_map(|&v| after.get(v).copied()).collect();
+        let out = |p: Vec3| p - map.project(p);
+        let clear = |(&p, &q): (&Vec3, &Vec3)| Vec3::ZERO.dist_to_segment(out(p), out(q)) > APART;
+        let turn =
+            |(&p, &q): (&Vec3, &Vec3)| (axis.angle(q) - axis.angle(p) + PI).rem_euclid(TAU) - PI;
+        let own = |v: &usize| partners.get(*v).is_some_and(|copy| face.contains(copy));
+        around(&corners).all(clear)
+            && around(&corners).map(turn).sum::<f64>().abs() > PI
+            && !face.iter().all(own)
+    };
     cage.faces.iter().any(|face| {
         let now = area(after, face);
         let mut copy = face.clone();
@@ -169,6 +187,6 @@ pub(super) fn folded(
             let reversed = matches!(map, SymmetryMap::Mirror(_)) && k == 1;
             before.dot(now) * if reversed { -1.0 } else { 1.0 } < 0.0
         });
-        (over && !regular(face)) || around(face).any(|(&a, &b)| across(a, b))
+        (over && !regular(face)) || around(face).any(|(&a, &b)| across(a, b)) || pierced(face)
     })
 }

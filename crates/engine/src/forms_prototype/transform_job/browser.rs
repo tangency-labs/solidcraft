@@ -329,6 +329,8 @@ impl FormTransformJob {
                 || data.definition.cage.points.len() != form.cage.points.len()
                 || data.levels != form.levels
                 || structure(&data.definition, turned)? != structure(&form.definition(), turned)?
+                // The plane or axis left out of that comparison is still one a saved Form may hold.
+                || data.definition.symmetry.as_ref().is_some_and(|symmetry| symmetry.validate(&data.definition.cage).is_err())
                 || !bounded_display(&data.surface, &data.logical, form.profile.as_ref().filter(|profile| !profile.partition).map(|_| u32::MAX))
                 || data.surface.vertices.len() != form.surface.vertices.len()
                 || data.surface.boundaries.iter().map(|(edge, _)| edge).ne(form.surface.boundaries.iter().map(|(edge, _)| edge))
@@ -672,6 +674,14 @@ mod tests {
         let sectors = &mut reply["outcome"]["Ok"]["materialized"]["definition"]["symmetry"]["circular"]["sectors"];
         assert_eq!(*sectors, json!(2));
         *sectors = json!(4);
+        assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
+        // Nor is a reply whose axis has no direction: no saved Form may hold that symmetry.
+        let (session, given) = scaled();
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let mut reply: Value = serde_json::from_slice(&response).unwrap();
+        let direction = &mut reply["outcome"]["Ok"]["materialized"]["definition"]["symmetry"]["circular"]["direction"];
+        assert_eq!(*direction, json!([0.0, 0.0, 1.0]));
+        *direction = json!([0.0, 0.0, 0.0]);
         assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
     }
 }

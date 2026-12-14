@@ -42,6 +42,9 @@ pub(super) struct Pairing {
 pub(super) enum Unpaired {
     /// The layout does not have the symmetry.
     Layout,
+    /// The layout has a turn of as many steps, but the controls do not lie around the axis that
+    /// way.
+    Places,
     /// The work limit was reached first.
     Work,
 }
@@ -90,7 +93,12 @@ pub(super) fn pair(
         if search.work.0.is_none() {
             return Err(Unpaired::Work);
         }
-        let best = best.filter(|best| !best.aside).ok_or(Unpaired::Layout)?;
+        let refused = if search.elsewhere {
+            Unpaired::Places
+        } else {
+            Unpaired::Layout
+        };
+        let best = best.filter(|best| !best.aside).ok_or(refused)?;
         for &v in &best.upper {
             if let Some(slot) = upper.get_mut(v) {
                 *slot = true;
@@ -192,6 +200,25 @@ struct Seat {
     arm: Vec3,
 }
 
+/// The controls about an axis: the angle and the distance of each, and the mean distance.
+struct Around {
+    places: Vec<(f64, f64)>,
+    mean_distance: f64,
+}
+
+impl Around {
+    fn new(cage: Cage<'_>, axis: CircularAxis) -> Self {
+        let map = SymmetryMap::Circular(axis);
+        let points = cage.points.iter();
+        let places: Vec<(f64, f64)> = points.map(|&p| (axis.angle(p), map.distance(p))).collect();
+        let total: f64 = places.iter().map(|(_, distance)| distance).sum();
+        Self {
+            mean_distance: total / places.len() as f64,
+            places,
+        }
+    }
+}
+
 struct Search<'a> {
     cage: Cage<'a>,
     map: &'a SymmetryMap,
@@ -205,10 +232,15 @@ struct Search<'a> {
     valences: Vec<Vec<usize>>,
     /// Each control after one step.
     carried: Vec<Vec3>,
+    /// For a turn, where the controls lie about its axis, and about the parallel one through the
+    /// middle of a cage beside it.
+    around: Vec<Around>,
     controls: Links,
     faces: Links,
     /// Of the running trial.
     score: Score,
+    /// Whether a trial of the shell at hand had the turns of the layout, but not about the axis.
+    elsewhere: bool,
 }
 
 impl<'a> Search<'a> {
@@ -239,6 +271,12 @@ impl<'a> Search<'a> {
         };
         let centre = |face: &Vec<usize>| mean(face.iter().filter_map(|&v| cage.points.get(v)));
         let mirror = matches!(map, SymmetryMap::Mirror(_));
+        let around = match map {
+            SymmetryMap::Mirror(_) => Vec::new(),
+            SymmetryMap::Circular(axis) => [*axis, axis.at(mean(cage.points.iter()))]
+                .map(|axis| Around::new(cage, axis))
+                .into(),
+        };
         Self {
             cage,
             map,
@@ -252,9 +290,11 @@ impl<'a> Search<'a> {
             seats: vec![Seat::default(); cage.faces.len()],
             valences: cage.faces.iter().map(corners).collect(),
             carried: cage.points.iter().map(|&p| map.point(p, 1)).collect(),
+            around,
             controls: Links::new(cage.points.len(), mirror),
             faces: Links::new(cage.faces.len(), mirror),
             score: (0, 0.0),
+            elsewhere: false,
         }
     }
 
@@ -324,6 +364,7 @@ impl<'a> Search<'a> {
         let starts = by_distance(rarest, |id| Some(self.map.distance(*self.centres.get(id)?)));
         let astride = self.astride(shell);
         let mut best: Option<Trial> = None;
+        self.elsewhere = false;
         for (at, &face) in starts.iter().enumerate() {
             if at > 0 && at + 1 < starts.len() {
                 continue;
@@ -346,7 +387,11 @@ impl<'a> Search<'a> {
                     if fits.is_some() && best.as_ref().is_none_or(|best| score < best.score) {
                         let upper = match self.map {
                             SymmetryMap::Mirror(plane) => self.halves(plane),
-                            SymmetryMap::Circular(axis) => self.goes_around(axis).then(Vec::new),
+                            SymmetryMap::Circular(axis) => {
+                                let around = self.goes_around(axis);
+                                self.elsewhere |= around == Some(false);
+                                around.and_then(|around| around.then(Vec::new))
+                            }
                         };
                         if let Some(upper) = upper {
                             best = Some(Trial {
@@ -540,12 +585,15 @@ impl<'a> Search<'a> {
 
     /// Whether the trial turns the controls around the axis: each group of copies closes after one or
     /// all steps, or may still do so, and most of them go around once, a sector at a time. The
-    /// layout has other turns: a cube's about its diagonal, a tube's around its own section.
-    fn goes_around(&self, axis: &CircularAxis) -> bool {
+    /// layout has other turns: a cube's about its diagonal, a tube's around its own section. `None`
+    /// when the trial is no turn of the layout in as many steps: a group closes too early or too
+    /// late, or it leaves every control where it is and they do not all lie on the axis.
+    fn goes_around(&self, axis: &CircularAxis) -> Option<bool> {
         let order = axis.sectors();
         let step = TAU / order as f64;
         let mut seen = BTreeSet::new();
         let mut groups = Vec::new();
+        let mut turns = false;
         for &(start, _) in &self.controls.log {
             if seen.contains(&start) {
                 continue;
@@ -561,8 +609,9 @@ impl<'a> Search<'a> {
                 .collect();
             let closed = group.last().and_then(|&v| self.controls.image(v)) == Some(first);
             if group.len() > order || (closed && group.len() != 1 && group.len() != order) {
-                return false;
+                return None;
             }
+            turns |= group.len() > 1;
             seen.extend(group.iter().copied());
             if closed {
                 group.push(first);
@@ -570,14 +619,8 @@ impl<'a> Search<'a> {
             groups.push(group);
         }
         // About the given axis, or about the parallel one through the middle of a cage beside it.
-        let middle = mean(self.cage.points.iter());
-        [*axis, axis.at(middle)].into_iter().any(|axis| {
-            let map = SymmetryMap::Circular(axis);
-            let points = self.cage.points.iter();
-            let places: Vec<(f64, f64)> =
-                points.map(|&p| (axis.angle(p), map.distance(p))).collect();
-            let total: f64 = places.iter().map(|(_, distance)| distance).sum();
-            let mean_distance = total / places.len() as f64;
+        let around = self.around.iter().any(|about| {
+            let (places, mean_distance) = (&about.places, about.mean_distance);
             // All groups and those that go around, all links and those out of place, each weighed by
             // its distance from the axis: a control that drifted near it says little.
             let (mut all, mut once, mut links, mut misplaced) = (0.0, 0.0, 0.0, 0.0);
@@ -612,7 +655,8 @@ impl<'a> Search<'a> {
                 }
             }
             4.0 * once >= 3.0 * all && 2.0 * misplaced <= links
-        })
+        });
+        (around || turns).then_some(around)
     }
 
     fn keep(&mut self, trial: Trial) -> Option<()> {
@@ -710,9 +754,10 @@ mod tests {
             faces: &faces,
         };
         let map = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 4).unwrap());
+        // The grid's own shifts have four steps, so it is where the controls lie that refuses it.
         assert!(matches!(
             pair(cage, &map, &mut Work::new()),
-            Err(Unpaired::Layout)
+            Err(Unpaired::Places)
         ));
     }
 }

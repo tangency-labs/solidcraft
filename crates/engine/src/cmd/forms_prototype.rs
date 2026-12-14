@@ -1186,7 +1186,9 @@ fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
     let (origin, direction) = match (args.axis, &args.line) {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(line)) => {
-            let (origin, direction, _, _) = super::features::axis_line(s, &json!({ "axis": line.0 }), "form.prototype.make_circular")?;
+            // The origin of {origin, dir} may be length expressions, read with the design's parameters.
+            let (origin, direction, _, _) = super::features::axis_line_exprs(s, &json!({ "axis": line.0 }), "form.prototype.make_circular")?;
+            let origin = s.doc.eval_point(&origin).map_err(|e| EngineError::Other(e.to_string()))?;
             // X, Y and Z are the active component's axes where it is shown, as its origin planes
             // are for Make Symmetric. Any other axis comes back where it is shown already.
             if line.0.as_str().is_some_and(|name| ["x", "y", "z"].iter().any(|own| name.eq_ignore_ascii_case(own))) {
@@ -4823,6 +4825,8 @@ mod tests {
             json!({"axis":2}),
             json!({"line":"Z"}),
             json!({"line":{"origin":[origin.x,origin.y,origin.z],"dir":[direction.x,direction.y,direction.z]}}),
+            // The component's origin, moved by (80, 20, 5) mm, as length expressions.
+            json!({"line":{"origin":["8 cm","20 mm","0.5 cm"],"dir":[0,0,1]}}),
             json!({"line":{"face":[on_shaft.x,on_shaft.y,on_shaft.z]}}),
             json!({"line":"Spindle"}),
         ] {

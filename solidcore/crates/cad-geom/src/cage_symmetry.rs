@@ -155,11 +155,11 @@ pub fn repeated(
     }
     let map = SymmetryMap::Circular(axis);
     let pairing = pair(cage, &map, &mut Work::new()).map_err(|why| match why {
-        Unpaired::Layout => Unsymmetric::NotRepeated {
-            sectors: axis.sectors(),
-            fits: fitting_sectors(cage, axis),
-        },
         Unpaired::Work => Unsymmetric::TooMuchWork,
+        refused => Unsymmetric::NotRepeated {
+            sectors: axis.sectors(),
+            fits: fitting_sectors(cage, axis, refused == Unpaired::Layout),
+        },
     })?;
     let kept = match keep {
         CircularKeep::Average => vec![true; cage.points.len()],
@@ -201,7 +201,7 @@ pub fn partners(cage: Cage<'_>, plane: &MirrorPlane) -> Result<Vec<usize>, Unsym
 /// Why no pairing was found, as [`mirrored`] reports it.
 fn unsymmetric(why: Unpaired) -> Unsymmetric {
     match why {
-        Unpaired::Layout => Unsymmetric::NotMirrored,
+        Unpaired::Layout | Unpaired::Places => Unsymmetric::NotMirrored,
         Unpaired::Work => Unsymmetric::TooMuchWork,
     }
 }
@@ -270,17 +270,16 @@ fn surrounded(cage: Cage<'_>, axis: CircularAxis) -> bool {
 const FITS_WORK: usize = 5_000_000;
 
 /// The other numbers of sectors the layout repeats, ascending. A layout that repeats some number of
-/// times also repeats any divisor of it times, so the multiples of a number that does not fit are
-/// not tried. `None` when [`FITS_WORK`] is spent first.
-fn fitting_sectors(cage: Cage<'_>, axis: CircularAxis) -> Option<Vec<usize>> {
+/// times also repeats any divisor of it times, so the multiples of a number the layout does not
+/// repeat are not tried; `by_layout` says that of the number asked for. A number refused for where
+/// the controls lie rules out no other. `None` when [`FITS_WORK`] is spent first.
+fn fitting_sectors(cage: Cage<'_>, axis: CircularAxis, by_layout: bool) -> Option<Vec<usize>> {
     let mut work = Work::of(FITS_WORK);
     let mut fits = Vec::new();
-    let mut misfits = vec![axis.sectors()];
+    let mut misfits: Vec<usize> = by_layout.then_some(axis.sectors()).into_iter().collect();
     for n in 2..=MAX_SECTORS {
-        if misfits
-            .iter()
-            .any(|&misfit| n.checked_rem(misfit) == Some(0))
-        {
+        let ruled_out = |&misfit: &usize| n.checked_rem(misfit) == Some(0);
+        if n == axis.sectors() || misfits.iter().any(ruled_out) {
             continue;
         }
         let map =
@@ -288,6 +287,7 @@ fn fitting_sectors(cage: Cage<'_>, axis: CircularAxis) -> Option<Vec<usize>> {
         match pair(cage, &map, &mut work) {
             Ok(_) => fits.push(n),
             Err(Unpaired::Layout) => misfits.push(n),
+            Err(Unpaired::Places) => {}
             Err(Unpaired::Work) => return None,
         }
     }

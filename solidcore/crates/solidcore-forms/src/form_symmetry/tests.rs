@@ -700,6 +700,31 @@ fn a_refused_number_of_sectors_names_the_ones_that_fit() {
     assert_eq!(refused(&tube(), beside), Unsymmetric::AxisMisses);
 }
 
+/// One quad with its corners at (9, -5), (-12, 16), (-15, 8) and (-13, 4). Its layout repeats twice
+/// and four times. Its opposite corners (-12, 16) and (-13, 4) do not lie opposite each other, so
+/// it is refused for two sectors: by where the corners lie, which says nothing about four. With
+/// four, the corners meet at the mean of the first, the second turned back a quarter to (16, 12),
+/// the third turned back a half to (15, -8) and the fourth turned on a quarter to (-4, -13): (9, -3.5).
+/// Three is refused by the layout, which rules out six, and names four as well.
+#[test]
+fn a_number_the_positions_refuse_does_not_rule_out_its_multiples() {
+    let net = |corners: [(f64, f64); 4]| Net {
+        points: corners.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: vec![vec![0, 1, 2, 3]],
+    };
+    let quad = net([(9.0, -5.0), (-12.0, 16.0), (-15.0, 8.0), (-13.0, 4.0)]);
+    let made = |sectors| repeated(quad.view(), about_z(sectors), CircularKeep::Average, 1e-6);
+    for sectors in [2, 3] {
+        let fits = Some(vec![4]);
+        assert_eq!(
+            made(sectors).unwrap_err(),
+            Unsymmetric::NotRepeated { sectors, fits }
+        );
+    }
+    let square = net([(9.0, -3.5), (3.5, 9.0), (-9.0, 3.5), (-3.5, -9.0)]);
+    assert_points(&made(4).unwrap().points, &square);
+}
+
 /// Both poles of the sphere belong on the axis, so neither can name a sector.
 #[test]
 fn poles_go_onto_the_axis() {
@@ -914,6 +939,46 @@ fn a_sector_dragged_over_its_neighbour_is_refused() {
     let axis = CircularAxis::new(Vec3::ZERO, Vec3::X, 2).unwrap();
     let made = repeated(net.view(), axis, CircularKeep::Sector(dragged), 1e-6);
     assert_eq!(made.unwrap_err(), Unsymmetric::Folded);
+}
+
+/// Two separate square sheets of 8 mm around (1, 0, 0) and (-1, 0, 0.1): the axis passes through
+/// both. Each is the other's half-turn copy, so the copy of the kept one would lie in its plane and
+/// cover it from x = -3 to 3. Around (5, 0, 0) and (-5, 0, 0.1) the axis passes between them and the
+/// second becomes the copy of the first, at z = 0: its corner at (1, -4) goes to (-1, 4). The top of
+/// a cube lies around the axis too, but it is its own copy; that of a block of two segments is two
+/// faces that meet along an edge through the axis, which passes through neither.
+#[test]
+fn a_sheet_the_axis_passes_through_is_not_copied_onto_itself() {
+    let sheets = |x: f64, z: f64| {
+        let corners = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)];
+        let square = |x: f64, z: f64| corners.map(|(dx, dy)| Vec3::new(x + dx, dy, z));
+        Net {
+            points: [square(x, 0.0), square(-x, z)].concat(),
+            faces: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        }
+    };
+    for keep in [
+        CircularKeep::Sector(0),
+        CircularKeep::Sector(4),
+        CircularKeep::Average,
+    ] {
+        let made = repeated(sheets(1.0, 0.1).view(), about_z(2), keep, 1e-6);
+        assert_eq!(made.unwrap_err(), Unsymmetric::Folded);
+    }
+    let made = repeated(
+        sheets(5.0, 0.1).view(),
+        about_z(2),
+        CircularKeep::Sector(0),
+        1e-6,
+    )
+    .unwrap();
+    assert_eq!(made.partners, [6, 7, 4, 5, 2, 3, 0, 1]);
+    assert_points(&made.points, &sheets(5.0, 0.0));
+    for segments in [[1, 1, 1], [2, 1, 1]] {
+        let net = block([20.0; 3], segments);
+        let made = repeated(net.view(), about_z(2), CircularKeep::Average, 1e-6).unwrap();
+        assert_points(&made.points, &net);
+    }
 }
 
 /// A control the cage does not have is refused before the layout is searched: a cube does not

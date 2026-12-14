@@ -92,11 +92,14 @@ impl Symmetry {
     pub fn own_plane(&self) -> Option<usize> {
         (self.normal.is_none() && self.origin == 0.0 && self.circular.is_none()).then_some(self.axis)
     }
-    /// Which of the Form's own axes through its origin this repeats around: 0 X, 1 Y, 2 Z.
+    /// Which of the Form's own axes through its origin this repeats around, in the axis's own sense:
+    /// 0 X, 1 Y, 2 Z. About the same line the other way round the copies follow each other the other
+    /// way, so that is none of them. As [`Self::of`] saves it: a point and a direction that are an
+    /// own axis but for their rounding are saved as that axis.
     pub fn own_axis(&self) -> Option<usize> {
         let circular = self.circular?;
-        let direction: [f64; 3] = circular.direction.into();
-        (circular.point.len() <= AXIS_OFFSET && direction.get(self.axis).is_some_and(|c| c.abs() == 1.0)).then_some(self.axis)
+        let own = [Vec3::X, Vec3::Y, Vec3::Z].get(self.axis)?;
+        (circular.point == Vec3::ZERO && circular.direction == *own).then_some(self.axis)
     }
     /// How many steps from partner to partner lead back: 2 for a mirror, else one per sector.
     pub fn order(&self) -> usize {
@@ -334,7 +337,8 @@ mod tests {
         assert_eq!((turned.own_plane(), turned.own_axis()), (None, None));
         // A rounded zero is zero, for an axis of the Form and for any other one.
         let tilted = Vec3::new(0.6, 0.0, -0.8);
-        for (direction, beside, own) in [(-Vec3::Y, Vec3::X, Some(1)), (tilted, Vec3::Y, None)] {
+        // Its own axis only in the axis's own sense: the other way round the copies follow the other way.
+        for (direction, beside, own) in [(Vec3::Y, Vec3::X, Some(1)), (-Vec3::Y, Vec3::X, None), (tilted, Vec3::Y, None)] {
             let through = turn(beside * 3e-15, direction);
             assert_eq!((through.circular, through.own_axis()), (Some(Circular { point: Vec3::ZERO, direction, sectors: 3 }), own));
             assert!(serde_json::to_string(&through).unwrap().contains(r#""point":[0.0,0.0,0.0]"#));
