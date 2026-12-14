@@ -5039,6 +5039,17 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
         let resaved: serde_json::Value = serde_json::from_str(&loaded.to_json()).unwrap();
         assert_eq!(resaved["browser_groups"], groups, "{order}");
     }
+
+    // A group's id or parent written as text does not load: after a save, an order list would read
+    // that group back as an item.
+    for text_group in [
+        serde_json::json!({"id": id_like, "name": "G", "component": 0, "folder": "bodies"}),
+        serde_json::json!({"id": 3, "name": "G", "component": 0, "folder": "bodies", "parent": id_like}),
+    ] {
+        let mut old: serde_json::Value = serde_json::from_str(&Document::new("old").to_json()).unwrap();
+        old["browser_groups"] = serde_json::json!([text_group]);
+        assert!(Document::from_json(&old.to_string()).is_err(), "{text_group}");
+    }
 }
 
 /// #10748: verify that type names map to their canonical design-file kind keys.
