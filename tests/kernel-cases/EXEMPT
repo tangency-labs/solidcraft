@@ -127,6 +127,7 @@ display.delete                    display states: no geometry, tested in crates/
 display.list                      display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
 display.rename                    display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
 display.save                      display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.scope                     display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
 doc.info                          the open design's file: crates/engine/src/schema/inspect_tests.rs, plugin/tests.rs
 doc.open                          opening and recovering documents
 doc.recover                       opening and recovering documents
