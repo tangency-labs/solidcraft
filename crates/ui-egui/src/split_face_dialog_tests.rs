@@ -588,6 +588,30 @@ fn an_edit_opens_the_tool_as_it_was_picked() {
     assert!(d.inputs[1].multi, "a 3D-curve split reopens taking several");
 }
 
+/// A 3D curve selected in the open sketch before Split Face starts (a selection there holds it
+/// without its sketch's id) stays in the tool when another curve of that sketch is picked in the
+/// view (which names the sketch): both are sent, as each one picked splits.
+#[test]
+fn a_3d_curve_selected_in_the_open_sketch_stays_when_another_is_picked() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(30.0)]);
+    let [w1, w2] = wires.as_slice() else { panic!("{wires:?}") };
+    h.app.run("sketch.edit", json!({"sketch": "Marks"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchCurve { id: w1.clone(), sketch: None }];
+    h.app.start("solid.split_face");
+    h.frames(3);
+    let face = crate::dialogs::face_sel(&h.app.session, ON_SHEET).expect("a face at the point");
+    let d = h.app.dialog.as_mut().expect("Split Face is open");
+    assert_eq!(d.inputs[1].items.len(), 1, "the selected curve is the tool: {:?}", d.inputs[1].items);
+    d.inputs[0].items = vec![face];
+    d.active = 1;
+    d.pick(&h.app.session, wire(sketch, w2));
+    h.frames(2);
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p["wires"], json!([w1, w2]), "{p}");
+}
+
 /// The remove action on the card of 3D curve `id` of the sketch `Marks`.
 fn card_remove(id: &str) -> String {
     format!("dialog:list:Splitting tool:Marks · curve {id}:remove")
