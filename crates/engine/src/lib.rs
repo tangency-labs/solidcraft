@@ -3737,7 +3737,9 @@ impl Session {
                     let names_bodies = frames::BODY_NAME_KEYS.contains(&key.as_str())
                         || (selected && key == "name")
                         || (id == "inspect.compare" && matches!(key.as_str(), "a" | "b"))
-                        || (id == "inspect.clearance" && key == "pairs");
+                        || (id == "inspect.clearance" && key == "pairs")
+                        || (id == "surface.morph" && matches!(key.as_str(), "base" | "control"))
+                        || (id.starts_with("config.") && matches!(key.as_str(), "material" | "materials" | "appearance" | "appearances"));
                     let trimmed = if names_bodies { self.trim_named(id, v) } else { self.trim_body_names(id, v) };
                     trimmed | changed
                 })

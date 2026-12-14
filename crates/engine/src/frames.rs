@@ -136,9 +136,13 @@ const PICKED_POINTS: [&str; 7] = [
 /// The keys whose values name bodies, wherever they are in a command's params: a body name given
 /// with spaces around it is looked up without them. Every `Body` key of `table` is here.
 pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "against",
+    "as_mesh",
     "bodies",
     "body",
+    "exclude_pairs",
     "face_body",
+    "ignore",
     "keep_body",
     "part",
     "participants",
