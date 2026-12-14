@@ -4863,7 +4863,7 @@ fn package_without_history_clears_the_weld_sequence_with_the_welds() {
     use solidcraft_doc::weld::{WeldRecord, WeldSettings};
 
     let mut s = flatten_assembly();
-    let mut settings = WeldSettings::default();
+    let settings = WeldSettings::default();
     settings.validate().unwrap();
     s.doc_mut().welds.push(WeldRecord { id: 7, number: 1, label: None, settings, symbol: None, symbol_place: None });
     s.doc_mut().weld_sequence = vec![7];
