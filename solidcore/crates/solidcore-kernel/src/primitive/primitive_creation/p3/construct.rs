@@ -38,7 +38,12 @@
 //! skin's control points leave the slab between the first and last planes and the
 //! plane-distance skin bounds the departure more tightly. Subdivision can prove the
 //! plane-distance skin stays in the slab and reaches less far than a chord-length skin
-//! that actually leaves it, even when the unrefined control nets suggest otherwise.
+//! that actually leaves it, even when the unrefined control nets suggest otherwise. Where the
+//! plane-distance skin is not taken and the ends are free, the chord-length nets decide
+//! (SolidCraft #15863): the end caps whose planes an interior control row goes behind are the
+//! ends that leave toward their neighbouring sections (`skinned_surface_with_chord_ends`), and
+//! that skin is built, or the loft fails with its cause: upstream's chord-length skin dips
+//! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
@@ -88,7 +93,7 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_end_tangents, SkinEnd,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -420,7 +425,8 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
-/// its first plane.
+/// its first plane, crossing its own cap. There the ends whose planes the chord-length net goes
+/// behind ([`SectionPlanes::behind`]) leave toward their neighbouring sections instead.
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
@@ -645,6 +651,32 @@ impl SectionPlanes {
     /// on the planes at their Greville abscissae's heights and the skin in the slab).
     fn params(&self) -> &[f64] {
         &self.params
+    }
+
+    /// Which of the two end caps' planes some control point of `surface` between its first
+    /// and last rows across the sections lies behind: its signed distance from the cap's own
+    /// plane (`end_planes`, a permitted tilt included), along the cap's outward normal, is
+    /// positive (both, for a weight that is not positive or a distance that is not a number).
+    /// The comparison takes no tolerance; the distance is computed in floating point. Those two
+    /// rows are the end sections' own control points, in their planes: with neither, the skin,
+    /// in the hull of its control points, reaches no farther behind either end plane than its
+    /// end sections do.
+    fn behind(&self, surface: &BSplineSurface) -> Result<[bool; 2]> {
+        let net = surface.control_point_net()?;
+        if net.weights.iter().any(|&w| w.is_nan() || w <= 0.0) {
+            return Ok([true, true]);
+        }
+        // The net is row-major: u rows of v_count points. The rows between the first and the
+        // last are the v_count * (u_count - 2) points after the first row.
+        let interior = net.v_count.saturating_mul(net.u_count.saturating_sub(2));
+        let mut behind = [false, false];
+        for &p in net.points.iter().skip(net.v_count).take(interior) {
+            for (out, &(origin, normal)) in behind.iter_mut().zip(&self.end_planes) {
+                let beyond = normal.dot(p - origin);
+                *out |= beyond.is_nan() || beyond > 0.0;
+            }
+        }
+        Ok(behind)
     }
 }
 
@@ -1084,12 +1116,20 @@ impl PrimitiveCreation {
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
         // between the first and last planes are skinned at their planes' distances, every
-        // layer alike, where that skin reaches less far out (`SectionPlanes`).
-        // A failure of the check or of the second build keeps the chord-length skins, as
-        // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
+        // layer alike, where that skin reaches less far out (`SectionPlanes`). A failure of
+        // that check or of that second build keeps the chord-length skins, as upstream builds
+        // them; only cancellation and unported calls stop the loft.
+        // Where the plane-distance skin is not taken and the ends are free, the chord-length
+        // nets themselves decide (#15863): the end caps whose planes some interior control
+        // row of a layer's chord-length net lies behind are the ends that leave toward their
+        // neighbouring sections (`skinned_surface_with_chord_ends`), every layer alike. That
+        // one skin is built, and a failure to build it stops the loft with its cause; a net
+        // behind neither plane keeps the chord-length skins, bit for bit.
+        // (an end the caller conditions keeps its condition, on upstream's compatible sections)
+        let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
+        let plan = (|| -> Result<SkinPlan<_>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
-                return Ok(None);
+                return Ok(SkinPlan::ChordLength);
             };
             let tol = a.brep(brep)?.tolerance();
             let mut leaves = false;
@@ -1097,7 +1137,7 @@ impl PrimitiveCreation {
                 leaves = leaves || planes.leaves(s, tol)?;
             }
             if !leaves {
-                return Ok(None);
+                return Ok(SkinPlan::ChordLength);
             }
             let mut again = Vec::new();
             for curves in &layer_curves {
@@ -1131,17 +1171,45 @@ impl PrimitiveCreation {
                         (lo, hi),
                         tol,
                     )?);
-            Ok(closer.then(|| (again, planes.params().to_vec())))
+            if closer {
+                return Ok(SkinPlan::PlaneDistances(again, planes.params().to_vec()));
+            }
+            if !free_ends {
+                return Ok(SkinPlan::ChordLength);
+            }
+            // The ends some layer's chord-length net goes behind: only those leave toward
+            // their neighbours, every layer alike.
+            let mut left = [false, false];
+            for (s, _) in &surfaces {
+                let [first, last] = planes.behind(s)?;
+                left = [left[0] || first, left[1] || last];
+            }
+            Ok(if left == [false, false] {
+                SkinPlan::ChordLength
+            } else {
+                SkinPlan::ChordEnds(left)
+            })
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
         let mut made_at: Option<Vec<f64>> = None;
-        match replanned {
-            Ok(Some((again, params))) => {
+        match plan {
+            Ok(SkinPlan::PlaneDistances(again, params)) => {
                 surfaces = again;
                 made_at = Some(params);
             }
+            Ok(SkinPlan::ChordEnds(left)) => {
+                // (free ends only: no leave rebuilds this skin below, so it is never asked
+                // for its parameters)
+                let mut chord_ends = Vec::new();
+                for curves in &layer_curves {
+                    chord_ends.push(skinned_surface_with_chord_ends(
+                        curves, left, degree, approx_tol, None, want_maps,
+                    )?);
+                }
+                surfaces = chord_ends;
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Ok(None) | Err(_) => {}
+            Ok(SkinPlan::ChordLength) | Err(_) => {}
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
@@ -1798,6 +1866,18 @@ fn profile_motions(
 
 /// The 3D curves of one cap's loops, as `planar_faces` takes them.
 type CapCurves = Vec<Option<Curve>>;
+
+/// Which skins a loft through sections on parallel planes is built from, one per layer.
+enum SkinPlan<S> {
+    /// The chord-length skins already built, as upstream.
+    ChordLength,
+    /// These skins, built at the planes' distances (the parameters given).
+    PlaneDistances(Vec<S>, Vec<f64>),
+    /// Skins whose first and last ends, as asked, leave toward their neighbouring sections
+    /// (`skinned_surface_with_chord_ends`): the ends whose cap planes some interior control
+    /// row of a chord-length net lies behind.
+    ChordEnds([bool; 2]),
+}
 
 /// The cap curves of a curve sweep (not upstream, WR-404, #411): the iso curves at the
 /// sweep's start and end of each composite's side faces that reach them. A path that

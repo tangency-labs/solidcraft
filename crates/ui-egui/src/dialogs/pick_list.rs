@@ -4,7 +4,7 @@ use crate::{
     dialogs_frame::{PathRow, path_entries},
     selection,
 };
-use solidcraft_engine::{doc::ModelState, pick_pieces::grouped_selection_in};
+use solidcraft_engine::{doc::ModelState, pick_pieces::Grouping};
 use std::sync::{Arc, Weak};
 
 #[derive(Debug)]
@@ -73,6 +73,8 @@ fn indices(input: &SelInput, world: Option<&ModelState>) -> Vec<usize> {
     let mut rows = Vec::new();
     let mut shown = selection::ItemSet::default();
     let mut places = std::collections::HashMap::<(&str, usize), Vec<&Sel>>::new();
+    // each body's whole-edge table read once for the list, not once per edge (#30729 review)
+    let mut grouping = Grouping::default();
     for (index, item) in input.items.iter().enumerate() {
         if input.places
             && let Sel::Face { body, index: face, .. } = item
@@ -87,7 +89,7 @@ fn indices(input: &SelInput, world: Option<&ModelState>) -> Vec<usize> {
                 if let Some(world) = world
                     && matches!(item, Sel::Face { .. } | Sel::Edge { .. })
                 {
-                    for piece in grouped_selection_in(world, item) {
+                    for piece in grouping.group(world, item) {
                         shown.insert(&piece);
                     }
                 } else {

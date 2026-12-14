@@ -184,7 +184,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         p.get(key).map(|v| super::super::features::plane_param(s, Some(v), cmd)).transpose()
     };
     let (from_plane, to_plane) = (plane("from_plane")?, plane("to_plane")?);
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let (from, from_normal) = world_pick(s, p, "from", "from_face", &from_plane, &vals, cmd)?;
     let (to, to_normal) = world_pick(s, p, "to", "to_face", &to_plane, &vals, cmd)?;
     if flip && from_normal.is_none() && to_normal.is_none() {
