@@ -858,3 +858,41 @@ fn a_pick_with_saved_sides_still_builds_when_a_size_turns_the_sketch_over() {
     let (error, warning) = result(&s, "E1");
     assert_eq!(error, None, "{warning:?}");
 }
+
+/// A 20 x 10 rectangle whose corner angle is the parameter `H`, its region picked by a point and
+/// extruded 5 mm; its right side is then deleted and drawn again.
+fn rectangle_with_a_redrawn_side() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "90 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    for line in [[[0, 0], [20, 0]], [[20, 0], [20, 10]], [[20, 10], [0, 10]], [[0, 0], [0, 10]]] {
+        run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
+    }
+    for (a, b) in [("l1.end", "l2.start"), ("l2.end", "l3.start"), ("l3.end", "l4.end"), ("l1.start", "l4.start"), ("origin", "l1.start")] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+    }
+    for line in ["l1", "l3"] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": "horizontal"}));
+    }
+    for (line, value) in [("l1", "20 mm"), ("l3", "20 mm"), ("l4", "10 mm")] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "type": "distance", "value": value}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l4", "l1"], "type": "angle", "value": "H"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [10, 5]}], "name": "E1"}));
+    assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+    edit(&mut s, &[("sketch.delete", json!({"entities": ["l2"]})), ("sketch.line", json!({"points": [[20, 0], [20, 10]]}))]);
+    s
+}
+
+/// A negative size turns the whole sketch over, so every line changes side. The only region with
+/// three of the four saved curves is the picked one, and it stays: the sides do not drop it.
+#[test]
+fn a_pick_in_a_sketch_turned_over_by_a_negative_size_still_builds() {
+    let mut s = rectangle_with_a_redrawn_side();
+    assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "-90 deg"}));
+    let (error, _) = result(&s, "E1");
+    assert_eq!(error, None, "the extrude keeps its body");
+    assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+}

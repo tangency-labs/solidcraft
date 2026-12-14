@@ -296,13 +296,57 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
     };
     // A region on the other side of a saved curve is not the one that was picked, however many
     // curves it shares: a line that now crosses another splits off a sliver that lies on the other
-    // side of both. Dropped before counting. A region whose sides cannot be told stays.
+    // side of both. Dropped before counting. A region whose sides cannot be told stays, and so does
+    // a side `Both` (a slit ring's), which is never the other side.
+    let found: Vec<Option<std::collections::BTreeMap<String, CurveSide>>> =
+        ss.profiles.iter().map(|profile| want.and(curve_sides(sketch, profile))).collect();
+    let differs = |saved: &CurveSide, side: &CurveSide| saved != side && *saved != CurveSide::Both && *side != CurveSide::Both;
+    fn shared_with<'a>(stored: &BTreeSet<&str>, profile: &'a solidcraft_sketch::Profile) -> BTreeSet<&'a str> {
+        profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id)).collect()
+    }
+    // A region that keeps two or more saved curves, every one on its saved side.
+    let faithful: Vec<bool> = ss
+        .profiles
+        .iter()
+        .zip(&found)
+        .map(|(profile, sides)| match (want, sides) {
+            (Some(want), Some(sides)) => {
+                let shared = shared_with(&stored, profile);
+                shared.len() >= 2
+                    && shared.iter().all(|id| match (want.get(id), sides.get(*id)) {
+                        (Some(saved), Some(side)) => !differs(saved, side),
+                        _ => true,
+                    })
+            }
+            _ => false,
+        })
+        .collect();
     let eligible: Vec<bool> = ss
         .profiles
         .iter()
-        .map(|profile| match (want, curve_sides(sketch, profile)) {
-            (Some(want), Some(found)) => !found.iter().any(|(id, side)| want.get(id.as_str()).is_some_and(|saved| saved != side)),
-            _ => true,
+        .zip(&found)
+        .enumerate()
+        .map(|(index, (profile, sides))| {
+            let (Some(want), Some(sides)) = (want, sides) else { return true };
+            let known = |id: &&str| want.get(*id).zip(sides.get(*id)).filter(|(saved, side)| **saved != CurveSide::Both && **side != CurveSide::Both);
+            let shared = shared_with(&stored, profile);
+            if !shared.iter().filter_map(known).any(|(saved, side)| differs(saved, side)) {
+                return true;
+            }
+            // A sketch turned over by a negative size mirrors every line and leaves circles and
+            // arcs where they were: keep the region when its lines all changed side and its arcs
+            // all kept theirs, every saved curve it lacks is deleted from the sketch, and no other
+            // region keeps two saved curves on their saved side.
+            let is_line =
+                |id: &str| sketch.curves.iter().any(|curve| curve.id == id && matches!(curve.kind, solidcraft_sketch::CurveKind::Line { .. }));
+            let mirrored = shared
+                .iter()
+                .filter_map(known)
+                .zip(shared.iter().filter(|id| known(id).is_some()))
+                .all(|((saved, side), id)| differs(saved, side) == is_line(id));
+            let lacking_deleted = stored.iter().filter(|id| !shared.contains(**id)).all(|id| !sketch.curves.iter().any(|curve| curve.id == **id));
+            let rival = faithful.iter().enumerate().any(|(other, kept)| other != index && *kept);
+            mirrored && lacking_deleted && !rival
         })
         .collect();
     let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
