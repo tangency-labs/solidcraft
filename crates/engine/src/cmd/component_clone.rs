@@ -1534,11 +1534,13 @@ fn build_to(
                     continue;
                 };
                 if let Some(name) = &face.name {
-                    let Some((_, point)) = solidcraft_doc::naming::face_on_body(source_body, name, face.point) else {
+                    let Some(hit) = solidcraft_doc::naming::locate_face_on_body(&state, Some(&face.body), name, face.point)
+                        .filter(|hit| state.bodies.get(hit.body).is_some_and(|body| body.name == face.body))
+                    else {
                         left_out_face_appearances.insert(face.body.clone());
                         continue;
                     };
-                    face.point = point;
+                    face.point = hit.point;
                 } else if solidcraft_doc::appearance::face_index_at(source_body, face.point).is_none() {
                     left_out_face_appearances.insert(face.body.clone());
                     continue;

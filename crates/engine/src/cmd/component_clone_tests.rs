@@ -2666,3 +2666,29 @@ fn paste_new_drops_stale_point_face_appearance_and_keeps_strict_refusal() {
     let err = s.execute("component.paste_new", &json!({"component": part, "translate": [10, 0, 0]})).unwrap_err().to_string();
     assert!(err.contains("cannot copy strict face paint through uncertified foreign re-export"), "{err}");
 }
+
+/// A non-strict face appearance saved by positional face name on a frozen body still recovers on
+/// its recorded source body and copies to the new component.
+#[test]
+fn paste_new_recovers_positional_face_name_on_frozen_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Foreign"}));
+    let top_point = cad_values::Vec3::new(1.0, 1.0, 2.0);
+    let top_index = solidcraft_doc::appearance::face_index_at(s.model.state().body("Foreign").unwrap(), top_point).unwrap();
+    s.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+        body: "Foreign".into(),
+        point: top_point,
+        look: solidcraft_doc::appearance::Look::custom([0x00, 0xff, 0x00], 1.0),
+        name: Some(format!("Foreign:face:{top_index}")),
+        strict_name: false,
+        certificate: None,
+    });
+    let part = component(&mut s, "Part");
+    run(&mut s, "component.move_bodies", json!({"component": part, "bodies": ["Foreign"]}));
+    let reply = copy(&mut s, part);
+    assert!(reply["notices"].as_array().is_some_and(|n| n.is_empty()), "{reply}");
+    let copied_faces: Vec<_> = s.doc.appearances.faces.iter().filter(|face| face.body == "Foreign (2)").collect();
+    assert_eq!(copied_faces.len(), 1, "{copied_faces:?}");
+    assert_eq!(copied_faces[0].look.color, [0x00, 0xff, 0x00]);
+    assert!(copied_faces[0].name.is_some());
+}
