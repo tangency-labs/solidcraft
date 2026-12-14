@@ -179,10 +179,13 @@ tests stay in `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs`
 (`cargo test -p winit --lib -- pointer_gesture`).
 
 SolidCraft changes:
-- `src/platform/ios.rs`, `src/platform/ios/{clipboard.rs,documents.rs}`, `src/platform_impl/ios/{scene.rs,event_loop.rs,window.rs,view.rs}`, `src/keyboard.rs`:
+- `src/platform/ios.rs`, `src/platform/ios/{clipboard.rs,documents.rs}`, `src/platform_impl/ios/{scene.rs,event_loop.rs,window.rs,view.rs}`, `src/keyboard.rs`, `src/event.rs`:
   UIKit multi-window `UIWindowScene` session lifecycle and `BackgroundTask` leases,
   `UIPasteboard` clipboard helpers, `UIDocumentPickerViewController` / `UIActivityViewController`
-  coordinated document import/export/share, and software keyboard Return/Tab key mapping.
+  coordinated document import/export/share, software keyboard Return/Tab key mapping,
+  Apple Pencil hover/double-tap/squeeze (`WindowEvent::Pencil`), and a system-localized
+  `UIPasteControl` keyboard accessory (iOS 16+ guarded; `UITouch.view` filtering preserves
+  focused editors).
 - `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs` (new): bind
   `zwp_pointer_gestures_v1` (versions 1..=3) when the compositor has it, create one pinch
   gesture object per pointer and destroy it before the pointer is released, and turn

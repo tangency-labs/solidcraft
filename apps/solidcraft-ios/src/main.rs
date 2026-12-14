@@ -8,6 +8,9 @@ mod agent;
 mod embedded;
 mod files;
 
+#[path = "../../solidcraft/src/winit_pointers.rs"]
+mod winit_pointers;
+
 use solidcraft_engine::Session;
 use solidcraft_ui_egui::SolveApp;
 
@@ -15,8 +18,8 @@ struct IpadApp {
     // Keep the large shared state off UIKit's 1 MiB main-thread stack, including
     // while the host is moved into eframe's boxed app at launch.
     app: Box<SolveApp>,
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     ctx: egui::Context,
+    pointers: winit_pointers::WinitPointers,
     files: files::Files,
     checkpoint: Option<solidcraft_ui_egui::recovery_ui::Checkpoint>,
 }
@@ -33,6 +36,12 @@ impl IpadApp {
             services.agent_mcp = Some(std::sync::Arc::new(embedded::transport));
             services.secrets = Some(std::sync::Arc::new(agent::Keychain));
             services.new_window = Some(Box::new(winit::platform::ios::request_new_scene));
+            // The floating tablet header sits directly over the model, like the wireframe.
+            // UIKit still supplies safe areas for window controls and the home indicator.
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::ios::WindowExtIOS as _;
+                window.set_prefers_status_bar_hidden(true);
+            }
         }
         let mut session = Session::default();
         files.configure_session(&mut session);
@@ -41,10 +50,18 @@ impl IpadApp {
         if let Some(prefs) = prefs.as_ref() {
             app.load_prefs(prefs);
         } else {
+            app.preferences.tablet_layout = true;
             app.preferences.pencil_mode = true;
             app.preferences.touchscreen_navigation = true;
         }
+        app.set_ui_host(solidcraft_ui_egui::UiHost::Touch);
         solidcraft_ui_egui::prefs::apply_new_design(&mut app);
+        // Start the tablet workspace with room for the model. The real panels remain
+        // available through their corner buttons and retain their saved contents.
+        if prefs.is_none() {
+            app.ui.show_browser = false;
+            app.ui.show_timeline = false;
+        }
         // Explicit development launch option, matching the desktop's sample model.
         if std::env::args().any(|arg| arg == "--sample") {
             match app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -71,7 +88,7 @@ impl IpadApp {
             app.set_wgpu_split(rs, 24, 0, requested);
             app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
         }
-        Self { app, ctx: cc.egui_ctx.clone(), files, checkpoint: None }
+        Self { app, ctx: cc.egui_ctx.clone(), pointers: winit_pointers::WinitPointers::default(), files, checkpoint: None }
     }
 
     #[cfg(target_os = "ios")]
@@ -114,8 +131,13 @@ impl eframe::App for IpadApp {
         }
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.app.raw_input_hook(raw);
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.app.raw_input_hook_with_input(ctx, raw, self.pointers.take());
+    }
+
+    fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        self.pointers.note(event, self.ctx.pixels_per_point());
+        None
     }
 
     #[cfg(target_os = "ios")]
@@ -252,6 +274,7 @@ mod tests {
             .spawn(move || {
                 let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
                 let app = Box::new(IpadApp::new(&cc, sandbox.join("Documents"), &sandbox.join("recovery")));
+                assert!(app.app.preferences.tablet_layout);
                 assert!(app.app.preferences.pencil_mode);
                 assert!(app.app.preferences.touchscreen_navigation);
                 assert!(app.app.autosave.as_ref().is_some_and(|autosave| autosave.keep_current));

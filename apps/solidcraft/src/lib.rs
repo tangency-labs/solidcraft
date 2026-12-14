@@ -1374,6 +1374,10 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        finish_saved_file: None,
+        share_file: None,
+        clipboard_image_png: None,
+        new_window: None,
         can_restore: None,
         restore_file: None,
         download_design: None,
@@ -1381,6 +1385,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
+        agent_mcp: None,
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]

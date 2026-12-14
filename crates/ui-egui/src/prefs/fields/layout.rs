@@ -186,6 +186,12 @@ macro_rules! layout_preferences {
             /// renames the view; off, a double-click on a tab maximizes the window as the rest of the
             /// title bar does, and one on a sub-tab only shows the view, as before.
             tab_double_click_renames: bool = true, PAGE_LAYOUT;
+            /// Tuck the tablet command rail while a tool or feature editor is running.
+            tablet_auto_hide_tools: bool = true, PAGE_LAYOUT => check_id("prefs.tablet_auto_hide_tools");
+            /// Touch-sized SolidCraft ribbon and application controls, enabled by the native iPad host.
+            tablet_layout: bool = false, PAGE_LAYOUT => check_id_help("prefs.tablet_layout", "prefs.tablet_layout_help");
+            /// Place the tablet command rail on the right, independently of desktop panels.
+            tablet_tools_right: bool = false, PAGE_LAYOUT => check_id("prefs.tablet_tools_right");
             /// Two-dimensional (2D) Timeline with multi-track component layout,
             /// two-tier header, movable corridor brackets, and feature grouping.
             timeline_2d: bool = false, PAGE_LAYOUT;

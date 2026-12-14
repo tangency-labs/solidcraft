@@ -398,6 +398,51 @@ fn a_group_that_does_not_fit_is_in_the_more_menu() {
     assert_eq!(rig.click(rig.at("t:more_row:b.off")), Vec::new(), "a disabled row runs nothing");
 }
 
+#[test]
+fn tablet_collapsed_ribbon_groups_are_named_accessible_menu_buttons() {
+    use egui::accesskit::{Action as AccessibleAction, ActionRequest, Role, TreeId};
+
+    for enabled in [true, false] {
+        let ctx = crate::test_support::context();
+        ctx.enable_accesskit();
+        let t = Tokens::get();
+        let mut constrain = group("Constrain", vec![button("Dimension", true), button("Horizontal", true)]);
+        constrain.tip = "Constrain (2)";
+        constrain.enabled = enabled;
+        let row = Row {
+            groups: vec![constrain, group("Other", vec![button("Offset", true)])],
+            labels: true,
+            small_icons: false,
+            accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
+            exit: false,
+            reveal: None,
+            more_tip: "More",
+            handles: HANDLES,
+        };
+        let run = |events| {
+            let mut actions = Vec::new();
+            let output = crate::test_support::raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                actions = show_with_minimum_target(ui, &row, Rect::from_min_size(pos2(0.0, 30.0), vec2(150.0, 170.0)), 48.0, &mut |_| None).actions;
+            });
+            (output, actions)
+        };
+        run(vec![]);
+        let (output, _) = run(vec![]);
+        let tree = output.platform_output.accesskit_update.expect("native accessibility tree");
+        let (id, node) = tree.nodes.iter().find(|(_, node)| node.label() == Some("Constrain (2)")).expect("the collapsed group is named");
+        assert_eq!(node.role(), Role::Button, "the group opens a real command menu");
+        assert_eq!(node.is_disabled(), !enabled);
+        assert!(node.supports_action(AccessibleAction::Click));
+        let (_, actions) = run(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AccessibleAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        })]);
+        assert_eq!(actions, if enabled { vec![Action::Open { group: 0 }] } else { vec![] });
+    }
+}
+
 const TAB_HANDLES: TabHandles<'static> = TabHandles { tab: "t:tab:", tab_rect: "t:tab_rect:", add: "t:add", action: "t:action:" };
 
 /// A tab row with three tabs (the last contextual, under an alias), the + button and two buttons
