@@ -2185,7 +2185,7 @@ fn shell_takes_the_2306_picked_faces_of_the_report() {
     let too_many = json!({"faces": vec![[10, 10, 20]; sent], "thickness": 2});
     for level in [ParamCheck::Off, ParamCheck::Strict] {
         let error = cube(level).execute("solid.shell", &too_many).err().map(|e| e.to_string());
-        assert_eq!(error.as_deref(), Some("invalid parameters for `solid.shell`: select 1…20000 faces, not 20001"), "{level:?}");
+        assert_eq!(error.as_deref(), Some("invalid parameters for `solid.shell`: select 1…4096 faces, not 4097"), "{level:?}");
     }
 }
 

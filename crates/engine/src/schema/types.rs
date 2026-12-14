@@ -1595,8 +1595,10 @@ impl JsonSchema for EdgeRef {
 
 /// The most faces one command takes in a `faces` list (#28161). A finely faceted body, such as a
 /// converted mesh, has thousands of small faces in one region, so the limit is far above what a
-/// user picks. It stays a limit because input is hostile.
-pub const MAX_FACE_PICKS: usize = 20_000;
+/// user picks. It is the most faces SMLib's Shell, Offset Face and Draft open or move
+/// (`MAX_POINTS`, checked in `crates/smlib/src/core/offset.rs`): a longer list would pass here and
+/// then be refused by the kernel without saying why. It stays a limit because input is hostile.
+pub const MAX_FACE_PICKS: usize = 4096;
 
 /// The refusal for a `faces` list of `sent` items, when it is empty or longer than
 /// [`MAX_FACE_PICKS`]. The handler (`features::face_points`) and [`FaceRefs`] both give it.
@@ -1657,7 +1659,7 @@ pick_list!(
     "`faces` must be a list of points or face names",
     MAX_FACE_PICKS,
     face_count_message,
-    "The faces, 1 to 20000."
+    "The faces, 1 to 4096."
 );
 pick_list!(
     /// The `edges` of `solid.fillet` and `solid.chamfer`, as `features::edge_points` reads them.

@@ -870,7 +870,7 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
-/// The pick lists take 1 to 20000 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
+/// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
 /// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
@@ -992,7 +992,7 @@ fn feature_common_errors_keep_their_place() {
             "list[1].participants",
             "`list[1].participants` must be a name or a list of names",
         ),
-        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…20000 faces, not 0"),
+        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…4096 faces, not 0"),
     ] {
         let issues = c.check(&p);
         assert_eq!(messages(&issues), vec![message], "{p}");
