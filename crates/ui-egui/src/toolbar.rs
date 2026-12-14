@@ -835,7 +835,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
     // Keep STEP and its shortcut going straight to Save, even when the design has face groups.
     if app.session.named_face_selections().next().is_some() {
-        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown));
+        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", FileAction::Export("step").enabled(app)));
     }
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
@@ -1021,6 +1021,9 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             }
         }
         "export_step_options" => {
+            if !FileAction::Export("step").enabled(app) {
+                return;
+            }
             if app.dialog.is_some() {
                 crate::dialogs::cancel(app);
             }
@@ -4306,18 +4309,23 @@ mod header_report_tests {
 
     #[test]
     fn step_export_offers_saved_face_names_only_when_available() {
-        fn offers_options(rows: &[crate::ui_kit::Item]) -> bool {
-            rows.iter().any(|row| row.id == "export_step_options" || offers_options(&row.children))
+        fn options_enabled(rows: &[crate::ui_kit::Item]) -> Option<bool> {
+            rows.iter().find_map(|row| if row.id == "export_step_options" { Some(row.enabled) } else { options_enabled(&row.children) })
         }
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
         h.app.session.doc_mut().name = "Airbox".into();
         h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
-        assert!(!offers_options(&file_rows(&h.app)));
+        assert_eq!(options_enabled(&file_rows(&h.app)), None);
         let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
         h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
-        assert!(offers_options(&file_rows(&h.app)));
+        h.app.disk_prompt = true;
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(false));
+        run_file_row(&mut h.app, "export_step_options");
+        assert!(h.app.dialog.is_none());
+        h.app.disk_prompt = false;
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(true));
         let path = h.dir.join("Airbox.step");
         run_file_row(&mut h.app, "file.export_step");
         h.frames(3);
@@ -4334,6 +4342,12 @@ mod header_report_tests {
             assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
             if checked {
                 h.step(&json!({"click":{"handle":"dialog:step:named_selections"}})).unwrap();
+                // A save prompt can also appear after opening options. The export can be retried.
+                h.app.disk_prompt = true;
+                let dialog = h.app.dialog.take().unwrap();
+                assert!(crate::dialogs::run_dialog(&mut h.app, &dialog).is_err());
+                h.app.dialog = Some(dialog);
+                h.app.disk_prompt = false;
             }
             h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
             h.frames(3);

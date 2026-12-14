@@ -7364,6 +7364,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
@@ -9283,6 +9284,10 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
         return crate::dialogs_sdf::run(app, f);
     }
     if let Kind::StepExport { named_selections } = d.kind {
+        // A keyboard confirmation can arrive while a save is holding the picker.
+        if !crate::toolbar::FileAction::Export("step").enabled(app) {
+            return Err(tr!(app, "a file operation is in progress").to_string());
+        }
         crate::toolbar::export_step(app, named_selections);
         return Ok(());
     }
