@@ -345,11 +345,22 @@ mod tests {
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_held_body_is_queried_by_its_kernel_with_no_record() {
+        let drilled = drilled_block();
+        let held = solidcraft_kernel_solidcore::loopback::hold(drilled.clone());
+        queried_as_the_record(&held, &drilled);
+    }
+
+    /// A block drilled through: planes, a cylinder, straight and round edges.
+    fn drilled_block() -> crate::Body {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
-        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
-        let held = solidcraft_kernel_solidcore::loopback::hold(drilled.clone());
-        let (got, want) = (Query::of(&held), Query::of(&drilled));
+        crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// Every router query of `held` (a body another kernel holds) is asked of that kernel and
+    /// answers as the record path does on `drilled`, with no record of `held` made.
+    fn queried_as_the_record(held: &crate::Body, drilled: &crate::Body) {
+        let (got, want) = (Query::of(held), Query::of(drilled));
         assert!(matches!(got.form, Form::Held { .. }), "asked of the kernel holding it");
         let sag = 1e-3;
         assert_eq!(got.face_count(), want.face_count());
@@ -380,14 +391,136 @@ mod tests {
             }
         }
         let (o, d) = (Vec3::new(1.0, 1.0, 50.0), Vec3::new(0.0, 0.0, -1.0));
-        assert_eq!(got.ray(o, d, 1e-6, f64::INFINITY), want.ray(o, d, 1e-6, f64::INFINITY));
+        let hits = want.ray(o, d, 1e-6, f64::INFINITY);
+        assert!(hits.as_ref().is_ok_and(|h| !h.is_empty()), "the ray meets the block");
+        assert_eq!(got.ray(o, d, 1e-6, f64::INFINITY), hits);
         assert_eq!(got.ray_known(o, d, 1e-6, f64::INFINITY), want.ray_known(o, d, 1e-6, f64::INFINITY));
         let view = Vec3::new(0.0, 0.0, 1.0);
-        assert_eq!(got.outline_stretches(view, 40.0), want.outline_stretches(view, 40.0));
+        let outline = want.outline_stretches(view, 40.0);
+        assert!(outline.as_ref().is_ok_and(|o| !o.is_empty()), "the block has an outline");
+        assert_eq!(got.outline_stretches(view, 40.0), outline);
         let samples = [(Vec3::new(10.0, 10.0, 15.0), Vec3::new(0.0, 0.0, 1.0))];
-        assert_eq!(got.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6), want.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6));
+        let against = want.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6);
+        assert_eq!(got.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6), against);
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel_solidcore::record_reads().sites);
         assert_eq!(got.record(), drilled.record(), "its record, made only when asked for");
+    }
+
+    /// A kernel whose ids are its own, not the record's indices (`1000 + 7 * index` for every
+    /// face, edge and vertex), with no solidcore form of the body: its topology and its queries
+    /// speak those ids, and it answers each query by mapping the id back to the record's index
+    /// and asking the record path. Every router query of it answers as the record does, so a
+    /// mapping the router leaves out, either way, fails.
+    #[test]
+    fn a_held_body_is_queried_in_its_kernels_own_ids_with_no_record() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldLoop, HeldQueries, HeldShell, HeldTopology};
+        fn id(index: usize) -> u64 {
+            1000 + 7 * index as u64
+        }
+        fn index(id: u64) -> Option<usize> {
+            id.checked_sub(1000).filter(|d| d % 7 == 0).and_then(|d| usize::try_from(d / 7).ok())
+        }
+        #[derive(Debug)]
+        struct Renumbered(Brep);
+        struct Asked<'a>(Query<'a>);
+        impl HeldBody for Renumbered {
+            fn backend(&self) -> BackendId {
+                BackendId("renumbered")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                let mut t = solidcraft_kernel_api::topology::of_record(&self.0);
+                let to = |i: &mut u64| *i = id(usize::try_from(*i).unwrap());
+                for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+                    match shell {
+                        HeldShell::Faces { faces, wires } => {
+                            faces.iter_mut().for_each(|(f, _)| to(f));
+                            wires.iter_mut().for_each(to);
+                        }
+                        HeldShell::Wire { edges } => edges.iter_mut().for_each(to),
+                        HeldShell::Vertex { vertex } => to(vertex),
+                    }
+                }
+                for f in &mut t.faces {
+                    to(&mut f.id);
+                    for l in &mut f.loops {
+                        match l {
+                            HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| to(e)),
+                            HeldLoop::Vertex(v) => to(v),
+                        }
+                    }
+                }
+                for e in &mut t.edges {
+                    to(&mut e.id);
+                    e.vertices.iter_mut().for_each(to);
+                }
+                Some(Ok(t))
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.0.tolerance)
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+                Some(Ok(Box::new(Asked(Query::new(&self.0)))))
+            }
+        }
+        impl HeldQueries for Asked<'_> {
+            fn edge_at(&self, edge: u64, t: f64) -> Option<([f64; 3], [f64; 3])> {
+                self.0.edge_at(index(edge)?, t).map(|(p, d)| ([p.x, p.y, p.z], [d.x, d.y, d.z]))
+            }
+            fn edge_interval(&self, edge: u64) -> Option<[f64; 2]> {
+                self.0.edge_interval(index(edge)?)
+            }
+            fn edge_faces(&self, edge: u64) -> Vec<u64> {
+                index(edge).map(|e| self.0.edge_faces(e).into_iter().map(id).collect()).unwrap_or_default()
+            }
+            fn edge_is_line(&self, edge: u64) -> bool {
+                index(edge).is_some_and(|e| self.0.edge_is_line(e))
+            }
+            fn edge_points(&self, edge: u64, sag: f64) -> Option<Vec<(f64, [f64; 3])>> {
+                self.0.edge_points(index(edge)?, sag).map(|ps| ps.into_iter().map(|(t, p)| (t, [p.x, p.y, p.z])).collect())
+            }
+            fn outline_stretches(&self, view: [f64; 3], size: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+                let view = Vec3::new(view[0], view[1], view[2]);
+                let given = self.0.outline_stretches(view, size)?;
+                Ok(given.into_iter().map(|s| OutlineStretch { edge: id(s.edge) as usize, ..s }).collect())
+            }
+            fn edge_distance(&self, edge: u64, point: [f64; 3], sag: f64) -> Option<f64> {
+                self.0.edge_distance(index(edge)?, Vec3::new(point[0], point[1], point[2]), sag)
+            }
+            fn face_uv(&self, face: u64, point: [f64; 3], accept: f64) -> Option<[f64; 2]> {
+                self.0.face_uv(index(face)?, Vec3::new(point[0], point[1], point[2]), accept)
+            }
+            fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                self.0.face_normal(index(face)?, uv).map(|n| [n.x, n.y, n.z])
+            }
+            fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool {
+                index(face).is_some_and(|f| self.0.face_contains(f, Vec3::new(point[0], point[1], point[2]), accept))
+            }
+            fn faces_at(&self, point: [f64; 3], accept: f64) -> Vec<(f64, u64)> {
+                self.0.faces_at(Vec3::new(point[0], point[1], point[2]), accept).into_iter().map(|(d, f)| (d, id(f))).collect()
+            }
+            fn faces_against(&self, normal: [f64; 3], samples: &[([f64; 3], [f64; 3])], accept: f64) -> Vec<u64> {
+                let samples: Vec<(Vec3, Vec3)> = samples.iter().map(|(p, d)| (Vec3::new(p[0], p[1], p[2]), Vec3::new(d[0], d[1], d[2]))).collect();
+                self.0.faces_against(Vec3::new(normal[0], normal[1], normal[2]), &samples, accept).into_iter().map(id).collect()
+            }
+            fn ray(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+                let (o, d) = (Vec3::new(origin[0], origin[1], origin[2]), Vec3::new(direction[0], direction[1], direction[2]));
+                self.0.ray(o, d, accept, reach).map(|hits| hits.into_iter().map(|(t, f, p)| (t, id(f), [p.x, p.y, p.z])).collect()).map_err(id)
+            }
+            fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+                let (o, d) = (Vec3::new(origin[0], origin[1], origin[2]), Vec3::new(direction[0], direction[1], direction[2]));
+                let (hits, untested) = self.0.ray_known(o, d, accept, reach);
+                (hits.into_iter().map(|(t, f, p)| (t, id(f), [p.x, p.y, p.z])).collect(), untested.map(id))
+            }
+        }
+        let drilled = drilled_block();
+        let held = crate::Body::held(std::sync::Arc::new(Renumbered(drilled.record().clone())));
+        queried_as_the_record(&held, &drilled);
     }
 
     #[test]
