@@ -23,3 +23,10 @@ pub fn body_with_history(_assembly: &Assembly, _from: &Body, _faces: Vec<FacePro
 pub fn body(_assembly: &Assembly) -> Result<Body> {
     Err(KernelError::Failed(format!("a body built face by face: {NO_KERNEL}")))
 }
+
+/// The band raised by the kernel holding `body`, as `solidcraft_kernel::assemble::held_raise_band`
+/// in the solidcore build: never, in the stub build (the lip is then refused where its body is
+/// built).
+pub fn held_raise_band(_body: &Body, _at: solidcraft_kernel_api::record::Vec3, _width: f64, _height: f64, _outside: bool) -> Option<Result<Body>> {
+    None
+}
