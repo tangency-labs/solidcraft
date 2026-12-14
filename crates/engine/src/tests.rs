@@ -14207,7 +14207,7 @@ fn joined_extrusion_follows_parameter_driven_top_face() {
 /// chooses a different seam. The profile still names the saved quarter arcs.
 #[test]
 fn reopen_projected_circle_with_saved_quarter_arc_profile() {
-    use solidcraft_math::Vec2;
+    use cad_values::Vec2;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
