@@ -316,6 +316,30 @@ impl Viewport {
     fn paints_itself(&self) -> bool {
         self.window.as_ref().is_some_and(|window| paints_without_redraw_request(window.is_visible(), window.is_minimized()))
     }
+
+    /// Routes builder-patch commands: when the viewport already has an OS window, returns them so
+    /// the caller applies them immediately (and clears `show_after_paint` if a hide supersedes
+    /// it); otherwise queues them in `deferred_commands` until `open_pending` creates the window
+    /// (#32521).
+    fn route_patch_commands(&mut self, mut commands: Vec<ViewportCommand>, has_window: bool) -> Vec<ViewportCommand> {
+        if has_window {
+            if last_visible_command(&commands) == Some(false) {
+                self.show_after_paint = false;
+            }
+            commands
+        } else {
+            self.deferred_commands.append(&mut commands);
+            Vec::new()
+        }
+    }
+}
+
+/// The last `ViewportCommand::Visible` in `commands`, if any.
+fn last_visible_command(commands: &[ViewportCommand]) -> Option<bool> {
+    commands.iter().rev().find_map(|c| match c {
+        ViewportCommand::Visible(v) => Some(*v),
+        _ => None,
+    })
 }
 
 /// What the loop and the immediate viewport renderer share.
@@ -392,14 +416,7 @@ impl Shared {
             let commands = std::mem::take(&mut viewport.deferred_commands);
             // A show or hide asked for before the window existed decides whether it shows after
             // its first frame; the last one counts.
-            let shows = commands
-                .iter()
-                .rev()
-                .find_map(|c| match c {
-                    ViewportCommand::Visible(v) => Some(*v),
-                    _ => None,
-                })
-                .unwrap_or(shows);
+            let shows = last_visible_command(&commands).unwrap_or(shows);
             egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, commands, &window, &mut viewport.actions);
             if id == ViewportId::ROOT
                 && let Some(settings) = self.restore.take()
@@ -568,7 +585,12 @@ impl Shared {
             let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
             match &viewport.window {
-                Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
+                Some(window) => {
+                    if last_visible_command(&commands) == Some(false) {
+                        viewport.show_after_paint = false;
+                    }
+                    egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions);
+                }
                 None => viewport.deferred_commands.extend(commands),
             }
             if repaint_delay < std::time::Duration::MAX {
@@ -605,7 +627,7 @@ impl Shared {
                 viewport.class = class;
                 viewport.ids.parent = ids.parent;
                 viewport.ui_cb = ui_cb;
-                let (mut commands, recreate) = viewport.builder.patch(builder);
+                let (commands, recreate) = viewport.builder.patch(builder);
                 if recreate {
                     if let Some(window) = viewport.window.take() {
                         self.by_window.remove(&window.id());
@@ -615,7 +637,11 @@ impl Shared {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
                 }
-                viewport.deferred_commands.append(&mut commands);
+                let has_window = viewport.window.is_some();
+                let immediate = viewport.route_patch_commands(commands, has_window);
+                if let Some(window) = viewport.window.as_ref().filter(|_| !immediate.is_empty()) {
+                    egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, immediate, window, &mut viewport.actions);
+                }
                 viewport
             }
         }
@@ -1318,5 +1344,55 @@ mod tests {
         assert!(paints_without_redraw_request(Some(true), Some(true)), "minimized");
         assert!(!paints_without_redraw_request(Some(true), Some(false)), "visible");
         assert!(!paints_without_redraw_request(None, None), "unknown on this platform");
+    }
+
+    /// #32521: a pop-out panel viewport opens hidden while its OS window is created, then switches
+    /// to `with_visible(true)` once the window exists. Patch commands for an existing window must
+    /// be returned for immediate processing (not stranded in `deferred_commands`), while patches
+    /// before window creation or after recreation stay deferred for `open_pending`.
+    #[test]
+    fn builder_patch_commands_apply_immediately_once_window_exists() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdPair};
+        let ids = ViewportIdPair::from_self_and_parent(ViewportId::from_hash_of("history-window"), ViewportId::ROOT);
+        let hidden = ViewportBuilder::default().with_title("History").with_visible(false);
+        let mut viewport = super::Viewport::new(ids, ViewportClass::Deferred, hidden, None);
+
+        // Before the OS window exists, patch commands wait in `deferred_commands` for `open_pending`.
+        let (pre_cmds, recreate) = viewport.builder.patch(ViewportBuilder::default().with_title("History (pending)").with_visible(false));
+        assert!(!recreate);
+        let immediate = viewport.route_patch_commands(pre_cmds, false);
+        assert!(immediate.is_empty(), "no immediate commands before the window exists");
+        assert!(
+            viewport.deferred_commands.contains(&ViewportCommand::Title("History (pending)".into())),
+            "pre-window patches queue in deferred_commands"
+        );
+
+        // Simulate `open_pending` draining deferred commands for a hidden window.
+        let drained = std::mem::take(&mut viewport.deferred_commands);
+        let shows = super::last_visible_command(&drained).unwrap_or(viewport.builder.visible.unwrap_or(true));
+        assert!(!shows, "window created hidden stays hidden until shown");
+        viewport.show_after_paint = shows;
+
+        // Once the OS window exists, `with_visible(true)` must be applied immediately, not deferred.
+        let (show_cmds, recreate) = viewport.builder.patch(ViewportBuilder::default().with_title("History").with_visible(true));
+        assert!(!recreate);
+        let immediate = viewport.route_patch_commands(show_cmds, true);
+        assert!(immediate.contains(&ViewportCommand::Visible(true)), "Visible(true) must apply immediately to an existing window: {immediate:?}");
+        assert!(viewport.deferred_commands.is_empty(), "existing-window patches must not strand in deferred_commands");
+
+        // A hide patch while `show_after_paint` is armed clears `show_after_paint`.
+        viewport.show_after_paint = true;
+        let (hide_cmds, recreate) = viewport.builder.patch(ViewportBuilder::default().with_title("History").with_visible(false));
+        assert!(!recreate);
+        let immediate = viewport.route_patch_commands(hide_cmds, true);
+        assert!(immediate.contains(&ViewportCommand::Visible(false)));
+        assert!(!viewport.show_after_paint, "explicit hide must cancel a pending show_after_paint");
+
+        // After a window is dropped for recreation (`has_window = false`), patch commands defer
+        // to `deferred_commands` again for the next `open_pending`.
+        let (recreate_cmds, _) = viewport.builder.patch(ViewportBuilder::default().with_title("History").with_visible(true));
+        let immediate = viewport.route_patch_commands(recreate_cmds, false);
+        assert!(immediate.is_empty());
+        assert!(viewport.deferred_commands.contains(&ViewportCommand::Visible(true)));
     }
 }
