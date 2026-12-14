@@ -1056,4 +1056,16 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     let (got_below, got_above) = (volume(&below), volume(&above));
     assert!(rel(got_below, v_below) < 1e-9, "{got_below} {v_below}");
     assert!(rel(got_above, v_above) < 1e-9, "{got_above} {v_above}");
+    // The cut runs b1, b2, b3 (on the plane), Q on b0-m30, C on b0-t0, P on b0-m01, back to
+    // b1. Below: the slab's bottom and four sides, the flat top (the five triangles at z = 5
+    // as one face), the three triangles tilted to b0, the four wall triangles' slivers at b0
+    // and the cap b1 b2 b3 Q C P: 14 faces; the 12 corners, b0 to b3, P, C and Q: 15
+    // vertices; the slab's 12 edges, q0-b1, b1-b0, b0-q0, q3-b0, b0-b3, q3-b3, b1-b2, b2-b3,
+    // the slivers' b0-P, P-b1, P-C, b0-C, C-Q, b0-Q and Q-b3: 27 edges. Above: the folded
+    // walls' three faces each, the two flat walls, the top (four triangles as one face) and
+    // the cap: 10 faces; t0 to t3, m01, m30, b1 to b3, P, C, Q: 12 vertices; the top's 6
+    // edges, the 8 running down (t0-C, m01-P, m01-b1, t1-b1, t2-b2, t3-b3, m30-b3, m30-Q) and
+    // the cap's 6: 20 edges.
+    assert_eq!(below.counts().unwrap(), [14, 27, 15]);
+    assert_eq!(above.counts().unwrap(), [10, 20, 12]);
 }
