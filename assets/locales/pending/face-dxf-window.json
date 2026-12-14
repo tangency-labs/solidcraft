@@ -1,0 +1,66 @@
+{
+  "en": {
+    "face_dxf.angle_range": "The angle must be from -360 to 360 degrees.",
+    "face_dxf.layers": "Layers",
+    "face_dxf.layers_help": "Outer/inner contours: the outline goes on layer OUTLINE and every opening in the face on layer CUT. The rim of a pocket or blind hole is an opening too, though it does not go through the part.",
+    "face_dxf.layers_roles": "Outer/inner contours",
+    "face_dxf.layers_single": "All on one layer",
+    "face_dxf.zero_corner": "Lower-left corner"
+  },
+  "ar": {
+    "face_dxf.angle_range": "يجب أن تكون الزاوية بين -360 و360 درجة.",
+    "face_dxf.layers": "الطبقات",
+    "face_dxf.layers_help": "محيط خارجي/داخلي: يوضع المحيط على الطبقة OUTLINE وكل فتحة في الوجه على الطبقة CUT. حافة الجيب أو الثقب غير النافذ تُعدّ فتحة أيضًا، مع أنها لا تخترق القطعة.",
+    "face_dxf.layers_roles": "محيط خارجي/داخلي",
+    "face_dxf.layers_single": "الكل على طبقة واحدة",
+    "face_dxf.zero_corner": "الزاوية السفلية اليسرى"
+  },
+  "de": {
+    "face_dxf.angle_range": "Der Winkel muss zwischen -360 und 360 Grad liegen.",
+    "face_dxf.layers": "Exportebenen",
+    "face_dxf.layers_help": "Außen-/Innenkontur: Der Umriss kommt auf die Ebene OUTLINE, jede Öffnung der Fläche auf die Ebene CUT. Auch der Rand einer Tasche oder eines Sacklochs gilt als Öffnung, obwohl Tasche und Sackloch nicht durch das Teil hindurchgehen.",
+    "face_dxf.layers_roles": "Außen-/Innenkontur",
+    "face_dxf.layers_single": "Alles auf einer Ebene",
+    "face_dxf.zero_corner": "Linke untere Ecke"
+  },
+  "he": {
+    "face_dxf.angle_range": "הזווית חייבת להיות בין ‎-360 ל־360 מעלות.",
+    "face_dxf.layers": "שכבות",
+    "face_dxf.layers_help": "קווי מתאר חוץ/פנים: קו המתאר נכתב בשכבה OUTLINE וכל פתח בפאה בשכבה CUT. גם שפת כיס או קדח עיוור נחשבת לפתח, אף שהם אינם עוברים דרך החלק.",
+    "face_dxf.layers_roles": "קווי מתאר חוץ/פנים",
+    "face_dxf.layers_single": "הכול בשכבה אחת",
+    "face_dxf.zero_corner": "פינה שמאלית תחתונה"
+  },
+  "ja": {
+    "face_dxf.angle_range": "角度は -360 度から 360 度の範囲で指定してください。",
+    "face_dxf.layers": "レイヤー",
+    "face_dxf.layers_help": "外側/内側の輪郭: 輪郭はレイヤー OUTLINE に、面のすべての開口はレイヤー CUT に書き出されます。ポケットや止まり穴の縁も、部品を貫通していなくても開口として扱われます。",
+    "face_dxf.layers_roles": "外側/内側の輪郭",
+    "face_dxf.layers_single": "すべて 1 つのレイヤー",
+    "face_dxf.zero_corner": "左下の角"
+  },
+  "ko": {
+    "face_dxf.angle_range": "각도는 -360도에서 360도 사이여야 합니다.",
+    "face_dxf.layers": "레이어",
+    "face_dxf.layers_help": "외곽/내부 윤곽선: 윤곽선은 OUTLINE 레이어에, 면의 모든 개구부는 CUT 레이어에 기록됩니다. 포켓이나 막힌 구멍의 가장자리도 부품을 관통하지 않지만 개구부로 처리됩니다.",
+    "face_dxf.layers_roles": "외곽/내부 윤곽선",
+    "face_dxf.layers_single": "모두 한 레이어에",
+    "face_dxf.zero_corner": "왼쪽 아래 모서리"
+  },
+  "vi": {
+    "face_dxf.angle_range": "Góc phải nằm trong khoảng từ -360 đến 360 độ.",
+    "face_dxf.layers": "Lớp",
+    "face_dxf.layers_help": "Biên dạng ngoài/trong: Đường bao nằm trên lớp OUTLINE và mọi lỗ mở trên mặt nằm trên lớp CUT. Mép của hốc hoặc lỗ không thông cũng được coi là lỗ mở, dù không xuyên qua chi tiết.",
+    "face_dxf.layers_roles": "Biên dạng ngoài/trong",
+    "face_dxf.layers_single": "Tất cả trên một lớp",
+    "face_dxf.zero_corner": "Góc dưới bên trái"
+  },
+  "zh": {
+    "face_dxf.angle_range": "角度必须在 -360 到 360 度之间。",
+    "face_dxf.layers": "图层",
+    "face_dxf.layers_help": "外轮廓/内轮廓: 轮廓写入 OUTLINE 图层，面上的每个开口写入 CUT 图层。型腔或盲孔的边缘虽未贯穿零件，也按开口处理。",
+    "face_dxf.layers_roles": "外轮廓/内轮廓",
+    "face_dxf.layers_single": "全部在一个图层",
+    "face_dxf.zero_corner": "左下角"
+  }
+}

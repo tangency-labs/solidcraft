@@ -101,6 +101,9 @@ pub trait ToolBody {
     ) {
     }
 
+    /// The drawing of a flat face as Export Face as DXF writes it.
+    fn face_figure(&mut self, _target: &str, _drawing: Option<&solidcraft_engine::cmd::FaceDrawing>, _layers: bool) {}
+
     /// The Endplate Connector's Apply to N | Remove from N pair: which was clicked.
     fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
         let (mut apply, mut remove) = (false, false);

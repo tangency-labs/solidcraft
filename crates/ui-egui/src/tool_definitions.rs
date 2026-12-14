@@ -173,6 +173,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
         | Kind::ViewDxf { .. }
+        | Kind::FaceDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
         | Kind::ShaftSpline { .. }

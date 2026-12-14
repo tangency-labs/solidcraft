@@ -3,6 +3,7 @@
 mod accessory;
 mod catalog;
 pub(crate) mod draft_id;
+pub(crate) mod face_figure;
 mod geometry_pick;
 pub(crate) mod groups;
 pub(crate) mod host;
