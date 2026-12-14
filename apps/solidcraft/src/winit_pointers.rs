@@ -282,7 +282,7 @@ mod tests {
         p.note(&touch(1, TouchPhase::Moved, 12.0, None), 1.0);
         p.note(&touch(2, TouchPhase::Moved, 51.0, None), 1.0);
         p.note(&touch(1, TouchPhase::Moved, 13.0, None), 1.0);
-        let f = p.take();
+        let f = p.take(1.0);
         let summary: Vec<_> = f.events.iter().map(|e| (e.id, e.phase, e.coalesced.iter().map(|s| s.pos.x).collect::<Vec<_>>())).collect();
         assert_eq!(
             summary,
@@ -296,14 +296,14 @@ mod tests {
         p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, 1.0);
         p.note(&moved(2.0), 1.0);
         p.note(&moved(3.0), 1.0);
-        let phases: Vec<_> = p.take().events.iter().map(|e| (e.phase, e.coalesced.len())).collect();
+        let phases: Vec<_> = p.take(1.0).events.iter().map(|e| (e.phase, e.coalesced.len())).collect();
         assert_eq!(phases, vec![(Phase::Move, 1), (Phase::Down, 0), (Phase::Move, 2)]);
 
         // Only the newest samples are kept.
         for x in 0..(MAX_SAMPLES + 10) {
             p.note(&moved(x as f64), 1.0);
         }
-        let f = p.take();
+        let f = p.take(1.0);
         assert_eq!(f.events.len(), 1);
         assert_eq!(f.events[0].coalesced.len(), MAX_SAMPLES);
         assert_eq!(f.events[0].coalesced.last().map(|s| s.pos.x), Some((MAX_SAMPLES + 9) as f32));
@@ -315,7 +315,7 @@ mod tests {
             p.note(&touch(1, TouchPhase::Ended, 10.0, None), 1.0);
         }
         p.note(&moved(2.0), 1.0);
-        let f = p.take();
+        let f = p.take(1.0);
         assert!(f.events.len() >= MAX_EVENTS);
         let mouse: Vec<_> = f.events.iter().filter(|e| e.source == Source::Mouse).map(|e| e.coalesced.len()).collect();
         assert_eq!(mouse, vec![2]);
