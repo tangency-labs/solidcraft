@@ -408,35 +408,32 @@ pub fn curve_is_degenerate(
     }
 }
 
-/// Not upstream (tangency-labs/solidcore#3700): interval `index` lies inside both
-/// classifications' objects (an edge, a face or a region on each side) and its two ends are
-/// two points: farther apart than the larger of the tolerances they are known to (each end's
-/// deviation, zone tolerance and object's zone tolerance, on both sides), the rule of "One
-/// point or two" (`docs/booleans.md`). `cleanup_and_validate` then keeps it though it is
-/// shorter than the intersection tolerance, the sum of the zone tolerances: the proto stage
-/// keeps its two ends apart, so removing it left the curves beside it ending at both points
-/// with nothing between them. A wall triangle of a faceted body whose corner lies 1.4e-5
-/// below a cutting plane is crossed over 7e-7 between two of its edges, past the tolerance of
-/// 5e-7 and short of their sum; the crossing was removed and the loop left open there.
-/// A NaN distance keeps upstream's removal.
-fn contained_between_two_points<O: ClassObject>(
+/// Not upstream (tangency-labs/solidcore#3700): the ends of `this`, an interval of a
+/// classification of `curve`, and of `mate`, the same interval of the other classification
+/// of the curve, are two points: farther apart than the larger of the tolerances they are
+/// known to (each end's deviation, zone tolerance and object's zone tolerance, in both
+/// classifications), the rule of "One point or two" (`docs/booleans.md`). The curve
+/// classification and the proto stage treat a piece shorter than the intersection
+/// tolerance, the sum of the zone tolerances, as a point, though the proto vertices keep its
+/// two ends apart. A wall triangle of a faceted body whose corner lies 1.4e-5 below a cutting
+/// plane is crossed over 7e-7 between two of its edges, past the tolerance of 5e-7 and short
+/// of the sum: the crossing was removed, on the triangles beside it the piece of the curve
+/// past the corner edge gave its range to the crossing, which then ended 7e-7 from the point
+/// on the edge it was classified at, and the proto edge between the crossing's two proto
+/// vertices was not made. The loop was left open there. A 2D classification curve's piece,
+/// and a NaN distance, are not two points.
+///
+/// # Errors
+///
+/// Those of the objects' zone tolerances and of evaluating `curve`.
+pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
-    cc: &CurveClassification<O>,
-    other: &CurveClassification<O>,
-    index: usize,
+    this: &CurveInterval<O>,
+    mate: &CurveInterval<O>,
     curve: &Curve,
 ) -> Result<bool> {
-    let contained = |c: PointClassType| {
-        matches!(
-            c,
-            PointClassType::Edge | PointClassType::Face | PointClassType::Region
-        )
-    };
-    let this = cc.at(index)?;
-    let mate = other.at(index)?;
-    if curve.dim() == 2 || !contained(this.mid.point_class()) || !contained(mate.mid.point_class())
-    {
+    if curve.dim() == 2 {
         return Ok(false);
     }
     let mut reach = 0.0_f64;
@@ -449,6 +446,14 @@ fn contained_between_two_points<O: ClassObject>(
     let start = curve.evaluate_point(k, this.interval.min())?;
     let end = curve.evaluate_point(k, this.interval.max())?;
     Ok(start.distance(end) > reach)
+}
+
+/// A point class inside an object of the classification (an edge, a face or a region).
+fn contained_mid(c: PointClassType) -> bool {
+    matches!(
+        c,
+        PointClassType::Edge | PointClassType::Face | PointClassType::Region
+    )
 }
 
 // ---- helpers ------------------------------------------------------------------------------
@@ -1979,9 +1984,24 @@ impl<O: ClassObject> CurveClassification<O> {
                 if coin == Coincident::No && self.size() > 1 {
                     let curve = cc_curve(self, geometry, OP_CLEANUP)?;
                     let ivl = self.at(ii)?.interval;
-                    if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)?
-                        && !contained_between_two_points(k, geometry, self, other, ii, curve)?
-                    {
+                    let two_points = if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                        Some(interval_ends_are_two_points(
+                            k,
+                            geometry,
+                            self.at(ii)?,
+                            other.at(ii)?,
+                            curve,
+                        )?)
+                    } else {
+                        None
+                    };
+                    // Not upstream (tangency-labs/solidcore#3700): a piece whose ends are two
+                    // points is kept when it lies inside both objects
+                    // (`interval_ends_are_two_points`)
+                    let kept = two_points == Some(true)
+                        && contained_mid(self.at(ii)?.mid.point_class())
+                        && contained_mid(other.at(ii)?.mid.point_class());
+                    if two_points.is_some() && !kept {
                         coin = Coincident::Yes;
                         // Have to set eEndOfCM: doesn't matter except at ends of CC.
                         end_of_cm = if ii == 0 {
@@ -1989,6 +2009,17 @@ impl<O: ClassObject> CurveClassification<O> {
                         } else {
                             IntervalPosition::Start
                         };
+                        // Not upstream (tangency-labs/solidcore#3700): an end piece whose ends
+                        // are two points is cut off at the curve's end. Upstream's squeeze
+                        // gives its range to the neighbour, whose end then lies at the curve's
+                        // end, farther than its tolerance from the point it is classified at.
+                        if two_points == Some(true) {
+                            if ii == 0 {
+                                end_of_cm = IntervalPosition::Start;
+                            } else if ii + 1 == self.size() {
+                                end_of_cm = IntervalPosition::End;
+                            }
+                        }
 
                         // If Start and End are on different objects, set both to be the
                         // lower-dimensionality object.
