@@ -2383,6 +2383,37 @@ fn nearest_lists_bench() {
     }
 }
 
+/// #31908: the checked boolean misreads one operand order of a pair (it hands back a shared part
+/// bigger than either body). `inspect.clearance` tries the other order, which reads the pair
+/// right, instead of leaving the pair not checked.
+#[test]
+fn clearance_tries_the_other_order_after_a_misread() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [5.0, 0.0, 0.0]);
+    let st = s.world_state().unwrap();
+    let (a, b) = (st.body("A").unwrap(), st.body("B").unwrap());
+    let (ma, mb) = (a.mesh(), b.mesh());
+    let sa = solidcraft_kernel::DistanceShape::new(&a.body, &ma, a.display_tol());
+    let sb = solidcraft_kernel::DistanceShape::new(&b.body, &mb, b.display_tol());
+    let calls = Cell::new(0usize);
+    // (A, B) gives a 1 000 000 mm³ part for two 1 000 mm³ cubes; (B, A) runs the real boolean.
+    let boolean = |x: &solidcraft_kernel::Body, y: &solidcraft_kernel::Body| {
+        calls.set(calls.get() + 1);
+        if std::ptr::eq(x, &a.body) {
+            solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 100.0)).map(Some)
+        } else {
+            super::run_intersect(x, y)
+        }
+    };
+    let mut out = super::PairResult::default();
+    super::intersect_pair_with(boolean, (0, &a.body, &sa), (1, &b.body, &sb), 0.01, 1e-6, false, &[], &mut out);
+    assert_eq!(calls.get(), 2, "the other order must be tried after the misread");
+    assert_eq!(out.unchecked, None);
+    let volume = out.overlap.map(|o| o.0);
+    assert!(volume.is_some_and(|v| (v - 500.0).abs() < 1e-3), "the 5 x 10 x 10 mm shared part: {volume:?}");
+}
+
 /// A bushing (bore 4, flange on top) and a pin seated in it line to line, its head on the flange,
 /// along the z axis through `(x, y)`: they touch and share nothing.
 fn seated_pin(s: &mut Session, tag: &str, x: f64, y: f64) {
