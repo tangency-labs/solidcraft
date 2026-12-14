@@ -50,7 +50,7 @@
     "ui.send_app_refused": "App kann nicht hinzugefügt werden: {why}",
     "ui.sent_to_app": "An {app} gesendet: {command}",
     "ui.sent_to_app_saved": "An {app} gesendet, Datei liegt in {path}: {command}",
-    "ui.send_to_app_unavailable": "An App senden braucht die Desktop-App: Ein Browser kann kein Programm starten (lade stattdessen die Datei herunter)",
+    "ui.send_to_app_unavailable": "An App senden braucht die Desktop-App: Ein Browser kann kein Programm starten (laden Sie stattdessen die Datei herunter)",
     "cmd.file_send_to_app": "An App senden",
     "cmd.file_apps": "Ziele für An App senden",
     "help.file.send_to_app": "Sendet den Entwurf oder die gewählten Körper in einem Format, das es annimmt, an ein hinzugefügtes Programm und zeigt den ausgeführten Befehl. Damit geben Sie Ihr Modell an einen Viewer, ein CAM-Werkzeug oder eine Sync-App weiter.",
