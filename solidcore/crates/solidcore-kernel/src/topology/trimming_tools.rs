@@ -39,10 +39,13 @@
 //!   vertex from the arriving curve (`next_round_the_vertex`, the fork's
 //!   `sm_NextRoundTheVertex`) instead of the first by index, turning about one normal
 //!   for the whole list (`loops_turn_normal`, tangency-labs/smlib b0ee3f9).
-//! - **Not upstream (solidcore#3659).** [`order_curves_into_loops`] takes the plane
-//!   normal of several loops as the sum of their area vectors, each taken about the
-//!   loop's first point, instead of averaging their unit normals, so a sliver hole
-//!   whose ends miss by under the tolerance does not tip the plane.
+//! - **Not upstream (solidcore#3659, #32151).** [`order_curves_into_loops`] takes the
+//!   plane normal of multiple loops or a closed single loop as the sum of their area
+//!   vectors, each taken about the loop's first point, instead of upstream's
+//!   origin-dependent Newell sum and pairwise unit-normal average, so an off-origin
+//!   sliver whose ends miss by under the tolerance does not tip the plane (falling back
+//!   to upstream's normal for open single chains, when the area sum has no direction or
+//!   is not finite, or rescuing a closed loop when its Newell sum cancels to zero).
 //! - **Object model.** Faces, loops and edge uses are ids into a [`Brep`]; the static
 //!   methods are free functions taking the B-rep (and the [`Kernel`] where tolerances or
 //!   solves are read). Out-params are return values. A UV trim curve is the
@@ -1899,6 +1902,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         let mut orient = OrientType::Same;
         let mut loop_edges: usize = 0;
         let first_curve_index = curve_index;
+        let mut loop_closed = true;
 
         // build-this-loop while block
         loop {
@@ -1920,6 +1924,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
             // first loop curve is not closed
             if n_curves == 1 && !single_curve_loop {
                 out.closed = false;
+                loop_closed = false;
             }
 
             // Get 3 distinct points for the plane computation
@@ -1965,6 +1970,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
             // abnormal exit: open loop (no matches) or compound loop
             if !m.found {
                 out.closed = false;
+                loop_closed = false;
                 break;
             }
 
@@ -2006,6 +2012,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 };
                 if loop_end_pt.distance(at(&vertex_points, 2 * first_curve_index)?) >= loop_tol {
                     out.closed = false;
+                    loop_closed = false;
                 }
                 break;
             }
@@ -2037,6 +2044,8 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         let base = at(&loop_points, 0)?;
         let mut loop_normal = Vec3::new(0.0, 0.0, 0.0);
         let mut loop_area = Vec3::new(0.0, 0.0, 0.0);
+        let mut loop_area_scale = 0.0_f64;
+        let mut loop_pairs: usize = 0;
         let mut jj = 0;
         while jj < loop_points.len() {
             let p1 = at(&loop_points, jj)?;
@@ -2048,14 +2057,35 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
             );
             let (d1, d2) = (p1 - base, p2 - base);
             loop_area += d1.cross(d2);
-            area_scale += d1.length() * d2.length();
+            loop_area_scale += d1.length() * d2.length();
             out.plane_point += p1;
             plane_base_count += 1;
+            loop_pairs += 1;
             jj += 2;
         }
-        let loop_normal = loop_normal.unitize().map_err(|_| {
-            failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
-        })?;
+        area_scale += loop_area_scale;
+        // Not upstream (#32151): if upstream's origin-dependent Newell sum cancels to zero
+        // on a closed loop (for instance on an off-origin sliver with a sub-tolerance gap),
+        // accept the loop when its origin-invariant chord area vector clears its rounding
+        // bound. Open chains keep upstream's refusal because `loop_area` implicitly closes
+        // back to `base`.
+        let loop_normal = if let Ok(n) = loop_normal.unitize() {
+            n
+        } else {
+            let area_normal = if loop_closed {
+                let loop_rounding =
+                    3.0_f64.sqrt() * crate::nurbs::math::gamma(loop_pairs + 5) * loop_area_scale;
+                match loop_area.length_and_unit() {
+                    Some((length, n)) if length > 2.0 * loop_rounding => Some(n),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            area_normal.ok_or_else(|| {
+                failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
+            })?
+        };
 
         // Update the plane data for all loops
         // Not upstream (solidcore#3659): `area_sum` sums the loops' `loop_area`
@@ -2078,14 +2108,17 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         }
     }
 
-    // Not upstream (solidcore#3659): for several loops the plane normal is `area_sum`,
-    // where upstream averages the loops' unit normals pairwise (`out.plane_normal`
-    // above). For loops in one plane the sum points along the plane's normal and each
-    // loop counts by the area of its chord polygon (the curves' sample points, as
-    // upstream's Newell sum takes them); the average gives a sliver hole of almost no area,
-    // whose normal a sub-tolerance gap can tip, as much weight as a loop before it. A
-    // single loop keeps upstream's normal, and so do loops whose summed vector is not
-    // longer than its rounding (collinear curves, no area between them) or not finite.
+    // Not upstream (solidcore#3659, #32151): for multiple loops or a closed single loop
+    // the plane normal is `area_sum`, where upstream uses the Newell sum about the origin
+    // and averages multiple loops' unit normals pairwise (`out.plane_normal` above). For
+    // closed loops in one plane the sum points along the plane's normal and each loop
+    // counts by the area of its chord polygon (the curves' sample points, as upstream's
+    // Newell sum takes them), invariant under translation even with sub-tolerance endpoint
+    // gaps; upstream's Newell sum tips with distance from the origin on a single off-origin
+    // sliver, and the average gives a sliver hole of almost no area as much weight as a
+    // loop before it. Open single chains keep upstream's Newell sum, and loops whose
+    // summed vector is not longer than its rounding (collinear curves, no area between
+    // them) or not finite keep upstream's normal.
     // The rounding: each component of `d1 x d2` is two products of rounded differences
     // and their difference, within `gamma(4) (|d1.y d2.z| + |d1.z d2.y|)`, at most
     // `gamma(4) |d1| |d2|`; summing the `n` pairs and the loops' vectors adds
@@ -2095,7 +2128,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     // direction comes from `length_and_unit`, which scales before squaring, so a sum
     // whose squared length overflows keeps its direction; a coordinate that is not
     // finite gives `None` and upstream's average.
-    if out.loop_counts.len() > 1 {
+    if out.loop_counts.len() > 1 || (out.closed && !out.loop_counts.is_empty()) {
         let rounding = 3.0_f64.sqrt()
             * crate::nurbs::math::gamma(plane_base_count + out.loop_counts.len() + 4)
             * area_scale;
@@ -4353,6 +4386,106 @@ mod tests {
         assert!(r.closed && !r.on_plane, "{:?}", r.status());
         let n = r.plane_normal;
         assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
+    }
+
+    /// Issue #32151: a single-loop off-origin sliver with a sub-tolerance endpoint gap
+    /// must use the origin-invariant chord area sum instead of upstream's Newell sum
+    /// about the origin. On `z = c`, the 5e-6 gap in y adds `-2 c * 5e-6` to Newell's x
+    /// component, tilting the 7 x 1e-4 triangle off +Z at `z = 21` and `z = 1e4`; about
+    /// the loop's first point every term lies strictly along Z.
+    #[test]
+    fn issue_32151_single_loop_off_origin_sliver_keeps_plane_normal() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for z in [0.0, 21.0, 1.0e4] {
+            let cs = vec![
+                line3([0.0, 0.0, z], [7.0, 0.0, z]),
+                line3([7.0, 0.0, z], [7.0, 1e-4, z]),
+                line3([7.0, 1e-4, z], [0.0, 5e-6, z]),
+            ];
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.closed && r.on_plane, "z={z}: {:?}", r.status());
+            assert_eq!(r.loop_counts, vec![3], "z={z}");
+            let n = r.plane_normal;
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
+        }
+    }
+
+    /// Issue #32151: when a single off-origin sliver's Newell sum about the origin
+    /// cancels to zero across its sub-tolerance gap (here `(-0.0133 + 0.0133) = 0`),
+    /// the origin-invariant chord area sum still yields its exact plane normal.
+    #[test]
+    fn issue_32151_single_loop_sliver_where_newell_cancels_keeps_plane_normal() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let cs = vec![
+            line3([0.0, -73.5, 0.0], [0.0, -66.5, 0.0]),
+            line3([0.0, -66.5, 0.0], [-1e-4, -66.5, 0.0]),
+            line3([-1e-4, -66.5, 0.0], [-5e-6, -73.5, 0.0]),
+        ];
+        let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+        assert!(r.closed && r.on_plane, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![3]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
+    /// Issue #32151: single loops without area about their first point keep upstream's
+    /// plane/status (non-zero Newell sum gives `closed && !on_plane`, and a loop with
+    /// neither Newell normal nor chord area still returns `LoopWithoutNormal`).
+    #[test]
+    fn issue_32151_single_loop_without_area_keeps_upstreams_plane_or_refusal() {
+        let k = Kernel::default();
+        let collinear_off_origin = vec![
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            line3([10.0, 10.0, 10.0], [10.0, 5e-6, 5e-6]),
+        ];
+        let r = order_curves_into_loops(&k, &collinear_off_origin, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![2]);
+        assert!(r.closed && !r.on_plane, "{:?}", r.status());
+        let n = r.plane_normal;
+        assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
+
+        let zero_area_at_origin = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let err = order_curves_into_loops(&k, &zero_area_at_origin, 1e-5).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// Issue #32151: an open single chain must not be closed implicitly via `loop_area`;
+    /// it keeps upstream's Newell normal and `LoopWithoutNormal` refusal.
+    #[test]
+    fn issue_32151_open_single_chain_keeps_upstreams_normal_and_refusal() {
+        let k = Kernel::default();
+        let open_l_at_origin = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+        ];
+        let err = order_curves_into_loops(&k, &open_l_at_origin, 1e-5).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal),
+            "unexpected error: {err:?}"
+        );
+
+        let open_off_origin = vec![
+            line3([100.0, 0.0, 50.0], [100.0, 10.0, 50.0]),
+            line3([100.0, 10.0, 50.0], [100.0, 10.0, 60.0]),
+        ];
+        let r = order_curves_into_loops(&k, &open_off_origin, 1e-5).unwrap();
+        assert!(!r.closed, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![2]);
+        let n = r.plane_normal;
+        assert!(
+            n.x.abs() < 0.99,
+            "open chain must keep upstream's Newell normal instead of closing to base: {n:?}"
+        );
     }
 
     #[test]
