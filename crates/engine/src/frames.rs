@@ -26,6 +26,10 @@ enum K {
     /// A list of picks on the body `tool.body` names, not `body`: Split Body's other tool faces
     /// lie on its tool, and `body` is what it cuts (#9305).
     ToolPicks,
+    /// A trim's tool face `{body, point}` or curves `{sketch, curves, direction}`, which the trim
+    /// reads in its own component's frame: the point into the active component's frame, a
+    /// direction `[x, y, z]` turned with it (one given by name stays).
+    ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
     /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
@@ -191,6 +195,11 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
+        // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
+        // plane given by points.
+        // Its tool face and curves it reads in its own component, as the whole trim was taken.
+        "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -650,6 +659,23 @@ impl Mapper<'_> {
     fn active_dir(&mut self, v: &Value) -> Option<Value> {
         let frame = self.f.active;
         self.local_dir(&frame, v)
+    }
+
+    /// [`K::ActiveTool`]: a trim's tool face or curves, read in the active component's frame.
+    fn active_tool(&mut self, v: &Value) -> Option<Value> {
+        let o = v.as_object()?;
+        let frame = self.f.active;
+        let mut out = o.clone();
+        let mut changed = false;
+        if let Some(mapped) = o.get("point").and_then(crate::params::vec3).and_then(|p| self.local_point(&frame, p)) {
+            out.insert("point".into(), mapped);
+            changed = true;
+        }
+        if let Some(turned) = o.get("direction").filter(|d| d.is_array() || d.is_object()).and_then(|d| self.local_dir(&frame, d)) {
+            out.insert("direction".into(), turned);
+            changed = true;
+        }
+        changed.then_some(Value::Object(out))
     }
 
     /// A new box, given along the world axes (its corner or centre, its length along X, width
@@ -1859,6 +1885,16 @@ fn map_local_with_input(
                 }
             }
         }
+        // The Trim window shows no box for the direction its curves cut along and gives it back as
+        // saved, in the feature's frame: turning it again would turn the cut.
+        if let (solidcraft_doc::FeatureKind::SurfaceTrim { curves: Some(c), .. }, "surface.trim") = (&feature.kind, cmd)
+            && let Some(dir) = c.direction
+            && let Some(given) = params.get("params").and_then(|p| p.get("curves")).and_then(|c| c.get("direction"))
+            && same_coordinates(given, &pt(dir.0))
+            && let Some(curves) = inner.get_mut("curves").and_then(Value::as_object_mut)
+        {
+            curves.insert("direction".into(), given.clone());
+        }
         // A combine's offset faces given back as it saved them (`timeline.inspect`), in its
         // target's frame, stay as they are; picked again, they are points in the world.
         if let (solidcraft_doc::FeatureKind::Combine { offset_faces, .. }, "solid.combine") = (&feature.kind, cmd)
@@ -2083,6 +2119,7 @@ fn map_local_with_input(
                 Pick => m.pick(v, body.as_deref()),
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
+                ActiveTool => m.active_tool(v),
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
