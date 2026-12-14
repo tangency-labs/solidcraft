@@ -6104,3 +6104,64 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Showing an exploded view and leaving it keeps the moves not captured yet: they are the
+/// user's work, not the view's. A view that would move such a part is refused.
+#[test]
+fn explode_show_keeps_moves_not_captured() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (b, c) = (occ(&s, "B"), occ(&s, "C"));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    let moved = s.pending_moves[&c];
+    for _ in 0..2 {
+        // A view of another part is shown beside the move, and leaving it leaves the move.
+        run(&mut s, "explode.show", json!({"view": "Apart"}));
+        assert_eq!(s.pending_moves.get(&c), Some(&moved));
+        assert!(s.pending_moves.contains_key(&b) && s.moved_uncaptured());
+        run(&mut s, "explode.show", json!({"view": "none"}));
+        assert_eq!(s.pending_moves.iter().collect::<Vec<_>>(), vec![(&c, &moved)]);
+    }
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves.get(&c), Some(&moved));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "explode.show", json!({"view": "Lift C"}));
+    run(&mut s, "explode.show", json!({}));
+    assert!(s.pending_moves.is_empty() && !s.moved_uncaptured());
+}
+
+/// What a view put there is told by the view, not by its numbers: a move by the same
+/// translation a saved view gives is still the user's. Undo keeps telling the two apart.
+#[test]
+fn explode_show_keeps_a_move_equal_to_a_saved_views() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 20], "capture": false}));
+    let moved = s.pending_moves.clone();
+    run(&mut s, "explode.show", json!({"view": "none"}));
+    assert_eq!(s.pending_moves, moved);
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves, moved);
+    // Undo to a shown view with the move beside it: hiding the view leaves the move alone.
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let both = s.pending_moves.clone();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.pending_moves, both);
+    let save = s.execute("file.save_as", &json!({"path": std::env::temp_dir().join("sc-explode-own.sc").to_string_lossy()})).unwrap_err().to_string();
+    assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(s.pending_moves, moved);
+}

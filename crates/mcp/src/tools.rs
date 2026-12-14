@@ -1048,6 +1048,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -1213,9 +1214,29 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         }
         let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
-    call_tool_inner(b, name, args, a, opts, ctx)
+    with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
+}
+
+/// What a reply that shows a sketch's lost projection gets as one more text block. The message
+/// itself ("… is lost; delete the projection or project it again") is the app's, for a person at
+/// the sketch; an agent reaches the same fixes through commands it would otherwise not know of.
+const LOST_PROJECTION_HINT: &str = "A sketch lost a projection: the face, edge or point it was projected from is gone or was \
+     rebuilt. To mend it without redrawing: `sketch.references {sketch}` lists the sketch's links with their ids and \
+     says which are lost and why; with the sketch open (`sketch.edit {sketch}`), `sketch.repair_link {link, ref}` points a \
+     link at a new source (`ref` as `sketch.project` takes it), keeping its curve and point ids and the constraints on \
+     them, then `sketch.finish`; `sketch.remove_link {link}` removes it; `sketch.update_references {sketch, reproject: \
+     true}` reads every link again where its source is now.";
+
+/// A tool reply with [`LOST_PROJECTION_HINT`] after it when any of its text shows a lost projection
+/// ([`solidcraft_engine::doc::mentions_lost_projection`]); any other reply as it is.
+fn with_lost_projection_hint(mut reply: Value) -> Value {
+    let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) else { return reply };
+    if content.iter().any(|c| c.get("text").and_then(Value::as_str).is_some_and(solidcraft_engine::doc::mentions_lost_projection)) {
+        content.push(json!({"type": "text", "text": LOST_PROJECTION_HINT}));
+    }
+    reply
 }
 
 fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {

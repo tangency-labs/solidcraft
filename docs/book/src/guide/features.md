@@ -437,20 +437,25 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
-the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with a G2 section instead of a circular arc. The tangent plane and curvature match
-each side face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. The
-section's fullness gives it the same area as the circular section, so with perpendicular ends a
-G2 round changes the volume as much as a G1 round of that radius (removing material on a convex
-edge, adding it on a concave one) although its shape differs. With sloped ends the two volumes
-can differ. Each end
-must meet one planar face; perpendicular and sloped planar ends are supported. Curved
-edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
-an error, not a G1 fallback.
-**Equivalent Radius** sets the same contact setback as a circular fillet (for a right angle,
-setback equals the entered value); it is not a constant curvature radius. Reduce/Taper to Fit
-are unavailable for this type.
+**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
+**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
+the tangent plane and the curvature of each face along the join. Where the round meets
+a plane, its curvature goes to zero.
+
+You can use **Curvature (G2)** on straight edges and on curved edges. For example,
+round the edge between two spline faces of a loft, or the closed rim of an extruded
+periodic spline. A closed rim has no end faces. To check the joins, run
+`inspect.continuity` on the body and look for the two seams along the fillet.
+
+**Equivalent Radius** sets the same contact setback as a circular fillet. Where two
+planes meet at a right angle, the setback equals the entered value. On a curved
+face, the setback can differ even at a right angle. Curvature varies across the round.
+Reduce and Taper to Fit are unavailable for this type.
+
+On a straight edge between planes, the G2 section has the same area as the circular
+section. With perpendicular ends, both rounds therefore remove the same volume at a
+convex edge or add the same volume at a concave edge. With sloped ends the volumes
+can differ.
 
 Scripts and MCP use the same command, for example on a 20 mm box:
 ```json
