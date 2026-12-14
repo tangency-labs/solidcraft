@@ -3428,7 +3428,10 @@ mod tests {
         h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
         enter(&mut h.app, true).unwrap();
         let (mut beside, mut stacked) = (0, 0);
-        for (width, height) in [(1280, 720), (900, 600)].into_iter().chain((640..=1600).step_by(16).map(|width| (width, 720))) {
+        // Fine steps below 1000 so the page's width crosses the band where the cards would fit side
+        // by side but their buttons wouldn't (a page of about 590-640 points).
+        let widths = (560..1000).step_by(4).chain((1000..=1600).step_by(16));
+        for (width, height) in [(1280, 720), (900, 600)].into_iter().chain(widths.map(|width| (width, 720))) {
             h.call("ui.resize", serde_json::json!({"width": width, "height": height}));
             h.frames(3);
             let size = format!("{width}×{height}");
@@ -3449,6 +3452,12 @@ mod tests {
             } else {
                 stacked += 1;
                 assert!(cards.windows(2).all(|pair| pair[0].0.bottom() <= pair[1].0.top()), "{size}: stacked, one under another: {cards:?}");
+            }
+            if width == 560 {
+                assert!(!side_by_side, "a 560-point window is too narrow for the cards side by side: {cards:?}");
+            }
+            if width == 1600 {
+                assert!(side_by_side, "a 1600-point window has room for the cards side by side: {cards:?}");
             }
             if (width, height) == (1280, 720) {
                 assert!(side_by_side, "1280×720 has room for the cards side by side: {cards:?}");
