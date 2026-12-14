@@ -4196,6 +4196,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
         // rebuild once.
         "hole-to-depth-31265".hash(&mut h);
+        // Nor do ones whose To point lies near a face but not on it, which ran on to that face.
+        "hole-to-point-off-face".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { .. }) {
         // Saved holes rebuild once (#31891): the run-on above the entry face now leaves out of
@@ -18278,6 +18280,12 @@ pub(crate) fn hole_depth_to(
     // split keep the cut face, #31138), and the axis may meet that one.
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let Some(fi) = crate::appearance::face_index_at(b, *t) else { continue };
+        // A click's tolerance (5% of the body) finds the face; the point stands for that face
+        // only when it lies on it. A point near a face, such as a sketch point or typed
+        // coordinates, ends the hole level with itself.
+        if !matches!(b.body.point_lies_on_face(fi, *t, b.display_tol().max(CURVED_FACE_BAND)), Ok(Some(_))) {
+            continue;
+        }
         if let Some((h, hit_face)) = ray_face(b, *at + dir * 1e-6, dir)
             && hit_face == fi
         {
