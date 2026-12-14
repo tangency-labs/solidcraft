@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
@@ -290,6 +291,74 @@ fn a_ring_through_the_commands_is_refused_and_picked_faces_skip_none() {
     assert!(bends.len() == 3 && bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9), "{flat}");
 }
 
+/// #29448: a face that can't be a panel is refused by its name as well as a point on its edge
+/// (which the face beside it shares), and that name passed back as `skip` leaves it out.
+#[test]
+fn a_refused_face_is_named_so_skip_can_leave_it_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.sphere", json!({"center": [20, 20, 10], "diameter": 20, "operation": "join"}));
+    let refused = s.execute("sheet.convert", &json!({"body": "Body1"})).unwrap_err().to_string();
+    assert!(refused.contains("is not developable. Skip it (`"), "{refused}");
+    let name = refused.split("Skip it (`").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default().to_string();
+    assert!(refused.contains(&format!("the face `{name}` at (")), "{refused}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    assert!(faces.to_string().contains(&format!("\"{name}\"")), "{name} is no face of model.faces: {faces}");
+    if let Err(again) = s.execute("sheet.convert", &json!({"body": "Body1", "skip": [name]})) {
+        assert!(!again.to_string().contains(&format!("`{name}`")), "skipping `{name}`: {again}");
+    }
+}
+
+/// The faces a refusal tells the user to skip are named as well (#29448's sibling refusals): the
+/// point given for each is on its edge, which the face beside it shares, so given back as `skip`
+/// it may leave out that face instead. The block 20 x 20 x 1:
+/// - whole, under a rule 0.45 thick (gap 0.1), its four sides are left no material (each mitred in
+///   0.45 + 0.1/√2 = 0.520711 from both long edges, 1.041421 > 1): their points are the block's
+///   vertical corner edges, each two sides', and skipping those points skipped one side twice and
+///   left another. Skipped by the names given, the top and the bottom are two panels, 0.45 + 0.45
+///   = 0.9 < 1 apart: no overlap.
+/// - its four sides skipped, under a rule 0.6 thick, the top and the bottom overlap (z 0.4 … 0.6);
+///   the bottom's point (0, 10, 0) is on its edge with the skipped −x side. Skipping either name
+///   given leaves one panel.
+#[test]
+fn the_faces_a_refusal_says_to_skip_are_named_so_skip_leaves_them_out() {
+    let names_in = |e: &str, after: &str| -> Vec<String> {
+        e.split(after)
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .map_or_else(Vec::new, |r| r.split(", ").map(|n| n.trim_matches('`').to_string()).collect())
+    };
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thin", 0.45, TEST.k_factor, 0.45, 0.1);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.matches("the panel from the face at").count() == 4 && refused.contains("leave it no material"), "{refused}");
+    let sides = names_in(&refused, "skip those faces (");
+    let distinct: std::collections::BTreeSet<&String> = sides.iter().collect();
+    assert!(sides.len() == 4 && distinct.len() == 4, "four sides, each named: {refused}");
+    run(&mut s, "sheet.convert", json!({"body": "Block", "skip": sides}));
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets.first().map(|k| k.sheet.panels.len()), Some(2), "the top and the bottom");
+
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+    let sides = json!([[10.0, 0.0, 0.5], [20.0, 10.0, 0.5], [10.0, 20.0, 0.5], [0.0, 10.0, 0.5]]);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("overlap at (10.000, 10.000, 0.500)"), "{refused}");
+    let panels = names_in(&refused, "Skip one of the faces (");
+    assert_eq!(panels.len(), 2, "both panels named: {refused}");
+    for name in panels {
+        let mut t = Session::default();
+        thin_block(&mut t);
+        rule(&mut t, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+        let mut skip = sides.as_array().cloned().unwrap_or_default();
+        skip.push(json!(name));
+        run(&mut t, "sheet.convert", json!({"body": "Block", "skip": skip}));
+        assert_eq!(t.model.state().surface_sheets.first().map(|k| k.sheet.panels.len()), Some(1), "skipping `{name}`");
+    }
+}
+
 /// A block 20 x 20 x 1 on XY, its corner at the origin.
 fn thin_block(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 20, "height": 1, "body_name": "Block"}));
@@ -315,7 +384,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
-    let flat = 2.0 * (20.0 - 2.0 * cut).powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
+    let flat = 2.0 * (20.0 - 2.0 * cut).det_powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
     assert!((flat - 824.706309).abs() < 1e-6, "{flat}");
     assert!((area(&c) - flat).abs() < 1e-9 * flat, "{} vs {flat}", area(&c));
     let (v, _) = folded(&c);

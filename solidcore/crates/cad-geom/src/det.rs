@@ -1,12 +1,22 @@
 //! The transcendental functions, called through one module.
 //!
 //! solidcore (as `solidcore::math::det`) and cad-geom's own maths call these instead of `f64::sin`, `f64::exp`, `f64::powf` and the other
-//! transcendental methods of `std`. Each one calls the `std` method of the same name, so it
-//! returns the bits `std` returns. `std` calls the platform's C math library: Apple's libm, glibc
+//! transcendental methods of `std`. `std` calls the platform's C math library: Apple's libm, glibc
 //! (whose `x86_64` build picks an FMA variant by CPU), the MSVC CRT and wasm's libm round some
-//! arguments differently, by one to a few ulps, so the same design built on two machines can
-//! differ. With every call here, one pinned libm behind these functions gives every platform the
-//! same bits (#13866).
+//! arguments differently, by one to a few ulps, so the same design built on two machines could
+//! differ. These call the `libm` crate instead (#13866): a pure-Rust port of musl's libm (most
+//! of it from FreeBSD's msun; `cbrt` from CORE-MATH, correctly rounded). `atan2` is this
+//! crate's own (`det/atan2.rs`), within one ulp where the libm crate's is off by up to 1.44.
+//! Both are plain IEEE 754 `f64` arithmetic, which Rust never contracts into FMA or evaluates at
+//! a wider precision on `x86_64`, `aarch64` or `wasm32`. The libm crate's only per-architecture
+//! code is `sqrt`, `fma`, `rint`, `floor`, `ceil`, `trunc` and `fabs`, which are exact on every
+//! one of them, so every platform gets the same bits.
+//! `tests/det_bits.rs` pins a table of results, bit for bit, to run on each platform. NaN
+//! results compare as NaN, not by payload: wasm does not fix a NaN's bits.
+//!
+//! In a chain of methods, [`DetMath`] gives the same functions as methods of `f64` and `f32`
+//! (`a.det_atan2(b)` for `a.atan2(b)`); an `f32` goes through the `f64` function and is rounded
+//! back, so it is the same on every platform too.
 //!
 //! `sqrt`, `mul_add`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign` and
 //! `rem_euclid` stay `std`'s: IEEE 754 rounds them correctly, or they are exact, so every
@@ -15,7 +25,7 @@
 //!
 //! Not upstream (SMLib calls the platform's C library). Deviations: none. No recursion.
 
-#![allow(clippy::disallowed_methods)] // the one caller of the methods clippy.toml bans
+mod atan2;
 
 /// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
 #[inline]
@@ -28,161 +38,163 @@ pub fn sqrt(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn sin(x: f64) -> f64 {
-    x.sin()
+    libm::sin(x)
 }
 
 /// `cos x`.
 #[inline]
 #[must_use]
 pub fn cos(x: f64) -> f64 {
-    x.cos()
+    libm::cos(x)
 }
 
 /// `(sin x, cos x)`.
 #[inline]
 #[must_use]
 pub fn sin_cos(x: f64) -> (f64, f64) {
-    x.sin_cos()
+    libm::sincos(x)
 }
 
 /// `tan x`.
 #[inline]
 #[must_use]
 pub fn tan(x: f64) -> f64 {
-    x.tan()
+    libm::tan(x)
 }
 
 /// `asin x`, in `[-pi/2, pi/2]`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn asin(x: f64) -> f64 {
-    x.asin()
+    libm::asin(x)
 }
 
 /// `acos x`, in `[0, pi]`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn acos(x: f64) -> f64 {
-    x.acos()
+    libm::acos(x)
 }
 
 /// `atan x`, in `[-pi/2, pi/2]`.
 #[inline]
 #[must_use]
 pub fn atan(x: f64) -> f64 {
-    x.atan()
+    libm::atan(x)
 }
 
-/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first).
+/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first), within one ulp
+/// (the libm crate's own is off by up to 1.44 ulp; `det/atan2.rs` carries the quotient in two
+/// doubles and rounds once).
 #[inline]
 #[must_use]
 pub fn atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
+    atan2::atan2(y, x)
 }
 
 /// `sinh x`.
 #[inline]
 #[must_use]
 pub fn sinh(x: f64) -> f64 {
-    x.sinh()
+    libm::sinh(x)
 }
 
 /// `cosh x`.
 #[inline]
 #[must_use]
 pub fn cosh(x: f64) -> f64 {
-    x.cosh()
+    libm::cosh(x)
 }
 
 /// `tanh x`.
 #[inline]
 #[must_use]
 pub fn tanh(x: f64) -> f64 {
-    x.tanh()
+    libm::tanh(x)
 }
 
 /// `asinh x`.
 #[inline]
 #[must_use]
 pub fn asinh(x: f64) -> f64 {
-    x.asinh()
+    libm::asinh(x)
 }
 
 /// `acosh x`; NaN below 1.
 #[inline]
 #[must_use]
 pub fn acosh(x: f64) -> f64 {
-    x.acosh()
+    libm::acosh(x)
 }
 
 /// `atanh x`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn atanh(x: f64) -> f64 {
-    x.atanh()
+    libm::atanh(x)
 }
 
 /// `e^x`.
 #[inline]
 #[must_use]
 pub fn exp(x: f64) -> f64 {
-    x.exp()
+    libm::exp(x)
 }
 
 /// `2^x`.
 #[inline]
 #[must_use]
 pub fn exp2(x: f64) -> f64 {
-    x.exp2()
+    libm::exp2(x)
 }
 
 /// `e^x - 1`, accurate near 0.
 #[inline]
 #[must_use]
 pub fn exp_m1(x: f64) -> f64 {
-    x.exp_m1()
+    libm::expm1(x)
 }
 
 /// The natural logarithm.
 #[inline]
 #[must_use]
 pub fn ln(x: f64) -> f64 {
-    x.ln()
+    libm::log(x)
 }
 
 /// `ln(1 + x)`, accurate near 0.
 #[inline]
 #[must_use]
 pub fn ln_1p(x: f64) -> f64 {
-    x.ln_1p()
+    libm::log1p(x)
 }
 
 /// The base-2 logarithm.
 #[inline]
 #[must_use]
 pub fn log2(x: f64) -> f64 {
-    x.log2()
+    libm::log2(x)
 }
 
 /// The base-10 logarithm.
 #[inline]
 #[must_use]
 pub fn log10(x: f64) -> f64 {
-    x.log10()
+    libm::log10(x)
 }
 
-/// The logarithm of `x` to `base`.
+/// The logarithm of `x` to `base`: `ln x / ln base`, as `std` computes it.
 #[inline]
 #[must_use]
 pub fn log(x: f64, base: f64) -> f64 {
-    x.log(base)
+    libm::log(x) / libm::log(base)
 }
 
 /// `x^y`.
 #[inline]
 #[must_use]
 pub fn powf(x: f64, y: f64) -> f64 {
-    x.powf(y)
+    libm::pow(x, y)
 }
 
 /// `x^n` for an integer `n`: `solidcore_numerics::powi`, binary exponentiation, which needs no libm.
@@ -198,14 +210,313 @@ pub fn powi(x: f64, n: i32) -> f64 {
 #[inline]
 #[must_use]
 pub fn cbrt(x: f64) -> f64 {
-    x.cbrt()
+    libm::cbrt(x)
 }
 
 /// `sqrt(x^2 + y^2)` without overflow or underflow in the squares.
 #[inline]
 #[must_use]
 pub fn hypot(x: f64, y: f64) -> f64 {
-    x.hypot(y)
+    libm::hypot(x, y)
+}
+
+/// `det`'s functions as methods of `f64` and `f32`, so `a.det_atan2(b)` reads as `a.atan2(b)` did.
+pub trait DetMath: Copy {
+    /// [`sin`].
+    #[must_use]
+    fn det_sin(self) -> Self;
+    /// [`cos`].
+    #[must_use]
+    fn det_cos(self) -> Self;
+    /// [`tan`].
+    #[must_use]
+    fn det_tan(self) -> Self;
+    /// [`asin`].
+    #[must_use]
+    fn det_asin(self) -> Self;
+    /// [`acos`].
+    #[must_use]
+    fn det_acos(self) -> Self;
+    /// [`atan`].
+    #[must_use]
+    fn det_atan(self) -> Self;
+    /// [`sinh`].
+    #[must_use]
+    fn det_sinh(self) -> Self;
+    /// [`cosh`].
+    #[must_use]
+    fn det_cosh(self) -> Self;
+    /// [`tanh`].
+    #[must_use]
+    fn det_tanh(self) -> Self;
+    /// [`asinh`].
+    #[must_use]
+    fn det_asinh(self) -> Self;
+    /// [`acosh`].
+    #[must_use]
+    fn det_acosh(self) -> Self;
+    /// [`atanh`].
+    #[must_use]
+    fn det_atanh(self) -> Self;
+    /// [`exp`].
+    #[must_use]
+    fn det_exp(self) -> Self;
+    /// [`exp2`].
+    #[must_use]
+    fn det_exp2(self) -> Self;
+    /// [`exp_m1`].
+    #[must_use]
+    fn det_exp_m1(self) -> Self;
+    /// [`ln`].
+    #[must_use]
+    fn det_ln(self) -> Self;
+    /// [`ln_1p`].
+    #[must_use]
+    fn det_ln_1p(self) -> Self;
+    /// [`log2`].
+    #[must_use]
+    fn det_log2(self) -> Self;
+    /// [`log10`].
+    #[must_use]
+    fn det_log10(self) -> Self;
+    /// [`cbrt`].
+    #[must_use]
+    fn det_cbrt(self) -> Self;
+    /// [`sin_cos`].
+    #[must_use]
+    fn det_sin_cos(self) -> (Self, Self);
+    /// [`atan2`]: angle of `(x, self)`, as `std`'s `self.atan2(x)`.
+    #[must_use]
+    fn det_atan2(self, x: Self) -> Self;
+    /// [`log`]: the logarithm of `self` to `base`.
+    #[must_use]
+    fn det_log(self, base: Self) -> Self;
+    /// [`powf`]: `self^y`.
+    #[must_use]
+    fn det_powf(self, y: Self) -> Self;
+    /// [`hypot`]: `sqrt(self^2 + y^2)`.
+    #[must_use]
+    fn det_hypot(self, y: Self) -> Self;
+    /// [`powi`].
+    #[must_use]
+    fn det_powi(self, n: i32) -> Self;
+}
+
+impl DetMath for f64 {
+    #[inline]
+    fn det_sin(self) -> f64 {
+        sin(self)
+    }
+    #[inline]
+    fn det_cos(self) -> f64 {
+        cos(self)
+    }
+    #[inline]
+    fn det_tan(self) -> f64 {
+        tan(self)
+    }
+    #[inline]
+    fn det_asin(self) -> f64 {
+        asin(self)
+    }
+    #[inline]
+    fn det_acos(self) -> f64 {
+        acos(self)
+    }
+    #[inline]
+    fn det_atan(self) -> f64 {
+        atan(self)
+    }
+    #[inline]
+    fn det_sinh(self) -> f64 {
+        sinh(self)
+    }
+    #[inline]
+    fn det_cosh(self) -> f64 {
+        cosh(self)
+    }
+    #[inline]
+    fn det_tanh(self) -> f64 {
+        tanh(self)
+    }
+    #[inline]
+    fn det_asinh(self) -> f64 {
+        asinh(self)
+    }
+    #[inline]
+    fn det_acosh(self) -> f64 {
+        acosh(self)
+    }
+    #[inline]
+    fn det_atanh(self) -> f64 {
+        atanh(self)
+    }
+    #[inline]
+    fn det_exp(self) -> f64 {
+        exp(self)
+    }
+    #[inline]
+    fn det_exp2(self) -> f64 {
+        exp2(self)
+    }
+    #[inline]
+    fn det_exp_m1(self) -> f64 {
+        exp_m1(self)
+    }
+    #[inline]
+    fn det_ln(self) -> f64 {
+        ln(self)
+    }
+    #[inline]
+    fn det_ln_1p(self) -> f64 {
+        ln_1p(self)
+    }
+    #[inline]
+    fn det_log2(self) -> f64 {
+        log2(self)
+    }
+    #[inline]
+    fn det_log10(self) -> f64 {
+        log10(self)
+    }
+    #[inline]
+    fn det_cbrt(self) -> f64 {
+        cbrt(self)
+    }
+    #[inline]
+    fn det_sin_cos(self) -> (f64, f64) {
+        sin_cos(self)
+    }
+    #[inline]
+    fn det_atan2(self, x: f64) -> f64 {
+        atan2(self, x)
+    }
+    #[inline]
+    fn det_log(self, base: f64) -> f64 {
+        log(self, base)
+    }
+    #[inline]
+    fn det_powf(self, y: f64) -> f64 {
+        powf(self, y)
+    }
+    #[inline]
+    fn det_hypot(self, y: f64) -> f64 {
+        hypot(self, y)
+    }
+    #[inline]
+    fn det_powi(self, n: i32) -> f64 {
+        powi(self, n)
+    }
+}
+
+// The f64 result rounded to the nearest f32: one more rounding, the same on every platform.
+#[allow(clippy::cast_possible_truncation)]
+impl DetMath for f32 {
+    #[inline]
+    fn det_sin(self) -> f32 {
+        sin(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_cos(self) -> f32 {
+        cos(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_tan(self) -> f32 {
+        tan(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_asin(self) -> f32 {
+        asin(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_acos(self) -> f32 {
+        acos(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_atan(self) -> f32 {
+        atan(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_sinh(self) -> f32 {
+        sinh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_cosh(self) -> f32 {
+        cosh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_tanh(self) -> f32 {
+        tanh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_asinh(self) -> f32 {
+        asinh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_acosh(self) -> f32 {
+        acosh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_atanh(self) -> f32 {
+        atanh(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_exp(self) -> f32 {
+        exp(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_exp2(self) -> f32 {
+        exp2(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_exp_m1(self) -> f32 {
+        exp_m1(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_ln(self) -> f32 {
+        ln(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_ln_1p(self) -> f32 {
+        ln_1p(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_log2(self) -> f32 {
+        log2(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_log10(self) -> f32 {
+        log10(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_cbrt(self) -> f32 {
+        cbrt(f64::from(self)) as f32
+    }
+    #[inline]
+    fn det_sin_cos(self) -> (f32, f32) {
+        let (s, c) = sin_cos(f64::from(self));
+        (s as f32, c as f32)
+    }
+    #[inline]
+    fn det_atan2(self, x: f32) -> f32 {
+        atan2(f64::from(self), f64::from(x)) as f32
+    }
+    #[inline]
+    fn det_log(self, base: f32) -> f32 {
+        log(f64::from(self), f64::from(base)) as f32
+    }
+    #[inline]
+    fn det_powf(self, y: f32) -> f32 {
+        powf(f64::from(self), f64::from(y)) as f32
+    }
+    #[inline]
+    fn det_hypot(self, y: f32) -> f32 {
+        hypot(f64::from(self), f64::from(y)) as f32
+    }
+    #[inline]
+    fn det_powi(self, n: i32) -> f32 {
+        powi(f64::from(self), n) as f32
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +550,7 @@ mod tests {
     /// Where `f64::powi` is `__powidf2`, `powi` agrees with it bit for bit.
     #[cfg(not(target_env = "msvc"))]
     #[test]
+    #[allow(clippy::disallowed_methods)] // `std`'s `powi` is the reference here
     fn powi_is_powidf2_where_std_calls_it() {
         let mut x = 0.1_f64;
         for _ in 0..1000 {

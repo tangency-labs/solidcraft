@@ -1,5 +1,6 @@
 //! Analytical verification and hostile-input tests for `inspect.tolerance_stack` (#24699).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -69,8 +70,8 @@ fn pin_in_bore_with_hardcoat_anodize_matches_closed_form() {
     // var_bore = 0.005^2 + (0.005/3)^2 = 25e-6 + 2.777777...e-6 = 27.777777...e-6
     // var_pin  = 0.004^2 + (0.005/3)^2 = 16e-6 + 2.777777...e-6 = 18.777777...e-6
     // var_tot  = 46.555555...e-6 => std_dev = 0.00682316316348624
-    let var_bore = 0.005_f64.powi(2) + (0.005_f64 / 3.0).powi(2);
-    let var_pin = 0.004_f64.powi(2) + (0.005_f64 / 3.0).powi(2);
+    let var_bore = 0.005_f64.det_powi(2) + (0.005_f64 / 3.0).det_powi(2);
+    let var_pin = 0.004_f64.det_powi(2) + (0.005_f64 / 3.0).det_powi(2);
     let std_want = (var_bore + var_pin).sqrt();
     assert!((r1["rss"]["mean"].as_f64().unwrap() - mean_want).abs() < 1e-12);
     assert!((r1["rss"]["std_dev"].as_f64().unwrap() - std_want).abs() < 1e-12);

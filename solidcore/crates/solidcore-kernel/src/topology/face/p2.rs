@@ -1735,6 +1735,53 @@ fn uv_line_collapses(
     })
 }
 
+/// Whether the UV line from `start` to `end` is proved one point of face `f`'s surface, within
+/// `tol` (not upstream, solidcraft#31827): the line runs along one parameter of a surface whose
+/// iso curves are exact, and every control point of the iso curve under it lies within `tol` of
+/// the first. With positive weights the curve lies in their hull, so none of it is farther.
+/// `false` for any other line, surface or failed step: not proved.
+#[must_use]
+pub fn uv_line_at_pole(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    // (the other kinds approximate their iso curves)
+    if !matches!(
+        surf.kind(),
+        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::BSpline(_)
+    ) {
+        return false;
+    }
+    let (param, at) = match (start.x == end.x, start.y == end.y) {
+        (true, false) => (SurfParamType::U, start.x),
+        (false, true) => (SurfParamType::V, start.y),
+        _ => return false,
+    };
+    let Ok(iso) = surf.create_iso_parametric_curve(k, param, at, 0.0, None, false) else {
+        return false;
+    };
+    let CurveKind::BSpline(curve) = iso.curve.kind() else {
+        return false;
+    };
+    let Ok((points, weights)) = curve.control_polygon() else {
+        return false;
+    };
+    let positive = !curve.is_rational().unwrap_or(true) || weights.iter().all(|w| *w > 0.0);
+    let near = |p: &Point3| {
+        points
+            .first()
+            .is_some_and(|first| p.distance(*first) <= tol)
+    };
+    positive && !points.is_empty() && points.iter().all(near)
+}
+
 /// The result of [`points_in_face`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PointsInFace {
@@ -3029,7 +3076,21 @@ pub fn create_curves_from_face(
             let curr_uv = normalized_evaluate_uv(k, b, eu, 0.0)?;
 
             // when saving just UVCurves
-            if want_uv && !want_3d && last_uv.distance(curr_uv) > hundredth_size {
+            // (not upstream, solidcraft#31827) The domain's diagonal mixes the units of its two
+            // directions: on a pointed cone u runs over 1 whatever its size and v over its
+            // height, so from a height of sqrt(9999) the gap at the apex, all of u, is below a
+            // hundredth of it. A gap above a hundredth of the domain in its own direction is
+            // filled too where its line is proved one point of the surface (a pole).
+            let gap = curr_uv - last_uv;
+            let wide = gap.x.abs() > uv_size.x / 100.0 || gap.y.abs() > uv_size.y / 100.0;
+            let at_pole = |b: &Brep| {
+                let at = |p: Point3| Point2::new(p.x, p.y);
+                uv_line_at_pole(k, b, f, at(last_uv), at(curr_uv), b.tolerance())
+            };
+            if want_uv
+                && !want_3d
+                && (last_uv.distance(curr_uv) > hundredth_size || (wide && at_pole(b)))
+            {
                 // fill the gap with a line segment - add segment to output
                 let line = BSplineCurve::create_line_segment(2, last_uv, curr_uv)?;
                 if let Some(list) = out.uv_curves.as_mut() {
@@ -3611,6 +3672,10 @@ pub fn fix_uv_trim_curves_notified(
         // (status ignored upstream, passed on as the fork, tangency-labs/smlib 6997962)
         None => vu1::compute_uv_point(k, b, vu, true)?,
     };
+    // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
+    // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
+    // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
+    let uv_vertex = uv_domain.clamp_point(uv_vertex);
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -4538,6 +4603,37 @@ mod tests {
         let xs: Vec<f64> = r.uv.iter().map(|p| p.x).collect();
         let columns = 1 + xs.windows(2).filter(|w| w[0] != w[1]).count();
         assert_eq!(columns, 16);
+    }
+
+    /// The row v = 0 of the patch, z = u (u - 1/3) (u - 2/3) (u - 1), is within 1e-6 of its start
+    /// at the four points [`uv_line_collapses`] samples and 1/144 off it at u = 1/2; the row v = 1
+    /// is one point (solidcraft#31827). Only the second is proved one.
+    #[test]
+    fn a_uv_line_is_at_a_pole_by_its_control_points_not_by_samples() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        let at = |x: f64, y: f64, z: f64| CPoint { x, y, z, w: NOW };
+        let wave = [0.0, -1.0 / 18.0, 5.0 / 54.0, -1.0 / 18.0, 0.0];
+        let net: Vec<Vec<CPoint>> = (0..5_u8)
+            .zip(wave)
+            .map(|(i, z)| vec![at(2.5e-7 * f64::from(i), 0.0, z), at(0.0, 1.0, 0.0)])
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let patch = BSplineSurface::from_data(4, 1, 4, 1, 9, 3, &net, &u, &v).unwrap();
+        let mut b = Brep::new();
+        let s = b.add_shell().unwrap();
+        let f = b.add_face(s).unwrap();
+        b.face_mut(f).unwrap().surface = Some(Surface::from(patch));
+        let k = Kernel::default();
+        let row = |v: f64| (Point2::new(0.0, v), Point2::new(1.0, v));
+        let (from, to) = row(0.0);
+        assert!(uv_line_collapses(&k, &b, f, from, to, 1e-5));
+        assert!(!uv_line_at_pole(&k, &b, f, from, to, 1e-5));
+        let (from, to) = row(1.0);
+        assert!(uv_line_at_pole(&k, &b, f, from, to, 1e-5));
+        // a line across the rows is not read
+        assert!(!uv_line_at_pole(&k, &b, f, Point2::new(0.0, 0.0), to, 1e-5));
     }
 
     #[test]
@@ -5597,6 +5693,81 @@ mod tests {
         assert!(
             !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
             "{samples:?}"
+        );
+    }
+
+    #[test]
+    fn fix_uv_trim_curves_clamps_out_of_domain_vertex_drop_to_uv_domain() {
+        use crate::nurbs::math::CPoint;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        let (eu, f, dom, tv) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let (Some(_), Some(h)) = eu1::uv_trim_curve(&b, eu).ok()? else {
+                    return None;
+                };
+                if h != eu {
+                    return None;
+                }
+                let f = eu1::face(&b, eu).ok()??;
+                let dom = uv_domain(&b, f).ok()?;
+                let ivl = held_curve(&b, eu).ok()?.natural_interval();
+                let tv = if eu1::orientation(&b, eu).ok()? == OrientType::Same {
+                    ivl.min()
+                } else {
+                    ivl.max()
+                };
+                let p = held_curve(&b, eu).ok()?.evaluate_point(k, tv).ok()?;
+                ((p.x - dom.max().x).abs() < 1e-6).then_some((eu, f, dom, tv))
+            })
+            .expect("box trim starting or ending on u_max");
+
+        let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+        let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+
+        // Replace `eu`'s trim with a straight span that leaves a small corner gap, so
+        // `fix_uv_trim_curves` moves both ends to the vertex drop point.
+        let ivl = held_curve(&b, eu).unwrap().natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let same = tv == t0;
+        let tf = if same { t1 } else { t0 };
+        let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+        let dir = (far - at_vertex) * (1.0 / far.distance(at_vertex));
+        let pulled_back = at_vertex + dir * 1e-3;
+        let (start, end) = if same {
+            (pulled_back, far)
+        } else {
+            (far, pulled_back)
+        };
+        let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+            .iter()
+            .map(|&s| {
+                let p = start + (end - start) * s;
+                CPoint::new(p.x, p.y, 0.0, 1.0)
+            })
+            .collect();
+        let dt = t1 - t0;
+        let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+        *held_curve_mut(&mut b, eu).unwrap() =
+            Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+
+        // Populate `vertex_face_gap` and perturb `face_uv` past `dom.max().x` (simulating
+        // a seam-wrapped global drop landing slightly outside a periodic surface bound).
+        vu1::vertex_face_gap(k, &mut b, vu, true).unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex_face_gap.face_uv =
+            Point2::new(dom.max().x + 5e-4, at_vertex.y);
+        assert_eq!(eu1::face(&b, prev).unwrap(), Some(f));
+
+        assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, 1e-3, &dom).unwrap());
+        let after_eu = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        assert!(
+            dom.contains_point(Point2::new(after_eu.x, after_eu.y), 1e-12),
+            "edited trim endpoint escaped domain: {after_eu:?} vs {dom:?}"
         );
     }
 }

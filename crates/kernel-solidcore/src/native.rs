@@ -1,6 +1,7 @@
 //! SolidCraft native, versioned binary geometry. No STEP conversion or display meshes.
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
 use crate::{Body, KernelError, Result, guard};
+use cad_geom::det::DetMath;
 use solidcore_record::native::{self as file, Runtime, Saved};
 
 mod metadata;
@@ -243,7 +244,16 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// A complete copy therefore has identity numbering, including when a canonical *export*
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    let brep = smlib_body(body)?;
+    number_smlib_copy(body, smlib_body(body)?)
+}
+
+/// Number round shaft stock for an operation that needs its original cylinder.
+pub(crate) fn smlib_round_shaft_copy_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| number_smlib_copy(body, brep)).transpose()
+}
+
+fn number_smlib_copy(body: &Body, brep: solidcraft_smlib::Brep) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
@@ -266,6 +276,14 @@ pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solid
 /// rather than copying it ([`Body::smlib_to_consume`]).
 pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     operand_ordered(body, body.smlib_to_consume()?)
+}
+
+/// A disposable operand for a screw cut, numbered against the original stock record.
+pub(crate) fn smlib_screw_cut_operand(
+    body: &Body,
+) -> Result<Option<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| operand_ordered(body, std::sync::Arc::new(brep))).transpose()
 }
 
 fn operand_ordered(
@@ -433,7 +451,7 @@ fn same_numbering(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::
     });
     let at_same_place = a.vertices.iter().zip(vertices).all(|(x, y)| {
         let Some(y) = y.and_then(|i| b.vertices.get(i as usize)) else { return false };
-        let d = (0..3).map(|k| (x.point[k] - y.point[k]).powi(2)).sum::<f64>().sqrt();
+        let d = (0..3).map(|k| (x.point[k] - y.point[k]).det_powi(2)).sum::<f64>().sqrt();
         d <= x.tolerance + y.tolerance + a.tolerance + b.tolerance
     });
     loops_alike && at_same_place

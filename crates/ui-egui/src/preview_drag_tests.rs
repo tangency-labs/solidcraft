@@ -136,6 +136,26 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
     let other_edge = vec![("solid.fillet".into(), json!({"edges":[[0,5,10]],"radius":1}))];
     assert_ne!(stream_key(&fillet(1), 7, colors()), stream_key(&other_edge, 7, colors()), "other edges are another setup");
     assert!(stream_key(&[("solid.shell".into(), json!({"thickness":1}))], 7, colors()).is_none());
+    let draft = |angle| vec![("solid.draft".into(), json!({"faces":[[5,0,5]],"neutral":"XY","angle":angle}))];
+    assert!(stream_key(&draft(1), 7, colors()).is_some(), "a Draft angle streams");
+    assert_eq!(stream_key(&draft(1), 7, colors()), stream_key(&draft(15), 7, colors()), "a typed-over angle is dropped, not waited for");
+    for (field, value) in [("faces", json!([[0, 5, 5]])), ("neutral", json!("XZ")), ("pull", json!([0, 0, -1]))] {
+        let mut changed = draft(1);
+        changed[0].1[field] = value;
+        assert_ne!(stream_key(&draft(1), 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
+    }
+    // Renamed in Edit Feature, the redefine is followed by a rename: the angle still streams,
+    // and another name is another setup.
+    let renamed = |angle, name| {
+        vec![
+            ("timeline.redefine".into(), json!({"feature": 4, "command": "solid.draft", "params": {"faces":[[5,0,5]],"neutral":"XY","angle":angle}})),
+            ("timeline.rename".into(), json!({"feature": 4, "name": name})),
+        ]
+    };
+    assert!(stream_key(&renamed(1, "Taper"), 7, colors()).is_some(), "a renamed Draft's angle streams");
+    assert_eq!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(15, "Taper"), 7, colors()));
+    assert_ne!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(1, "Taper2"), 7, colors()), "another name is another setup");
+    assert!(stream_key(&renamed(1, "Taper")[1..], 7, colors()).is_none(), "a rename on its own doesn't stream");
     let mut mixed = old;
     mixed.push(("select.clear".into(), json!({})));
     assert!(stream_key(&mixed, 7, colors()).is_none());
@@ -376,4 +396,13 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
     let error = error.expect("a cancelled loft builds nothing");
     assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
     assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
+}
+
+/// #31181: a Cell Grid value typed over another drops that one's preview, so its key is a stream
+/// key, and each value is its own setup.
+#[test]
+fn a_typed_over_cell_grid_value_is_not_waited_for() {
+    let grid = |irregularity| vec![("solid.cell_grid".into(), json!({"size":"6 mm","irregularity":irregularity}))];
+    assert!(stream_key(&grid("1"), 7, colors()).is_some());
+    assert_ne!(stream_key(&grid("1"), 7, colors()), stream_key(&grid("2"), 7, colors()));
 }

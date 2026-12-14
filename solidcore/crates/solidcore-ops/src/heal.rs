@@ -189,7 +189,7 @@ fn refusal_text(r: &Refusal) -> String {
 /// Whether the heal took nothing: no edge tightened, squeezed or cut, no face collapsed. Nothing
 /// is then given back.
 fn nothing_healed(healed: &Healed) -> bool {
-    healed.tightened_edges == 0 && !healed.any_edit()
+    !healed.any_edit()
 }
 
 fn summarise(healed: &Healed, report: &mut HealReport) {
@@ -198,8 +198,9 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
     report.squeezed_edges = healed.squeezed.len();
     report.re_ended_edges = healed.squeezed.iter().map(|s| s.re_ended.len()).sum();
     report.collapsed_faces = healed.collapsed.len();
-    report.folded_hairpins = healed.folded_hairpins.len();
-    report.rebuilt_trims = healed.rebuilt_trims.len();
+    // (a pinched sliver vertex is merged only as part of a partial fold, counted there)
+    report.folded_hairpins = healed.folded_hairpins.len() + healed.partial_folded_hairpins;
+    report.rebuilt_trims = healed.rebuilt_trims.len() + healed.partial_rebuilt_trims;
     report.cut_pieces = healed.cut_pieces.len();
     report.largest_bound = healed
         .squeezed
@@ -208,6 +209,7 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
         .chain(healed.collapsed.iter().map(|(_, d)| *d))
         .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
         .chain(healed.cut_pieces.iter().map(|(_, d)| *d))
+        .chain(std::iter::once(healed.largest_partial_bound))
         .fold(0.0, f64::max);
     report.refused = healed
         .refused_edges
@@ -1123,10 +1125,9 @@ pub fn heal_periodic_seams(
         }
     }
     let made = run_on("heal_periodic_seams", &[("brep", body)], |k| {
-        let (mut a, mut expect_copy, copies, tolerances, max_existing) = {
+        let (mut a, copies, tolerances, max_existing) = {
             let g = body.lock();
             let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
@@ -1156,9 +1157,8 @@ pub fn heal_periodic_seams(
                     tolerances.push((EntityRef::Vertex(c), t));
                 }
             }
-            (a, expect_copy, copies, tolerances, max_existing)
+            (a, copies, tolerances, max_existing)
         };
-        let expect = Expect::of(k, &mut expect_copy)?;
         let healed = match core_heal_periodic_seams(k, &mut a) {
             Ok(h) => h,
             Err(e) if e.is_cancelled() => return Err(e),
@@ -1167,6 +1167,11 @@ pub fn heal_periodic_seams(
         if healed.healed_faces.is_empty() {
             return Ok(Ok(Ok((a, healed, copies, tolerances, max_existing))));
         }
+        let mut expect_copy = {
+            let g = body.lock();
+            brep_copy_mapped(k, &g)?.0
+        };
+        let expect = Expect::of(k, &mut expect_copy)?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok((a, healed, copies, tolerances, max_existing)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),

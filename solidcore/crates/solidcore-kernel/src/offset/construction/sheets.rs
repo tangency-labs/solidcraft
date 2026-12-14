@@ -143,6 +143,8 @@ struct Patch {
     p: Bernstein3,
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
+    /// The original net has an exact collapsed side, before decomposition or restriction.
+    exact_bilinear_triangle: bool,
 }
 
 /// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
@@ -190,12 +192,23 @@ fn coordinates(c: CPoint, rational: bool) -> Result<(Vec3, f64)> {
     Ok((Vec3::new(c.x, c.y, c.z), c.w))
 }
 
+/// A nonrational bilinear net with one repeated side has at most three distinct
+/// control points and lies in their plane. This tests the original coefficients.
+pub fn is_exact_bilinear_triangle(s: &Nurb) -> Result<bool> {
+    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 || s.is_rational() {
+        return Ok(false);
+    }
+    let [a, b, c, d] = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    Ok(a == b || a == c || b == d || c == d)
+}
+
 /// The Bezier patches of `s`, `[iu][iv]`, with the breakpoints they span.
 fn patches(s: &Nurb) -> Result<Patches> {
     let (p, q) = s.degrees();
     let (ub, _) = breakpoints(s.u_knots(), p)?;
     let (vb, _) = breakpoints(s.v_knots(), q)?;
     let rational = s.is_rational();
+    let exact_bilinear_triangle = is_exact_bilinear_triangle(s)?;
     let bez = decompose_srf(s)?;
     if bez.len() + 1 != ub.len() {
         return Err(invalid("Bezier patches do not match the u breakpoints"));
@@ -244,6 +257,7 @@ fn patches(s: &Nurb) -> Result<Patches> {
             ];
             prow.push(Patch {
                 range,
+                exact_bilinear_triangle,
                 p: [
                     Bernstein2::new(pp, pq, xs)?,
                     Bernstein2::new(pp, pq, ys)?,
@@ -1097,24 +1111,33 @@ fn joint_pairs(
 /// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
 /// points is its first, and the joint where they meet, its last patches' high end against
 /// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
-/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
-/// continuous across that seam, as the offset of any other proved joint is, and
-/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
-/// not the surface's (a closed outline's sweep, drafted or not).
+/// interior one (to half `tol` at the distance `d`), with its two boundary curves within
+/// half `tol` of each other (`BSplineSurface::boundary_gap_bound`). Its offset is then
+/// closed and tangent continuous across that seam, as the offset of any other proved joint
+/// is, and [`certified_offset`] builds it so ([`close_seam`]): the seam is the
+/// parametrisation's, not the surface's (a closed outline's sweep or closed-form round,
+/// even when its endpoints differ by floating-point rounding, #29345).
 ///
 /// # Errors
 ///
-/// Those of the joint's test.
+/// Those of the closure bound and the joint's test.
 fn seam_meets(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<bool> {
-    let closed = if along_u {
-        match (s.rows().next(), s.rows().last()) {
-            (Some(first), Some(last)) => first == last,
-            _ => false,
-        }
+    if !positive(tol) {
+        return Ok(false);
+    }
+    let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(s.clone(), false);
+    let param = if along_u {
+        crate::nurbs::b_spline_surface::SurfParamType::U
     } else {
-        s.rows().all(|row| row.first() == row.last())
+        crate::nurbs::b_spline_surface::SurfParamType::V
     };
-    if !closed {
+    let Some(gap) = bs.boundary_gap_bound(param)? else {
+        return Ok(false);
+    };
+    if !matches!(
+        gap.partial_cmp(&(0.5 * tol)),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(false);
     }
     seam_normals_within(s, along_u, d, tol)
@@ -2122,6 +2145,7 @@ fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
     let (s1, t1) = local(spatch.range, bb, e);
     Patch {
         range: sub,
+        exact_bilinear_triangle: spatch.exact_bilinear_triangle,
         p: restrict3(&spatch.p, s0, s1, t0, t1),
         w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
     }
@@ -3131,10 +3155,20 @@ impl RegularityForms {
         let qu_x_qv = cross_bounded(&qu, &qv, b)?;
         let q_x_qv = cross_bounded(&q, &qv, b)?;
 
-        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically on v = 1.
-        let g = dot_bounded(&quu, &q_x_qu, b)?;
-        let Some(g_tilde) = g.div_v1() else {
-            return Ok(None);
+        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes there.
+        let g_tilde = if dv_q == 0 {
+            // An exact polynomial bilinear triangle is planar and Q is linear in u.
+            // A side collapsed only within rounding can instead have high curvature.
+            if !s.exact_bilinear_triangle || pole_residual != 0.0 {
+                return Ok(None);
+            }
+            Bounded::exact(Bernstein2::constant(0.0))
+        } else {
+            let g = dot_bounded(&quu, &q_x_qu, b)?;
+            let Some(quotient) = g.div_v1() else {
+                return Ok(None);
+            };
+            quotient
         };
 
         let (au_tilde, av, n_tilde, r_vec, w2, l_form, m_form, n_form) = if let Some(w) =
@@ -3381,6 +3415,7 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         let (s1, t1) = local(patch.range, hi_u, hi_v);
         out.push(Patch {
             range: [lo_u, hi_u, lo_v, hi_v],
+            exact_bilinear_triangle: patch.exact_bilinear_triangle,
             p: restrict3(&patch.p, s0, s1, t0, t1),
             w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
         });
@@ -5351,6 +5386,62 @@ mod tests {
         }
     }
 
+    /// A line ruled to a point has a bilinear net with a collapsed side. The face is a
+    /// triangle, so its principal curvatures are both zero and either offset is regular.
+    #[test]
+    fn a_bilinear_triangle_has_a_regular_offset_at_its_apex() {
+        let net = vec![
+            vec![
+                CPoint::new(-1.0, 0.0, 2.0, NOW),
+                CPoint::new(1.0, 0.0, 2.0, NOW),
+            ],
+            vec![CPoint::new(0.0, 1.0, 0.0, NOW); 2],
+        ];
+        let s = Nurb::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        for d in [-2.0, 0.0, 2.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular
+            );
+        }
+    }
+
+    #[test]
+    fn a_bilinear_side_one_ulp_wide_is_not_an_exact_apex() {
+        let l: f64 = 1024.0;
+        let next = l.next_up();
+        let s = Nurb::new(
+            vec![
+                vec![CPoint::new(l, l, l, NOW), CPoint::new(l + 1.0, l, l, NOW)],
+                vec![
+                    CPoint::new(l, l + 1.0, l, NOW),
+                    CPoint::new(l, l + 1.0, next, NOW),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let (_, _, patches) = patches(&s).unwrap();
+        assert!(detect_pole(&patches[0][0]).is_some());
+        for d in [-2.0, 2.0] {
+            assert_ne!(
+                certify_regular(&Kernel::default(), &s, d, None).unwrap(),
+                Regularity::Regular
+            );
+        }
+    }
+
     /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
     /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
     /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
@@ -5422,6 +5513,64 @@ mod tests {
         .unwrap();
         assert!(!seam_normals_within(&sq_nurb, true, 0.25, 1e-4).unwrap());
         assert!(seam_normals_within(&sq_nurb, true, 0.0, 1e-4).unwrap());
+    }
+
+    /// Regression for solidcraft#29345: a smooth closed surface whose seam endpoints differ by
+    /// floating-point rounding (within `tol / 2`) still triggers `close_seam` during
+    /// `certified_offset`, closing the offset seam bit-for-bit so `AssertValid` Test #5 does not
+    /// read a tiny overshoot across the seam as a 180-degree reversal. A genuinely open seam
+    /// (gap > `tol / 2`) is not closed.
+    #[test]
+    fn seam_meets_closes_offset_when_base_seam_differs_by_rounding() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, c),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, c),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, c),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, c),
+            (1.0, 0.0, 1.0),
+        ];
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let mut net: Vec<Vec<CPoint>> = circle
+            .iter()
+            .map(|&(x, y, w)| vec![pt(x, y, 0.0, w), pt(x, y, 2.0, w)])
+            .collect();
+        // Perturb the last seam row by 1e-11 (well within tol / 2 = 5e-5, past bit equality).
+        net[8][1] = pt(1.0, 1.0e-11, 2.0, 1.0);
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cyl = Nurb::new(net.clone(), 2, 1, ku.clone(), kv.clone()).unwrap();
+        assert!(seam_meets(&cyl, true, -0.5, 1e-4).unwrap());
+
+        let k = Kernel::default();
+        let co = certified_offset(&k, &cyl, -0.5, 1e-4).unwrap();
+        assert_eq!(
+            co.surface.rows().next(),
+            co.surface.rows().last(),
+            "offset seam should be closed bit-for-bit"
+        );
+        let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(co.surface, false);
+        let cnet = bs.control_point_net().unwrap();
+        assert!(
+            !crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding(
+                &cnet.points,
+                cnet.v_count,
+                true,
+                false,
+            )
+            .unwrap()
+        );
+
+        // A genuinely open gap past tol / 2 must not be treated as closed.
+        net[8][1] = pt(1.0, 1.0e-3, 2.0, 1.0);
+        let open = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        assert!(!seam_meets(&open, true, -0.5, 1e-4).unwrap());
     }
 
     /// `boundary_lies_on_quadric` certifies a revolved boundary curve on its coaxial cylinder

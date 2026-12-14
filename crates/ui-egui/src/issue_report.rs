@@ -463,12 +463,38 @@ fn home_text() -> Option<String> {
     (home.chars().count() > 1).then_some(home)
 }
 
+/// `text` with the home folder `home` shown as `~`. Windows paths ignore case and scripts often
+/// write them with forward slashes (`C:/Users/name`), so the match ignores ASCII case and treats
+/// `/` and `\` alike, as the crash report does. A match followed by a letter or digit is another
+/// folder (`C:\Users\sam` in `C:\Users\samuel`) and is kept.
+fn hide_home(text: &str, home: &str) -> String {
+    // Both changes keep every byte's position, so indices found in `seen` fit `text`.
+    let fold = |s: &str| s.to_ascii_lowercase().replace('\\', "/");
+    let (seen, wanted) = (fold(text), fold(home.trim_end_matches(['/', '\\'])));
+    if wanted.chars().count() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in seen.match_indices(&wanted) {
+        let end = at + wanted.len();
+        if seen.get(end..).and_then(|rest| rest.chars().next()).is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        out.push_str(text.get(copied..at).unwrap_or_default());
+        out.push('~');
+        copied = end;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
 /// Untrusted text (messages, feature errors) as one quoted line: the home folder shown as `~`,
 /// cut to `MAX_ENTRY_CHARS` characters.
 fn report_text(text: &str, home: Option<&str>) -> String {
     let mut text = limited(text, MAX_ENTRY_CHARS * 8);
     if let Some(home) = home.filter(|h| h.chars().count() > 1) {
-        text = text.replace(home, "~");
+        text = hide_home(&text, home);
     }
     if text.chars().count() > MAX_ENTRY_CHARS {
         text = format!("{}…", text.chars().take(MAX_ENTRY_CHARS).collect::<String>());
@@ -610,6 +636,9 @@ pub fn draft_for(app: &SolveApp, dialog: Option<&dialogs::Dialog>, error: Option
 /// A draft from a crash report (`solidcraft_engine::crash`): what happened, where, the command
 /// and how to replay it. The design stays on this computer; the draft says how to share it.
 pub fn crash_draft(report: &serde_json::Value) -> Draft {
+    use serde::Deserialize as _;
+    use solidcraft_engine::crash::ProcessExit;
+
     let s = |k: &str| report.get(k).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let kind = report.get("kind").and_then(serde_json::Value::as_str);
     let what = match kind {
@@ -677,8 +706,15 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let title = ticket::readable(&format!("Crash: {headline}"), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
-    draft.description =
-        limited(&format!("{what}{}.", command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default()), MAX_ANSWER);
+    let while_running = command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default();
+    let mut description = format!("{what}{while_running}");
+    if kind == Some("unclean_exit")
+        && let Some(exit) = report.get("exit_status").and_then(|v| ProcessExit::deserialize(v).ok())
+    {
+        let _ = write!(description, " ({exit})");
+    }
+    description.push('.');
+    draft.description = limited(&description, MAX_ANSWER);
     draft.opened_with.description.clone_from(&draft.description);
     draft
 }
@@ -1789,6 +1825,24 @@ mod tests {
     }
 
     #[test]
+    fn the_filed_crash_description_keeps_the_exit_status_when_the_title_is_cut_short() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        for (status, suffix) in [(Some(json!({"signal": 9})), " (signal 9)"), (Some(json!({"code": 42})), " (exit code 42)"), (None, "")] {
+            let mut report = json!({"id":"c1", "kind":"unclean_exit", "message": format!("{}{}", "long command name ".repeat(16), suffix)});
+            if let Some(status) = status {
+                report["exit_status"] = status;
+            }
+            begin_crash(&mut app, &ctx, &report);
+            let draft = app.issue_report.draft.take().unwrap();
+            let ticket = ticket::new_ticket(&mut app, &draft, None);
+            let out = ticket::outgoing(&draft, &ticket);
+            assert!(ticket.form.title.ends_with('…'));
+            assert_eq!(out.ticket["body"], format!("An earlier SolidCraft session ended without recording a clean exit{suffix}."));
+        }
+    }
+
+    #[test]
     fn issue_report_actual_pending_boolean_settings_and_failure_are_read_only() {
         let mut app = app();
         combine(&mut app);
@@ -1841,6 +1895,17 @@ mod tests {
     fn issue_report_messages_and_feature_errors_hide_the_home_folder_and_stay_bounded() {
         assert_eq!(report_text("Could not write /home/sample/Designs/part.step", Some("/home/sample")), "\"Could not write ~/Designs/part.step\"");
         assert_eq!(report_text("/home/sample", Some("/")), "\"/home/sample\"", "a bare root is never replaced");
+        // A Windows home folder written with forward slashes or in another case (script and agent
+        // parameters, errors that quote them) is hidden too; a longer folder name is not cut.
+        let home = Some(r"C:\Users\Sample");
+        for written in [r"C:\Users\Sample", "C:/Users/Sample", r"c:\users\sample", "C:/USERS/SAMPLE"] {
+            assert_eq!(report_text(&format!("Could not write {written}/part.step"), home), "\"Could not write ~/part.step\"", "{written}");
+        }
+        assert_eq!(report_text("Could not write C:/Users/Sample/part.step", Some(r"C:\Users\Sample\")), "\"Could not write ~/part.step\"");
+        assert_eq!(report_text("C:/Users/Sampler/part.step", home), "\"C:/Users/Sampler/part.step\"");
+        assert_eq!(report_text("Folder C:/Users/Sample.", home), "\"Folder ~.\"");
+        let step = ticket::step("solid.box", Some(&json!({"note": "C:/Users/Sample/x"})), Some("C:/users/sample/x is locked"), home);
+        assert!(!step.to_string().to_lowercase().contains("sample"), "the home folder leaks: {step}");
         let mut app = app();
         if let Some(home) = home_text() {
             app.messages.push(&format!("Export failed: {home}/Designs/part.step is read-only"), true, crate::now_ms());
@@ -3008,7 +3073,7 @@ mod tests {
     #[test]
     fn ticket_report_payload_carries_only_the_ticked_boxes() {
         let evidence = evidence_with_design();
-        let ticks = payload::Ticks { system: false, repro: false, log: true, screenshot: false, design: false, crash: false };
+        let ticks = payload::Ticks { system: false, repro: false, log: true, screenshot: false, design: false, crash: false, kernel_case: false };
         let out = payload::build(&form(), ticks, &evidence, "solidcraft test");
         let t = &out.ticket;
         assert!(t.get("system").is_none() && t.get("appVersion").is_none() && t.get("os").is_none(), "system info unticked: {t}");
@@ -3018,7 +3083,7 @@ mod tests {
         assert_eq!((t["consent"]["via"].as_str(), t["consent"]["client"].as_str()), (Some("dialog"), Some("solidcraft test")));
         assert_eq!((t["app"].as_str(), t["type"].as_str(), t["title"].as_str()), (Some("solidcraft"), Some("bug"), Some("Fillet fails")));
 
-        let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true };
+        let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true, kernel_case: true };
         let out = payload::build(&form(), all, &evidence, "solidcraft test");
         assert_eq!(out.ticket["system"]["text"], json!(evidence.system), "the exact text the dialog shows");
         let failing = &out.ticket["repro"]["failing"];
@@ -3555,7 +3620,7 @@ mod tests {
         let sent = |app: &mut SolveApp, error: &str| {
             let draft = draft_for(app, None, Some(error));
             let t = ticket::new_ticket(app, &draft, None);
-            let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true };
+            let all = payload::Ticks { system: true, repro: true, log: true, screenshot: true, design: true, crash: true, kernel_case: true };
             payload::build(&t.form, all, &t.evidence, "solidcraft test").ticket["repro"]["failing"].clone()
         };
         let as_json = |c: &solidcraft_engine::kernel::ErrorCode| json!({"call": c.call, "kind": c.kind, "operation": c.operation});
@@ -3581,6 +3646,165 @@ mod tests {
         // a failure no kernel call made
         let failing = sent(&mut app, "Synthetic command error");
         assert!(failing.get("code").is_none(), "{failing}");
+    }
+
+    /// The kernel case is the design the report was opened on: with another design's tab shown,
+    /// ticking the box builds nothing (the same failing fillet there would trace that design's
+    /// geometry) and the report sends no case; back on the report's tab, it builds.
+    #[test]
+    fn a_kernel_case_is_built_only_from_the_reports_own_design() {
+        fn failing_wall(s: &mut Session) -> (serde_json::Value, solidcraft_engine::EngineError) {
+            for (c, p) in [
+                ("sketch.create", json!({"plane":"XY"})),
+                ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"distance":"10 mm"})),
+            ] {
+                s.execute(c, &p).unwrap();
+            }
+            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+            let e = s.execute("solid.fillet", &params).unwrap_err();
+            (params, e)
+        }
+        let mut s = Session::default();
+        let (params, e) = failing_wall(&mut s);
+        let mut app = SolveApp::new(s, Default::default());
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let reported = app.docs.current_tab();
+        assert_eq!(t.tab, reported);
+
+        // another design, whose same fillet fails too, is shown when the box is ticked
+        let mut other = Session::default();
+        failing_wall(&mut other);
+        crate::documents::open_tab(&mut app, other).unwrap();
+        let other_tab = app.docs.current_tab();
+        assert_ne!(other_tab, reported);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle), "nothing built from another design");
+        assert!(t.kernel_case_elsewhere(app.docs.current_tab()) && !t.kernel_case_building());
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "Send waits while the ticked case waits for its design");
+        let sent = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
+        assert!(sent.files.iter().all(|f| f.kind != "kernel_case"), "no case sent");
+        assert!(!sent.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+
+        // back on the report's own design, the ticked box builds its case
+        assert!(crate::documents::select_tab(&mut app, reported));
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "and while it is built");
+
+        // unticked, Send goes without the case, from any tab
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
+        assert!(crate::documents::select_tab(&mut app, other_tab));
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
+    }
+
+    /// A kernel case being built stops when its box is unticked, and a report about no failed
+    /// operation offers no box (and builds nothing).
+    #[test]
+    fn a_kernel_case_build_stops_when_unticked_and_is_offered_only_for_a_failed_operation() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm"})),
+        ] {
+            s.execute(c, &p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let e = s.execute("solid.fillet", &params).unwrap_err();
+        let mut app = SolveApp::new(s, Default::default());
+        let plain = draft_for(&app, None, None);
+        assert!(matches!(ticket::new_ticket(&mut app, &plain, None).kernel_case, ticket::KernelCaseBuild::NotOffered));
+
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        let ticket::KernelCaseBuild::Building { stop, .. } = &t.kernel_case else { panic!("ticking starts the build") };
+        let stop = stop.clone();
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(stop.is_stopped() || matches!(t.kernel_case, ticket::KernelCaseBuild::Built), "unticked, the build is stopped");
+        assert!(!matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+    }
+
+    /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
+    /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
+    /// its entry and records go as two private `kernel_case` files, consented to, named in the
+    /// repro; an agent's ask never ticks it.
+    #[test]
+    fn a_kernel_case_goes_only_with_its_box_ticked() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm", "body_name":"Wall"})),
+        ] {
+            s.execute(c, &p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let e = s.execute("solid.fillet", &params).unwrap_err();
+        let mut app = SolveApp::new(s, Default::default());
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        assert!(!t.ticks.kernel_case, "off until the person ticks it");
+        // Drafting builds nothing: the case is built only once its box is ticked.
+        let ctx = egui::Context::default();
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle) && t.evidence.kernel_case.is_none(), "nothing built without the tick");
+        // Ticked, it is built on its own thread; the window only polls it.
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }), "built off the window thread");
+        assert!(t.kernel_case_building(), "Send waits while the ticked case is built");
+        let start = std::time::Instant::now();
+        while matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }) && start.elapsed() < std::time::Duration::from_secs(120) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        }
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built) && !t.kernel_case_building());
+        let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
+        assert_eq!(case.code.as_ref(), e.error_code());
+        t.ticks.kernel_case = false;
+
+        let without = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
+        assert!(without.files.iter().all(|f| f.kind != "kernel_case"), "no case without consent");
+        assert!(!without.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+        assert!(without.ticket["repro"]["failing"].get("kernel_case").is_none(), "{}", without.ticket);
+
+        let ticked = payload::Ticks { kernel_case: true, ..t.ticks };
+        let with = payload::build(&t.form, ticked, &t.evidence, "solidcraft test");
+        let files: Vec<(&str, &str)> =
+            with.files.iter().filter(|f| f.kind == "kernel_case").map(|f| (f.name.as_str(), f.content_type.as_str())).collect();
+        assert_eq!(files, [(case.entry_name().as_str(), "application/json"), (case.bodies_name().as_str(), "application/gzip")]);
+        assert!(with.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+        // Ticked, the case goes to reproduce this report only: neither kept for the test set nor
+        // published as a CC0 test case (the reporter chooses those on the report's page).
+        assert_eq!(with.ticket["consent"]["agreements"], json!({"retain": false, "public_test_case": false}), "{}", with.ticket);
+        assert_eq!(with.ticket["repro"]["failing"]["kernel_case"]["name"], case.name.as_str());
+        assert!(with.ticket["repro"]["failing"]["code"].is_object(), "{}", with.ticket);
+
+        // an agent asks with every box: the kernel case stays the person's to tick
+        let mut draft = draft;
+        draft.agent = Some(crate::tickets::agent::Ask {
+            id: "r-1".into(),
+            ticks: payload::Ticks { kernel_case: true, design: true, crash: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.kernel_case);
     }
 
     #[test]
