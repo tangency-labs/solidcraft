@@ -75,8 +75,16 @@ pub struct Body {
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology =
-    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
+static NO_TOPOLOGY: Topology = Topology {
+    faces: Vec::new(),
+    edges: Vec::new(),
+    vertices: 0,
+    material_regions: 0,
+    shells: 0,
+    face_shells: 0,
+    shell_members: Vec::new(),
+    regions: Vec::new(),
+};
 
 /// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
 /// keeps none.
@@ -198,6 +206,12 @@ impl Body {
     #[must_use]
     pub fn face_count(&self) -> usize {
         self.held.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
+    }
+
+    /// Whether face `index`'s normal is its surface's own; the stub holds no surface to turn.
+    #[must_use]
+    pub fn face_forward(&self, _index: usize) -> bool {
+        true
     }
 
     /// Its edges, as its kernel counts them.
@@ -520,6 +534,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it numbers no body's record.
     pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
+    }
+
+    /// The body's record, shared with a query that outlives the body handle.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<solidcraft_kernel_api::record::brep::Brep>> {
         refused("the body's record")
     }
 
@@ -1483,6 +1505,25 @@ pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, _m: &[[f64; 4]; 
     unanswered("transformed_plan", plan.clone())
 }
 
+impl Body {
+    /// The points of face `face`'s surface nearest each of `points`, in order, as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::face_surface_points`]).
+    ///
+    /// # Errors
+    /// A face past the body's, and where its kernel gives no topology or no answer (an error, or
+    /// an answer of the wrong length): the stub reads no record.
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "a face's surface points";
+        let Some(id) = self.numbered().and_then(|(_, n)| n.face_id(face)) else { return refused(WHAT) };
+        match self.held.face_surface_points(id, points) {
+            Some(Ok(given)) if given.len() == points.len() => Ok(given),
+            Some(Ok(given)) => Err(KernelError::Failed(format!("{WHAT}: {} gives {} for {} points", self.held.backend(), given.len(), points.len()))),
+            Some(Err(e)) => Err(KernelError::Failed(format!("{WHAT}: {e}"))),
+            None => refused(WHAT),
+        }
+    }
+}
+
 /// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
 /// kernel that holds the body gives it; `None` past the faces or where its kernel gives none.
 #[must_use]
@@ -2237,6 +2278,42 @@ mod tests {
         );
         assert!(boolean(&body, &body, BoolOp::Union).is_err());
         assert_eq!(body.vertex_point(0), None);
+    }
+
+    /// A body whose kernel gives this planar-edge tolerance answer.
+    #[derive(Debug)]
+    struct Tolerance(fn() -> Option<std::result::Result<f64, BackendError>>);
+
+    impl HeldBody for Tolerance {
+        fn backend(&self) -> BackendId {
+            BackendId("test")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Unsupported("export".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn planar_edges_tolerance(&self) -> Option<std::result::Result<f64, BackendError>> {
+            (self.0)()
+        }
+    }
+
+    /// The planar-edge tolerance is the kernel's own where it gives a finite, non-negative one,
+    /// and 0 (no piece on an edge past rounding) where it gives none, fails, or gives one that is
+    /// not finite or is negative.
+    #[test]
+    fn the_planar_edge_tolerance_is_the_kernels_or_zero() {
+        let of = |answer: fn() -> Option<std::result::Result<f64, BackendError>>| {
+            Body::held(std::sync::Arc::new(Tolerance(answer))).planar_edges_tolerance()
+        };
+        assert_eq!(of(|| Some(Ok(0.25))), 0.25);
+        assert_eq!(of(|| Some(Ok(0.0))), 0.0);
+        assert_eq!(of(|| None), 0.0);
+        assert_eq!(of(|| Some(Err(BackendError::Failed("no tolerance".into())))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::NAN))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::INFINITY))), 0.0);
+        assert_eq!(of(|| Some(Ok(-1.0))), 0.0);
     }
 
     /// The plastic features' calls: refused in the stub's words, a lone piece passed through, and
