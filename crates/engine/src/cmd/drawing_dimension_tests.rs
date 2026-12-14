@@ -1747,6 +1747,57 @@ fn a_rounded_edge_of_a_round_part_reads_its_radius_on_a_side_view() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// #32589's ticket had the round as the side of a revolved sketch arc, not a fillet: a profile
+/// with a quarter arc of radius 2.5 at its outer top corner, revolved about Z into the same Ø40
+/// disc 10 high. The arc's face reads R2.50 on the front view just as the fillet's does.
+#[test]
+fn a_revolved_arcs_round_reads_its_radius_on_a_side_view() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    let turn = 45f64.to_radians();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    // The XZ plane's sketch has its y down the model's Z, so the profile is drawn below its x axis.
+    run(&mut s, "sketch.line", json!({"points": [[17.5, -10], [0, -10], [0, 0], [20, 0], [20, -7.5]]}));
+    let through = [17.5 + 2.5 * turn.det_cos(), 7.5 + 2.5 * turn.det_sin()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, -7.5], "end": [17.5, -10], "through": [through[0], -through[1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    // Half way round the arc, 45° about the axis from the profile's plane, towards the viewer.
+    let out = through[0] / 2f64.sqrt();
+    let round = add(&mut s, view, json!({"torus": {"face": [out, -out, through[1]]}}));
+    reads(&round, 2.5, "R2.50");
+    assert_eq!(round["record"]["kind"]["torus"]["face"]["body"], "Turned", "{round}");
+}
+
+/// A round cut away on one side: the Ø40 disc with its top rim rounded 2.5, then everything left
+/// of its axis above the round's start (z 7.5) cut off. The tube's circle on the left has no
+/// torus on it any more, though its middle still lies on the body, at the disc's side: the
+/// radius is drawn on the quarter arc that is left, on the right, 35 mm and more from where it
+/// was drawn on the whole round.
+#[test]
+fn a_round_cut_away_on_one_side_reads_its_radius_on_the_side_that_is_left() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [300, 20, 0], "axis": "Z", "operation": "new", "body_name": "Disc"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[320, 20, 10]], "radius": 2.5}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let (out, up) = ((17.5 + 2.5 * 45f64.to_radians().det_cos()) / 2f64.sqrt(), 7.5 + 2.5 * 45f64.to_radians().det_sin());
+    let whole = add(&mut s, view, json!({"torus": {"face": [300.0 + out, 20.0 - out, up]}}));
+    reads(&whole, 2.5, "R2.50");
+    let tip = |reply: &Value| reply["layout"]["arrows"][0]["tip"][0].as_f64().unwrap_or_else(|| panic!("no arrow: {reply}"));
+    let id = whole["dimension"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [270, -10, 7.5], "length": 30, "width": 60, "height": 5, "operation": "cut", "targets": ["Disc"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let half = run(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    reads(&half, 2.5, "R2.50");
+    // The arrow is on the right arc: the arcs' nearest points are 35 mm apart at 1:1.
+    assert!(tip(&half) - tip(&whole) > 35.0 - 1e-6, "{} then {}", tip(&whole), tip(&half));
+}
+
 /// A cone's included angle, between its two silhouettes: a Ø20 pin's top rim chamfered 2 across
 /// and 2 down is a cone of half-angle 45°, so the front view, whose plane holds its axis, reads
 /// 90.00°, with the 2 decimals every dimension starts with, saved by its face's name. Chamfered 1 across and 3 down it reads 2·atan(1/3), 36.87°;

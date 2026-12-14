@@ -2721,6 +2721,9 @@ fn contour_on(b: &ModelBody, seen: &Plane, sphere: &Sphere, faces: &[usize], rim
     circle_on(b, seen, sphere.center, sphere.radius, faces, rim, "sphere")
 }
 
+/// How far from a face's surface and trim a point of an outline's circle still lies on it (mm).
+const ON_FACE: f64 = 1e-6;
+
 /// [`contour_on`] for any circle of an outline that lies flat on the view `seen`, about `centre`
 /// with `radius` (in `b`'s own frame): a sphere's contour, or the circle a torus's tube shows.
 /// `noun` names the surface in a refusal.
@@ -2756,8 +2759,13 @@ fn circle_on(
     };
     let mut pieces = Vec::with_capacity(arcs.len());
     for (start, sweep) in arcs.into_iter().filter(|(_, sweep)| *sweep > SAME_ANGLE) {
-        let class = b.body.classify_point(sphere.contour_point(seen, start + sweep / 2.0)).map_err(|e| Status::Unmeasurable(e.to_string()))?;
-        pieces.push((start, sweep, class == PointClass::OnBoundary));
+        // On one of `faces`, not just on the body: a circle a torus's tube shows can run along
+        // another face's boundary where the torus was cut away, with no cut on it to end it.
+        let middle = sphere.contour_point(seen, start + sweep / 2.0);
+        let class = b.body.classify_point(middle).map_err(|e| Status::Unmeasurable(e.to_string()))?;
+        let on =
+            class == PointClass::OnBoundary && faces.iter().any(|&face| b.body.point_lies_on_face(face, middle, ON_FACE).ok().flatten().is_some());
+        pieces.push((start, sweep, on));
     }
     Ok(longest_run(&pieces, true))
 }
