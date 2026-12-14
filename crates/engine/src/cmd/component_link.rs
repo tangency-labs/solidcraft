@@ -12221,10 +12221,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #32453: Insert Design computed ahead keeps the inserted design's bodies for the window's
+    /// #32453: Relink Source computed ahead keeps the linked design's evaluation for the window's
     /// run of the same command. A design saved without the bodies of its own links reads those
     /// files as it opens, so when one of them is saved again between the two runs, the window's
-    /// run reads it again and inserts the new bodies, as a run on the window alone would.
+    /// run reads it again and links the new bodies, as a run on the window alone would.
     #[test]
     fn window_run_reads_a_nested_design_saved_again_after_the_ahead_run() {
         let dir = std::env::temp_dir().join(format!("solidcraft-nested-saved-between-runs-{}", std::process::id()));
@@ -12241,21 +12241,24 @@ mod tests {
         }
         let sub_bytes = std::fs::read(&sub).unwrap();
 
-        let insert = json!({"path": &sub, "name": "Sub", "structure": false});
+        let placeholder = dir.join("placeholder.sc");
+        save_box(&placeholder, 5.0); // 1000
         let mut s = Session::default();
+        let inserted = run(&mut s, "component.insert_design", json!({"path": &placeholder, "name": "Sub", "structure": false}));
+        let relink = json!({"component": inserted["component"].as_u64().unwrap(), "path": &sub});
         let ahead = s.ahead();
         let kept = ahead.kept();
-        let replies = ahead.replies(&[("component.insert_design".to_string(), insert.clone())]);
+        let replies = ahead.replies(&[("component.relink".to_string(), relink.clone())]);
         assert!(replies.into_iter().next().unwrap().is_ok());
 
-        // The nested design is saved again between the two runs; the design inserted is not.
+        // The nested design is saved again between the two runs; the design linked is not.
         save_box(&leaf, 30.0); // 6000
         assert_eq!(std::fs::read(&sub).unwrap(), sub_bytes);
 
         s.model.keep(Some(kept));
-        run(&mut s, "component.insert_design", insert);
+        run(&mut s, "component.relink", relink);
         s.model.keep(None);
-        assert!((volume(&mut s) - 7000.0).abs() < 1e-6, "the window's run inserts the new nested bodies: {}", volume(&mut s));
+        assert!((volume(&mut s) - 7000.0).abs() < 1e-6, "the window's run links the new nested bodies: {}", volume(&mut s));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12305,9 +12308,9 @@ mod tests {
         top.model.keep(Some(kept));
         run(&mut top, "component.link_mode", mode_on);
         top.model.keep(None);
-        // B was saved without C's bodies, so its evaluation is not kept: the window's run reads B
-        // and C again (#32453).
-        assert!(EVALUATED.with(std::cell::Cell::get) > ahead_evals, "window repeat evaluates B again");
+        // B was saved without C's bodies, so the copy keeps no evaluation of B: the window's run
+        // evaluates B again and, as B opens, C (#32453).
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), ahead_evals + 2, "window repeat evaluates B and nested C again");
         assert!((volume(&mut top) - 3000.0).abs() < 1e-6, "{}", volume(&mut top));
 
         // Modify nested design C externally on disk (without touching B or calling `file.save`):
@@ -12334,7 +12337,7 @@ mod tests {
         top.model.keep(Some(kept2));
         run(&mut top, "component.link_mode", mode_off);
         top.model.keep(None);
-        assert!(EVALUATED.with(std::cell::Cell::get) > 2);
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 4, "the window's run evaluates B and nested C again after the copy's 2");
         assert!((volume(&mut top) - 10_000.0).abs() < 1e-6, "{}", volume(&mut top));
 
         let _ = std::fs::remove_dir_all(&dir);
