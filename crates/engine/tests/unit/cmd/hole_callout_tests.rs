@@ -931,6 +931,38 @@ fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
 }
 
 #[test]
+fn a_dimensions_quantity_is_its_holes_callout_count() {
+    // A dimension's `{qty}` (#32090) on the rim of H, seen from the top, reads the callout's count:
+    // the four holes of the pattern above, and five of six where one copy lands off the plate. Where
+    // the callout fails (the plate's body copied by a pattern), it reads `?` and says the same reason.
+    let patterns = [
+        json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}),
+        json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 6, "spacing1": 20}),
+        json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40}),
+    ];
+    let mut counted = Vec::new();
+    for pattern in patterns {
+        let mut s = crate::session();
+        plate_with_hole(&mut s);
+        run(&mut s, "solid.pattern.rectangular", pattern.clone());
+        let c = callout(&mut s, "H");
+        counted.push(if c["status"] == "resolved" { c["callout"]["count"].clone() } else { c["status"].clone() });
+        run(&mut s, "drawing.create", json!({}));
+        let view =
+            run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+        let kind = json!({"radial": {"edge": [-37, 15, 8]}});
+        let d = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind, "override_text": "{qty}× {value}"}));
+        let read = (d["status"].as_str(), d["text"].as_str().map(String::from), d["why"].as_str().map(String::from));
+        let expected = match c["status"].as_str() {
+            Some("resolved") => (Some("ok"), Some(format!("{}× Ø6.00", c["callout"]["count"])), None),
+            _ => (Some("failed"), Some("?× Ø6.00".into()), c["reason"].as_str().map(|why| format!("its quantity can't be counted: {why}"))),
+        };
+        assert_eq!(read, expected, "{pattern}: {c} {d}");
+    }
+    assert_eq!(counted, [json!(4), json!(5), json!("failed")]);
+}
+
+#[test]
 fn a_modeled_thread_hole_that_a_pattern_or_mirror_copies_is_refused_naming_the_thread() {
     // The thread's groove is cut into the wall, so the copies' faces are not the bore's alone:
     // the callout says that, not that it could not check the face the hole starts on.

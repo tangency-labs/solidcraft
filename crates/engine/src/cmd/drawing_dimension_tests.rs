@@ -4174,6 +4174,79 @@ fn a_dimensions_text_with_value_in_it_follows_the_model() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refused text changes nothing");
 }
 
+/// A 100 x 30 x 8 plate called Plate (x from -50 to 50, top at z 8) with a Ø6 hole `H` through it at
+/// (-40, 15), a pattern `P` of it along X 20 apart, `copies` holes in all, and a drawing of it from the
+/// top, open: the session and the view's id.
+fn patterned_plate(copies: u32) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": copies, "spacing1": 20, "name": "P"}));
+    drawn_from(s, NamedView::Top)
+}
+
+/// `{qty}` in a dimension's text is how many holes alike the hole it measures is (#32090), as its hole
+/// callout counts them: on the Hole feature's own rim or on a pattern's copy of it, it follows an
+/// edit of the pattern's count and its undo. On a rim of no Hole feature (a fillet's) it is refused,
+/// saying why, by edit and by add; and where the callout can't count (the hole's body copied by a
+/// pattern) it reads `?` and the status says why, as a number that can't be measured does.
+#[test]
+fn a_dimensions_quantity_follows_its_holes_pattern() {
+    let (mut s, view) = patterned_plate(4);
+    let on_hole = add(&mut s, view, json!({"radial": {"edge": [-37, 15, 8]}}))["dimension"].clone();
+    let on_copy = add(&mut s, view, json!({"radial": {"edge": [-17, 15, 8]}}))["dimension"].clone();
+    let steps = s.undo.len();
+    for id in [&on_hole, &on_copy] {
+        assert_eq!(edit(&mut s, id, json!({"override_text": "{qty}× {value} THRU"}))["changed"], json!(["override_text"]));
+        let read = run(&mut s, INSPECT, json!({"dimension": id}));
+        assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("4× Ø6.00 THRU")), "{read}");
+        assert_eq!(read["record"]["override_text"], "{qty}× {value} THRU", "the template is what is saved");
+    }
+    assert_eq!(s.undo.len(), steps + 2, "one undo step each");
+
+    // Two holes in the pattern: the count follows; the edit undone, it follows back.
+    let drawing = s.drawing("test").unwrap().id;
+    let text = |s: &mut Session, id: &Value| run(s, INSPECT, json!({"dimension": id}))["text"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "P", "set": {"pattern.count1": 2}}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    assert_eq!((text(&mut s, &on_hole), text(&mut s, &on_copy)), (json!("2× Ø6.00 THRU"), json!("2× Ø6.00 THRU")));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    assert_eq!(text(&mut s, &on_hole), "4× Ø6.00 THRU");
+
+    // A fillet's arc, seen face on from the top, is no hole: `{qty}` is refused and changes nothing.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.fillet", json!({"edges": [[50, 30, 4]], "radius": 5, "body": "Plate"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let r = 5.0 / 2f64.sqrt();
+    let fillet = json!({"radial": {"edge": [45.0 + r, 25.0 + r, 8.0]}});
+    let arc = add(&mut s, view, fillet.clone())["dimension"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = "its text can't show `{qty}`: the quantity counts a Hole feature's holes, and this dimension measures none";
+    let p = json!({"dimension": arc, "set": {"override_text": "{qty}× {value}"}});
+    let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+    assert!(e.contains(why), "{e}");
+    let e = refused(&mut s, json!({"view": ids::encode(view), "kind": fillet, "override_text": "{qty}× {value}"}));
+    assert!(e.contains(why), "{e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refused text changes nothing");
+
+    // The plate's body copied by a pattern: the callout can't count its hole, so neither can the text.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let id = add(&mut s, view, json!({"radial": {"edge": [-37, 15, 8]}}))["dimension"].clone();
+    edit(&mut s, &id, json!({"override_text": "{qty}× {value} THRU"}));
+    let read = run(&mut s, INSPECT, json!({"dimension": id}));
+    assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("failed"), Some("?× Ø6.00 THRU")), "{read}");
+    let why = read["why"].as_str().unwrap_or_default();
+    assert!(why.starts_with("its quantity can't be counted: not supported yet") && why.contains("pattern or mirror"), "{read}");
+    assert_eq!(read["measured_text"], "Ø6.00", "its number is still measured: {read}");
+}
+
 /// A dimension's line dragged through a point of its sheet (`line_through_mm`, in paper mm from the
 /// sheet's lower-left corner) passes through it, where inspect's layout and so the sheet draw it. The
 /// top front edge's length (the edge at y 165 from x 160 to 240, its line 10 above it at 175) through

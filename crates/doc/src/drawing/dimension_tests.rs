@@ -1054,6 +1054,29 @@ fn a_text_template_fills_its_value_and_keeps_literal_braces() {
     }
 }
 
+/// `{qty}` is the second name a text can hold (#32090): the count of the hole it measures, written
+/// in with [`text_with_quantity`] (a `?` while it can't be counted) with the rest kept a template,
+/// so `{value}` and doubled braces read as before. Every other name is still refused, and a text
+/// of lines keeps them: notes above and below the value's line.
+#[test]
+fn a_text_template_holds_its_holes_quantity_and_keeps_its_lines() {
+    assert_eq!(text_with_quantity("{qty}× {value} THRU", Some(4)), "4× {value} THRU");
+    assert_eq!(text_shown(&text_with_quantity("{qty}× {value} THRU", Some(4)), Some("Ø6.00")), "4× Ø6.00 THRU");
+    assert_eq!(text_shown(&text_with_quantity("{value} ({qty}X) {{qty}}", Some(12)), Some("6")), "6 (12X) {qty}");
+    assert_eq!(text_with_quantity("{qty}× {value}", None), "?× {value}", "nothing counted to show");
+    assert_eq!(text_shown("{qty}× {value}", Some("6")), "?× 6", "a count not written in reads ?");
+    assert!(text_shows_quantity("{qty}X {value}") && !text_shows_quantity("{{qty}}") && !text_shows_quantity("TYP {value}"));
+    assert!(!text_shows_value("{qty}× THRU"), "a count alone still hides the number");
+    assert_eq!(text_with_quantity("SEE {{NOTE}}", Some(3)), "SEE {{NOTE}}", "a text without it is kept");
+    for name in ["count", "Qty", "qty ", " qty", "quantity", "value qty"] {
+        let text = format!("{{{name}}} {{value}}");
+        assert!(text_pieces(&text).is_err(), "{text}");
+    }
+    let noted = "TYP\n{qty}× {value}\nSEE NOTE 2";
+    assert!(text_pieces(noted).is_ok());
+    assert_eq!(text_shown(&text_with_quantity(noted, Some(2)), Some("Ø6.00")), "TYP\n2× Ø6.00\nSEE NOTE 2");
+}
+
 // A sphere's contour and a cone's silhouette end where the faces do, whatever curves the faces'
 // rim edges are (#13011). Each body is turned so its sphere sits at the origin and its cone's axis
 // runs along z; each expected value is a closed form. Where a rim edge is a circle, a line or an
