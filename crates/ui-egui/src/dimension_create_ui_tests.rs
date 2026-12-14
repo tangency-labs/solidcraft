@@ -733,6 +733,81 @@ fn dimension_tool_drag_moves_an_existing_value_and_keeps_the_tool() {
     crate::dim_view::cancel();
 }
 
+/// bherbruck's review of #29997: with two Model tiles side by side, a value drag in the tile
+/// that edits the sketch follows the pointer in that tile's camera, and while Primary still holds
+/// the value the pointer may cross the other tile: that tile neither takes the value nor ends the
+/// drag. The drag state is kept per window and per tile (`value_drag_in`), which the single-view
+/// tests do not reach. (Only the tile that edits the sketch runs the Dimension tool: the other
+/// shows the sketch, with its values, and starts no value drag of its own.)
+#[test]
+fn a_value_drag_in_one_of_two_model_tiles_follows_that_tile_across_the_other() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    // Two Model views side by side, as the Layout menu arranges them (the second a copy of the
+    // first's angle, the default fill).
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    assert!(crate::view_tiles::shown(&h.app), "two Model tiles");
+    let mut shown = crate::dim_view::text_in_tiles("d1");
+    shown.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    assert_eq!(shown.len(), 2, "d1 is drawn in each tile: {shown:?}");
+    let (left, right) = (shown[0].1, shown[1].1);
+    let undo = h.app.session.undo.len();
+    let to = left + egui::vec2(40.0, -30.0);
+    let in_right = right + egui::vec2(0.0, 40.0);
+    // Held, the pointer crosses into the right tile and comes back: the right tile neither takes
+    // the value nor ends the drag; the value ends where Primary is released in the left tile.
+    h.step(&json!({"drag":[[left.x, left.y], [in_right.x, in_right.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(5);
+    let after = crate::dim_view::text_in_tiles("d1");
+    let moved = after.iter().find(|(tile, _)| *tile == shown[0].0).map(|(_, p)| *p).unwrap();
+    assert!((moved - to).length() < 3.0, "the value follows the pointer in the left tile: {left:?} -> {moved:?}, released at {to:?}");
+    // The offset is stored in sketch units, so the other tile, with the same camera, shows the
+    // value moved by the same amount.
+    let other = after.iter().find(|(tile, _)| *tile == shown[1].0).map(|(_, p)| *p).unwrap();
+    assert!((other - right - (moved - left)).length() < 3.0, "the other tile shows the same move: {right:?} -> {other:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert_eq!(h.app.session.doc.next_d_name(), "d2", "no new dimension was made");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+    crate::dim_view::cancel();
+}
+
+/// bherbruck's review of #29997: a value drag and an automatic spot store the same text offset
+/// in sketch units at pixels_per_point 2.0 as at 1.0. The drag is in screen points and the
+/// placement scores spots in points, while the press memory and the renderer work in pixels:
+/// a conversion that mixed the two would store twice (or half) the offset at 2.0.
+#[test]
+fn a_value_drag_and_an_automatic_spot_store_the_same_offset_at_twice_the_display_scale() {
+    let mut dragged = Vec::new();
+    let mut placed = Vec::new();
+    for scale in [1.0_f32, 2.0] {
+        let (mut h, _) = dimension_tool_beside_d1();
+        h.ctx.set_pixels_per_point(scale);
+        h.frames(5);
+        drag_d1(&mut h);
+        dragged.push(added(&h, 0)[0].text);
+        crate::dim_view::cancel();
+
+        crate::dim_view::set_auto_place(true);
+        let mut h = line([25., 0.]);
+        h.ctx.set_pixels_per_point(scale);
+        h.frames(5);
+        let dims = dimension_count(&h);
+        h.step(&json!({"key":"D"})).unwrap();
+        h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+        h.step(&json!({"move":{"world":[12.0, 4.0, 0.0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        placed.push(added(&h, dims).first().and_then(|c| c.text));
+        crate::dim_view::cancel();
+        crate::dim_view::set_auto_place(false);
+    }
+    for (what, got) in [("drag", &dragged), ("automatic spot", &placed)] {
+        let (Some(a), Some(b)) = (got[0], got[1]) else { panic!("{what}: an offset is stored at both scales: {got:?}") };
+        assert!((a - b).length() < 1e-6, "{what}: the same offset in sketch units at 1.0 and 2.0: {a:?} vs {b:?}");
+    }
+}
+
 /// #29997 review: a Middle click during a value drag (to navigate) does not end it. egui ends
 /// its drag on any button's release, so on the old code the value stopped at the Middle click
 /// and the rest of the Primary drag moved nothing; the drag now ends only when Primary is let go.

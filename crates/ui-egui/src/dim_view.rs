@@ -1415,6 +1415,21 @@ pub fn text_at(param: &str) -> Option<Pos2> {
     DRAWN.with(|d| d.borrow().iter().find(|x| x.param.as_deref() == Some(param) || x.id == param).map(|x| x.text.center()))
 }
 
+/// Where the value of the dimension driven by `param` (or with id `param`) was drawn last in
+/// each Model tile shown (the tile, the screen centre), for tests of drags in a tiled window.
+#[cfg(test)]
+pub(crate) fn text_in_tiles(param: &str) -> Vec<(u64, Pos2)> {
+    DRAWN_IN.with(|d| {
+        d.borrow()
+            .iter()
+            .filter_map(|(_, tile, drawn)| {
+                let at = drawn.iter().find(|x| x.param.as_deref() == Some(param) || x.id == param)?;
+                Some(((*tile)?, at.text.center()))
+            })
+            .collect()
+    })
+}
+
 /// Dimension text boxes drawn last frame (for box selection).
 pub fn text_rects() -> Vec<(String, Rect)> {
     DRAWN.with(|d| d.borrow().iter().map(|x| (x.id.clone(), x.text)).collect())
