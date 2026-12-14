@@ -157,6 +157,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             start_rename(app, what, at);
         }
         "ui.properties" => {
+            // On one of several selected placements: all of them, measured together (#32005).
+            if p.get("occurrence").is_some() && crate::design_properties::open_selected_placements(app, p.get("path")) {
+                return true;
+            }
             let command = if p.get("occurrence").is_some() {
                 "occurrence.properties"
             } else if p.get("component").is_some() {
@@ -339,6 +343,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
                 app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "sketch.export_dxf", json!({"sketch": id}));
             }
+        }
+        "ui.exportFaceDxf" => {
+            let name = p["body"].as_str().unwrap_or_default();
+            app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": name, "point": p["point"]}));
         }
         "ui.exportSvg" => {
             if let Some(id) = id_of(p, "sketch") {

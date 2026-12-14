@@ -1,0 +1,1 @@
+offset: a shell or offset keeps its edges at the model tolerance: an unmeasured line trim no longer doubles the edge tolerance, and the offset solid stitch keeps edge ends for gaps past tol_3d (#31774)

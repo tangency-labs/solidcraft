@@ -469,6 +469,40 @@ fn dimension_tool_click_on_an_existing_dimension_edits_its_value() {
     crate::dim_view::cancel();
 }
 
+/// #31535: an existing dimension's value box, emptied and taken with Enter or by clicking away,
+/// means "not typed", as an emptied field does in the draw tools and the Parameters window
+/// (#28157). It sent the empty text to `parameters.change`, which refused it ("expression: empty
+/// expression"). The box closes, the value stays as it was, no error shows and nothing is
+/// recorded for undo.
+#[test]
+fn an_emptied_dimension_value_box_leaves_the_value_as_it_was() {
+    for enter in [true, false] {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.settle();
+        let undo = h.app.session.undo.len();
+        let before = h.app.session.doc.param("d1").unwrap().expr.clone();
+        h.app.status = None;
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+        assert!(crate::dim_view::editing(), "a click on the dimension opens its value");
+        h.frames(5);
+        type_value(&mut h, "");
+        if enter {
+            h.step(&json!({"key":"Enter"})).unwrap();
+        } else {
+            h.frames(40);
+            h.step(&json!({"click":{"world":[30,30,0]}})).unwrap();
+        }
+        h.frames(3);
+        assert!(!crate::dim_view::editing(), "enter {enter}: the box stays open: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "enter {enter}: an error shows: {:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, before, "enter {enter}");
+        assert_eq!(h.app.session.undo.len(), undo, "enter {enter}: a change was recorded");
+        crate::dim_view::cancel();
+    }
+}
+
 /// With dimensions off in the selection filter, the Dimension tool leaves them alone.
 #[test]
 fn dimension_tool_click_respects_the_selection_filter() {
@@ -1647,6 +1681,59 @@ fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
     assert!(!new[0].driven && matches!(new[0].kind, K::PointCircleDistance { value, far: true, .. } if (value - 14.0).abs() < 1e-6), "{new:?}");
     let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert!((sk.radius(sk.curve_index("c1").unwrap()).unwrap() - 7.0).abs() < 1e-6);
+}
+
+/// The side of a circle that was clicked counts for a body's round edge, and for a circle of
+/// another sketch, as it does for a circle of this sketch. The circle has radius 5 about (20, 15):
+/// 20 from the free point, 25 from the centre of the circle of radius 5 in this sketch, and 30
+/// from the line. A click at (25, 15), where the extruded circle starts and ends, or just
+/// beside it, is on its edge too.
+#[test]
+fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, measure_dimension};
+    let of_body = [("solid.extrude", json!({"distance": 10})), ("sketch.create", json!({"plane": "XY", "offset": 10}))];
+    let of_sketch = [("sketch.create", json!({"plane": "XY"}))];
+    let point = ("sketch.point", json!({"point": [4, 3], "id": "pt"}));
+    let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let line = ("sketch.line", json!({"points": [[-10, -10], [-10, 30]], "infer": false}));
+    for (then, z) in [(of_body.as_slice(), 10.0), (of_sketch.as_slice(), 0.0)] {
+        for (from, clicks, want) in [
+            (&point, [[4., 3.], [16., 12.]], 15.0),
+            (&point, [[4., 3.], [24., 18.]], 25.0),
+            (&point, [[4., 3.], [25., 15.02]], 25.0),
+            (&point, [[4., 3.], [25., 14.98]], 25.0),
+            (&circle, [[4., 3.], [16., 12.]], 15.0),
+            (&circle, [[-4., -3.], [24., 18.]], 35.0),
+            (&line, [[-10., 20.], [15., 15.]], 25.0),
+            (&line, [[-10., 20.], [25., 15.]], 35.0),
+        ] {
+            for picks in [clicks, [clicks[1], clicks[0]]] {
+                let mut setup = vec![("sketch.circle.center", json!({"center": [20, 15], "radius": 5})), ("sketch.finish", json!({}))];
+                setup.extend(then.iter().cloned());
+                setup.push(from.clone());
+                let mut h = sketch_with(&setup, [5., 8.]);
+                let dims = dimension_count(&h);
+                for p in picks {
+                    h.step(&json!({"click": {"world": [p[0], p[1], z]}})).unwrap();
+                }
+                assert!(crate::dim_view::editing(), "{picks:?} at {z}: {:?}", h.app.status);
+                h.step(&json!({"key": "Enter"})).unwrap();
+                let new = added(&h, dims);
+                assert_eq!(new.len(), 1, "{picks:?} at {z}: {new:?}");
+                assert!(
+                    matches!(new[0].kind, K::PointCircleDistance { .. } | K::CircleCircleDistance { .. } | K::LineCircleDistance { .. })
+                        && !new[0].driven,
+                    "{picks:?} at {z}: {new:?}"
+                );
+                let got = measure_dimension(&solved(&h), &new[0].kind).unwrap();
+                assert!((got - want).abs() < 1e-6, "{picks:?} at {z}: {got}, not {want}");
+            }
+        }
+    }
+    // Cancelled, the places of the clicks are forgotten.
+    crate::dim_view::note_pick("c1", cad_values::Vec2::new(25.0, 15.0));
+    crate::dim_view::cancel();
+    assert!(crate::dim_view::picked_at("c1").is_none());
 }
 
 /// A value typed before the text is placed stays, and where the text then goes still picks the

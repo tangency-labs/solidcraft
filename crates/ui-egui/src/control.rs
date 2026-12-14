@@ -836,7 +836,7 @@ pub(crate) fn view_scene(app: &SolveApp, guides: solidcraft_engine::view::Guides
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
-        app.preferences.cosmetic_threads,
+        true,
     )
     .map_err(|e| e.to_string())?;
     scene.plain_cap = !crate::viewport::section_hatch(app);
@@ -866,7 +866,7 @@ pub(crate) fn view_scene_for(
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
-        preferences.cosmetic_threads,
+        true,
     )
     .map_err(|e| e.to_string())?;
     scene.plain_cap = !session.section_hatch;
@@ -2448,7 +2448,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) custom_titlebar: bool,
     pub(crate) persist_design_present: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
-    pub(crate) active_document_id: String,
+    /// The design the window shows (`document.list`'s `shown_document_id`).
+    pub(crate) shown_document_id: String,
     /// Whether the File / Start page covers the designs (`document.list`'s `start_page`).
     pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
@@ -2456,6 +2457,10 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    /// While an agent's batch runs on this tab: the answers of the readings it starts with,
+    /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
+    /// rather than computing them on the window thread.
+    pub(crate) read_answers: Option<std::sync::Arc<crate::control_job::ReadAnswers>>,
 }
 
 /// Publish save notifications and recent-file entries collected from background tabs.
@@ -2691,6 +2696,8 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "timeline.play"
                 | "ui.appBarReset"
                 | "ui.appBarCustomize"
+                // What a drag moves is the window's own choice, not a design's.
+                | "assembly.drag_scope"
                 | "render.start"
                 | "render.export"
                 | "render.preflight"
@@ -2723,6 +2730,8 @@ fn execute_background(
     if id == "document.list" {
         let _: solidcraft_engine::schema::documents::DocumentListParams =
             serde_json::from_value(if params.is_null() { json!({}) } else { params }).map_err(|e| format!("{id}: {e}"))?;
+        // The caller's commands act on this background design, not on the shown one.
+        let active = &session.document_id;
         let documents: Vec<_> = bg
             .open_documents
             .iter()
@@ -2730,12 +2739,13 @@ fn execute_background(
                 document_id: doc.document_id.clone(),
                 name: doc.name.clone(),
                 path: doc.path.clone().filter(|p| vfs::check(p).is_ok()),
-                active: doc.active,
+                active: doc.document_id == *active,
                 dirty: doc.dirty,
             })
             .collect();
         return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
-            active_document_id: bg.active_document_id.clone(),
+            active_document_id: active.clone(),
+            shown_document_id: Some(bg.shown_document_id.clone()).filter(|shown| shown != active),
             documents,
             start_page: bg.start_page,
             param_warnings: Vec::new(),
@@ -2781,7 +2791,11 @@ fn execute_background(
 
     let saved_from = if matches!(id, "file.save" | "file.save_as") { session.path.clone() } else { None };
     let t0 = crate::now_ms();
-    let result = session.execute(id, &params).map_err(|e| e.to_string());
+    // A reading of an agent's batch already answered on a copy takes that answer.
+    let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
+        Some(reply) => Ok(reply),
+        None => session.execute(id, &params).map_err(|e| e.to_string()),
+    };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
 
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
@@ -2993,6 +3007,15 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The drag scope is the window's choice: asked of a design in a background tab, it is
+    /// refused rather than answered without reaching the window.
+    #[test]
+    fn the_drag_scope_is_set_only_on_the_shown_design() {
+        let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
+        assert!(why.contains("requires the design tab to be active"), "{why}");
+        assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
     fn units_intent() -> Value {
         json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
     }
@@ -4715,6 +4738,43 @@ pub(crate) mod tests {
         assert!(crate::control_job::changes_the_design("document.close"), "it must wait for computation");
     }
 
+    /// The control bridge closes the shown design with unsaved changes only when told
+    /// `discard: true`, an edited read-only one included, and asks nothing: no save prompt opens,
+    /// and the design shown next keeps what it holds. Without it, or with `discard: false`, the
+    /// design stays open as it was.
+    #[test]
+    fn document_close_discard_closes_a_dirty_design_without_a_prompt() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("kept.solidcraft").to_string_lossy()})).unwrap();
+        let kept = h.app.session.document_id.clone();
+
+        h.call("ui.documents", json!({"action": "new"}));
+        assert_eq!(h.app.docs.count(), 2);
+        h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+        h.app.session.read_only = true;
+        let edited = h.app.session.document_id.clone();
+        let old = h.app.session.doc.to_json();
+        for refused in [json!({"document_id": edited}), json!({"document_id": edited, "discard": false})] {
+            let reply = h.call("document.close", refused.clone());
+            assert_eq!(reply["ok"], false, "{refused}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("file.save_as"), "{refused}: {reply}");
+            assert_eq!(h.app.session.document_id, edited);
+            assert_eq!(h.app.session.doc.to_json(), old);
+            assert!(h.app.docs.closing.is_none(), "no interactive prompt blocks an agent");
+        }
+
+        let reply = h.call("document.close", json!({"document_id": edited, "discard": true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["closed_document_id"], json!(edited), "{reply}");
+        assert_eq!(reply["result"]["document_id"], json!(kept), "{reply}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.document_id, kept);
+        assert!(!h.app.session.is_dirty(), "the saved design is untouched");
+        assert!(h.app.docs.closing.is_none() && h.app.docs.closing_busy.is_none());
+    }
+
     /// #6646: `document.revision` names the active design and what it holds. The revision moves on
     /// an edit, a parameter, a hide, an undo and a redo, never on a read or a selection, and never
     /// comes back; the id stays through edits and is another for another tab of the same name.
@@ -5342,25 +5402,20 @@ pub(crate) mod tests {
 
     #[test]
     fn model_render_cosmetic_threads_preserve_section_hatch_preview() {
+        // Test change: cosmetic thread markings are always drawn now (owner, 2026-12-14), so the
+        // loop over the removed `cosmetic_threads` setting is gone; the hatch checks are unchanged.
         let mut app = SolveApp::new(Session::default(), Services::default());
-        for cosmetic_threads in [false, true] {
-            app.preferences.cosmetic_threads = cosmetic_threads;
-            for hatch in [false, true] {
-                app.session.section_hatch = hatch;
-                assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
-                app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
-                app.start("inspect.section");
-                let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
-                    panic!("no section dialog")
-                };
-                *preview_hatch = !hatch;
-                assert_eq!(
-                    view_scene(&app, Default::default()).unwrap().plain_cap,
-                    hatch,
-                    "the preview's hatch overrides the session with cosmetic_threads={cosmetic_threads}"
-                );
-                app.dialog = None;
-            }
+        for hatch in [false, true] {
+            app.session.section_hatch = hatch;
+            assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
+            app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+            app.start("inspect.section");
+            let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
+                panic!("no section dialog")
+            };
+            *preview_hatch = !hatch;
+            assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, hatch, "the preview's hatch overrides the session");
+            app.dialog = None;
         }
     }
 

@@ -23,6 +23,8 @@ pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
 pub use clipboard::clone_expression;
+pub use clipboard::plane_expressions;
+pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
 pub mod component_color;
@@ -53,6 +55,8 @@ mod feature_refs;
 mod flush_join;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
+pub use face_anchor::feature_face_anchor_bodies;
+pub use face_anchor::feature_face_anchor_targets;
 pub mod format;
 mod format_offsets;
 pub mod forms;
@@ -175,6 +179,8 @@ pub use sheet_surface_cuts::Recess;
 pub use sheet_surface_features::OUTSIDE_BEND_OPEN;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+pub use surface_sheets::SurfaceSheets;
+mod surface_sheets;
 mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
@@ -220,6 +226,7 @@ pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
 pub use assembly::OccurrenceBatch;
 pub use assembly::SharedMat;
+pub use assembly::WorldNameIndex;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
@@ -345,6 +352,7 @@ pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
+pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{ThreadFix, thread_fix, without_fix};
 pub use eval::{feature_operation, keeps_removed_material};
@@ -495,6 +503,12 @@ const LOST_MORE: &str = " and ";
 const LOST_SEVERAL_END: &str = "; delete each projection or project it again";
 /// The projections a lost-projections message lists by name; the rest are counted.
 const LOST_LISTED: usize = 3;
+
+/// The text holds a lost-projections message ([`DocError::LostProjections`]) wherever it sits in
+/// it: a feature's error in a reply, a list of the features that fail.
+pub fn mentions_lost_projection(text: &str) -> bool {
+    text.contains(LOST_ONE) || text.contains(LOST_SEVERAL_END)
+}
 
 /// What a sketch whose projections are lost says ([`DocError::LostProjections`]).
 fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
@@ -810,6 +824,8 @@ mod feature_walk_tests;
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
+#[cfg(test)]
+mod param_lookup_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
 #[cfg(test)]

@@ -1208,6 +1208,7 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's tolerance defines `on`; a face's trim excludes its hole, and an edge's
 /// two normals can be requested by selecting either adjacent face.
 #[test]
@@ -1237,6 +1238,7 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
 }
 
+#[cfg(feature = "solidcore")]
 /// A hollow rectangular tube (60x25x238 mm, 2.5 mm walls) with a batch containing points
 /// squarely on outer/inner planar faces, edges, vertices and within the `(tol, 2*tol)`
 /// B-rep classification band must classify every point cleanly when `face` is omitted,
