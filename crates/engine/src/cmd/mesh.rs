@@ -256,7 +256,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The first plane, as the sketches will have it, and the body's reach along its normal.
     let base = super::sketch::plane_ref(s, &json!({ "plane": plane_value }), cmd)?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let plane = s.doc.resolve_plane_in(&vals, &base, 0, s.active_component, Some(state.as_ref())).map_err(|e| bad(cmd, e.to_string()))?;
     let v3 = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let reach = solidcraft_kernel::affine::span_along(v3(bounds.min), v3(bounds.max), v3(plane.origin), v3(plane.normal()))

@@ -405,9 +405,9 @@ fn continued_cliff_crossing(
 /// The walls a concave blend's run off its face is trimmed by (not the fork's): where the
 /// blend adds material (its edge is concave) and the run leaves `face` and comes back onto
 /// it (`ends`) across edges (rims) that are convex there, each rim's other face (its wall)
-/// is planar, and the run's point at `outside_param` lies past one of the walls' planes:
-/// each rim with its wall. `None` otherwise, and for every blend that takes material off
-/// (the cliff overflow's own case).
+/// is planar or an analytic cylinder that continues as itself, and the run's point at
+/// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
+/// otherwise, and for every blend that takes material off (the cliff overflow's own case).
 fn concave_blend_walls_past(
     solver: &FilletSolver,
     k: &Kernel,
@@ -441,11 +441,10 @@ fn concave_blend_walls_past(
             [a, b] if *b == face => *a,
             _ => return Ok(None),
         };
-        let Ok((origin, normal)) = crate::blend::fillet_overflow::outward_plane(k, target, wall)
-        else {
+        let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
-        past |= (point - origin).dot(normal) > solver.approx_tol_3d;
+        past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
         }

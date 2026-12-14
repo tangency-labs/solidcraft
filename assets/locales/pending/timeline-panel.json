@@ -36,10 +36,10 @@
     "prefs.layout_page.timeline_note": "显示包含设计特征的历史时间线栏。"
   },
   "de": {
-    "cmd.view_timeline": "Verlaufs-Zeitleiste",
-    "help.view.timeline": "Zeigt die Verlaufs-Zeitleiste mit den Konstruktionselementen des Modells an oder blendet sie aus. Damit holen Sie die Zeitleiste zurück, nachdem Sie sie über ihr eigenes Menü geschlossen haben.",
-    "prefs.layout_page.timeline": "Verlaufs-Zeitleiste",
-    "prefs.layout_page.timeline_note": "Zeigt die Verlaufs-Zeitleiste mit den Konstruktionselementen des Modells an."
+    "cmd.view_timeline": "Verlauf",
+    "help.view.timeline": "Zeigt den Verlauf mit den Konstruktionselementen des Modells an oder blendet ihn aus. Damit holen Sie den Verlauf zurück, nachdem Sie ihn über sein eigenes Menü geschlossen haben.",
+    "prefs.layout_page.timeline": "Verlauf",
+    "prefs.layout_page.timeline_note": "Zeigt den Verlauf mit den Konstruktionselementen des Modells an."
   },
   "ko": {
     "cmd.view_timeline": "히스토리 타임라인",
