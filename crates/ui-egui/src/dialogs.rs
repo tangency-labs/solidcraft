@@ -1151,8 +1151,10 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     let made = crate::hole_place::holes_made(&replies);
     for (id, reply) in replies {
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
+        // Offset Curve's deviation from the true offset (#22414): what the command measured.
+        let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop {
+        if let Some(why) = stop.or(offset) {
             app.set_status(why, false);
         }
     }
@@ -2530,6 +2532,15 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    /// A pick in the active input takes the whole of what it stands for (a text's letters, a
+    /// surface's faces) rather than the one item clicked. The chat's picks stay what was clicked
+    /// (a rim is one edge there, not its pieces), as do Measure's and the print faces' (a click on
+    /// one takes it out, not the other pieces of its surface in). The viewport lights the same.
+    pub(crate) fn picks_whole(&self) -> bool {
+        let one = matches!(self.kind, Kind::Measure { .. } | Kind::ChatContext | Kind::SaveMesh(_));
+        !one && self.active_input().is_some_and(|i| i.multi)
+    }
+
     /// Solid Extrude can use multiple coplanar body faces together as profiles.
     pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
         if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
@@ -3300,11 +3311,9 @@ impl Dialog {
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
-        let one = measure || matches!(self.kind, Kind::ChatContext | Kind::SaveMesh(_));
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
-        let single =
-            if !one && self.active_input().is_some_and(|i| i.multi) { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+        let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
         // Extrude and revolve take profiles of one sketch; both lofts take sections
@@ -7838,6 +7847,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             app.last_fillet_radius = radius;
         }
     }
+    // The weld just made tells what its builder said of it (#24180 W19): in the panel kept open
+    // for the next bead, or on the status line when the dialog closes.
+    if applied && matches!(d.kind, Kind::Weld(_)) {
+        crate::dialogs_weld::applied(app, &mut d, apply_again);
+    }
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
@@ -8080,6 +8094,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
+        // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
+        // curve, so a new Offset Curve adds one of its own.
+        (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -12668,8 +12685,12 @@ pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> 
         Sel::Edge { point, .. } => json!({"edge": pt(*point)}),
         Sel::Vertex { body, point } if is_mesh_body(&app.session, body) => json!({"point": pt(*point)}),
         Sel::PointCloudPoint { point, .. } => json!({"point": pt(*point)}),
-        Sel::Vertex { point, .. } => match crate::snap_wake::snapped(app, *point) {
+        Sel::Vertex { body, point } => match crate::snap_wake::snapped(app, *point) {
             Some((item, snap)) => snap_ref(app, item, snap)?,
+            // The origin (the Browser's O, or the viewport's origin point) is the origin, as
+            // Scale sends it: as a vertex it read as the nearest body corner (#31991). A snap
+            // woken there (a sketch line's middle) keeps its own reference, above.
+            None if body.is_empty() && *point == Vec3::ZERO => json!({"type": "origin"}),
             None => json!({"vertex": pt(*point)}),
         },
         Sel::Plane { name, feature } => json!({"plane": Sel::pick_key(name, *feature)}),

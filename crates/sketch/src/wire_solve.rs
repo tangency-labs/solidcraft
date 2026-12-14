@@ -967,15 +967,29 @@ impl Sketch {
         self.wires.iter().find(|w| w.id == id && w.link.is_some() && !w.pts.is_empty())
     }
 
+    /// Whether `id` names a 2D line of the sketch (without needing `self.frame` resolved).
+    fn is_planar_line(&self, id: &str) -> bool {
+        self.curve_index(id).and_then(|i| self.curves.get(i)).is_some_and(|c| matches!(c.kind, crate::model::CurveKind::Line { .. }))
+    }
+
+    /// Whether `id` names a 2D circle or arc of the sketch (without needing `self.frame` resolved).
+    fn is_planar_round(&self, id: &str) -> bool {
+        self.curve_index(id)
+            .and_then(|i| self.curves.get(i))
+            .is_some_and(|c| matches!(c.kind, crate::model::CurveKind::Circle { .. } | crate::model::CurveKind::Arc { .. }))
+    }
+
     /// Whether `id` can stand for a line in a 3D constraint: a drawn 3D line, a straight 3D curve
     /// included from the model, or a 2D line of the sketch.
     pub fn is_line_operand(&self, id: &str) -> bool {
-        self.is_drawn_line(id) || matches!(self.curve_operand(&Ids::of(self), id), Some(points) if points.len() == 2) && !self.is_drawn_arc(id)
+        self.is_drawn_line(id)
+            || self.is_planar_line(id)
+            || matches!(self.curve_operand(&Ids::of(self), id), Some(points) if points.len() == 2) && !self.is_drawn_arc(id)
     }
 
     /// Whether `id` names a curve a 3D point can be held on ([`WireConstraintKind::PointOnCurve`]).
     pub fn is_curve_operand(&self, id: &str) -> bool {
-        self.curve_operand(&Ids::of(self), id).is_some()
+        self.is_planar_line(id) || self.is_planar_round(id) || self.curve_operand(&Ids::of(self), id).is_some()
     }
 
     fn is_drawn_arc(&self, id: &str) -> bool {
