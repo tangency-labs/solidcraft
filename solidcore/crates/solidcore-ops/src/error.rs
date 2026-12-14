@@ -1060,7 +1060,9 @@ pub enum OffsetRefusal {
     FacesApart,
     /// In a local operation, the face moves past where the curved face beside it ends (a
     /// sphere's cap moved past the sphere's top): no extension of that face meets it there.
-    /// `largest` is how far the face could move and still meet it.
+    /// `largest` is how far the face could move and still meet it. Also a flat face moved past
+    /// where two curved faces beside it no longer cross in it (a cone's top raised past the end of
+    /// a notch in its rim).
     PastSide {
         /// How far the face could move and still meet the face beside it.
         largest: f64,

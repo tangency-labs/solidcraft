@@ -4648,6 +4648,40 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// A cone r 25 to 10 over 50 with a notch r 1.2 in its top rim, its axis 10 from the cone's, at
+/// `at`. The top plane cuts both in circles, which part where 25 - 0.3 z = 10 - 1.2, at z = 54: the
+/// top rises by less than 4, and a move of 4 or more is refused naming the 4 (solidcraft#29693).
+/// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
+/// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
+#[test]
+fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
+    all_fixes();
+    for at in [[0.0, 0.0, 0.0], [300.0, -120.0, 45.0]] {
+        for (base, top, way) in [(25.0, 10.0, 1.0), (10.0, 25.0, -1.0)] {
+            let [x, y, z] = at;
+            let cone = crate::make_cone(at, base, top, 50.0).unwrap();
+            let notch = make_cylinder([x, y + top, z + 40.0], 1.2, 10.0).unwrap();
+            let b = crate::boolean::boolean(cone, notch, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let face = through(&b, &o, [x, y, z + 50.0]);
+            for d in [4.0, 4.001, 8.0] {
+                match offset_faces(&b, &o, &[face], way * d) {
+                    Err(Error::OffsetRefused {
+                        face: named,
+                        why: crate::OffsetRefusal::PastSide { largest },
+                    }) => {
+                        assert_eq!(named, Some(face));
+                        assert!((largest - 4.0).abs() < 1e-9, "{largest}");
+                    }
+                    other => panic!("{at:?}, top {top}, {d}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
 /// A ball r 10 at the origin less x < 0: its flat face is the disc x = 0. `make_sphere` puts the
 /// poles at +-z, so the flat face's rim is a great circle through both poles; `poles_on_rim`
 /// false turns the sphere first so its poles are at +-x and the rim is its equator.

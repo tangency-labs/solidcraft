@@ -132,6 +132,8 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29693_tests;
+#[cfg(test)]
 mod issue_29710_tests;
 #[cfg(test)]
 mod issue_29879_tests;
