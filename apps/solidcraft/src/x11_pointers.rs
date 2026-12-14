@@ -13,7 +13,8 @@
 //! Hover follows the web's `pointerover` and `pointerleave`: a pen's first event over the window
 //! comes after an Enter, and it gets a Leave when it moves off the window (the master pointer's
 //! Leave, which names the device that caused it) or out of range above it (XInput 1's
-//! ProximityOut; XInput 2 has no proximity events).
+//! ProximityOut; XInput 2 has no proximity events). A thread waits on the connection and wakes the
+//! app for each event, so a pen taken out of range over an idle window still ends its hover.
 //!
 //! Which device is a pen comes from what X says about it: its XInput device type (`TABLET`,
 //! `STYLUS`, `ERASER`) or an absolute `Abs Pressure` axis, never its name. A device X calls a
@@ -21,6 +22,10 @@
 //! not. Touchscreens are left to winit's touch events.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use x11rb::protocol::Event;
 
 use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, Source};
 
@@ -219,7 +224,9 @@ impl Clock {
 
 /// The window's XInput2 events from a connection of its own.
 pub struct Reader {
-    conn: x11rb::rust_connection::RustConnection,
+    conn: Arc<x11rb::rust_connection::RustConnection>,
+    /// The connection's events, as the waiting thread reads them.
+    events: Receiver<Event>,
     window: u32,
     devices: HashMap<u16, Device>,
     clock: Clock,
@@ -231,7 +238,8 @@ type Failed = Box<dyn std::error::Error>;
 
 impl Reader {
     /// Read the pointer devices of an X11 window; `Ok(None)` when it isn't one (native Wayland).
-    pub fn open(window: &dyn raw_window_handle::HasWindowHandle) -> Result<Option<Self>, Failed> {
+    /// `wake` is called from another thread when X has sent events.
+    pub fn open(window: &dyn raw_window_handle::HasWindowHandle, wake: impl Fn() + Send + 'static) -> Result<Option<Self>, Failed> {
         use raw_window_handle::RawWindowHandle;
         use x11rb::connection::Connection;
         use x11rb::protocol::xinput::{ConnectionExt, EventMask, XIEventMask};
@@ -247,7 +255,11 @@ impl Reader {
         conn.xinput_xi_query_version(2, 2)?.reply()?;
         // Devices plugged in later (a pen's eraser often appears on first use) are selected then.
         conn.xinput_xi_select_events(root, &[EventMask { deviceid: 0, mask: vec![XIEventMask::HIERARCHY] }])?.check()?;
-        let mut reader = Reader { conn, window, devices: HashMap::new(), clock: Clock::default(), over: Over::default() };
+        let conn = Arc::new(conn);
+        let waiting = Arc::clone(&conn);
+        // The thread ends when the connection breaks; `poll` then reports it.
+        let events = forward(move || waiting.wait_for_event().ok(), wake)?;
+        let mut reader = Reader { conn, events, window, devices: HashMap::new(), clock: Clock::default(), over: Over::default() };
         reader.select_devices()?;
         Ok(Some(reader))
     }
@@ -276,6 +288,12 @@ impl Reader {
         let mut proximity = Vec::new();
         self.devices.clear();
         for info in self.conn.xinput_xi_query_device(0u16)?.reply()?.infos {
+            // A crossing X makes without a slave (a window mapped under the pointer) names the
+            // master: that one is the mouse's.
+            if info.type_ == DeviceType::MASTER_POINTER {
+                self.devices.insert(info.deviceid, Device { source: Source::Mouse, pressure: None, tilt_x: None, tilt_y: None });
+                continue;
+            }
             if !(info.type_ == DeviceType::SLAVE_POINTER && info.enabled) {
                 continue;
             }
@@ -333,59 +351,18 @@ impl Reader {
 
     /// The events X has sent since the last call, as stream events.
     pub fn poll(&mut self, pixels_per_point: f32, now: f64, out: &mut Vec<PointerEvent>) -> Result<(), Failed> {
-        use x11rb::connection::Connection;
-        use x11rb::protocol::Event;
-        use x11rb::protocol::xinput::{ButtonPressEvent, EnterEvent, NotifyDetail, PointerEventFlags};
-
-        let plain = |e: &ButtonPressEvent, kind: Kind| XEvent {
-            device: e.deviceid,
-            kind: Some(kind),
-            detail: e.detail,
-            x: f64::from(e.event_x) / 65536.0,
-            y: f64::from(e.event_y) / 65536.0,
-            held: e.button_mask.first().copied().unwrap_or(0),
-            axes: axes(&e.valuator_mask, &e.axisvalues),
-            time: e.time,
-            emulated: e.flags.contains(PointerEventFlags::POINTER_EMULATED),
-        };
-        // The master's crossing, by the slave that caused it; one into or out of a child window
-        // isn't one of the window's.
-        let crossing = |e: &EnterEvent, kind: Kind| {
-            (e.detail != NotifyDetail::INFERIOR).then(|| XEvent {
-                device: e.sourceid,
-                kind: Some(kind),
-                x: f64::from(e.event_x) / 65536.0,
-                y: f64::from(e.event_y) / 65536.0,
-                held: e.buttons.first().copied().unwrap_or(0),
-                time: e.time,
-                ..XEvent::default()
-            })
-        };
         // Bounded: a flood is read over several frames.
         for _ in 0..4096 {
-            let Some(event) = self.conn.poll_for_event()? else { return Ok(()) };
-            let e = match &event {
-                Event::XinputMotion(e) => Some(plain(e, Kind::Motion)),
-                Event::XinputButtonPress(e) => Some(plain(e, Kind::Press)),
-                Event::XinputButtonRelease(e) => Some(plain(e, Kind::Release)),
-                Event::XinputEnter(e) => crossing(e, Kind::Enter),
-                Event::XinputLeave(e) => crossing(e, Kind::Leave),
-                // The top bit says more events follow; the rest is the device.
-                Event::XinputProximityOut(e) => Some(XEvent {
-                    device: u16::from(e.device_id & 0x7f),
-                    kind: Some(Kind::Leave),
-                    x: f64::from(e.event_x),
-                    y: f64::from(e.event_y),
-                    time: e.time,
-                    ..XEvent::default()
-                }),
-                Event::XinputHierarchy(_) => {
-                    self.select_devices()?;
-                    None
-                }
-                _ => None,
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err("the X connection closed".into()),
             };
-            let Some(e) = e else { continue };
+            if let Event::XinputHierarchy(_) = event {
+                self.select_devices()?;
+                continue;
+            }
+            let Some(e) = x_event(&event) else { continue };
             let Some(device) = self.devices.get(&e.device) else { continue };
             let time = self.clock.seconds(e.time, now);
             if let Some(event) = to_event(device, &e, pixels_per_point, time) {
@@ -393,6 +370,71 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+/// Hand each value `next` gives to the returned receiver from a thread of its own, calling `wake`
+/// after each; the thread ends when `next` gives `None` or the receiver is gone.
+fn forward<E: Send + 'static>(
+    mut next: impl FnMut() -> Option<E> + Send + 'static,
+    wake: impl Fn() + Send + 'static,
+) -> std::io::Result<Receiver<E>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("x11 pointers".into()).spawn(move || {
+        while let Some(e) = next() {
+            if send.send(e).is_err() {
+                break;
+            }
+            wake();
+        }
+    })?;
+    Ok(receive)
+}
+
+/// One X event as a device event, if it is one the stream takes.
+fn x_event(event: &Event) -> Option<XEvent> {
+    use x11rb::protocol::xinput::{ButtonPressEvent, EnterEvent, NotifyDetail, PointerEventFlags};
+
+    let plain = |e: &ButtonPressEvent, kind: Kind| XEvent {
+        device: e.deviceid,
+        kind: Some(kind),
+        detail: e.detail,
+        x: f64::from(e.event_x) / 65536.0,
+        y: f64::from(e.event_y) / 65536.0,
+        held: e.button_mask.first().copied().unwrap_or(0),
+        axes: axes(&e.valuator_mask, &e.axisvalues),
+        time: e.time,
+        emulated: e.flags.contains(PointerEventFlags::POINTER_EMULATED),
+    };
+    // The master's crossing, by the slave that caused it; one into or out of a child window
+    // isn't one of the window's.
+    let crossing = |e: &EnterEvent, kind: Kind| {
+        (e.detail != NotifyDetail::INFERIOR).then(|| XEvent {
+            device: e.sourceid,
+            kind: Some(kind),
+            x: f64::from(e.event_x) / 65536.0,
+            y: f64::from(e.event_y) / 65536.0,
+            held: e.buttons.first().copied().unwrap_or(0),
+            time: e.time,
+            ..XEvent::default()
+        })
+    };
+    match event {
+        Event::XinputMotion(e) => Some(plain(e, Kind::Motion)),
+        Event::XinputButtonPress(e) => Some(plain(e, Kind::Press)),
+        Event::XinputButtonRelease(e) => Some(plain(e, Kind::Release)),
+        Event::XinputEnter(e) => crossing(e, Kind::Enter),
+        Event::XinputLeave(e) => crossing(e, Kind::Leave),
+        // The top bit says more events follow; the rest is the device.
+        Event::XinputProximityOut(e) => Some(XEvent {
+            device: u16::from(e.device_id & 0x7f),
+            kind: Some(Kind::Leave),
+            x: f64::from(e.event_x),
+            y: f64::from(e.event_y),
+            time: e.time,
+            ..XEvent::default()
+        }),
+        _ => None,
     }
 }
 
@@ -516,6 +558,35 @@ mod tests {
         out.clear();
         over.track(PointerEvent::new(Source::Mouse, MOUSE, Phase::Leave, at, 0.0), &mut out);
         assert_eq!(out.len(), 1, "the mouse's Leave goes as X sent it");
+    }
+
+    /// A pen taken out of range over an idle window: the waiting thread wakes the app, and the
+    /// ProximityOut it read becomes the pen's Leave with no other event.
+    #[test]
+    fn out_of_range_wakes_the_app_and_leaves() {
+        use x11rb::protocol::xinput::ProximityOutEvent;
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let mut queued =
+            vec![Event::XinputProximityOut(ProximityOutEvent { device_id: 12, event_x: 4, event_y: 6, ..Default::default() })].into_iter();
+        let events = forward(
+            move || queued.next(),
+            move || {
+                woke.send(()).ok();
+            },
+        )
+        .unwrap();
+        wakes.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let e = x_event(&events.recv().unwrap()).unwrap();
+        assert_eq!((e.device, e.kind), (12, Some(Kind::Leave)));
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        let hover = XEvent { device: 12, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        for e in [hover, e] {
+            over.track(to_event(&pen(), &e, 1.0, 0.0).unwrap(), &mut out);
+        }
+        let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Leave]);
+        assert!(events.recv().is_err(), "the thread ends with its source");
     }
 
     /// Axis numbers come from the mask's set bits, across words, matched to the values in order.

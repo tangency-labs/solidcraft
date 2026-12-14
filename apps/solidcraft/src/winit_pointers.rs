@@ -76,11 +76,11 @@ fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
 impl WinitPointers {
     /// Read the main window's devices through XInput2 when it is an X11 window: tried once.
     #[cfg(all(unix, not(target_os = "macos")))]
-    pub fn attach_x11(&mut self, window: &dyn raw_window_handle::HasWindowHandle) {
+    pub fn attach_x11(&mut self, window: &dyn raw_window_handle::HasWindowHandle, wake: impl Fn() + Send + 'static) {
         if std::mem::replace(&mut self.x11_tried, true) {
             return;
         }
-        match crate::x11_pointers::Reader::open(window) {
+        match crate::x11_pointers::Reader::open(window, wake) {
             Ok(reader) => self.x11 = reader,
             Err(e) => log::warn!("pen input: devices not read through XInput2 ({e}); the pen stays the mouse"),
         }
