@@ -687,7 +687,16 @@ fn recover_numbered_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<
     }
     // The exact name must identify the rebuilt edge, and the saved spatial pick
     // must lie on it. No nearest edge or ordinal substitution is permitted.
-    locate_edge(b, &edge.to_string(), near).ok().filter(|hit| hit.verified && hit.on_point)
+    let mut hit = locate_edge(b, &edge.to_string(), near).ok().filter(|hit| hit.verified)?;
+    // `on_point` uses the interactive picking reach and display polyline. A saved
+    // reference must instead lie on the exact curve within rounding tolerance.
+    let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok()??;
+    if distance > saved_point_tolerance(b) {
+        return None;
+    }
+    hit.point = near;
+    hit.on_point = true;
+    Some(hit)
 }
 
 pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
