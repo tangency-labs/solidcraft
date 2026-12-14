@@ -1218,6 +1218,37 @@ fn save_selects_container_or_json_and_reopens_by_contents() {
 }
 
 #[test]
+fn save_cache_false_omits_model_cache_and_schema_lists_cache() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let save_tool = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "save").expect("save tool listed");
+    assert_eq!(save_tool["inputSchema"]["properties"]["cache"]["type"], "boolean", "{save_tool}");
+    assert!(save_tool["description"].as_str().unwrap().contains("file.save"), "{save_tool}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
+    let dir = tempfile::tempdir().unwrap();
+    let with_cache = dir.path().join("with_cache.sc");
+    let no_cache = dir.path().join("no_cache.sc");
+    let batch_no_cache = dir.path().join("batch_no_cache.sc");
+
+    tool(&mut s, "save", json!({"path": with_cache.to_string_lossy()}));
+    tool(&mut s, "save", json!({"path": no_cache.to_string_lossy(), "cache": false}));
+    tool(&mut s, "batch", json!({"commands": [{"command": "save", "params": {"path": batch_no_cache.to_string_lossy(), "cache": false}}]}));
+
+    let has_cache = |p: &std::path::Path| {
+        let bytes = std::fs::read(p).unwrap();
+        solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache()
+    };
+    assert!(has_cache(&with_cache), "default save writes model cache");
+    assert!(!has_cache(&no_cache), "save with cache: false omits model cache");
+    assert!(!has_cache(&batch_no_cache), "batch save with cache: false omits model cache");
+
+    tool(&mut s, "new_design", json!({}));
+    tool(&mut s, "open", json!({"path": no_cache.to_string_lossy()}));
+    assert!(rel(volume(&mut s), 6000.0) < 1e-9);
+}
+
+#[test]
 fn parameters_drive_the_design() {
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "len", "value": "40 mm"}));
@@ -5254,6 +5285,92 @@ fn running_sent_right_behind_a_batch_is_not_queued_behind_it() {
     let (order, held) = running_during_a_held_batch(true);
     assert_eq!(order, [json!(2), json!(1)], "`running` first");
     assert!(held, "the app was asked `control.running` while it held the batch");
+}
+
+/// A headless session, as `running` sees one: nothing to ask apart, and an `engine.execute` that
+/// holds until the test releases it (at most 10 s), saying when it has started.
+struct HeldHeadless {
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::backend::Backend for HeldHeadless {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        match method {
+            "engine.execute" => {
+                self.started.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(json!({"ok": true}))
+            }
+            "control.running" => Ok(json!({"running": []})),
+            _ => Ok(Value::Null),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        false
+    }
+    fn describe(&self) -> String {
+        "held headless".into()
+    }
+    fn in_process(&self) -> bool {
+        true
+    }
+}
+
+/// #14007 headless: a `running` call sent while a long call runs in the in-process session is
+/// answered at once, from what the server has read: that call, and the one queued behind it.
+#[test]
+fn headless_running_answers_at_once_and_names_the_call_in_progress() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    solidcraft_engine_app::install();
+    let (started, release) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+    let backend = HeldHeadless { started: started.clone(), release: release.clone() };
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(backend));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let call =
+        |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    writeln!(to_server, "{}", call(1, "execute", json!({"command": "solid.box", "params": {"length": 10}}))).unwrap();
+    let start = Instant::now();
+    while !started.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.load(Ordering::SeqCst), "`execute` reached the backend");
+    writeln!(to_server, "{}\n{}", call(2, "version", json!({})), call(3, "running", json!({}))).unwrap();
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let first = read();
+    release.store(true, Ordering::SeqCst);
+    let (second, third) = (read(), read());
+    drop(to_server);
+    server.join().unwrap();
+    assert_eq!(first["id"], 3, "`running` first, while the call still ran: {first}");
+    assert_eq!([&second["id"], &third["id"]], [&json!(1), &json!(2)], "then the others, in order");
+    let text = first["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let listing: Value = serde_json::from_str(text).unwrap();
+    let rows = listing["running"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listing}");
+    assert_eq!(rows[0]["id"], 1, "{listing}");
+    assert_eq!(rows[0]["method"], "tools/call", "{listing}");
+    assert_eq!(rows[0]["tool"], "execute", "{listing}");
+    assert_eq!(rows[0]["queued"], false, "{listing}");
+    assert_eq!(rows[0]["self"], true, "{listing}");
+    assert_eq!((&rows[1]["id"], &rows[1]["tool"], &rows[1]["queued"]), (&json!(2), &json!("version"), &json!(true)), "{listing}");
+    assert!(rows[0].get("arguments").is_none() && !text.contains("solid.box"), "never its parameters: {listing}");
 }
 
 /// #1989 with #1618: `cancel` goes out at once, not behind the request still running as other

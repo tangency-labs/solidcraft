@@ -170,9 +170,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
             let Some(&first) = idx.first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
-            let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
-            let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            // The result is kept in the first body's frame, so each other body is sewn where it is
+            // shown from there, as Trim's cutting body is (a body is kept in its own frame, and
+            // placed by its offset when it has one). A result made from another component is kept
+            // as transferred, without an offset of its own: the first body's offset is then taken
+            // into the result as the others' are.
+            let transferred = mb.transferred || mb.component != f.component;
+            let baked = transferred && doc.model_body_offset(&mb).is_some();
+            let sewn = {
+                let placed: Vec<Option<kernel::Body>> = idx
+                    .iter()
+                    .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
+                        Some(b) => shown_from(doc, &mb, b, baked)?.map(|m| kernel::transform_matrix(&b.body, m)).transpose().map_err(Into::into),
+                        None => Ok(None),
+                    })
+                    .collect::<Result<_>>()?;
+                let refs: Vec<&kernel::Body> =
+                    idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
+                kernel::stitch(&refs, tol)?
+            };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
                 if let Some(flag) = consumed.get_mut(i) {
@@ -206,7 +223,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut out = ModelBody::new(name, sewn, creator);
             out.component = mb.component;
-            out.transferred = mb.transferred || mb.component != f.component;
+            out.transferred = transferred;
             out.source_name = mb.source_name;
             out.source_transform = mb.source_transform.clone();
             if let Some(slot) = st.bodies.get_mut(first) {
@@ -421,6 +438,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let out = match up_to {
                 None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
                 Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
+                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
                     let tool = kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?);
                     kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
@@ -1941,6 +1959,30 @@ fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKe
         }
     }
     Ok(())
+}
+
+/// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
+/// relative to `first`'s, then its own offset, with `first`'s offset taken back out (as
+/// [`crate::eval::state_in_frame`] places each body, from where `first` is kept). Two bodies
+/// with the same offset in one component are where they are kept. With `component_frame`, from
+/// `first`'s component's frame instead, `first`'s offset left in. `None` where it is shown as it
+/// is kept.
+pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, component_frame: bool) -> Result<Option<crate::Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    let comp = doc.model_body_component(first);
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let shown = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], body);
+    let m = if component_frame {
+        shown
+    } else {
+        let own = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], first);
+        let back = crate::mat_inverse(&own).ok_or_else(|| DocError::Invalid(format!("body `{}`'s offset cannot be inverted", first.name)))?;
+        crate::mat_mul(&back, &shown)
+    };
+    Ok((!crate::is_identity(&m)).then_some(m))
 }
 
 /// What a surface builder sweeps: the boundary loops of the picked profiles, then the picked
