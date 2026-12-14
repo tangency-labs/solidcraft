@@ -12401,6 +12401,32 @@ fn main_new_chat_keeps_dedicated_calls_queued_on_tabs_without_dedicated() {
     assert!(!ded_script.calls().iter().any(|c| c == "cancel"), "Main's new chat must not stop Dedicated");
 }
 
+/// A prompt Main queued while starting on tab A, then parked behind a Dedicated assistant opened on
+/// A, starts bound to A once Main is ready: switching to another tab afterwards keeps it on A.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parked_main_startup_prompt_stays_bound_to_its_tab() {
+    let (mut app, main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "TabA".into();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let tab_a = app.docs.active_tab();
+
+    app.agent_chat.state = Some(State::Starting);
+    send(&mut app, &ctx, "change tab A".into());
+    assert!(app.agent_chat.queued.is_some(), "the prompt waits for Main to start");
+    open_dedicated_chat(&mut app, None);
+    assert!(app.docs.viewing_dedicated, "Main is parked behind Dedicated");
+
+    main_script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    assert_eq!(main_script.prompts().len(), 1, "Main starts its queued prompt while parked");
+    assert_eq!(main_chat(&app).target_tab(), Some(tab_a), "Main's turn is bound to tab A");
+
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_a), "a tab switch keeps Main's turn on tab A");
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]

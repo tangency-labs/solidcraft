@@ -6456,7 +6456,9 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
     let viewport_dark = app.viewport_dark();
     let show_grid = app.ui.show_grid;
     let entries = agents::entries(app);
-    let active_tab = app.docs.current_tab();
+    // A prompt Main queued while starting, and starts here while parked, is bound to this tab's
+    // stable id: a later tab switch must not move it to the tab shown then.
+    let active_tab = app.docs.active_tab();
     let target_tab = app.docs.shared_agent_chat.as_ref().and_then(|c| c.target_tab());
     let bg_target = target_tab.filter(|t| *t != active_tab);
     let lock_ctx = match bg_target {
@@ -6497,8 +6499,18 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                 );
             }
         } else {
-            release_idle |=
-                poll_background_events(main_chat, session, cam, preferences, policy, &entries, viewport_dark, show_grid, target_tab, true);
+            release_idle |= poll_background_events(
+                main_chat,
+                session,
+                cam,
+                preferences,
+                policy,
+                &entries,
+                viewport_dark,
+                show_grid,
+                Some(target_tab.unwrap_or(active_tab)),
+                true,
+            );
             pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, lock_ctx.as_ref());
         }
         drain_shared_caches(main_chat, agent_chat);
