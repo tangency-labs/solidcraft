@@ -3036,6 +3036,48 @@ fn an_edge_flange_picked_inside_a_notch_is_on_the_notchs_edge() {
     assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 4.0 + PI)), "{error}");
 }
 
+/// Refs #5306: picks inside a cut notch must hinge there, rather than on the base's outer edge.
+#[test]
+fn notch_edge_flange_keeps_the_picked_edge_after_a_solid_cut() {
+    // The attachment's 100 x 50 base loses a 32 x 20 notch, with 2.5 mm stock:
+    // V = (5000 - 640) * 2.5 = 10900. Each inside flange's outer face stays
+    // on its picked edge; its far cap at z = 10 has area edge length * 2.5.
+    // Its centre lies half a thickness into the remaining plate: -x at the
+    // left notch wall, +y at the back, and +x at the right wall.
+    for (pick, centre, cap_area) in [
+        ([34.5, 10.0, 2.5], [33.25, 10.0, 10.0], 50.0),
+        ([50.5, 20.0, 2.5], [50.5, 21.25, 10.0], 80.0),
+        ([66.5, 10.0, 2.5], [67.75, 10.0, 10.0], 50.0),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name":"Report", "thickness":"2.5 mm", "bend_radius":"2.5 mm", "k_factor":0.4, "gap":"0.5 mm", "active":true}),
+        );
+        base(&mut s, 100.0, 50.0);
+        run(&mut s, "sketch.create", json!({"plane":"XY", "offset":2.5, "name":"Notch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[34.5,-5.5], "p1":[66.5,20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Notch", "distance":-5, "operation":"cut"}));
+        assert!((volume(&mut s) - 10900.0).abs() < 1e-6);
+        run(&mut s, "sheet.flange", json!({"edges":[pick], "height":10, "angle":90, "position":"inside", "flip":false}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let inspected = run(&mut s, "document.inspect", json!({"measure":true}));
+        assert_eq!(inspected["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(inspected["bodies"][0]["closed"], true);
+        let faces = run(&mut s, "model.faces", json!({"body":"Body1"}));
+        let caps: Vec<_> =
+            faces["faces"].as_array().unwrap().iter().filter(|f| (f["centroid"][2].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-6).collect();
+        assert_eq!(caps.len(), 1, "{faces}");
+        let cap = caps[0];
+        assert!((cap["area"].as_f64().unwrap_or(f64::NAN) - cap_area).abs() < 1e-6, "{cap}");
+        for (axis, expected) in centre.into_iter().enumerate() {
+            assert!((cap["centroid"][axis].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-6, "{cap}");
+        }
+    }
+}
+
 /// A 200 x 100 plate (2 mm, K 0.5, R 1) with a hole cut through it, the hole's corners drawn in
 /// turn (lines between them).
 fn plate_with_a_hole(s: &mut Session, corners: &[[f64; 2]]) {
@@ -14061,6 +14103,25 @@ fn redefining_a_rolled_back_unfold_does_not_move_its_fixed_point_to_another_shee
     let second = s.doc.features.len() - 2;
     run(&mut s, "timeline.roll_to", json!({"position": second}));
     run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
+}
+
+/// A rule's bare lengths are in the design's unit, as the Sheet Metal Rules dialog saves them: in
+/// an inch design a thickness of 0.05 makes a 0.05 in (1.27 mm) sheet, not a 0.05 mm one. The
+/// K-factor has no unit and stays as typed.
+#[test]
+fn a_rules_bare_lengths_are_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let reply = run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 0.05, "bend_radius": "0.06", "k_factor": 0.4, "active": true}));
+    assert_eq!(
+        (&reply["rule"]["thickness"], &reply["rule"]["bend_radius"], &reply["rule"]["k_factor"]),
+        (&json!("0.05 in"), &json!("0.06 in"), &json!("0.4"))
+    );
+    assert!((reply["values"]["thickness"].as_f64().unwrap_or(f64::NAN) - 1.27).abs() < 1e-9, "{reply}");
+    assert!((reply["values"]["bend_radius"].as_f64().unwrap_or(f64::NAN) - 1.524).abs() < 1e-9, "{reply}");
+    base(&mut s, 100.0, 60.0);
+    let v = volume(&mut s);
+    assert!((v - 100.0 * 60.0 * 1.27).abs() < 1e-3, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
 }
 
 /// #31196: a design 0.62.0 saved with an outward return reaching the wall beside opens as it was
