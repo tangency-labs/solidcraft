@@ -34,18 +34,25 @@ pub struct DockOpenParams {
 /// The longest command name `app.dock.run` passes on.
 pub const MAX_COMMAND: usize = 128;
 
-/// `app.dock.run`: run one of the inside app's own commands, as its control channel would.
+/// `app.dock.run`: run one of the inside app's own commands, from its catalogue
+/// (`app.dock.commands`), as its own buttons and scripts run it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DockRunParams {
-    /// A method of the inside app's control channel (FieldCraft: `engine.execute`, `job.status`,
-    /// `ui.inspect`).
+    /// The command's name in the inside app's catalogue (FieldCraft: `mesh.tet.generate`,
+    /// `solve.run`).
     pub command: String,
     /// Its parameters. Default: none.
     #[serde(default)]
     pub params: Option<serde_json::Value>,
 }
+
+/// `app.dock.commands`: the inside app's catalogue of commands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DockCommandsParams {}
 
 /// `app.dock.close`: close the app open inside this window.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -78,4 +85,9 @@ pub struct DockReply {
     /// From the window: the inside app's reply to the command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// From the window: the inside app's catalogue (`app.dock.commands`): each command's name,
+    /// title, description, parameter and result schemas, effect, whether it is long, and whether it
+    /// can run now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<serde_json::Value>,
 }

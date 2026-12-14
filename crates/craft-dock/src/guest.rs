@@ -5,18 +5,20 @@
 //! on its own), adds each to the host, and for each frame draws into a free one and tells the host
 //! it is ready. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::envelope::{Envelope, Failure};
+use crate::commands::{self, COMMANDS, Catalogue, CommandSpec, Origin};
+use crate::envelope::{BAD_PARAMS, Class, Envelope, Failure, Progress};
 use crate::input::Translator;
 use crate::protocol::{
-    AdapterId, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest,
-    LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, Run, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS,
-    TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
+    AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
+    HelloFields, HostNote, HostRequest, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
+    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -53,11 +55,20 @@ pub enum GuestEvent {
     PartPlaced(Role),
     /// The host no longer shows part `role` on its own: draw it inside the panel again.
     PartRemoved(Role),
-    /// Run command `command` with `params` and answer with [`Guest::ran`] (feature `commands`).
+    /// Run command `command` of the app's catalogue with `params` and answer with [`Guest::ran`]
+    /// (feature `commands`).
     Run {
         req: u64,
         command: String,
         params: Value,
+        origin: Option<Origin>,
+    },
+    /// The host's catalogue, or its new revision (feature `commands`).
+    HostCatalogue(Catalogue),
+    /// The host's answer to the app's run `ticket` ([`Guest::run_on_host`]).
+    HostAnswer {
+        ticket: u64,
+        result: std::result::Result<Value, Failure>,
     },
     /// The host named its design as the geometry, or closed it; answer an opened or changed one with
     /// [`Guest::design_answer`] (feature `design`).
@@ -76,6 +87,8 @@ pub enum GuestEvent {
     /// The host no longer wants the answer to request `req`: one not handed to the app yet is
     /// answered [`Guest::cancelled`].
     Cancel(u64),
+    /// The same for a run of the app's commands, which the app stops when it has it already.
+    CancelRun(u64),
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -157,8 +170,18 @@ struct FocusAndKeys {
     keys_to: Surface,
 }
 
+/// What a request the guest sent was, so its answer reaches whatever asked.
+#[derive(Clone, Copy, Debug)]
+enum Asked {
+    Hello,
+    /// The host's catalogue.
+    HostList,
+    /// The app's run of a host's command, by the ticket the app holds.
+    HostRun(u64),
+}
+
 pub struct Guest {
-    peer: Peer<Shared, ()>,
+    peer: Peer<Shared, Asked>,
     /// What goes to the host in the order the GPU finishes it: frames once drawn, and the removal of
     /// textures after the frames drawn into them.
     gpu_waiter: mpsc::Sender<Queued>,
@@ -190,6 +213,12 @@ pub struct Guest {
     closed: bool,
     /// The host's end of the channel closed (it exited or crashed), as opposed to a `session.close`.
     host_gone: bool,
+    /// The app's catalogue, which `commands.list` answers (feature `commands`).
+    catalogue: Catalogue,
+    /// The newest progress on each of the host's runs not sent yet (sent at the session's pace).
+    progress: HashMap<u64, Progress>,
+    /// The host's runs of the app's commands not answered yet.
+    runs: std::collections::HashSet<u64>,
 }
 
 impl Guest {
@@ -233,7 +262,7 @@ impl Guest {
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
         let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
-        let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), (), &hello, || rx.recv().ok())?;
+        let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
@@ -264,8 +293,12 @@ impl Guest {
             focus: FocusAndKeys::default(),
             closed: false,
             host_gone: false,
+            catalogue: Catalogue::default(),
+            progress: HashMap::new(),
+            runs: std::collections::HashSet::new(),
         };
         guest.new_pool(Surface::Panel, false)?;
+        guest.list_host_commands()?;
         Ok(guest)
     }
 
@@ -340,7 +373,7 @@ impl Guest {
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Received::Closed("the channel's reader stopped".into())),
         };
         while let Some(received) = next {
-            if let Some(inbound) = self.peer.receive::<HostRequest, HostNote, Fd>(received) {
+            if let Some(inbound) = self.peer.receive::<AnyHostRequest, AnyHostNote, Fd>(received) {
                 self.take(&mut events, inbound);
             }
             if self.closed {
@@ -351,9 +384,19 @@ impl Guest {
         events
     }
 
-    fn take(&mut self, events: &mut Vec<GuestEvent>, inbound: Inbound<HostRequest, HostNote, (), Fd>) {
+    fn take(&mut self, events: &mut Vec<GuestEvent>, inbound: Inbound<AnyHostRequest, AnyHostNote, Asked, Fd>) {
         match inbound {
-            Inbound::Request { req, request } => events.push(match request {
+            Inbound::Request { req, request: AnyHostRequest::Commands(commands::Request::List(Empty {})) } => {
+                let catalogue = serde_json::to_value(&self.catalogue).map_err(|e| Failure::new(Class::Defect, BAD_PARAMS, e.to_string()));
+                if let Err(e) = self.answer(req, catalogue) {
+                    log::info!("the host's commands.list was not answered: {e}");
+                }
+            }
+            Inbound::Request { req, request: AnyHostRequest::Commands(commands::Request::Run(run)) } => {
+                self.runs.insert(req);
+                events.push(GuestEvent::Run { req, command: run.name, params: run.params, origin: run.origin });
+            }
+            Inbound::Request { req, request: AnyHostRequest::Base(request) } => events.push(match request {
                 HostRequest::Save(Empty {}) => GuestEvent::Save { req },
                 HostRequest::DesignOpen(DesignOpen { path, name, bodies }) => {
                     GuestEvent::Design(crate::design::DesignRequest::Opened { req, path, name, bodies })
@@ -361,19 +404,36 @@ impl Guest {
                 HostRequest::DesignChange(DesignChange { path, bodies }) => {
                     GuestEvent::Design(crate::design::DesignRequest::Changed { req, path, bodies })
                 }
-                HostRequest::Run(Run { name, params }) => GuestEvent::Run { req, command: name, params },
                 HostRequest::LookSet(LookSet { look }) => GuestEvent::Look { req, look },
             }),
-            Inbound::Note(note, _) => self.take_note(events, note),
+            Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
+            Inbound::Note(AnyHostNote::Commands(commands::Note::Changed(_)), _) => {
+                if let Err(e) = self.list_host_commands() {
+                    log::info!("the host's new catalogue was not asked for: {e}");
+                }
+            }
+            Inbound::Cancel(req) if self.runs.contains(&req) => events.push(GuestEvent::CancelRun(req)),
             Inbound::Cancel(req) => events.push(GuestEvent::Cancel(req)),
-            // The guest's own requests (its hello) are answered at once.
-            Inbound::Response { .. } | Inbound::Progress(_) | Inbound::Hello { .. } => {}
+            Inbound::Response { kind: Asked::HostList, outcome, .. } => {
+                match outcome.and_then(|result| serde_json::from_value(result).map_err(|e| Failure::new(Class::Defect, BAD_PARAMS, e.to_string()))) {
+                    Ok(catalogue) => events.push(GuestEvent::HostCatalogue(catalogue)),
+                    Err(failure) => log::warn!("the host's catalogue: {failure}"),
+                }
+            }
+            Inbound::Response { kind: Asked::HostRun(ticket), outcome, .. } => events.push(GuestEvent::HostAnswer { ticket, result: outcome }),
+            // Progress on the app's runs of the host's commands is not shown; the answer is.
+            Inbound::Response { kind: Asked::Hello, .. } | Inbound::Progress(_) | Inbound::Hello { .. } => {}
             Inbound::Close { req } => {
                 self.close_request = Some(req);
                 self.close(events);
             }
-            Inbound::Ended { reason, .. } => {
+            Inbound::Ended { reason, unanswered } => {
                 log::info!("the session ended: {reason}");
+                for (_, asked) in unanswered {
+                    if let Asked::HostRun(ticket) = asked {
+                        events.push(GuestEvent::HostAnswer { ticket, result: Err(session::ended(&reason)) });
+                    }
+                }
                 self.host_gone = true;
                 self.close(events);
             }
@@ -492,6 +552,8 @@ impl Guest {
 
     /// Answer the host's open request `req`; one answered already (cancelled) is not answered again.
     fn answer(&mut self, req: u64, outcome: std::result::Result<Value, Failure>) -> Result<()> {
+        self.runs.remove(&req);
+        self.progress.remove(&req);
         if !self.peer.answer(req, outcome)? {
             log::warn!("request {req} is not open: its answer is dropped");
         }
@@ -694,6 +756,46 @@ impl Guest {
     /// Tell the host whether the app took its look, request `req`, or why not.
     pub fn look_taken(&mut self, req: u64, result: std::result::Result<(), Failure>) -> Result<()> {
         self.answer(req, result.map(|()| serde_json::json!({})))
+    }
+
+    /// Ask for the host's catalogue, when the session agreed `commands`.
+    fn list_host_commands(&mut self) -> Result<()> {
+        if self.speaks(COMMANDS) {
+            self.peer.request(Asked::HostList, &commands::Request::List(Empty {}), None)?;
+        }
+        Ok(())
+    }
+
+    /// The app's catalogue as it is now: the host is told when it changed (`commands.changed`).
+    pub fn publish_catalogue(&mut self, commands: Vec<CommandSpec>) -> Result<()> {
+        if let Some(revision) = self.catalogue.publish(commands) {
+            self.peer.note(&commands::Note::Changed(commands::Changed { revision }), Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// How far the host's run `progress.req` is: the newest is sent at the session's pace
+    /// ([`Guest::flush_progress`]).
+    pub fn progress(&mut self, progress: Progress) {
+        self.progress.insert(progress.req, progress);
+    }
+
+    /// Send the progress that is due; what is not stays for a later call. Progress on a run
+    /// answered meanwhile is dropped.
+    pub fn flush_progress(&mut self) -> Result<()> {
+        let pending: Vec<Progress> = self.progress.values().cloned().collect();
+        for progress in pending {
+            if self.peer.progress(&progress)? || !self.peer.awaits(progress.req) {
+                self.progress.remove(&progress.req);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the host's command per `run`, for the app's `ticket`: the answer is
+    /// [`GuestEvent::HostAnswer`].
+    pub fn run_on_host(&mut self, ticket: u64, run: commands::Run) -> Result<()> {
+        self.peer.request(Asked::HostRun(ticket), &commands::Request::Run(run), None).map(|_| ())
     }
 
     /// Answer look request `req`, which a newer look replaced before the app took it.

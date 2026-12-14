@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::commands::{self, Catalogue, CommandSpec, Origin};
 use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
-    ALL, AdapterId, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen, Display, FrameNext, FrameReady,
-    GuestNote, GuestRequest, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced, PartRemoved, Resize, Role,
-    Run, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet, ViewState, WelcomeFields,
-    fields_of, read_fields,
+    ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
+    Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced,
+    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet,
+    ViewState, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
@@ -83,6 +84,26 @@ pub enum HostEvent {
     Copied(String),
     /// How far the guest is with one of the host's requests.
     Progress(Progress),
+    /// The guest's answer to [`Host::list_commands`] request `req`: its catalogue (feature
+    /// `commands`).
+    Catalogue {
+        req: u64,
+        result: std::result::Result<Catalogue, Failure>,
+    },
+    /// The guest's catalogue changed: list it again when it is needed.
+    CommandsChanged {
+        revision: u32,
+    },
+    /// The guest runs `name`, one of the commands of the host's catalogue ([`Host::set_catalogue`],
+    /// which has checked it is there and enabled): run it and answer with [`Host::answer_run`].
+    RunRequested {
+        req: u64,
+        name: String,
+        params: Value,
+        origin: Option<Origin>,
+    },
+    /// The guest no longer wants the answer to run `req`: stop it, and answer it once.
+    RunCancelled(u64),
 }
 
 /// The frame currently on show.
@@ -147,6 +168,7 @@ enum Asked {
     Run,
     Look,
     Close,
+    List,
 }
 
 /// How long a guest has to exit after `session.close` before it is killed.
@@ -211,6 +233,8 @@ pub struct Host {
     focus_sent: bool,
     /// The modifiers held, as the host's input last said.
     modifiers: egui::Modifiers,
+    /// The commands the host lets the guest run (feature `commands`).
+    catalogue: Catalogue,
 }
 
 impl Host {
@@ -274,6 +298,7 @@ impl Host {
             focused: HashSet::new(),
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
+            catalogue: Catalogue::default(),
         })
     }
 
@@ -286,20 +311,21 @@ impl Host {
         }
         while self.exited.is_none() {
             let Ok(received) = self.rx.try_recv() else { break };
-            if let Some(inbound) = self.peer.receive::<GuestRequest, GuestNote, Fd>(received) {
+            if let Some(inbound) = self.peer.receive::<AnyGuestRequest, AnyGuestNote, Fd>(received) {
                 self.take(&mut events, inbound);
             }
         }
         events
     }
 
-    fn take(&mut self, events: &mut Vec<HostEvent>, inbound: Inbound<GuestRequest, GuestNote, Asked, Fd>) {
+    fn take(&mut self, events: &mut Vec<HostEvent>, inbound: Inbound<AnyGuestRequest, AnyGuestNote, Asked, Fd>) {
         match inbound {
             Inbound::Hello { req, hello } => self.hello(events, req, hello),
-            Inbound::Request { request, .. } => match request {},
+            Inbound::Request { req, request: AnyGuestRequest::Commands(request) } => self.guest_command(events, req, request),
             Inbound::Response { req, kind, cancelled, outcome } => {
-                // The answer to a request the host withdrew itself is nobody's news.
-                if cancelled && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
+                // A design the host replaced itself (a newer design.change) is nobody's news; a run
+                // its caller cancelled is answered to the caller.
+                if cancelled && kind == Asked::Design && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
                     return;
                 }
                 match answered(req, kind, outcome) {
@@ -310,9 +336,12 @@ impl Host {
                     }
                 }
             }
-            Inbound::Note(note, fds) => self.take_note(events, note, fds),
-            // The host answers the guest's requests at once: there is nothing left to stop.
-            Inbound::Cancel(req) => log::debug!("the guest cancelled request {req}, already answered"),
+            Inbound::Note(AnyGuestNote::Base(note), fds) => self.take_note(events, note, fds),
+            Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
+                events.push(HostEvent::CommandsChanged { revision: changed.revision });
+            }
+            // Only a run of the host's commands is answered later; the rest are answered at once.
+            Inbound::Cancel(req) => events.push(HostEvent::RunCancelled(req)),
             Inbound::Progress(progress) => events.push(HostEvent::Progress(progress)),
             Inbound::Close { req } => {
                 if let Err(e) = self.peer.answer(req, Err(Failure::unknown_method(session::CLOSE))) {
@@ -375,6 +404,26 @@ impl Host {
             self.send_resize();
         }
         events.push(HostEvent::Connected { app: hello.app, tool_sets });
+    }
+
+    /// The guest lists the host's commands, or runs one.
+    fn guest_command(&mut self, events: &mut Vec<HostEvent>, req: u64, request: commands::Request) {
+        let answer = match request {
+            commands::Request::List(Empty {}) => {
+                serde_json::to_value(&self.catalogue).map_err(|e| Failure::new(Class::Defect, crate::envelope::BAD_PARAMS, e.to_string()))
+            }
+            commands::Request::Run(run) => match self.catalogue.check(&run.name) {
+                Ok(()) => {
+                    events.push(HostEvent::RunRequested { req, name: run.name, params: run.params, origin: run.origin });
+                    return;
+                }
+                Err(failure) => Err(failure),
+            },
+        };
+        if let Err(e) = self.peer.answer(req, answer) {
+            let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
+            self.take(events, ended);
+        }
     }
 
     fn take_note(&mut self, events: &mut Vec<HostEvent>, note: GuestNote, fds: Vec<Fd>) {
@@ -729,7 +778,48 @@ impl Host {
         if self.is_connected() && !self.speaks(COMMANDS) {
             return Err(Error("this version of the guest cannot run commands from the host".into()));
         }
-        self.peer.request(Asked::Run, &HostRequest::Run(Run { name: command.to_owned(), params }), timeout)
+        let run = commands::Run { name: command.to_owned(), params, origin: None };
+        self.peer.request(Asked::Run, &commands::Request::Run(run), timeout)
+    }
+
+    /// Ask for the guest's catalogue (feature `commands`): its answer is [`HostEvent::Catalogue`]
+    /// for the returned request.
+    pub fn list_commands(&mut self, timeout: Option<Duration>) -> Result<u64> {
+        if self.is_connected() && !self.speaks(COMMANDS) {
+            return Err(Error("this version of the guest has no catalogue".into()));
+        }
+        self.peer.request(Asked::List, &commands::Request::List(Empty {}), timeout)
+    }
+
+    /// Stop the guest's work on request `req` (`core.cancel`): it still answers, with its result or
+    /// as cancelled.
+    pub fn cancel(&mut self, req: u64) -> Result<bool> {
+        self.peer.cancel(req)
+    }
+
+    /// The commands the host lets the guest run, as they are now: the guest is told when they
+    /// change (`commands.changed`). Cheap to call every frame.
+    pub fn set_catalogue(&mut self, commands: Vec<CommandSpec>) {
+        if let Some(revision) = self.catalogue.publish(commands) {
+            self.note_quietly_commands(commands::Note::Changed(commands::Changed { revision }));
+        }
+    }
+
+    /// Answer the guest's run `req` ([`HostEvent::RunRequested`]) with the command's reply or its
+    /// failure. Returns whether it was still open (a cancelled run answered already is not).
+    pub fn answer_run(&mut self, req: u64, result: std::result::Result<Value, Failure>) -> Result<bool> {
+        self.peer.answer(req, result)
+    }
+
+    /// Say how far the guest's run `req` is (`core.progress`), in the command's own unit.
+    pub fn progress(&mut self, req: u64, done: f64, total: Option<f64>, message: Option<String>) -> Result<bool> {
+        self.peer.progress(&Progress { req, done, total, message })
+    }
+
+    fn note_quietly_commands(&mut self, note: commands::Note) {
+        if let Err(e) = self.peer.note(&note, Vec::new()) {
+            log::info!("{} was not sent: {e}", session::Message::name(&note));
+        }
     }
 
     /// Name the host's design file as the guest's geometry (feature `design`): `design.open` the
@@ -866,6 +956,7 @@ fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>)
         Asked::Design => Some(HostEvent::Design { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
         Asked::Run => Some(HostEvent::Ran { req, result: outcome }),
         Asked::Look => Some(HostEvent::LookTaken { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::List => Some(HostEvent::Catalogue { req, result: read::<Catalogue>(kind, outcome)? }),
         Asked::Close => {
             // The guest exits after its answer; a refusal is only for the log.
             if let Err(failure) = read::<Empty>(kind, outcome)? {
