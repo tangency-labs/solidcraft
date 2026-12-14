@@ -12833,19 +12833,29 @@ fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
     let cavity =
         13.0 * (56.0 * 32.0 - corner_loss * 16.0) - 56.0 * (4.0 + extra * extra / (2.0 * sqrt2));
 
-    let o = order(&b);
-    let top = face(&b, &o, |bx| bx.min.z > 14.999);
-    shell(&b, &o, &[top], -2.0).unwrap();
+    let rotated = b.copy().unwrap();
+    let turn =
+        crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4).unwrap();
+    rotated.transform(&turn).unwrap();
     let want = outer - cavity;
-    let got = volume(&b);
-    assert!(rel(got, want) < 1e-9, "{got} for {want}");
-    // The cavity has the rounded rectangle's six sides and two extra front bevels.
-    // Its two additional front seams add four vertices and six edges to a rounded prism.
-    assert_eq!(b.counts().unwrap(), [24, 59, 38]);
+    for (body, placement) in [(&b, "axis-aligned"), (&rotated, "45 degrees about Z")] {
+        let o = order(body);
+        let top = face(body, &o, |bx| bx.min.z > 14.999);
+        shell(body, &o, &[top], -2.0).unwrap_or_else(|err| panic!("{placement}: {err:?}"));
+        let got = volume(body);
+        assert!(rel(got, want) < 1e-9, "{placement}: {got} for {want}");
+        // The cavity has the rounded rectangle's six sides and two extra front bevels.
+        // Its two additional front seams add four vertices and six edges to a rounded prism.
+        assert_eq!(body.counts().unwrap(), [24, 59, 38], "{placement}");
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{placement}");
+        assert!(body.is_manifold_solid().unwrap(), "{placement}");
+        assert_eq!(
+            body.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{placement}"
+        );
+    }
     let (record, _) = b.to_record().unwrap();
-    assert_eq!(record.shells.len(), 1);
-    assert!(b.is_manifold_solid().unwrap());
-    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 
     // At x = 2 the front bevel's inset runs from the inner floor to the first
     // bevel's inset. Both faces beside that new edge are analytic planes.
