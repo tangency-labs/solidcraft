@@ -35,6 +35,12 @@
 //! - **Faces**: between two flat, parallel faces the view sees edge-on, which a fillet that takes
 //!   their corners leaves measured. An outside cylinder or sphere can bound it at its tangent
 //!   square to the direction measured: an overall size to a round extreme.
+//! - **Pitch**: a pitch circle's radius or diameter, its PCD (a centre circle of the drawing, by id).
+//! - **Centres**: between two ends ([`CentreEnd`]), each a centre mark's centre, a centre line or
+//!   one of its ends, a pitch circle's centre (each of the drawing's, by id), a model point or a
+//!   straight model edge. Between points it reads as a linear one does; to a line, square to it, as
+//!   the view shows it; between two lines, only when they are parallel. A centre annotation deleted
+//!   since leaves it lost, as a pitch dimension is, until an undo brings the annotation back.
 //!
 //! A reference names its body, the feature that made the body (so a suppressed feature can be told
 //! from a deleted one) and its occurrence path (so a part placed twice has a dimension on each copy).
@@ -72,6 +78,7 @@
 //! refuse a pick that doesn't name one thing.
 
 use cad_geom::det::DetMath;
+use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -420,6 +427,60 @@ pub enum DimensionKind {
     /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
     /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
+    /// The distance between ends `a` and `b`, where either may be a centre annotation of the
+    /// drawing on the same view ([`CentreEnd`]): as `Linear` between two points; square to a line,
+    /// `aligned` and `projected`, when either is one ([`check_centres`]).
+    Centres { a: CentreEnd, b: CentreEnd, direction: LinearDirection, reading: Reading },
+}
+
+/// One end of a dimension between centres ([`DimensionKind::Centres`]): a centre annotation of the
+/// drawing by its id, found again through its own model references each time, or a model point or
+/// straight edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentreEnd {
+    /// A centre mark's centre.
+    Mark(#[serde(with = "crate::ids")] u64),
+    /// One of a centre line's own ends, `end` 0 for `a` and 1 for `b`: its point, not where its
+    /// overshoot ends.
+    LineEnd {
+        #[serde(with = "crate::ids")]
+        line: u64,
+        end: u8,
+    },
+    /// A centre line, measured square to it.
+    Line(#[serde(with = "crate::ids")] u64),
+    /// A pitch circle's centre.
+    Circle(#[serde(with = "crate::ids")] u64),
+    /// A model point, as a linear dimension's corner.
+    Point(ModelPoint),
+    /// A straight model edge as the line it lies on, measured square to it.
+    Edge(ModelEdge),
+}
+
+impl CentreEnd {
+    /// Whether it is a line, which a distance is measured square to.
+    pub fn is_line(&self) -> bool {
+        matches!(self, CentreEnd::Line(_) | CentreEnd::Edge(_))
+    }
+
+    /// Its model references: a model point's or edge's. A centre annotation's are the annotation's.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        match self {
+            CentreEnd::Point(point) => point.references(),
+            CentreEnd::Edge(edge) => vec![Reference::Edge(edge)],
+            CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => Vec::new(),
+        }
+    }
+}
+
+/// The rule of a dimension between centres beyond a linear one's: to a line it is measured square to
+/// it as the view shows it, so `aligned` and `projected`.
+pub fn check_centres(a: &CentreEnd, b: &CentreEnd, direction: LinearDirection, reading: Reading) -> Result<()> {
+    let square = direction == LinearDirection::Aligned && reading == Reading::Projected;
+    require(square || !(a.is_line() || b.is_line()), || {
+        "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`".into()
+    })
 }
 
 impl DimensionKind {
@@ -439,6 +500,7 @@ impl DimensionKind {
             DimensionKind::Faces { a, b, .. } => vec![Reference::Face(a), Reference::Face(b)],
             // It names a record of the drawing; the circle's holes are the circle's references.
             DimensionKind::Pitch { .. } => Vec::new(),
+            DimensionKind::Centres { a, b, .. } => a.references().into_iter().chain(b.references()).collect(),
         }
     }
 
@@ -538,6 +600,13 @@ impl Drawing {
                 let elsewhere = self.centre_circle(*circle).is_some_and(|c| c.view != d.view);
                 require(!elsewhere, || format!("pitch circle {} is on another view", ids::encode(*circle)))?;
             }
+            DimensionKind::Centres { a, b, direction, reading } => {
+                self.check_centre_end(a, d.view)?;
+                self.check_centre_end(b, d.view)?;
+                require(a != b, || "it names one end twice".into())?;
+                check_direction(*direction, *reading)?;
+                check_centres(a, b, *direction, *reading)?;
+            }
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
                 points.iter().try_for_each(check_point)?;
@@ -594,6 +663,23 @@ impl Drawing {
             Some(text) => check_text(text, "the text shown instead of its number"),
             None => Ok(()),
         }
+    }
+
+    /// A dimension's end on view `view`: a model reference by its rules, a centre annotation on the
+    /// same view. One deleted since is no fault, as a pitch circle isn't ([`DimensionKind::Pitch`]).
+    fn check_centre_end(&self, end: &CentreEnd, view: u64) -> Result<()> {
+        let (on, named, id) = match end {
+            CentreEnd::Point(point) => return check_point(point),
+            CentreEnd::Edge(edge) => return check_edge(edge),
+            CentreEnd::Mark(id) => (self.centre_mark(*id).map(|m| m.view), "centre mark", id),
+            CentreEnd::LineEnd { line, end } => {
+                require(usize::from(*end) < super::centre_line::ENDS.len(), || "a centre line's end is 0 (`a`) or 1 (`b`)".into())?;
+                (self.centre_line(*line).map(|l| l.view), "centre line", line)
+            }
+            CentreEnd::Line(id) => (self.centre_line(*id).map(|l| l.view), "centre line", id),
+            CentreEnd::Circle(id) => (self.centre_circle(*id).map(|c| c.view), "pitch circle", id),
+        };
+        require(on.is_none_or(|on| on == view), || format!("{named} {} is on another view", ids::encode(*id)))
     }
 }
 
@@ -1833,6 +1919,35 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     results().find_map(|r| r.error.clone()).map_or(Status::lost(lost), Status::Failed)
 }
 
+/// One end of a dimension between centres as the model has it now ([`Lookup::centre_end`]).
+enum Ended {
+    /// A point, whether it is the model's own (not met only on paper), and whether exact history
+    /// found it.
+    At { at: Vec3, in_3d: bool, exact: bool },
+    /// A line through two points, and whether exact history found it.
+    Along { line: [Vec3; 2], exact: bool },
+}
+
+impl Ended {
+    fn exact(&self) -> bool {
+        match self {
+            Ended::At { exact, .. } | Ended::Along { exact, .. } => *exact,
+        }
+    }
+}
+
+/// Why a distance square to a line can't be read, as a dimension's status.
+fn no_foot(why: NoFoot) -> Status {
+    Status::Unmeasurable(
+        match why {
+            NoFoot::NotFinite => "the ends lie too far out to measure between",
+            NoFoot::EndOn(_) => "a line is seen end on",
+            NoFoot::NotParallel => "the lines aren't parallel: dimension the angle between them",
+        }
+        .into(),
+    )
+}
+
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
@@ -1920,6 +2035,33 @@ impl<'a> Lookup<'a> {
                 let value = if *diameter { 2.0 * radius } else { radius };
                 Ok(Found::new(Measured { value, foreshortened: false }, points.to_vec(), exact))
             }
+            DimensionKind::Centres { a, b, direction, reading } => {
+                let (a, b) = (self.centre_end(drawing, a, basis)?, self.centre_end(drawing, b, basis)?);
+                let exact = a.exact() && b.exact();
+                let flat = |line: [Vec3; 2]| line.map(|p| basis.to_local(p));
+                // To a line: its point square to the other end, kept at the line's depth.
+                let on = |line: [Vec3; 2], t: f64| line[0] + (line[1] - line[0]) * t;
+                let tol = solidcraft_geom::LINEAR_TOL;
+                let square = |at: Vec3, line: [Vec3; 2]| foot(basis.to_local(at), flat(line), tol).map(|t| on(line, t)).map_err(no_foot);
+                // Two points, and whether both are the model's own, not met only on paper.
+                let ([from, to], in_3d) = match (a, b) {
+                    (Ended::At { at: p, in_3d: p_3d, .. }, Ended::At { at: q, in_3d: q_3d, .. }) => ([p, q], Some(p_3d && q_3d)),
+                    (Ended::At { at, .. }, Ended::Along { line, .. }) => ([at, square(at, line)?], None),
+                    (Ended::Along { line, .. }, Ended::At { at, .. }) => ([square(at, line)?, at], None),
+                    (Ended::Along { line: first, .. }, Ended::Along { line: second, .. }) => {
+                        let t = parallel_foot(flat(first), flat(second), tol).map_err(no_foot)?;
+                        ([on(first, 0.5), on(second, t)], None)
+                    }
+                };
+                if *reading == Reading::True && in_3d != Some(true) {
+                    return Err(Status::Unmeasurable("a true length needs two 3D points".into()));
+                }
+                let mut measured = measure::linear(basis, from, to, *direction, *reading).map_err(unmeasurable)?;
+                // Square to a line is read as the view shows it, never as a longer true length.
+                let out_of_plane = measured.foreshortened;
+                measured.foreshortened = in_3d.is_some_and(|in_3d| out_of_plane || !in_3d);
+                Ok(Found::new(measured, vec![from, to], exact))
+            }
             DimensionKind::Chain { points, direction } => {
                 let found = points.iter().map(|p| self.point(p, Some(basis))).collect::<std::result::Result<Vec<_>, _>>()?;
                 let exact = found.iter().all(|p| p.exact);
@@ -1967,6 +2109,45 @@ impl<'a> Lookup<'a> {
             DimensionKind::Silhouettes { a, b, direction } => self.silhouettes(a, b, *direction, basis),
             DimensionKind::Faces { a, b, direction } => self.faces(a, b, *direction, basis),
         }
+    }
+
+    /// End `end` of a dimension of `drawing` on the view through `basis`: a centre annotation read
+    /// through its own references, as the sheet draws it, or a model point or edge, as `Linear` and
+    /// `Angle` read them. An annotation deleted since is lost, by its id.
+    fn centre_end(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<Ended, Status> {
+        let gone = |named: &str, id: u64| Status::lost(format!("{named} `{}` no longer exists", ids::encode(id)));
+        Ok(match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id).ok_or_else(|| gone("centre mark", *id))?;
+                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
+                Ended::At { at: centre, in_3d: true, exact }
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id).ok_or_else(|| gone("centre line", *id))?;
+                let (ends, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
+                let at = ends.get(usize::from(*end)).copied().ok_or_else(|| Status::Unmeasurable("a centre line has two ends".into()))?;
+                // A line between edges lies in the view's plane: its ends are met only on paper.
+                Ended::At { at, in_3d: matches!(line.runs, super::centre_line::LineEnds::Points { .. }), exact }
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id).ok_or_else(|| gone("centre line", *id))?;
+                let (line, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
+                Ended::Along { line, exact }
+            }
+            CentreEnd::Circle(id) => {
+                let circle = drawing.centre_circle(*id).ok_or_else(|| gone("pitch circle", *id))?;
+                let (_, [centre, ..], exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                Ended::At { at: centre, in_3d: true, exact }
+            }
+            CentreEnd::Point(point) => {
+                let found = self.point(point, Some(basis))?;
+                Ended::At { at: found.at, in_3d: found.in_3d, exact: found.exact }
+            }
+            CentreEnd::Edge(edge) => {
+                let (line, exact) = self.line(edge, basis)?;
+                Ended::Along { line, exact }
+            }
+        })
     }
 
     /// The body a reference names, as the model has it now: its index, and the frame its geometry
@@ -2790,9 +2971,11 @@ fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
             Some(LabelKind::Diameter)
         }
         DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
-        DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
-            Some(LabelKind::Length)
-        }
+        DimensionKind::Linear { .. }
+        | DimensionKind::Length { .. }
+        | DimensionKind::Silhouettes { .. }
+        | DimensionKind::Faces { .. }
+        | DimensionKind::Centres { .. } => Some(LabelKind::Length),
     }
 }
 

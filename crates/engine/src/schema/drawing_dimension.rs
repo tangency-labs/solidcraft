@@ -349,6 +349,24 @@ fn deserialize_path<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Erro
     path(Some(&Value::deserialize(d)?)).map_err(D::Error::custom)
 }
 
+/// One end of a dimension between centres, as `drawing.dimension.add` takes it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentreEndParam {
+    /// A centre mark's centre, by the mark's id.
+    Mark(super::drawing_centre_mark::MarkId),
+    /// One of a centre line's own ends: `a` or `b`, as `drawing.center_line.edit` names them.
+    LineEnd { line: super::drawing_centre_line::LineId, end: String },
+    /// A centre line, by its id: measured square to it.
+    Line(super::drawing_centre_line::LineId),
+    /// A pitch circle's centre, by the circle's id.
+    Circle(super::drawing_centre_circle::CircleId),
+    /// A model point, as a linear dimension's corner.
+    Point(CornerParam),
+    /// A straight model edge, measured square to the line it lies on.
+    Edge(EdgeParam),
+}
+
 /// What a dimension measures, as `drawing.dimension.add` takes it: the saved record's kinds, with
 /// picks for its names.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -407,6 +425,22 @@ pub enum KindParam {
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "bool")]
         diameter: Option<bool>,
+    },
+    /// The distance between two ends, where either may be a centre mark, a centre line or its end,
+    /// or a pitch circle's centre, of the same view, by id. It follows the model through them, and
+    /// is lost while one is deleted. To a line (a centre line or a straight edge) it is square to
+    /// the line, so only `aligned` and `projected`; two lines must be parallel.
+    Centres {
+        a: CentreEndParam,
+        b: CentreEndParam,
+        /// As a linear dimension's; `aligned` (the default) is from `a` to `b`, or square to a line.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+        /// As a linear dimension's.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        reading: Option<Reading>,
     },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.

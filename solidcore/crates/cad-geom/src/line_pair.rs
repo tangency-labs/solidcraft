@@ -1,7 +1,9 @@
 //! Two straight edges in the plane and the centre line between them: the line midway between two
 //! parallel edges, or the line that halves the angle between two edges that meet (or would meet if
 //! carried on), over the length both edges share along it. A drawing's centre line between two
-//! edges is built from it.
+//! edges is built from it. Also the distance square to a line: a point's foot on it, and the foot
+//! of one parallel line's middle on the other, which a drawing's dimension to a centre line reads,
+//! and where two lines cross, a centre mark's centre.
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -40,7 +42,7 @@ pub fn centre_between(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<[Vec2; 2],
     let (ub, lb) = direction(b, tol).map_err(|why| why.unwrap_or(NoCentre::EndOn(1)))?;
     let (mid_a, mid_b) = (middle(a), middle(b));
     let sin = ua.cross(ub);
-    if sin.abs() * la.max(lb) <= tol {
+    if parallel(sin, la, lb, tol) {
         // Parallel: both directions the same way, and the line through the point midway between
         // the edges' middles.
         let ub = if ua.dot(ub) < 0.0 { ub * -1.0 } else { ub };
@@ -63,6 +65,87 @@ pub fn centre_between(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<[Vec2; 2],
         .normalized()
         .ok_or(NoCentre::OneLine)?;
     clip(crossing, along, a, b, tol)
+}
+
+/// Why no distance square to a line can be read ([`foot`], [`parallel_foot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoFoot {
+    /// A point or the tolerance isn't a finite number, the tolerance is negative, or the answer
+    /// would reach past what an `f64` holds.
+    NotFinite,
+    /// Line `.0` (0 for the first, 1 for the second) is no longer than the tolerance: it is seen
+    /// end on.
+    EndOn(usize),
+    /// The lines aren't parallel, so no one distance lies square to both.
+    NotParallel,
+}
+
+/// Where the foot of `point` on the line through `line`'s two points is: the fraction of the way
+/// from its first point to its second. The line runs on past both, so any number may come back.
+pub fn foot(point: Vec2, line: [Vec2; 2], tol: f64) -> Result<f64, NoFoot> {
+    if !(point.is_finite() && line.iter().all(|p| p.is_finite()) && tol.is_finite() && tol >= 0.0) {
+        return Err(NoFoot::NotFinite);
+    }
+    let (along, len) = direction(line, tol).map_err(|why| no_foot(why, 0))?;
+    finite((point - line[0]).dot(along) / len)
+}
+
+/// Where the foot of `a`'s middle on the line through `b` is, as [`foot`] gives it, when the lines
+/// are parallel by [`centre_between`]'s rule. From `a`'s middle to there is the distance between
+/// them, square to both.
+pub fn parallel_foot(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<f64, NoFoot> {
+    if !(a.iter().chain(&b).all(|p| p.is_finite()) && tol.is_finite() && tol >= 0.0) {
+        return Err(NoFoot::NotFinite);
+    }
+    let (ua, la) = direction(a, tol).map_err(|why| no_foot(why, 0))?;
+    let (ub, lb) = direction(b, tol).map_err(|why| no_foot(why, 1))?;
+    if !parallel(ua.cross(ub), la, lb, tol) {
+        return Err(NoFoot::NotParallel);
+    }
+    finite((middle(a) - b[0]).dot(ub) / lb)
+}
+
+/// Where the lines through `a` and through `b` cross, when they aren't parallel by
+/// [`centre_between`]'s rule: the centre of a centre mark, whose arms lie on two lines through it.
+pub fn crossing(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<Vec2, NoFoot> {
+    if !(a.iter().chain(&b).all(|p| p.is_finite()) && tol.is_finite() && tol >= 0.0) {
+        return Err(NoFoot::NotFinite);
+    }
+    let (ua, la) = direction(a, tol).map_err(|why| no_foot(why, 0))?;
+    let (ub, lb) = direction(b, tol).map_err(|why| no_foot(why, 1))?;
+    let sin = ua.cross(ub);
+    if parallel(sin, la, lb, tol) {
+        return Err(NoFoot::NotParallel);
+    }
+    let at = a[0] + ua * ((b[0] - a[0]).cross(ub) / sin);
+    if at.is_finite() {
+        Ok(at)
+    } else {
+        Err(NoFoot::NotFinite)
+    }
+}
+
+/// Whether two lines `la` and `lb` long, the sine of the angle between them `sin`, are parallel:
+/// the one's direction leaves the other's by no more than `tol` over the longer one, the same test
+/// at every scale.
+fn parallel(sin: f64, la: f64, lb: f64, tol: f64) -> bool {
+    sin.abs() * la.max(lb) <= tol
+}
+
+/// [`direction`]'s refusal for line `line` as a [`NoFoot`].
+fn no_foot(why: Option<NoCentre>, line: usize) -> NoFoot {
+    match why {
+        Some(_) => NoFoot::NotFinite,
+        None => NoFoot::EndOn(line),
+    }
+}
+
+fn finite(t: f64) -> Result<f64, NoFoot> {
+    if t.is_finite() {
+        Ok(t)
+    } else {
+        Err(NoFoot::NotFinite)
+    }
 }
 
 /// The unit direction of `edge` from its first end and its length. `Err(None)` when it is no
@@ -309,5 +392,104 @@ mod tests {
         assert_eq!(centre_between(a, b, -1.0), Err(NoCentre::NotFinite));
         let huge = [v(-1.0e308, 0.0), v(1.0e308, 0.0)];
         assert_eq!(centre_between(huge, b, TOL), Err(NoCentre::NotFinite));
+    }
+
+    /// A point's foot is the fraction of the way along the line, on it or past either end, the
+    /// same whichever side of the line the point is; a line seen end on has none.
+    #[test]
+    fn a_points_foot_is_its_fraction_along_the_line() {
+        let line = [v(10.0, 0.0), v(20.0, 0.0)];
+        assert_eq!(foot(v(15.0, 7.0), line, TOL), Ok(0.5));
+        assert_eq!(foot(v(15.0, -7.0), line, TOL), Ok(0.5));
+        assert_eq!(foot(v(0.0, 3.0), line, TOL), Ok(-1.0));
+        assert_eq!(foot(v(40.0, 3.0), line, TOL), Ok(3.0));
+        let slant = foot(v(0.0, 10.0), [v(0.0, 0.0), v(10.0, 10.0)], TOL).unwrap();
+        assert!((slant - 0.5).abs() < 1e-12, "{slant}");
+        assert_eq!(
+            foot(v(1.0, 1.0), [v(3.0, 4.0); 2], TOL),
+            Err(NoFoot::EndOn(0))
+        );
+        let tol_long = [v(0.0, 4.0), v(TOL, 4.0)];
+        assert_eq!(foot(v(1.0, 1.0), tol_long, TOL), Err(NoFoot::EndOn(0)));
+    }
+
+    /// Parallel lines, the second given backwards or shifted along, give the foot of the first's
+    /// middle on the second; just past the tolerance over the longer line they aren't parallel.
+    #[test]
+    fn parallel_lines_give_the_foot_of_the_first_middle() {
+        let a = [v(0.0, 0.0), v(10.0, 0.0)];
+        assert_eq!(parallel_foot(a, [v(0.0, 6.0), v(10.0, 6.0)], TOL), Ok(0.5));
+        assert_eq!(parallel_foot(a, [v(10.0, 6.0), v(0.0, 6.0)], TOL), Ok(0.5));
+        assert_eq!(
+            parallel_foot(a, [v(25.0, 6.0), v(35.0, 6.0)], TOL),
+            Ok(-2.0)
+        );
+        let within = parallel_foot(a, [v(0.0, 6.0), v(20.0, 6.0 + 0.5 * TOL)], TOL);
+        assert!(within.is_ok(), "{within:?}");
+        let past = parallel_foot(a, [v(0.0, 6.0), v(20.0, 6.0 + 2.0 * TOL)], TOL);
+        assert_eq!(past, Err(NoFoot::NotParallel));
+        let crossing = parallel_foot(a, [v(0.0, -5.0), v(0.0, 5.0)], TOL);
+        assert_eq!(crossing, Err(NoFoot::NotParallel));
+        assert_eq!(
+            parallel_foot([v(1.0, 1.0); 2], a, TOL),
+            Err(NoFoot::EndOn(0))
+        );
+        assert_eq!(
+            parallel_foot(a, [v(1.0, 1.0); 2], TOL),
+            Err(NoFoot::EndOn(1))
+        );
+    }
+
+    /// Two lines cross where both run, past their ends too, the same given either way round;
+    /// parallel lines, or one seen end on, don't cross.
+    #[test]
+    fn lines_cross_where_both_run() {
+        let across = [v(-5.0, 0.0), v(5.0, 0.0)];
+        assert_eq!(
+            crossing(across, [v(2.0, 3.0), v(2.0, 8.0)], TOL),
+            Ok(v(2.0, 0.0))
+        );
+        assert_eq!(
+            crossing([v(2.0, 8.0), v(2.0, 3.0)], across, TOL),
+            Ok(v(2.0, 0.0))
+        );
+        let slant = crossing([v(0.0, 0.0), v(1.0, 1.0)], [v(4.0, 0.0), v(3.0, 1.0)], TOL).unwrap();
+        assert!(slant.dist(v(2.0, 2.0)) < 1e-12, "{slant:?}");
+        assert_eq!(
+            crossing(across, [v(0.0, 3.0), v(10.0, 3.0)], TOL),
+            Err(NoFoot::NotParallel)
+        );
+        assert_eq!(
+            crossing(across, [v(1.0, 1.0); 2], TOL),
+            Err(NoFoot::EndOn(1))
+        );
+        assert_eq!(
+            crossing(across, [v(f64::NAN, 1.0), v(1.0, 2.0)], TOL),
+            Err(NoFoot::NotFinite)
+        );
+    }
+
+    /// Nothing hostile passes the feet: a point or tolerance that isn't finite, a negative
+    /// tolerance, or a line longer than an `f64` holds.
+    #[test]
+    fn hostile_values_have_no_foot() {
+        let line = [v(0.0, 0.0), v(10.0, 0.0)];
+        for bad in [f64::NAN, f64::INFINITY, -f64::INFINITY] {
+            assert_eq!(foot(v(bad, 1.0), line, TOL), Err(NoFoot::NotFinite));
+            assert_eq!(
+                foot(v(1.0, 1.0), [v(0.0, bad), v(10.0, 0.0)], TOL),
+                Err(NoFoot::NotFinite)
+            );
+            assert_eq!(foot(v(1.0, 1.0), line, bad), Err(NoFoot::NotFinite));
+            assert_eq!(
+                parallel_foot(line, [v(bad, 5.0), v(10.0, 5.0)], TOL),
+                Err(NoFoot::NotFinite)
+            );
+            assert_eq!(parallel_foot(line, line, bad), Err(NoFoot::NotFinite));
+        }
+        assert_eq!(foot(v(1.0, 1.0), line, -1.0), Err(NoFoot::NotFinite));
+        let huge = [v(-1.0e308, 0.0), v(1.0e308, 0.0)];
+        assert_eq!(foot(v(1.0, 1.0), huge, TOL), Err(NoFoot::NotFinite));
+        assert_eq!(parallel_foot(huge, line, TOL), Err(NoFoot::NotFinite));
     }
 }

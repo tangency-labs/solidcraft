@@ -39,3 +39,12 @@
 //! without drawing it. It keeps `pitch_text` the same way, as a field it doesn't understand. Until
 //! it is updated it won't delete the pitch circle or the view such a dimension names, as the
 //! dimension refers to them (`drawing/newer.rs`).
+//!
+//! A dimension can also measure between centres: kind `centres`, with ends `a` and `b`, each a
+//! centre mark (`mark`), a centre line or one of its ends (`line`, `line_end` with `end` 0 or 1)
+//! or a pitch circle's centre (`circle`), by id, or a model point (`point`) or straight edge
+//! (`edge`) as a linear dimension names them, and `direction` and `reading` as a linear one's.
+//! It is lost while an annotation it names is deleted. Every other dimension saves as before. The
+//! last release (v0.64.0) lists each such dimension as one it doesn't understand and keeps it as
+//! it was saved, through a save, without drawing it; until it is updated it won't delete the centre
+//! annotations or the view such a dimension names (`drawing/newer.rs`).

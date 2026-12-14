@@ -11,9 +11,11 @@ use std::sync::Arc;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
+use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
+    ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_centres, check_chain_length,
+    check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -33,8 +35,9 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
-    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    AddParams, ArrowResult, CandidateResult, CentreEndParam, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
+    EditParams, EditResult, FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam,
+    ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -68,7 +71,11 @@ pub static COMMANDS: &[CommandSpec] = &[
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: straight edges, reading?, \
              other_side?}}, {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
              half a turn or more}}, {pitch: {circle: a pitch circle's id on the same view, diameter?: true (default, its PCD) or false: \
-             it follows the holes, is lost while the circle is deleted, and its text starts as the drawing's pitch_text}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
+             it follows the holes, is lost while the circle is deleted, and its text starts as the drawing's pitch_text}}, \
+             {centres: {a, b: each {mark: a centre mark's id}, {line_end: {line: a centre line's id, end: a or b}}, {line: a centre \
+             line's id}, {circle: a pitch circle's id} (its centre), {point: a corner} or {edge: a straight edge}, the centre ones on \
+             the same view; direction?, reading?: as a linear one's: between points as a linear one, square to a line (aligned and \
+             projected only), between two parallel lines; it follows the model through them and is lost while one is deleted}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
@@ -192,13 +199,16 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
         KindParam::Pitch { circle, diameter } => {
-            let named = record.centre_circle(circle.0).map(|c| c.view);
-            match named {
-                None => return Err(bad(ADD, format!("the drawing has no pitch circle {}", ids::encode(circle.0)))),
-                Some(on) if on != view => return Err(bad(ADD, format!("pitch circle {} is on another view", ids::encode(circle.0)))),
-                // A pitch circle is dimensioned by its diameter, the PCD, unless asked otherwise.
-                Some(_) => DimensionKind::Pitch { circle: circle.0, diameter: diameter.unwrap_or(true) },
-            }
+            on_view(record.centre_circle(circle.0).map(|c| c.view), view, "pitch circle", circle.0)?;
+            // A pitch circle is dimensioned by its diameter, the PCD, unless asked otherwise.
+            DimensionKind::Pitch { circle: circle.0, diameter: diameter.unwrap_or(true) }
+        }
+        KindParam::Centres { a, b, direction, reading } => {
+            let end_of = |end: CentreEndParam| centre_end(&record, view, end, &corner, &edge);
+            let (a, b) = (end_of(a)?, end_of(b)?);
+            let (direction, reading) = (direction.unwrap_or(LinearDirection::Aligned), reading.unwrap_or(Reading::Projected));
+            check_centres(&a, &b, direction, reading).map_err(|why| bad(ADD, why.to_string()))?;
+            DimensionKind::Centres { a, b, direction, reading }
         }
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
@@ -282,6 +292,49 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// Refuses a centre annotation `named` `id` that the drawing doesn't have (`on`, its view, is none) or
+/// that is on a view other than `view`: a dimension names one on its own view.
+fn on_view(on: Option<u64>, view: u64, named: &str, id: u64) -> Result<()> {
+    match on {
+        None => Err(bad(ADD, format!("the drawing has no {named} {}", ids::encode(id)))),
+        Some(on) if on != view => Err(bad(ADD, format!("{named} {} is on another view", ids::encode(id)))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// End `end` of a new dimension between centres on view `view` of `record`: a centre annotation of
+/// the view, by id, or a model point or straight edge, picked as `corner` and `edge` pick them.
+fn centre_end(
+    record: &Drawing,
+    view: u64,
+    end: CentreEndParam,
+    corner: &impl Fn(&CornerParam) -> Result<ModelPoint>,
+    edge: &impl Fn(&EdgeParam) -> Result<ModelEdge>,
+) -> Result<CentreEnd> {
+    let line_on = |id: u64| on_view(record.centre_line(id).map(|l| l.view), view, "centre line", id);
+    Ok(match end {
+        CentreEndParam::Mark(mark) => {
+            on_view(record.centre_mark(mark.0).map(|m| m.view), view, "centre mark", mark.0)?;
+            CentreEnd::Mark(mark.0)
+        }
+        CentreEndParam::LineEnd { line, end } => {
+            line_on(line.0)?;
+            let at = ENDS.iter().position(|name| *name == end).and_then(|at| u8::try_from(at).ok());
+            CentreEnd::LineEnd { line: line.0, end: at.ok_or_else(|| bad(ADD, "a centre line's `end` is `a` or `b`"))? }
+        }
+        CentreEndParam::Line(line) => {
+            line_on(line.0)?;
+            CentreEnd::Line(line.0)
+        }
+        CentreEndParam::Circle(circle) => {
+            on_view(record.centre_circle(circle.0).map(|c| c.view), view, "pitch circle", circle.0)?;
+            CentreEnd::Circle(circle.0)
+        }
+        CentreEndParam::Point(point) => CentreEnd::Point(corner(&point)?),
+        CentreEndParam::Edge(line) => CentreEnd::Edge(edge(&line)?),
+    })
 }
 
 /// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
@@ -377,7 +430,8 @@ pub(crate) fn placed(
     if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
         return Ok(Err(Refused::Unmeasurable(bad(cmd, why.clone()))));
     }
-    let fit_sheet = new.offset_mm.is_none() && (new.fit_sheet || matches!(dimension.kind, DimensionKind::Linear { .. }));
+    let fit_sheet =
+        new.offset_mm.is_none() && (new.fit_sheet || matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Centres { .. }));
     if new.choose_diameter
         && let DimensionKind::Radial { diameter, .. } = &mut dimension.kind
         && read.first().is_some_and(|r| diameter_by_default(&r.points))
@@ -395,6 +449,7 @@ pub(crate) fn placed(
     }
     if new.offset_mm.is_none()
         && let DimensionKind::Linear { direction, .. }
+        | DimensionKind::Centres { direction, .. }
         | DimensionKind::Length { direction, .. }
         | DimensionKind::Chain { direction, .. }
         | DimensionKind::Baseline { direction, .. }
@@ -418,7 +473,7 @@ pub(crate) fn placed(
 fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
     let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
     // Single linear dimensions also need to clear the title block.
-    let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
+    let room = if matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Centres { .. }) {
         Room::on(sheet, cmd).ok()?
     } else {
         Room { space: sheet.drawing_space().ok()?, block: None }
@@ -612,7 +667,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         }
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
-        DimensionKind::Pitch { .. } => None,
+        DimensionKind::Pitch { .. } | DimensionKind::Centres { .. } => None,
     };
     found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
 }
@@ -639,6 +694,7 @@ fn slots(kind: &DimensionKind) -> String {
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
         DimensionKind::Pitch { .. } => "none: it measures a pitch circle by its id, so undo the circle's delete or dimension the circle again".into(),
+        DimensionKind::Centres { .. } => "none: it measures between centres, so undo a delete or dimension them again".into(),
     }
 }
 
@@ -923,6 +979,14 @@ fn change(
             *direction = set.direction.unwrap_or(*direction);
             *reading = set.reading.unwrap_or(*reading);
         }
+        DimensionKind::Centres { a, b, direction, reading } => {
+            if set.other_side.is_some() {
+                return Err(bad(EDIT, "`other_side` is an angle's"));
+            }
+            let (to, read) = (set.direction.unwrap_or(*direction), set.reading.unwrap_or(*reading));
+            check_centres(a, b, to, read).map_err(|why| bad(EDIT, why.to_string()))?;
+            (*direction, *reading) = (to, read);
+        }
         DimensionKind::Angle { reading, other_side, .. } => {
             if set.direction.is_some() {
                 return Err(bad(EDIT, "an angle has no `direction`: it measures between its edges' lines"));
@@ -991,9 +1055,9 @@ fn change(
 /// The direction, reading, side and diameter of a dimension's kind, where it has them.
 fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Reading>, bool, bool) {
     match kind {
-        DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
-            (Some(*direction), Some(*reading), false, false)
-        }
+        DimensionKind::Linear { direction, reading, .. }
+        | DimensionKind::Length { direction, reading, .. }
+        | DimensionKind::Centres { direction, reading, .. } => (Some(*direction), Some(*reading), false, false),
         DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
         DimensionKind::Radial { diameter, .. } | DimensionKind::Pitch { diameter, .. } => (None, None, false, *diameter),
         DimensionKind::Chain { direction, .. }
