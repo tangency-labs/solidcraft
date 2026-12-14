@@ -1,6 +1,7 @@
 //! Involute spur gears (#6796): a tooth outline from `gear_profile`, sketched and extruded like
 //! any other feature, so the gear stays an ordinary component.
 
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ struct Extent {
 
 /// How far a helical gear's profile turns over `length` along its axis (degrees).
 fn twist_over(g: &GearSpec, helix_deg: f64, length: f64) -> f64 {
-    (length * helix_deg.to_radians().tan() / g.pitch_radius()).to_degrees()
+    (length * helix_deg.to_radians().det_tan() / g.pitch_radius()).to_degrees()
 }
 
 fn spec(p: &Value, cmd: &str) -> Result<(GearSpec, Extent)> {
@@ -401,6 +402,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     let before: Vec<(u64, String)> = s.model.results.iter().filter_map(|r| r.error.clone().map(|e| (r.id, e))).collect();
+    // What the configurations say of the old teeth goes to the new ones.
+    let held = s.doc.hold_feature_configuration(&ids);
+    let old_kinds = super::parts::feature_kinds(s, &ids);
     for id in ids.iter().rev() {
         // A sketch goes with its extrude, so one already gone is no failure; any other is.
         if s.doc.feature(*id).is_none() {
@@ -414,6 +418,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let active = s.active_component;
     s.execute("component.activate", &json!({"component": comp}))?;
     build(s, &g, &ext, cmd)?;
+    let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
+    let rebuilt = super::parts::same_kinds_map(&old_kinds, &super::parts::feature_kinds(s, &made));
+    s.doc_mut().restore_feature_configuration(held, &rebuilt);
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();

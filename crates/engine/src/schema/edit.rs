@@ -112,6 +112,11 @@ pub struct UndoParams {}
 pub struct UndoResult {
     /// The name of the step taken back, as the undo history labels it.
     pub undone: String,
+    /// How many commands this one step took back, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    /// `edit.redo` puts them all back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -127,6 +132,10 @@ pub struct RedoParams {}
 pub struct RedoResult {
     /// The name of the step done again, as the undo history labels it.
     pub redone: String,
+    /// How many commands this one step did again, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -506,7 +515,9 @@ pub struct TimelineComputeAllResult {
 
 /// Delete features, and the timeline folders given with their features, joints and nested
 /// folders, as one undo step. A sketch takes the features built on
-/// it with it, and a feature that owns a component takes the component's contents; later
+/// it with it. An inserted file's Import, or a linked design's, that is still in the component
+/// it made takes that component with it: its features, placements and joints. Moved into another
+/// component, it goes alone. Later
 /// features that fail without a deleted one stay and are named in `failing`. Give at least one of
 /// `feature`, `features` and `groups`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -888,9 +899,13 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
-    /// The fields `timeline.edit`'s `set` changes, with their values now.
+    /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
+    /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
     pub definition: Value,
+    /// The names the feature follows its picked edges and faces by; left out when it stores none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick_names: Option<PickNames>,
     /// Fields left out of `definition` for their size, with what each holds.
     pub omitted: Vec<OmittedField>,
     /// The named inputs `parameters.change` can also set.
@@ -909,6 +924,42 @@ pub struct FeatureInfo {
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "object", "description": "The feature's definition: its fields by name."})
+}
+
+/// The names a feature follows its picks by, as the design file stores them and
+/// `timeline.export_script` writes them. `timeline.edit` does not change them: it works them out
+/// again from the picks. A key is left out when the feature stores none of that kind.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct PickNames {
+    /// The persistent names of the picked edges, in the order of the picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "names_schema")]
+    pub edge_names: Option<Value>,
+    /// Where each picked edge sat in its body when it was picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "edge_refs_schema")]
+    pub edge_refs: Option<Value>,
+    /// The persistent names of the faces at the feature's face points, in their order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "names_schema")]
+    pub face_names: Option<Value>,
+}
+
+fn names_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array", "items": {"type": "string"}})
+}
+
+fn edge_refs_schema(_: &mut SchemaGenerator) -> Schema {
+    let point = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "description": "The edge's direction (zero for a curved edge), and the corners of its body's bounding box then.",
+            "properties": {"dir": point, "min": point, "max": point},
+            "required": ["dir", "min", "max"]
+        }
+    })
 }
 
 /// A field `timeline.inspect` left out of a definition.

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -138,10 +139,10 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
         let expected = (0..steps)
             .map(|i| {
                 let t = (f64::from(i) + 0.5) * step;
-                let r = tube_radius + round_radius * (1.0 - t.cos());
-                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let r = tube_radius + round_radius * (1.0 - t.det_cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).det_acos();
                 let span = TAU - 2.0 * blocked;
-                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+                r * span * round_radius * (1.0 - t.det_sin()) * round_radius * t.det_sin()
             })
             .sum::<f64>()
             * step;
@@ -583,7 +584,9 @@ thread_local! {
     static LISTED_BEFORE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// [`super::edge_points`] before #28211, word for word but for the counter.
+/// [`super::edge_points`] before #28211, word for word but for the counter. The refusal of a pick
+/// that several edges are as near to is worded by [`tied_edges`] in both, so that its words stay
+/// the same here (#12906).
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
@@ -862,10 +865,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -1091,4 +1091,202 @@ fn bench_fillet_edge_index_counts() {
         assert!(out.is_ok(), "{what}: {out:?}");
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
+}
+
+/// A 0.5 mm round with the tangent chain on, on the rim where a flat cut meets a revolved collar
+/// whose outside steps out through a concave arc, a 30° cone line and a convex arc. The cut's
+/// slanted flat runs all but parallel to the cone line, so the chain runs over all three faces;
+/// the round was refused with "Fillet Surface Computation Failure" (status 1001) (#28718). The
+/// chain rounds the picked edge and the edges tangent to it, so it takes off more than the picked
+/// edge alone, and the same cut on the far side of the axis, the mirror image across x = 0 with
+/// no revolve seam in it, takes off the same.
+#[test]
+fn a_collar_cut_all_but_parallel_to_its_cone_step_is_rounded_along_the_tangent_chain() {
+    let removed = |side: f64, tangent_chain: bool| {
+        let mut session = Session::default();
+        let s = &mut session;
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Collar"}));
+        run(s, "sketch.line", json!({"points": [[7, 0], [9.5, 0], [9.5, 5.0]], "closed": false}));
+        run(s, "sketch.arc.three_point", json!({"start": [9.5, 5.0], "end": [9.700962, 5.75], "through": [9.551111, 5.388229]}));
+        run(s, "sketch.line", json!({"points": [[9.700962, 5.75], [10.799038, 7.651924]], "closed": false}));
+        run(s, "sketch.arc.three_point", json!({"start": [10.799038, 7.651924], "end": [11, 8.401924], "through": [10.948889, 8.013695]}));
+        run(s, "sketch.line", json!({"points": [[11, 8.401924], [11, 30], [7, 30], [7, 0]], "closed": false}));
+        run(s, "sketch.finish", json!({}));
+        run(
+            s,
+            "solid.revolve",
+            json!({"sketch": "Collar", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Collar", "profiles": [{"point": [8, 20]}]}),
+        );
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Flat"}));
+        run(
+            s,
+            "sketch.line",
+            json!({"points": [[side * 9.0, -1], [side * 11.0, -1], [side * 11.0, 8.633975], [side * 9.334936, 5.75]], "closed": false}),
+        );
+        run(s, "sketch.arc.three_point", json!({"start": [side * 9.334936, 5.75], "end": [side * 9.0, 4.5], "through": [side * 9.085185, 5.147048]}));
+        run(s, "sketch.line", json!({"points": [[side * 9.0, 4.5], [side * 9.0, -1]], "closed": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Flat", "through_all": true, "direction": "symmetric", "operation": "cut", "targets": ["Collar"]}));
+        let before = valid_volume(s, "Collar");
+        let mut fillet = json!({"body": "Collar", "edges": [[side * 9.0, 3.041381, -2]], "radius": "0.5 mm"});
+        if !tangent_chain {
+            fillet["tangent_chain"] = Value::Bool(false);
+        }
+        run(s, "solid.fillet", fillet);
+        before - valid_volume(s, "Collar")
+    };
+    let chain = removed(1.0, true);
+    let picked = removed(1.0, false);
+    assert!(picked > 0.0 && chain > picked, "the chain took off {chain}, the picked edge alone {picked}");
+    let mirror = removed(-1.0, true);
+    assert!((chain - mirror).abs() < 1e-7, "{chain} vs the mirror image's {mirror}");
+}
+
+/// Refs #2296: the reported small and large corner arcs can be rounded together.
+/// This reproduces the known portion of the outline, not the missing original design.
+#[test]
+fn mixed_radius_arc_loop_accepts_a_command_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[16, 23], [0, 23], [0, 0], [25, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [25, 0], "end": [26, 1], "through": [25.70710678118655, 0.2928932188134501]}));
+    run(&mut s, "sketch.line", json!({"points": [[26, 1], [26, 13]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [26, 13], "end": [16, 23], "through": [23.071067811865476, 20.071067811865472]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[12.5, 0, 30], [25.70710678118655, 0.2928932188134501, 30], [26, 7, 30], [23.071067811865476, 20.071067811865472, 30], [8, 23, 30], [0, 11.5, 30]], "radius": "1"}),
+    );
+    // The outline is a 26 × 23 rectangle with radius-1 and radius-10 corners.
+    // The removed round section has area a and centroid depth c. Pappus gives
+    // a times the straight length plus the arc lengths at their centroid radii;
+    // four edge ends at the two sharp corners each subtract a*c.
+    let pi = std::f64::consts::PI;
+    let a = 1.0 - pi / 4.0;
+    let c = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let expected = 30.0 * (26.0 * 23.0 - 101.0 * a) - a * (76.0 + pi / 2.0 * (11.0 - 2.0 * c) - 4.0 * c);
+    let actual = valid_volume(&mut s, "B");
+    assert!((actual - expected).abs() < 1e-5, "{actual} versus {expected}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
+}
+
+/// What a ring's step has cut down into it before the round (#20515).
+#[derive(Clone, Copy)]
+enum StepPocket {
+    None,
+    Circle(f64),
+    Arch,
+}
+
+/// A ring about Z (bore r 5, outer r 12, z from -20 up to the cone r + z = 6) turned from a sketch
+/// on YZ, a step cut down to the cone r + z = 2 beyond the plane x = 2, and a pocket at (0, 11)
+/// cut down to the cone r + z = -2.5, all as the CLI scripts of #20515 build it; then the
+/// round of `radius` on the edge where the step's wall meets its floor, ending on the pocket's
+/// wall. Turning the sketch on YZ puts the seam through the pocket, splitting its floor in two.
+fn ring_step_round(pocket: StepPocket, radius: &str) -> Session {
+    let mut s = Session::default();
+    let turn = |s: &mut Session, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": "YZ", "name": name}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.revolve", json!({"sketch": name, "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": name, "name": name}));
+    };
+    turn(&mut s, "Disc", json!([[5, 0], [5, -20], [12, -20], [12, -6], [6, 0]]));
+    // the step: beyond x = 2 within r 13, above r + z = 2
+    let y = 165.0_f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -y], [2, y]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [2, -y], "end": [2, y], "through": [13, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Step", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "StepTool", "name": "StepTool"}),
+    );
+    turn(&mut s, "StepAbove", json!([[0, 5], [40, 5], [40, -38], [0, 2]]));
+    run(&mut s, "solid.combine", json!({"target": "StepTool", "tools": ["StepAbove"], "operation": "intersect"}));
+    run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["StepTool"], "operation": "cut", "name": "StepCut"}));
+    let outline = |s: &mut Session| match pocket {
+        StepPocket::None => false,
+        StepPocket::Circle(r) => {
+            run(s, "sketch.circle.center", json!({"center": [0, 11], "radius": r}));
+            true
+        }
+        StepPocket::Arch => {
+            // the arch of the CLI script: a 2.5 mm crown about (0, 11) between two 2.5 mm hollows
+            // about (±4.6, 9.04), closed by an arc about the axis
+            for (centre, start, end) in [
+                ([0.0, 0.0], [5.73373984, 11.268554066], [-5.73373984, 11.268554066]),
+                ([-4.6, 9.040408206], [-2.3, 10.020204103], [-5.73373984, 11.268554066]),
+                ([0.0, 11.0], [-2.3, 10.020204103], [2.3, 10.020204103]),
+                ([4.6, 9.040408206], [5.73373984, 11.268554066], [2.3, 10.020204103]),
+            ] {
+                run(s, "sketch.arc.center_point", json!({"center": centre, "start": start, "end": end}));
+            }
+            true
+        }
+    };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    if outline(&mut s) {
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Pocket", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "PocketTool", "name": "PocketTool"}),
+        );
+        turn(&mut s, "PocketAbove", json!([[0, 5], [40, 5], [40, -42.5], [0, -2.5]]));
+        run(&mut s, "solid.combine", json!({"target": "PocketTool", "tools": ["PocketAbove"], "operation": "intersect"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["PocketTool"], "operation": "cut", "name": "PocketCut"}));
+    } else {
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 6.848, -5.165]], "radius": radius, "body": "Disc", "tangent_chain": true, "name": "Round"}));
+    s
+}
+
+/// #20515: a round ending on a pocket's wall, where the pocket's opening leaves no room for the
+/// round's end, runs on across the pocket as if the pocket were cut after it. The expected
+/// volumes are that construction made by hand (round the ring with no pocket, then cut the
+/// pocket), derived and cross-checked in solidcore-ops tests/blend.rs
+/// `a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`; the same commands through the
+/// CLI were refused (an end overflowing the edge beside it) before.
+#[test]
+fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_commands() {
+    for (pocket, radius, expected) in [
+        (StepPocket::Circle(2.5), "1 mm", 5600.561134245321),
+        (StepPocket::Circle(2.75), "1 mm", 5582.369631252544),
+        (StepPocket::Arch, "1 mm", 5590.54245650455),
+        // controls that built before: unchanged
+        (StepPocket::None, "1 mm", 5719.196306276),
+        (StepPocket::Circle(2.5), "0.3 mm", 5599.770285748),
+        (StepPocket::Arch, "0.3 mm", 5589.769027206),
+    ] {
+        let mut s = ring_step_round(pocket, radius);
+        let actual = valid_volume(&mut s, "Disc");
+        assert!((actual - expected).abs() < 1e-5, "{radius}: {actual} versus {expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true);
+    }
+}
+
+/// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
+#[test]
+fn cylinder_rim_round_with_a_boss_on_its_top() {
+    let mut s = Session::default();
+    let radius = 39.22371731491036;
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, 10], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, radius, 10], [0, -radius, 10]], "radius": 2}));
+    // Revolve the removed corner section around Z. For t in [0,r], its
+    // height is r-sqrt(r*r-t*t), at distance R-r+t from the axis.
+    // Integral: 2*pi*((R-r)*r*r*(1-pi/4) + r*r*r/6).
+    let pi = std::f64::consts::PI;
+    let r = 2.0;
+    let removed = 2.0 * pi * ((radius - r) * r * r * (1.0 - pi / 4.0) + r * r * r / 6.0);
+    let expected = pi * radius * radius * 10.0 + 500.0 - removed;
+    let measured = volume(&mut s);
+    assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
 }

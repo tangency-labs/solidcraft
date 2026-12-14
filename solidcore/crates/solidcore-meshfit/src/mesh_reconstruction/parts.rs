@@ -11,7 +11,7 @@ use solidcore_kernel::math::Vec3;
 use solidcore_kernel::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
-use super::{MAX_BOUNDARY, MAX_TRIANGLES, TriMesh, extrusion, invalid, native};
+use super::{MAX_ANALYTIC_TRIANGLES, MAX_BOUNDARY, TriMesh, extrusion, invalid, native};
 
 const MAX_ATTEMPTS: usize = 24;
 const MAX_DEPTH: usize = 8;
@@ -341,7 +341,7 @@ impl CutMesh {
         if a != b && b != c && c != a {
             self.mesh.triangles.push([a, b, c]);
         }
-        if self.mesh.triangles.len() > MAX_TRIANGLES {
+        if self.mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
             return Ok(false);
         }
         Ok(true)
@@ -498,7 +498,7 @@ fn half(
                 .push(if positive { [a, c, b] } else { [a, b, c] });
         }
     }
-    if out.mesh.triangles.len() > MAX_TRIANGLES {
+    if out.mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
         return Ok(None);
     }
     if !closed(&out.mesh) {

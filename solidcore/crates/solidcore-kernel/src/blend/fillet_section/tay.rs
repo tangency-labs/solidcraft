@@ -132,19 +132,19 @@ impl TayScalar for Ivl {
     }
 }
 
-/// `sm_Tay`: a series truncated at `x^TAY`, `c[i]` the coefficient of `x^i`.
+/// `sm_Tay`: a series holding `N` coefficients, `c[i]` the coefficient of `x^i`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Tay<S> {
+pub struct TayN<S, const N: usize> {
     /// The coefficients.
-    pub c: [S; TAY + 1],
+    pub c: [S; N],
 }
 
-impl<S: Ring> Tay<S> {
+impl<S: Ring, const N: usize> TayN<S, N> {
     /// `sm_Tay()`: zero.
     #[must_use]
     pub fn zero() -> Self {
         Self {
-            c: [S::lift(0.0); TAY + 1],
+            c: [S::lift(0.0); N],
         }
     }
 
@@ -171,7 +171,7 @@ impl<S: Ring> Tay<S> {
     }
 }
 
-impl<S: Ring> Ring for Tay<S> {
+impl<S: Ring, const N: usize> Ring for TayN<S, N> {
     /// `sm_Tay(double d)`: the constant d.
     fn lift(d: f64) -> Self {
         let mut r = Self::zero();
@@ -180,7 +180,7 @@ impl<S: Ring> Ring for Tay<S> {
     }
 }
 
-impl<S: Ring> Add for Tay<S> {
+impl<S: Ring, const N: usize> Add for TayN<S, N> {
     type Output = Self;
     fn add(self, b: Self) -> Self {
         let mut r = Self::zero();
@@ -191,7 +191,7 @@ impl<S: Ring> Add for Tay<S> {
     }
 }
 
-impl<S: Ring> Sub for Tay<S> {
+impl<S: Ring, const N: usize> Sub for TayN<S, N> {
     type Output = Self;
     fn sub(self, b: Self) -> Self {
         let mut r = Self::zero();
@@ -202,11 +202,11 @@ impl<S: Ring> Sub for Tay<S> {
     }
 }
 
-impl<S: Ring> Mul for Tay<S> {
+impl<S: Ring, const N: usize> Mul for TayN<S, N> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         let mut r = Self::zero();
-        for i in 0..=TAY {
+        for i in 0..N {
             let mut sum = S::lift(0.0);
             for k in 0..=i {
                 sum = sum + self.at(k) * b.at(i - k);
@@ -217,13 +217,13 @@ impl<S: Ring> Mul for Tay<S> {
     }
 }
 
-impl<S: Ring> Div for Tay<S> {
+impl<S: Ring, const N: usize> Div for TayN<S, N> {
     type Output = Self;
     /// `q_i = (a_i - sum_{k=1..i} b_k q_(i-k)) / b_0` (an interval `b_0` holding 0 gives
     /// the whole line).
     fn div(self, b: Self) -> Self {
         let mut r = Self::zero();
-        for i in 0..=TAY {
+        for i in 0..N {
             let mut sum = self.at(i);
             for k in 1..=i {
                 sum = sum - b.at(k) * r.at(i - k);
@@ -236,10 +236,10 @@ impl<S: Ring> Div for Tay<S> {
 
 /// `sm_TaySqrt`: `r_0 = sqrt(y_0)`, `r_i = (y_i - sum_{k=1..i-1} r_k r_(i-k)) / (2 r_0)`.
 #[must_use]
-pub fn tay_sqrt<S: TayScalar>(y: &Tay<S>) -> Tay<S> {
-    let mut r = Tay::zero();
+pub fn tay_sqrt<S: TayScalar, const N: usize>(y: &TayN<S, N>) -> TayN<S, N> {
+    let mut r = TayN::zero();
     r.set(0, y.at(0).sqrt_s());
-    for i in 1..=TAY {
+    for i in 1..N {
         let mut sum = y.at(i);
         for k in 1..i {
             sum = sum - r.at(k) * r.at(i - k);
@@ -248,6 +248,9 @@ pub fn tay_sqrt<S: TayScalar>(y: &Tay<S>) -> Tay<S> {
     }
     r
 }
+
+/// A series with the certificate's usual truncation.
+pub type Tay<S> = TayN<S, { TAY + 1 }>;
 
 /// `sm_TaySinCos`: `sin u` and `cos u`, coefficient by coefficient from
 /// `(sin u)' = cos u u'`, `(cos u)' = -sin u u'`.

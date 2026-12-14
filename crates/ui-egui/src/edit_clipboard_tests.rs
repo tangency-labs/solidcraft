@@ -1268,16 +1268,27 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
         }
     }
     let dropped = std::sync::Arc::new(Dropped(dropped_path.clone()));
+    let docs_before_drop = h.app.docs.count();
     h.ctx
         .run_ui(egui::RawInput { dropped_files: vec![dropped], ..Default::default() }, |ui| {
             h.app.logic(ui.ctx());
         })
         .drop_without_applying_deltas();
     assert!(h.ctx.input(|i| i.raw.dropped_files.is_empty()), "dropped_files must be cleared once logic reads them");
+    // The drop starts a load on the file-load thread; let it land (by logic passes, no sleeps on a
+    // fixed budget) so the count below does not race the worker. The drop opened exactly one tab.
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "the dropped file's load went on");
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        std::thread::yield_now();
+    }
     let docs_after_drop = h.app.docs.count();
+    assert_eq!(docs_after_drop, docs_before_drop + 1, "the drop opens the file exactly once");
     for _ in 0..10 {
         let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
     }
+    assert!(h.app.file_load.idle(), "logic-only passes must not queue the dropped file again");
     assert_eq!(h.app.docs.count(), docs_after_drop, "logic-only passes must not reopen dropped files");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1286,6 +1297,8 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
 #[test]
 fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     let (mut h, _) = rectangle();
+    // Only with the double-Esc preference on (off by default) could two Escapes finish it.
+    h.app.preferences.escape_twice_finishes_sketch = true;
     crate::install_logic_input_guard(&h.ctx);
     assert!(super::copy(&mut h.app));
     h.app.run("select.clear", json!({})).unwrap();

@@ -261,6 +261,8 @@
   "prefs.zoom_stop_at_model": "Stop zoom at the model",
   "prefs.zoom_stop_at_model_tip": "The 3D mouse and device app zoom toward the surface in the middle of the view; drag-zoom holds the point where the drag began. Off: zoom can pass through the model. Wheel and pinch use Zoom to the cursor separately",
   "prefs.zoom_toward_cursor": "Zoom, toward the cursor",
+  "sketch.symmetry_lines_mirrored": "The ends of the two lines cannot mirror, so the lines are mirrored and their ends stay free to slide along them",
+  "sketch.tangent_handles_needed": "To bend the two-point spline `{spline}`, select it and drag a tangent handle or run `sketch.spline.handles`. Then apply Tangent again.",
   "ui.axes": "Axes",
   "ui.colour_vision": "Color vision",
   "ui.colour_vision_bends": "Bends",

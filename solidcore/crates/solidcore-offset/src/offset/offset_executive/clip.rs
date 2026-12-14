@@ -35,7 +35,7 @@ fn point(p: CPoint) -> Option<Point3> {
     (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
 }
 
-fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
+pub(super) fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
     let d = direction.dot(q - origin);
     let magnitude = direction.x.abs() * (q.x.abs() + origin.x.abs())
         + direction.y.abs() * (q.y.abs() + origin.y.abs())
@@ -44,7 +44,7 @@ fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
     (d - rounding, d + rounding)
 }
 
-fn edge_hull(
+pub(super) fn edge_hull(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -71,7 +71,7 @@ fn edge_hull(
     Ok(true)
 }
 
-fn face_hull(
+pub(super) fn face_hull(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -184,6 +184,64 @@ fn normal_seam(b: &Brep, e: EdgeId, consumed: &BTreeSet<FaceId>, shoulder: Plane
     Ok(vertex::faces(b, top)?.iter().any(|f| consumed.contains(f)))
 }
 
+/// A box whose base lies on `plane` and that holds every part of `source` beyond it, on the
+/// side its normal points to: its other five planes lie outside a hull of the source
+/// geometry. `None` where a face has no hull to bound it by, or the box has no size.
+///
+/// # Errors
+///
+/// Those of the hulls, the box and its placement.
+pub(super) fn cutter_beyond(k: &mut Kernel, source: &Brep, plane: Plane) -> Result<Option<Brep>> {
+    let tolerance = source.tolerance();
+    let n = plane.normal.unitize()?;
+    let reference = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vec3::X
+    } else if n.y.abs() <= n.z.abs() {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let u = n.cross(reference).unitize()?;
+    let v = n.cross(u).unitize()?;
+    let mut lower = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut upper = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for f in bp1::faces(source, None)? {
+        k.check_cancelled(OP)?;
+        if !face_hull(k, source, f, &mut |q| {
+            let (a, b) = projection(q, plane.origin, u);
+            let (c, d) = projection(q, plane.origin, v);
+            let (e, f) = projection(q, plane.origin, n);
+            if ![a, b, c, d, e, f].iter().all(|x| x.is_finite()) {
+                return false;
+            }
+            lower.x = lower.x.min(a);
+            lower.y = lower.y.min(c);
+            lower.z = lower.z.min(e);
+            upper.x = upper.x.max(b);
+            upper.y = upper.y.max(d);
+            upper.z = upper.z.max(f);
+            true
+        })? {
+            return Ok(None);
+        }
+    }
+    let reach = (upper - lower).length().max(tolerance);
+    let low = lower - Vec3::new(reach, reach, 0.0);
+    let length = upper.x - lower.x + 2.0 * reach;
+    let width = upper.y - lower.y + 2.0 * reach;
+    let height = upper.z + reach;
+    if ![reach, length, width, height]
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.0)
+    {
+        return Ok(None);
+    }
+    let mut cutter = create_box(k, Point3::new(low.x, low.y, 0.0), length, width, height)?;
+    let placement = Axis2Placement::from_stored(plane.origin, u, v);
+    bp5::transform(k, &mut cutter, &placement, None, false)?;
+    Ok(Some(cutter))
+}
+
 /// A certified source cut, or `None` when surviving geometry cannot be proved to
 /// stay below this shoulder. `consumed` is already proved to form thin protrusions.
 pub(super) fn clip(
@@ -238,52 +296,9 @@ pub(super) fn clip(
             return Ok(None);
         }
     }
-    let n = shoulder.normal.unitize()?;
-    let reference = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
-        Vec3::X
-    } else if n.y.abs() <= n.z.abs() {
-        Vec3::Y
-    } else {
-        Vec3::Z
-    };
-    let u = n.cross(reference).unitize()?;
-    let v = n.cross(u).unitize()?;
-    let mut lower = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut upper = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for f in bp1::faces(source, None)? {
-        k.check_cancelled(OP)?;
-        if !face_hull(k, source, f, &mut |q| {
-            let (a, b) = projection(q, shoulder.origin, u);
-            let (c, d) = projection(q, shoulder.origin, v);
-            let (e, f) = projection(q, shoulder.origin, n);
-            if ![a, b, c, d, e, f].iter().all(|x| x.is_finite()) {
-                return false;
-            }
-            lower.x = lower.x.min(a);
-            lower.y = lower.y.min(c);
-            lower.z = lower.z.min(e);
-            upper.x = upper.x.max(b);
-            upper.y = upper.y.max(d);
-            upper.z = upper.z.max(f);
-            true
-        })? {
-            return Ok(None);
-        }
-    }
-    let reach = (upper - lower).length().max(tolerance);
-    let low = lower - Vec3::new(reach, reach, 0.0);
-    let length = upper.x - lower.x + 2.0 * reach;
-    let width = upper.y - lower.y + 2.0 * reach;
-    let height = upper.z + reach;
-    if ![reach, length, width, height]
-        .iter()
-        .all(|x| x.is_finite() && *x > 0.0)
-    {
+    let Some(cutter) = cutter_beyond(k, source, shoulder)? else {
         return Ok(None);
-    }
-    let mut cutter = create_box(k, Point3::new(low.x, low.y, 0.0), length, width, height)?;
-    let placement = Axis2Placement::from_stored(shoulder.origin, u, v);
-    bp5::transform(k, &mut cutter, &placement, None, false)?;
+    };
     // The cut is on private B-reps and may still be refused by the caller's support
     // check: no application callback sees its edits.
     let private = source.clone_standing_for_self()?;
