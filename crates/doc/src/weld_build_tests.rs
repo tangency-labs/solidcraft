@@ -651,6 +651,46 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
     }
 }
 
+/// #24180 W48: a spot weld picked with the upper sheet's top edge at y = -20 (40 mm long) and a
+/// click on the top face beside it lays its spots in a row 5 mm in from the edge: 4 by count, a
+/// spot in the middle of each quarter of the edge, or one every 15 mm, centred (x = -15,
+/// 0 and 15). A click on the edge's own line, or a row without its inset, is refused.
+#[test]
+fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let edge = (0..upper.edge_count())
+        .find(|&e| solidcraft_kernel::picks::edge_distance(&upper, e, [0.0, -20.0, 2.5].into()).unwrap().is_some_and(|d| d < 1e-9))
+        .expect("the top edge at y = -20");
+    let row = |size: &[(&str, f64)], click: [f64; 3]| {
+        let line = WeldPick { edge: Some([0.0, -20.0, 2.5]), face: None, ..face("upper", edge, [0.0, -20.0, 2.5]) };
+        saved("spot", size, vec![("line", vec![line]), ("point", vec![face("upper", top, click)])], |_| {})
+    };
+    // the spots' middles across the sheets, by their bodies
+    let middles = |s: &WeldSettings| {
+        let built = build_weld(s, &parts).unwrap_or_else(|e| panic!("{:?}: {e}", s.size));
+        let mut xy: Vec<[i64; 2]> = built
+            .bodies
+            .iter()
+            .map(|b| b.exact_bounds().unwrap())
+            .map(|b| [((b.min.x + b.max.x) * 5.0).round() as i64, ((b.min.y + b.max.y) * 5.0).round() as i64])
+            .collect();
+        xy.sort_unstable();
+        xy.dedup();
+        xy
+    };
+    // tenths of a millimetre
+    let at = |xs: &[i64]| xs.iter().map(|x| [x * 10, -150]).collect::<Vec<_>>();
+    assert_eq!(middles(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5])), at(&[-15, -5, 5, 15]));
+    assert_eq!(middles(&row(&[("d", 5.0), ("o", 5.0), ("e", 15.0)], [3.0, -10.0, 2.5])), at(&[-15, 0, 15]));
+    let on_the_line = build_weld(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -20.0, 2.5]), &parts);
+    assert!(on_the_line.as_ref().is_err_and(|e| e.to_string().contains("on the edge's line")), "{:?}", on_the_line.map(|b| b.bodies.len()));
+    let mut no_inset = row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5]);
+    no_inset.size.remove("o");
+    assert!(no_inset.validate().is_err(), "a row needs its inset");
+}
+
 /// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
 /// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
 /// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces

@@ -1120,6 +1120,68 @@ fn fit_up(notice: SpotNotice, projection: Option<usize>, order: &[usize], parts:
     WeldNotice::FitUp { part, projection, notice }
 }
 
+/// The most spots a row along an edge lays (#24180 W48).
+const MAX_ROW_SPOTS: f64 = 10_000.0;
+
+/// The spots of a row (#24180 W48): along the edge of the top sheet `body` picked in `line`, `o`
+/// mm in from it on the face clicked beside it in `point`, square to the edge. With `n` the edge
+/// is shared out evenly, a spot in the middle of each share; with `e` one every `e` mm, the row
+/// centred on the edge. Each place is on the face, by its exact surface.
+fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, body: &Body) -> Result<Vec<(usize, [f64; 3])>> {
+    let [edge] = line else {
+        return Err(WeldBuildRefusal::Picks("a row of spots is laid along one edge in `line`"));
+    };
+    if !edge.edge || edge.part != top {
+        return Err(WeldBuildRefusal::Picks("a row of spots is laid along an edge of the top sheet in `line`"));
+    }
+    let face = points
+        .iter()
+        .find(|p| p.part == top && !p.edge)
+        .ok_or(WeldBuildRefusal::Picks("a row of spots needs a click in `point` on the top sheet's face beside its edge"))?;
+    let beside = at(face)?;
+    let exact = body.edge_exact(edge.index).ok_or(WeldBuildRefusal::Picks("the row's edge is not in the top sheet"))?;
+    let length = solidcraft_kernel::curves::arc_length(exact.parameters(), Some(exact.interval))
+        .ok()
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .ok_or(WeldBuildRefusal::Picks("the row's edge has no length"))?;
+    let inset = size(s, "o")?;
+    let fractions: Vec<f64> = match (s.size.get("n"), s.size.get("e")) {
+        (Some(&n), _) => {
+            // validated a whole number of at least one
+            let n = n.clamp(1.0, MAX_ROW_SPOTS) as usize;
+            (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect()
+        }
+        (None, Some(&pitch)) => {
+            let n = ((length / pitch).floor() + 1.0).min(MAX_ROW_SPOTS) as usize;
+            let first = (length - (n - 1) as f64 * pitch) / 2.0;
+            (0..n).map(|i| (first + i as f64 * pitch) / length).collect()
+        }
+        (None, None) => return Err(WeldBuildRefusal::NoSize("e")),
+    };
+    fractions
+        .into_iter()
+        .map(|fraction| {
+            let (on, along) = solidcraft_kernel::datum::point_along_edge(body, edge.index, fraction)?;
+            let (p, t) = ([on.x, on.y, on.z], [along.x, along.y, along.z]);
+            // towards the click, square to the edge
+            let to: [f64; 3] = std::array::from_fn(|i| beside[i] - p[i]);
+            let along_to: f64 = (0..3).map(|i| to[i] * t[i]).sum();
+            let across: [f64; 3] = std::array::from_fn(|i| to[i] - along_to * t[i]);
+            let size = (0..3).map(|i| across[i] * across[i]).sum::<f64>().sqrt();
+            if size.is_nan() || size <= TOUCH {
+                return Err(WeldBuildRefusal::Picks("the click beside a row's edge is on the edge's line: click the face away from it"));
+            }
+            let q: [f64; 3] = std::array::from_fn(|i| p[i] + across[i] / size * inset);
+            let onto = body
+                .point_lies_on_face(face.index, q.into(), TOUCH)
+                .ok()
+                .flatten()
+                .ok_or(WeldBuildRefusal::Picks("a spot of the row falls off the face beside its edge"))?;
+            Ok((face.index, [onto.x, onto.y, onto.z]))
+        })
+        .collect()
+}
+
 fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let points = picked(s, "point", parts)?;
     let area = picked(s, "area", parts)?;
@@ -1136,8 +1198,12 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         (None, None) => return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`")),
     };
     let body = parts[top].1;
-    // the places: points picked (vertices, sketch points) replace the clicks on the top sheet
-    let places: Vec<(usize, [f64; 3])> = if fixed.is_empty() {
+    // the places: a row along an edge (W48), else points picked (vertices, sketch points) in place
+    // of the clicks on the top sheet, else the clicks
+    let line = picked(s, "line", parts)?;
+    let places: Vec<(usize, [f64; 3])> = if !line.is_empty() {
+        spot_row(s, &line, &points, top, body)?
+    } else if fixed.is_empty() {
         points.iter().filter(|p| p.part == top).map(|p| Ok((p.index, at(p)?))).collect::<Result<_>>()?
     } else {
         fixed

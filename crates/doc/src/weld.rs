@@ -14,7 +14,7 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 /// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
 /// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
-pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
+pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n", "o"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
@@ -77,7 +77,9 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
-        "spot" | "stud" => &["d", "e"],
+        // a row of spots along an edge (W48): `o` in from it, by pitch `e` or count `n`
+        "spot" => &["d", "e", "n", "o"],
+        "stud" => &["d", "e"],
         "surfacing" => &["t", "w"],
         "tack" => &["l", "e", "n"],
         _ => &[],
@@ -530,6 +532,25 @@ impl WeldSettings {
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
+        }
+        if self.weld_type == "spot" {
+            let row = self.picks.get("line").is_some_and(|l| !l.is_empty());
+            let valid = if row {
+                self.size.contains_key("o")
+                    && match (self.size.get("e"), self.size.get("n")) {
+                        (Some(_), None) => true,
+                        (None, Some(n)) => n.fract() == 0. && *n >= 1.,
+                        _ => false,
+                    }
+            } else {
+                !["n", "o"].iter().any(|k| self.size.contains_key(*k))
+            };
+            if !valid {
+                return Err(
+                    "a row of spots along an edge in `line` needs o and one of e or n (a whole number); spots without a row take neither n nor o"
+                        .into(),
+                );
+            }
         }
         if self.weld_type == "tack" {
             let valid = self.size.contains_key("l")
