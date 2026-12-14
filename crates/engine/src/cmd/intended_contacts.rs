@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&REMOVE_CONTRACT)
         .output(output_schema_for::<IntendedContactRemoved>)
-        .params("a, b: the pair as saved, in either order → removed {a, b, reason}, count. One undo step"),
+        .params("a, b: the pair as saved, in either order: a body by the name saved, an occurrence by its id or its name (a side the design no longer has is named by what was saved, so a broken contact can be removed) → removed {a, b, reason}, count. One undo step"),
     CommandSpec::new("assembly.intended_contact.list", "List Intended Contacts", crate::checked!("assembly.intended_contact.list", list))
         .icon("list")
         .noundo()
@@ -118,15 +118,35 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, IntendedContactSaved { contact: shown, replaced: at.is_some(), count, param_warnings: Vec::new() })
 }
 
+/// Whether `v`, as `remove` is given a side, names the saved `side`: a body by the name saved, an
+/// occurrence by the id saved or by anything that names it now, as `add` takes it. A side the design no
+/// longer has is still named by what was saved, so a broken contact can be removed.
+fn names_side(s: &Session, v: &Value, side: &ContactSide) -> bool {
+    match side {
+        ContactSide::Body(name) => v.as_str() == Some(name.as_str()),
+        // The id saved, or anything that names that occurrence now (as `add` takes it).
+        ContactSide::Occurrence(id) => {
+            v.as_u64() == Some(*id)
+                || v.as_str().and_then(|text| text.parse::<u64>().ok()) == Some(*id)
+                || super::joints::occurrence_id(s, Some(v), "assembly.intended_contact.remove").is_ok_and(|found| found == *id)
+        }
+    }
+}
+
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.intended_contact.remove";
-    let (a, b) = sides(s, p, cmd)?;
+    let side = |k: &str| {
+        p.get(k)
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| bad(cmd, format!("`{k}` is required: a side as saved (a body's name, or an occurrence's id or name)")))
+    };
+    let (a, b) = (side("a")?, side("b")?);
     let at = s
         .doc
         .assembly
         .intended_contacts
         .iter()
-        .position(|c| c.is_pair(&a, &b))
+        .position(|c| (names_side(s, a, &c.a) && names_side(s, b, &c.b)) || (names_side(s, a, &c.b) && names_side(s, b, &c.a)))
         .ok_or_else(|| bad(cmd, "that pair is not saved as an intended contact (assembly.intended_contact.list lists them)"))?;
     let st = s.world_state()?;
     let list = &mut s.doc_mut().assembly.intended_contacts;

@@ -263,6 +263,37 @@ pub struct IntendedPair {
     /// How far apart they are, when they do not overlap (mm; 0 in contact).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_mm: Option<f64>,
+    /// The saved intended contact that covers the pair, its two sides as saved (pass them to
+    /// `assembly.intended_contact.remove`). Absent when the pair was declared for this session
+    /// only (`inspect.interference`'s `exclude_pairs` with a reason), which is not saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedContactSides>,
+}
+
+/// A saved intended contact's two sides as saved.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SavedContactSides {
+    pub a: SavedContactSide,
+    pub b: SavedContactSide,
+}
+
+/// One side of a saved intended contact: a body by name, or an occurrence by id.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SavedContactSide {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u64>,
+}
+
+impl SavedContactSides {
+    pub fn of(c: &solidcraft_doc::motion::IntendedContact) -> Self {
+        let side = |s: &solidcraft_doc::motion::ContactSide| match s {
+            solidcraft_doc::motion::ContactSide::Body(n) => SavedContactSide { body: Some(n.clone()), occurrence: None },
+            solidcraft_doc::motion::ContactSide::Occurrence(id) => SavedContactSide { body: None, occurrence: Some(*id) },
+        };
+        SavedContactSides { a: side(&c.a), b: side(&c.b) }
+    }
 }
 
 /// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.

@@ -1270,9 +1270,18 @@ impl<'a> Declared<'a> {
 
     /// The reason the pair of bodies `a` and `b` was declared intended with; `None`: it was not.
     pub(super) fn reason(&self, a: &str, b: &str) -> Option<&'a str> {
+        self.declaration(a, b).map(|(reason, _)| reason)
+    }
+
+    /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that says
+    /// so (`None` beside the reason: declared for this session only, which counts first).
+    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<(&'a str, Option<&'a solidcraft_doc::motion::IntendedContact>)> {
         let pair = |x: &Side, y: &Side| (self.matches(x, a) && self.matches(y, b)) || (self.matches(x, b) && self.matches(y, a));
         let session = self.session.iter().rev().find(|d| d.reason.is_some() && pair(&d.a, &d.b)).and_then(|d| d.reason.as_deref());
-        session.or_else(|| self.saved.iter().find(|c| pair(&c.a, &c.b)).map(|c| c.reason.as_str()))
+        match session {
+            Some(reason) => Some((reason, None)),
+            None => self.saved.iter().find(|c| pair(&c.a, &c.b)).map(|c| (c.reason.as_str(), Some(c))),
+        }
     }
 }
 

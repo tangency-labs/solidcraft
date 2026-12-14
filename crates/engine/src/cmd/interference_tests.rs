@@ -2201,3 +2201,49 @@ fn issue_32155_linked_tori_interference_and_clearance_are_zero_and_checked() {
     assert!(pair.contains(&"A") && pair.contains(&"B"), "expected pair (A, B): {clear}");
     assert!(near[0]["distance_mm"].as_f64().is_some_and(|d| d.abs() <= 1e-6), "expected touching distance 0: {clear}");
 }
+
+/// #32248 review: a saved body side follows its body through a rename, so a body that later takes
+/// the old name is not paired in its place.
+#[test]
+fn a_saved_contact_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "D"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "joined"}));
+    run(&mut s, "body.rename", json!({"body": "A", "name": "C"}));
+    run(&mut s, "body.rename", json!({"body": "D", "name": "A"}));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!(listed["contacts"][0]["a"]["body"], "C", "{listed}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    let intended: Vec<(String, String)> =
+        c["intended"].as_array().unwrap().iter().map(|p| (p["a"].as_str().unwrap().to_string(), p["b"].as_str().unwrap().to_string())).collect();
+    assert!(intended.iter().any(|(a, b)| [a.as_str(), b.as_str()] == ["B", "C"] || [a.as_str(), b.as_str()] == ["C", "B"]), "{c}");
+    assert!(!intended.iter().any(|(a, b)| (a == "A" && b == "B") || (a == "B" && b == "A")), "the renamed D is not paired: {c}");
+}
+
+/// #32248 review: a saved pair whose part is gone can still be removed by what was saved, and
+/// clearance says which intended pairs are saved (with their sides) and which were declared for
+/// the session only.
+#[test]
+fn intended_pairs_say_where_they_were_declared_and_a_broken_one_can_be_removed() {
+    let mut s = Session::default();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0]), ("Cap", [0, 5, 0])] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let wire = s.doc.occurrences.iter().find(|o| o.name == "Wire:1").unwrap().id;
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"}));
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["CapBody", "BoardBody", "clipped on"]]}));
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    let by = |b: &str| c["intended"].as_array().unwrap().iter().find(|p| p["a"] == b || p["b"] == b).cloned().unwrap_or(Value::Null);
+    assert_eq!(by("WireBody")["saved"], json!({"a": {"occurrence": wire}, "b": {"body": "BoardBody"}}), "{c}");
+    assert!(by("CapBody")["saved"].is_null(), "declared for the session only: {c}");
+
+    run(&mut s, "component.delete", json!({"component": "Wire"}));
+    let e = s.execute("assembly.intended_contact.remove", &json!({"a": "Nope", "b": "BoardBody"})).unwrap_err().to_string();
+    assert!(e.contains("not saved"), "{e}");
+    let removed = run(&mut s, "assembly.intended_contact.remove", json!({"a": wire, "b": "BoardBody"}));
+    assert_eq!(removed["count"], 0, "a broken contact is removed by its saved id: {removed}");
+}

@@ -2930,23 +2930,50 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
+/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
+/// and the choice is read every frame.
+const MAX_PAIR_CHOICES: usize = 200;
+
+/// What a listed pair is to the Pair choice.
+enum Listed {
+    /// A clash or a near miss: it can be marked intended.
+    Clash,
+    /// Intended, with why, and the saved contact's sides to unmark it by (`None`: declared for
+    /// this session only, which is not saved and has nothing to unmark).
+    Intended { reason: String, saved: Option<(Value, Value)> },
+}
+
 /// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`): each as its two bodies and, for an intended one, its reason.
-fn listed_pairs(r: &Value) -> Vec<(String, String, Option<String>)> {
+/// `near`) or unmarked (`intended`), each once, in the reply's order, at most
+/// [`MAX_PAIR_CHOICES`] of them.
+fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
     let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let mut pairs: Vec<(String, String, Option<String>)> = Vec::new();
+    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
+    let side = |v: &Value| v.get("body").cloned().or_else(|| v.get("occurrence").cloned());
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
     for key in ["overlaps", "near", "intended"] {
         for hit in r[key].as_array().into_iter().flatten() {
-            let pair = (text(hit, "a"), text(hit, "b"), (key == "intended").then(|| text(hit, "reason")));
-            if !pairs.iter().any(|(a, b, _)| (a, b) == (&pair.0, &pair.1)) {
-                pairs.push(pair);
+            if pairs.len() >= MAX_PAIR_CHOICES {
+                return pairs;
             }
+            let (a, b) = (text(hit, "a"), text(hit, "b"));
+            if !seen.insert((a.clone(), b.clone())) {
+                continue;
+            }
+            let listed = if key == "intended" {
+                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
+                Listed::Intended { reason: text(hit, "reason"), saved }
+            } else {
+                Listed::Clash
+            };
+            pairs.push((a, b, listed));
         }
     }
     pairs
 }
 
-/// The controls that mark a listed pair intended, with why, or unmark an intended one, through
+/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
 /// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
 fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
     let pairs = listed_pairs(r);
@@ -2956,15 +2983,20 @@ fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pi
     *pick = (*pick).min(last);
     let label = tr!("dialog.intended_pair");
     host.show([Field::choice("intended_pair", label, pick, &options)]);
-    let Some((a, b, saved)) = pairs.get(*pick) else { return false };
+    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
     let mut clicked = false;
-    let (command, params) = match saved {
-        Some(why) => {
+    let (command, params) = match listed {
+        Listed::Intended { reason: why, saved } => {
             host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
+            let Some((sa, sb)) = saved else {
+                // Declared for this session by `inspect.interference`: nothing saved to unmark.
+                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
+                return false;
+            };
             host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
-            ("assembly.intended_contact.remove", json!({ "a": a, "b": b }))
+            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
         }
-        None => {
+        Listed::Clash => {
             let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
             host.show([Field::text("intended_reason", field, reason, hint)]);
             let ready = !reason.trim().is_empty();
@@ -2977,7 +3009,7 @@ fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pi
     }
     match app.run(command, params) {
         Ok(_) => {
-            if saved.is_none() {
+            if matches!(listed, Listed::Clash) {
                 app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
                 reason.clear();
             }

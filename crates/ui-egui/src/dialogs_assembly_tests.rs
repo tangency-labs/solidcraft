@@ -6565,3 +6565,29 @@ fn interference_window_marks_an_overlap_intended_and_unmarks_it() {
     assert!(h.app.session.doc.assembly.intended_contacts.is_empty());
     assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "a clash again: {}", shown(&h.app));
 }
+
+/// #32248 review: Unmark removes a saved contact by its sides as saved, also an occurrence side
+/// the check expanded into body pairs; a pair declared for the session only has no Unmark.
+#[test]
+fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0])] {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the occurrence-side contact is removed");
+
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["WireBody", "BoardBody", "for now"]]})).unwrap();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
+    assert!(h.widget("Mark intended").is_none(), "it is intended already");
+}
