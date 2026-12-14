@@ -51,28 +51,30 @@ fn linked_sketch_points_keep_separate_capture_poses_through_copy_and_component_m
             })
             .collect::<Vec<_>>()
     };
-    let expected = [cad_values::Vec3::new(22., 13., 0.), cad_values::Vec3::new(22., 8., 0.)];
-    let check = |s: &Session, id| {
+    let captured = [cad_values::Vec3::new(22., 13., 0.), cad_values::Vec3::new(22., 8., 0.)];
+    // A sketch in the root reads its sources live: both points sit on the source (#27441).
+    let live = [cad_values::Vec3::new(29., 3., 0.); 2];
+    let check = |s: &Session, id, expected: [cad_values::Vec3; 2]| {
         let actual = points(s, id);
         assert_eq!(actual.len(), expected.len());
         for (actual, expected) in actual.iter().zip(expected) {
             assert!(actual.dist(expected) < 1e-6, "{actual:?} != {expected:?}");
         }
     };
-    check(&s, profile);
+    check(&s, profile, captured);
     run(&mut s, "timeline.copy", json!({"features":["Profile"]}));
     run(&mut s, "timeline.paste", json!({"component":"root"}));
     let copied = s.doc.features.last().unwrap().id;
-    check(&s, copied);
+    check(&s, copied, live);
     // Moving either definition changes local frames, not the geometry the captured reference means.
     run(&mut s, "component.move_features", json!({"features":[source], "component":"Part"}));
-    check(&s, profile);
-    check(&s, copied);
+    check(&s, profile, captured);
+    check(&s, copied, live);
     run(&mut s, "component.move_features", json!({"features":[profile], "component":"root"}));
-    check(&s, profile);
+    check(&s, profile, live);
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    check(&reopened, profile);
-    check(&reopened, copied);
+    check(&reopened, profile, live);
+    check(&reopened, copied, live);
 }
 
 #[test]
