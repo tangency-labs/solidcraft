@@ -90,6 +90,9 @@ pub(crate) struct Plan {
     pub missing: Vec<String>,
     /// For each file (by index), the links of a design: the link as stored, and the file it names.
     links: Vec<Vec<(String, usize)>>,
+    /// The copied folder's own folders, parents first (relative to the destination folder): made
+    /// even when empty, so the copy keeps the folder's shape.
+    pub folders: Vec<String>,
 }
 
 impl Plan {
@@ -118,6 +121,8 @@ impl Plan {
 pub(crate) struct Report {
     /// The locations written, in the destination's own terms.
     pub written: Vec<String>,
+    /// Folders made (empty ones included).
+    pub folders: usize,
     /// The file that stopped the copy (its destination path) and why.
     pub failure: Option<(String, SourceError)>,
 }
@@ -125,7 +130,7 @@ pub(crate) struct Report {
 impl Report {
     /// Whether the destination changed: the panel reads it again.
     pub fn changed(&self) -> bool {
-        !self.written.is_empty()
+        !self.written.is_empty() || self.folders > 0
     }
 }
 
@@ -183,41 +188,41 @@ fn common_ancestor(paths: &[&Path]) -> Option<PathBuf> {
     (common.components().count() > 1).then_some(common)
 }
 
-/// A name based on `wanted` that nothing is at yet, under `taken` and the destination.
-fn free_name(wanted: &str, taken: &HashSet<String>, exists: impl Fn(&str) -> bool) -> String {
+/// A name based on `wanted` that nothing is at yet, under `taken` and the destination; refused
+/// when every numbered name is taken.
+fn free_name(wanted: &str, taken: &HashSet<String>, exists: impl Fn(&str) -> bool) -> Result<String, SourceError> {
     let (dir, file) = wanted.rsplit_once('/').map_or(("", wanted), |(d, f)| (d, f));
     let (stem, ext) = match file.rfind('.') {
         Some(i) if i > 0 => (&file[..i], &file[i..]),
         _ => (file, ""),
     };
-    let mut n = 2u32;
-    loop {
-        let name = if dir.is_empty() { format!("{stem} {n}{ext}") } else { format!("{dir}/{stem} {n}{ext}") };
-        if !taken.contains(&name.to_lowercase()) && !exists(&name) || n > 9999 {
-            return name;
-        }
-        n += 1;
-    }
+    (2..10_000u32)
+        .map(|n| if dir.is_empty() { format!("{stem} {n}{ext}") } else { format!("{dir}/{stem} {n}{ext}") })
+        .find(|name| !taken.contains(&name.to_lowercase()) && !exists(name))
+        .ok_or_else(|| SourceError::Exists(wanted.to_string()))
 }
 
 fn is_design(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sc"))
 }
 
-/// Every regular file in `dir`, below it, without following links.
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), SourceError> {
+/// Every regular file in `dir`, below it, without following links, and every folder below it
+/// (`dirs`, parents first). An entry that can't be read, or folders deeper than [`MAX_DEPTH`],
+/// refuse the copy rather than leave files out of it.
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<(), SourceError> {
     if depth > MAX_DEPTH {
-        return Ok(());
+        return Err(SourceError::Refused(tr!("hub.transfer_too_deep", n = &MAX_DEPTH.to_string())));
     }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let Ok(kind) = entry.file_type() else { continue };
+        let kind = entry.file_type()?;
         if kind.is_symlink() {
             continue;
         }
         if kind.is_dir() {
-            walk(&entry.path(), depth + 1, out)?;
+            dirs.push(entry.path());
+            walk(&entry.path(), depth + 1, out, dirs)?;
         } else if kind.is_file() {
             if out.len() >= MAX_FILES {
                 return Err(SourceError::Refused(tr!("hub.transfer_too_many", n = &MAX_FILES.to_string())));
@@ -226,6 +231,21 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), SourceEr
         }
     }
     Ok(())
+}
+
+/// The first folder on the way to `to` (under `folder` of `destination`) that is a file there: the
+/// copy could not make the folder. `None` for a source with no folder on this computer.
+fn blocked_by_a_file(destination: &dyn Source, folder: Option<&str>, to: &str) -> Option<String> {
+    let root = destination.local_root()?;
+    let mut at = folder.map_or_else(|| root.to_path_buf(), |f| root.join(f));
+    let parents: Vec<&str> = to.split('/').collect();
+    for (i, part) in parents.iter().enumerate().take(parents.len().saturating_sub(1)) {
+        at.push(part);
+        if at.exists() && !at.is_dir() {
+            return Some(parents[..=i].join("/"));
+        }
+    }
+    None
 }
 
 /// Plan the copy of the item at `location` of `origin` into `dest_folder` of `destination`.
@@ -243,8 +263,10 @@ pub(crate) fn plan(
     let item = item_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
     let mut roots = Vec::new();
+    let mut dirs = Vec::new();
     if is_folder {
-        walk(&item_path, 0, &mut roots)?;
+        dirs.push(item_path.clone());
+        walk(&item_path, 0, &mut roots, &mut dirs)?;
     } else {
         roots.push(item_path.clone());
     }
@@ -313,7 +335,7 @@ pub(crate) fn plan(
             None => path.file_name().map(|n| clean(&n.to_string_lossy())).unwrap_or_default(),
         };
         let wanted = format!("{OUTSIDE}/{rel}");
-        let to = if taken.contains(&wanted.to_lowercase()) { free_name(&wanted, &taken, |_| false) } else { wanted };
+        let to = if taken.contains(&wanted.to_lowercase()) { free_name(&wanted, &taken, |_| false)? } else { wanted };
         taken.insert(to.to_lowercase());
         if let Some(file) = files.get_mut(*i) {
             file.to = to;
@@ -341,31 +363,33 @@ pub(crate) fn plan(
         if !safe_relative(&file.to) {
             return Err(SourceError::Refused(tr!("hub.transfer_unsafe", name = &file.to)));
         }
+        if let Some(blocked) = blocked_by_a_file(destination, dest_folder, &file.to) {
+            return Err(SourceError::Refused(tr!("hub.transfer_blocked", name = &blocked)));
+        }
         file.conflict = destination.exists(dest_folder, &file.to);
         if file.conflict {
-            file.renamed = free_name(&file.to, &taken, |name| destination.exists(dest_folder, name));
+            file.renamed = free_name(&file.to, &taken, |name| destination.exists(dest_folder, name))?;
             taken.insert(file.renamed.to_lowercase());
         }
     }
-    if files.is_empty() {
+    let folders: Vec<String> = dirs.iter().filter_map(|d| d.strip_prefix(&anchor).ok()).map(joined).filter(|f| !f.is_empty()).collect();
+    if files.is_empty() && folders.is_empty() {
         return Err(SourceError::NotFound(tr!("hub.transfer_nothing").to_string()));
     }
-    Ok(Plan { files, item, missing, links })
+    Ok(Plan { files, item, missing, links, folders })
 }
 
 /// The item on this computer.
 fn origin_path(origin: &dyn Source, location: &str, is_folder: bool) -> Result<PathBuf, SourceError> {
     if is_folder {
-        let root = origin.local_root().ok_or_else(|| SourceError::Refused(tr!("hub.transfer_workshop").to_string()))?;
+        let root = origin.local_root().ok_or_else(|| SourceError::Refused(tr!("hub.transfer_not_local").to_string()))?;
         if !safe_relative(location) {
             return Err(SourceError::Refused(tr!("hub.transfer_unsafe", name = location)));
         }
         return Ok(root.join(location));
     }
-    match origin.fetch(location)? {
-        Fetched::Local(path) => Ok(path),
-        Fetched::Workshop(_) => Err(SourceError::Refused(tr!("hub.transfer_workshop").to_string())),
-    }
+    let Fetched::Local(path) = origin.fetch(location)?;
+    Ok(path)
 }
 
 // ------------------------------------------------------------------------------------------- run
@@ -399,6 +423,25 @@ pub(crate) fn run(plan: &Plan, destination: &dyn Source, dest_folder: Option<&st
     let mut report = Report::default();
     if let Some(bad) = plan.files.iter().find(|f| f.written() && !safe_relative(f.final_to())) {
         return Err(SourceError::Refused(tr!("hub.transfer_unsafe", name = bad.final_to())));
+    }
+    for folder in &plan.folders {
+        if !safe_relative(folder) {
+            return Err(SourceError::Refused(tr!("hub.transfer_unsafe", name = folder)));
+        }
+        let (parent, name) = folder.rsplit_once('/').map_or((None, folder.as_str()), |(p, n)| (Some(p), n));
+        let parent = match (dest_folder, parent) {
+            (Some(d), Some(p)) => Some(format!("{d}/{p}")),
+            (Some(d), None) => Some(d.to_string()),
+            (None, p) => p.map(str::to_string),
+        };
+        match destination.create_folder(parent.as_deref(), name) {
+            Ok(_) => report.folders += 1,
+            Err(SourceError::Exists(_)) => {}
+            Err(error) => {
+                report.failure = Some((folder.clone(), error));
+                return Ok(report);
+            }
+        }
     }
     let staging = Staging::new()?;
     let mut done = 0;
@@ -470,6 +513,8 @@ enum Stage {
 pub(crate) struct Transfer {
     to: Arc<dyn Source>,
     to_folder: Option<String>,
+    /// The destination project: its id (names may repeat) and the name the window shows.
+    to_id: String,
     to_name: String,
     item: String,
     stage: Stage,
@@ -479,15 +524,15 @@ pub(crate) struct Transfer {
     taken: bool,
 }
 
-/// Start a copy of `item_location` of `from` into `to_folder` of `to` (named `to_name` in the
-/// window). Planning runs on a worker thread; the window shows the summary when it is done.
+/// Start a copy of `item_location` of `from` into `to_folder` of `to` (project `to_id`, named
+/// `to_name` in the window). Planning runs on a worker thread; the window shows the summary when it is done.
 pub(crate) fn start(
     from: Arc<dyn Source>,
     item_location: String,
     item_is_folder: bool,
     to: Arc<dyn Source>,
     to_folder: Option<String>,
-    to_name: String,
+    (to_id, to_name): (String, String),
 ) -> Transfer {
     let item = item_location.rsplit('/').next().unwrap_or_default().to_string();
     let (sender, receiver) = channel();
@@ -507,12 +552,12 @@ pub(crate) fn start(
             Stage::Planning(rx)
         }
     };
-    Transfer { to, to_folder, to_name, item, stage, announced: false, taken: false }
+    Transfer { to, to_folder, to_id, to_name, item, stage, announced: false, taken: false }
 }
 
 impl Transfer {
     /// Once, right after the copy wrote files (all of them or the ones before a failure): the
-    /// project's name and the location of the first file written (the copied item), so the panel
+    /// project's id and the location of the first file written (the copied item), so the panel
     /// reads that project again and points the item out. Then `None`; also `None` when nothing was
     /// written. Call it every frame after [`show`], which drops the transfer afterwards.
     pub(crate) fn take_written(&mut self) -> Option<(String, Option<String>)> {
@@ -521,7 +566,7 @@ impl Transfer {
         }
         let Stage::Done(report) = &self.stage else { return None };
         self.taken = true;
-        report.changed().then(|| (self.to_name.clone(), report.written.first().cloned()))
+        report.changed().then(|| (self.to_id.clone(), report.written.first().cloned()))
     }
 
     fn start_run(&mut self, plan: Plan) {
@@ -630,7 +675,10 @@ pub(super) fn show(app: &mut SolveApp, transfer: &mut Option<Transfer>, ctx: &eg
         }
         Stage::Running { done, total, .. } => {
             let (done, total) = (*done, *total);
-            let _ = confirm(id, &title, "", false).show(ctx, false, |ui| {
+            // The copy can't be stopped half way: no Cancel, no close button, while it runs.
+            let mut running = confirm(id, &title, "", false).actions("", "", None);
+            running.window = running.window.required();
+            let _ = running.show(ctx, false, |ui| {
                 ui_kit::text(
                     ui,
                     &tr!("hub.transfer_copying", done = &done.to_string(), total = &total.to_string()),
@@ -642,7 +690,8 @@ pub(super) fn show(app: &mut SolveApp, transfer: &mut Option<Transfer>, ctx: &eg
         Stage::Choosing(plan) => {
             let n = plan.count();
             let label = if n == 1 { tr!("hub.transfer_copy_one").to_string() } else { tr!("hub.transfer_copy", n = &n.to_string()).to_string() };
-            let (closed, action) = confirm(id, &title, &label, true).show(ctx, n > 0, |ui| summary(ui, plan, &t.to_name));
+            let valid = n > 0 || !plan.folders.is_empty();
+            let (closed, action) = confirm(id, &title, &label, true).show(ctx, valid, |ui| summary(ui, plan, &t.to_name));
             ok = matches!(action, ui_kit::Action::Ok);
             cancel = closed || matches!(action, ui_kit::Action::Cancel);
         }
@@ -761,6 +810,15 @@ mod tests {
         fn exists(&self, folder: Option<&str>, relative: &str) -> bool {
             self.at(folder, relative).exists()
         }
+
+        fn create_folder(&self, parent: Option<&str>, name: &str) -> Result<String, SourceError> {
+            let to = self.at(parent, name);
+            if to.exists() {
+                return Err(SourceError::Exists(name.to_string()));
+            }
+            std::fs::create_dir_all(&to)?;
+            Ok(name.to_string())
+        }
     }
 
     fn case(name: &str) -> (Dir, Dir) {
@@ -796,6 +854,38 @@ mod tests {
         run(plan, dest, into, |_, _| {}).unwrap()
     }
 
+    #[test]
+    fn empty_folders_come_along_and_a_file_in_the_way_or_a_deep_folder_refuse_the_copy() {
+        let (origin, dest) = case("shape");
+        std::fs::create_dir_all(origin.0.join("Box/Sub/Empty")).unwrap();
+        let only_folders = plan_of(&origin, "Box", true, &dest, Some("In"));
+        assert_eq!(only_folders.folders, ["Box", "Box/Sub", "Box/Sub/Empty"]);
+        std::fs::create_dir_all(dest.0.join("In")).unwrap();
+        let report = copy(&only_folders, &dest, Some("In"));
+        assert!(report.failure.is_none() && report.changed(), "{:?}", report.failure);
+        assert!(dest.0.join("In/Box/Sub/Empty").is_dir());
+
+        std::fs::write(origin.0.join("Box/Sub/part.step"), b"step").unwrap();
+        std::fs::write(dest.0.join("Blocked"), b"a file").unwrap();
+        std::fs::create_dir_all(origin.0.join("Blocked")).unwrap();
+        std::fs::write(origin.0.join("Blocked/part.step"), b"step").unwrap();
+        assert!(matches!(plan(&origin, "Blocked", true, &dest, None), Err(SourceError::Refused(_))));
+
+        let mut deep = origin.0.join("Deep");
+        for i in 0..=MAX_DEPTH + 1 {
+            deep.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("far.step"), b"step").unwrap();
+        assert!(matches!(plan(&origin, "Deep", true, &dest, None), Err(SourceError::Refused(_))));
+    }
+
+    #[test]
+    fn a_rename_with_no_free_name_left_is_refused() {
+        assert!(free_name("pin.step", &HashSet::new(), |_| true).is_err());
+        assert_eq!(free_name("a/pin.step", &HashSet::new(), |n| n != "a/pin 3.step").unwrap(), "a/pin 3.step");
+    }
+
     fn tos(plan: &Plan) -> Vec<String> {
         let mut v: Vec<String> = plan.files.iter().map(|f| f.to.clone()).collect();
         v.sort();
@@ -809,7 +899,7 @@ mod tests {
     /// Every link of every design under `root` names a file that is there.
     fn assert_links_resolve(root: &Path) {
         let mut files = Vec::new();
-        walk(root, 0, &mut files).unwrap();
+        walk(root, 0, &mut files, &mut Vec::new()).unwrap();
         // A conflict fixture's own file ("theirs") is not a design.
         for file in files.iter().filter(|f| is_design(f) && std::fs::read(f).is_ok_and(|b| b != b"theirs")) {
             for dep in solidcraft_engine::io::dependencies::design_links(file).unwrap() {
@@ -959,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_item_and_a_workshop_item_are_refused() {
+    fn a_missing_item_and_a_path_out_of_the_project_are_refused() {
         let (origin, dest) = case("refused");
         assert!(matches!(plan(&origin, "nope.sc", false, &dest, None), Err(SourceError::NotFound(_))));
         assert!(matches!(plan(&origin, "../x", true, &dest, None), Err(SourceError::Refused(_))));

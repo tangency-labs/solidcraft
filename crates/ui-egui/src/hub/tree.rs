@@ -129,6 +129,8 @@ pub enum NameError {
     Taken,
     /// A character no file name may hold (`/`, `\`, `:` …), or a name such as `..`.
     Invalid,
+    /// A leading `.` or `~`: the hub leaves such files out, so it would not show what it made.
+    Hidden,
 }
 
 /// Why something can't be moved to a folder.
@@ -144,12 +146,15 @@ pub enum MoveError {
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// Folders and entries the source saw but could not read: the tree may miss files, and the
+    /// panel says so instead of showing them as empty.
+    pub unread: usize,
     next: NodeId,
 }
 
 impl Tree {
     pub fn new() -> Self {
-        Tree { nodes: Vec::new(), next: 1 }
+        Tree { nodes: Vec::new(), unread: 0, next: 1 }
     }
 
     /// Add a folder or file under `parent`, and give its id.
@@ -239,10 +244,15 @@ impl Tree {
 
     /// The name as it would be kept, or why it can't be: names are told apart ignoring case, as
     /// files on Windows and macOS are. `but` is the node being renamed.
+    ///
+    /// The list shows a file without its extension, but the disk tells files apart by their whole
+    /// name: `Plate.sc` may sit beside `Plate.step`. So the name is compared with the extension the
+    /// node being renamed or moved keeps.
     pub fn checked_name(&self, parent: Option<NodeId>, name: &str, but: Option<NodeId>) -> Result<String, NameError> {
         let name = checked(name)?;
-        let key = name.to_lowercase();
-        let taken = self.nodes.iter().any(|n| n.parent == parent && Some(n.id) != but && n.name.to_lowercase() == key);
+        let extension = but.and_then(|id| self.node(id)).filter(|n| !n.is_folder()).map_or("", |n| extension_of(&n.location));
+        let key = format!("{name}{extension}").to_lowercase();
+        let taken = self.nodes.iter().any(|n| n.parent == parent && Some(n.id) != but && file_name(n).to_lowercase() == key);
         if taken { Err(NameError::Taken) } else { Ok(name) }
     }
 
@@ -269,6 +279,17 @@ impl Tree {
     }
 }
 
+/// The name a node has on its source: the last part of its location, extension included.
+fn file_name(node: &Node) -> &str {
+    node.location.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(&node.name)
+}
+
+/// `.step` for `a/Plate.step`; empty without an extension.
+fn extension_of(location: &str) -> &str {
+    let name = location.rsplit(['/', '\\']).next().unwrap_or(location);
+    name.rfind('.').filter(|&at| at > 0).map_or("", |at| &name[at..])
+}
+
 /// A name trimmed and shortened to [`MAX_NAME`], or why no file can have it.
 pub fn checked(name: &str) -> Result<String, NameError> {
     let name: String = name.trim().chars().take(MAX_NAME).collect();
@@ -278,6 +299,9 @@ pub fn checked(name: &str) -> Result<String, NameError> {
     let bad = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
     if name.chars().any(bad) || name == "." || name == ".." || name.ends_with('.') {
         return Err(NameError::Invalid);
+    }
+    if name.starts_with(['.', '~']) {
+        return Err(NameError::Hidden);
     }
     Ok(name)
 }
@@ -295,6 +319,22 @@ mod tests {
         tree.push(Some(rover), "Hinge", Kind::Design { form: Some(Form::Assembly) }, "Rover/Hinge.solidcraft");
         tree.push(None, "Bracket", Kind::Import { format: Format::Step }, "Bracket.step");
         tree
+    }
+
+    #[test]
+    fn names_are_told_apart_by_their_whole_file_name_and_hidden_ones_are_refused() {
+        let mut tree = Tree::new();
+        let step = tree.push(None, "Plate", Kind::Import { format: Format::Step }, "Plate.step");
+        let lid = tree.push(None, "Lid", Kind::Design { form: Some(Form::Part) }, "Lid.sc");
+        let jigs = tree.push(None, "Jigs", Kind::Folder, "Jigs");
+        assert_eq!(tree.checked_name(None, "plate", Some(lid)), Ok("plate".into()), "Plate.sc beside Plate.step");
+        assert_eq!(tree.can_move(step, Some(jigs)), Ok(()));
+        tree.push(None, "Plate", Kind::Design { form: Some(Form::Part) }, "Plate.sc");
+        assert_eq!(tree.checked_name(None, "PLATE", Some(lid)), Err(NameError::Taken));
+        assert_eq!(tree.checked_name(None, "Jigs", None), Err(NameError::Taken));
+        for hidden in [".Parts", "~Gear"] {
+            assert_eq!(checked(hidden), Err(NameError::Hidden), "{hidden}");
+        }
     }
 
     fn names(tree: &Tree, ids: Vec<NodeId>) -> Vec<&str> {

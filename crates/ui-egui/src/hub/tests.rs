@@ -469,18 +469,6 @@ fn an_installed_library_becomes_a_folder_project_once() {
 }
 
 #[test]
-fn a_model_opened_from_the_workshop_brings_the_workshop_in_once() {
-    let mut h = Harness::new();
-    add_workshop_project(&mut h.app);
-    add_workshop_project(&mut h.app);
-    let projects = &h.app.preferences.hub_projects;
-    assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0].source, "workshop");
-    assert!(!projects[0].name.is_empty());
-    assert!(h.app.hub.reload && !h.app.hub.open, "the hub stays as it was");
-}
-
-#[test]
 fn an_imported_file_is_written_by_the_source_under_a_free_name() {
     let (mut h, team) = opened_panel(false);
     h.app.hub.import_file(PathBuf::from("C:/elsewhere/Motor flange.sc"));

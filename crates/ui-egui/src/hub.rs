@@ -1,5 +1,5 @@
 //! The Hub panel: a full-height panel at the window's left, under the application bar, to browse
-//! the projects the user added: folders on this computer or a share, the Workshop, and later other
+//! the projects the user added: folders on this computer or a share, and later other
 //! storage. The bar's nine-square button, right of Home, opens and closes it, on the Start page and
 //! beside a design, and the rest of the window makes room for it.
 //!
@@ -115,6 +115,9 @@ struct Change {
     project: usize,
     done: Receiver<Result<Option<String>, SourceError>>,
 }
+
+/// A change to a project's files, run on a worker with the project's source.
+type Job = Box<dyn FnOnce(&dyn Source) -> Result<Option<String>, SourceError> + Send>;
 
 /// Where an item goes, from the list's top left, and how deep in the tree it is.
 struct Place {
@@ -236,6 +239,9 @@ pub struct HubState {
     places: HashMap<NodeId, Rect>,
     opening: Option<Opening>,
     change: Option<Change>,
+    /// Changes asked for while another runs: each starts when the one before is done, so none is
+    /// dropped.
+    queued: std::collections::VecDeque<(usize, Arc<dyn Source>, Job)>,
     /// A design saved into a project by Add: the project, the file, and since when.
     adding: Option<(usize, PathBuf, f64)>,
     /// A design being opened to be drawn: its path, and since when.
@@ -359,11 +365,18 @@ impl HubState {
     /// Ask the active project's source for a change, on a worker thread.
     fn change(&mut self, job: impl FnOnce(&dyn Source) -> Result<Option<String>, SourceError> + Send + 'static) {
         let Some(source) = self.project().and_then(Project::source) else { return };
+        self.queued.push_back((self.active, source, Box::new(job)));
+        self.start_change();
+    }
+
+    /// Start the next change asked for, unless one runs.
+    fn start_change(&mut self) {
         if self.change.is_some() {
             return;
         }
+        let Some((project, source, job)) = self.queued.pop_front() else { return };
         let done = work("hub change", move || job(source.as_ref()));
-        self.change = Some(Change { project: self.active, done });
+        self.change = Some(Change { project, done });
     }
 
     /// Copy the file at `from` into the folder shown, under a free name.
@@ -399,8 +412,9 @@ impl HubState {
         let from = self.projects.get(carried.project).and_then(Project::source);
         let into = self.project().and_then(Project::source);
         if let (Some(from), Some(into)) = (from, into) {
+            let id = self.project().map(|p| p.config.id.clone()).unwrap_or_default();
             let name = self.name().to_string();
-            self.transfer = Some(transfer::start(from, carried.location, carried.folder, into, to, name));
+            self.transfer = Some(transfer::start(from, carried.location, carried.folder, into, to, (id, name)));
         }
     }
 
@@ -509,6 +523,7 @@ impl HubState {
                     None
                 });
                 self.rescan(project, made, now);
+                self.start_change();
             }
         }
         for i in 0..self.projects.len() {
@@ -662,28 +677,16 @@ fn unfold(tree: &Tree, parent: Option<NodeId>, depth: usize, open: &HashSet<Node
 /// Add the folder `folder` to the hub as a project named `name` (a parts library just installed
 /// from the Workshop), unless a project reads it already, and show the hub.
 pub fn add_folder_project(app: &mut SolveApp, name: &str, folder: &str) {
+    let live: Vec<String> = app.hub.projects.iter().map(|p| p.config.id.clone()).collect();
     let projects = &mut app.preferences.hub_projects;
     let same = |p: &ProjectConfig| p.source == "folder" && p.setting("path") == folder;
     if !projects.iter().any(same) {
-        let id = config::fresh_id(projects);
+        let id = config::fresh_id_beside(projects, &live.iter().map(String::as_str).collect::<Vec<_>>());
         let settings = std::iter::once(("path".to_string(), folder.to_string())).collect();
         projects.push(ProjectConfig { id, name: name.to_string(), source: "folder".into(), settings, sync: None });
         app.hub.reload = true;
     }
     app.hub.open = true;
-}
-
-/// Add the Workshop to the hub as a project, unless it is there already: the settings window does
-/// not offer it, a model opened from a link on the Workshop's site brings it in.
-pub fn add_workshop_project(app: &mut SolveApp) {
-    let projects = &mut app.preferences.hub_projects;
-    if projects.iter().any(|p| p.source == "workshop") {
-        return;
-    }
-    let Some(ty) = source::source_type("workshop") else { return };
-    let id = config::fresh_id(projects);
-    projects.push(ProjectConfig { id, name: ty.default_name(&Default::default()), source: ty.id().into(), settings: Default::default(), sync: None });
-    app.hub.reload = true;
 }
 
 fn search_id() -> Id {
@@ -719,7 +722,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     let now = ctx.input(|i| i.time);
     // The panel's state leaves the app while it runs, which reads the app for its services.
     let mut hub = std::mem::take(&mut app.hub);
-    if (hub.open && !hub.loaded) || hub.reload {
+    // A script's choice of project or refresh needs the projects too, with the panel closed.
+    let asked = hub.show_project.is_some() || hub.refresh_all;
+    if ((hub.open || asked) && !hub.loaded) || hub.reload {
         hub.reload = false;
         hub.load(app, now);
     }
@@ -740,6 +745,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         panel(app, &mut hub, ui, progress, now);
     } else {
         (hub.details, hub.deleting, hub.shown) = (None, None, None);
+        // Pictures drawn after the panel closed are taken in, so the worker's end is seen.
+        hub.draw_pictures(&ctx);
     }
     settings::show(app, &mut hub, &ctx);
     if hub.transfer.is_some() {
@@ -755,6 +762,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         || hub.transfer.is_some();
     let auto = hub.projects.iter().any(|p| p.config.sync_mode(app.preferences.hub_sync).seconds().is_some());
     let moving = progress > 0.0 && (hub.motion.is_some() || hub.flash.is_some());
+    app.preferences.hub_open = hub.open;
     app.hub = hub;
     if busy || moving {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -766,7 +774,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
 /// A copy into another project wrote its files: read the project it went to again.
 fn rescan_after_transfer(hub: &mut HubState, now: f64) {
     let Some((project, first)) = hub.transfer.as_mut().and_then(transfer::Transfer::take_written) else { return };
-    if let Some(i) = hub.projects.iter().position(|p| p.config.name == project) {
+    if let Some(i) = hub.projects.iter().position(|p| p.config.id == project) {
         hub.rescan(i, first, now);
     }
 }
@@ -1288,6 +1296,7 @@ fn name_error(error: NameError) -> &'static str {
         NameError::Empty => tr!("hub.name_empty"),
         NameError::Taken => tr!("hub.name_taken"),
         NameError::Invalid => tr!("hub.name_invalid"),
+        NameError::Hidden => tr!("hub.name_hidden"),
     }
 }
 
@@ -1308,6 +1317,7 @@ fn footer(app: &SolveApp, hub: &HubState, ui: &mut Ui, rect: Rect) {
             (ui_kit::StatusTone::Dim, tr!("hub.syncing").to_string())
         }
         Some(project) if project.error.is_some() => (ui_kit::StatusTone::Warning, tr!("hub.unreachable").to_string()),
+        Some(project) if project.tree.unread > 0 => (ui_kit::StatusTone::Warning, tr!("hub.read_partly", n = &project.tree.unread.to_string())),
         Some(project) => {
             let files = project.tree.nodes.iter().filter(|n| !n.is_folder()).count();
             let count = if files == 1 { tr!("hub.files_one").to_string() } else { tr!("hub.files", n = &files.to_string()) };
@@ -1350,10 +1360,6 @@ fn finish_opening(app: &mut SolveApp, hub: &mut HubState, ctx: &egui::Context) {
     let Some(Opening { name, purpose, .. }) = hub.opening.take() else { return };
     let path = match fetched {
         Ok(Fetched::Local(path)) => path,
-        Ok(Fetched::Workshop(item)) => {
-            crate::workshop::ask_resolved(app, *item);
-            return;
-        }
         Err(error) => {
             app.set_status(tr!("hub.cannot_open", name = &name, why = &error.to_string()), true);
             return;

@@ -14,7 +14,7 @@ pub struct ProjectConfig {
     /// Stable for the project's life, unique in the hub.
     pub id: String,
     pub name: String,
-    /// The data source's type id (`folder`, `workshop`).
+    /// The data source's type id (`folder`).
     pub source: String,
     pub settings: BTreeMap<String, String>,
     /// This project's own synchronisation; `None` follows the hub's.
@@ -137,13 +137,32 @@ impl Every {
 
 /// A project id no project of `taken` has.
 pub fn fresh_id(taken: &[ProjectConfig]) -> String {
+    fresh_id_beside(taken, &[])
+}
+
+/// A project id no project of `taken` has, nor any the hub still shows (`live`): a project removed
+/// and another added before the hub reloads must not be taken for the one removed.
+pub fn fresh_id_beside(taken: &[ProjectConfig], live: &[&str]) -> String {
     let mut n = taken.len() + 1;
     loop {
         let id = format!("p{n}");
-        if taken.iter().all(|p| p.id != id) {
+        if taken.iter().all(|p| p.id != id) && !live.contains(&id.as_str()) {
             return id;
         }
         n += 1;
+    }
+}
+
+/// Give every project an id of its own: one saved without an id, or with another's, gets a fresh
+/// one; ids already unique are kept.
+pub fn repair_ids(projects: &mut [ProjectConfig]) {
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..projects.len() {
+        if projects[i].id.trim().is_empty() || !seen.insert(projects[i].id.clone()) {
+            let id = fresh_id(projects);
+            seen.insert(id.clone());
+            projects[i].id = id;
+        }
     }
 }
 

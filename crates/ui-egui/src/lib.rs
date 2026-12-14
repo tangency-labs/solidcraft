@@ -2205,6 +2205,7 @@ impl SolveApp {
                 navigation_slots::upgrade_legacy_bar(&mut p.navigation_bar);
             }
             self.ui.layout = p.layout;
+            self.hub.open = p.hub_open;
             self.preferences = p;
         }
         // 0.43 removed the cube navigator (#17003), and a cube saved before reads as the signed
@@ -3495,7 +3496,7 @@ impl SolveApp {
             && !(self.session.active_sheet_sketch.is_some() && id.starts_with("sketch."))
             && !id.starts_with("drawing.")
             && !matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "view.layout")
-            && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom")
+            && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom" | "view.hub")
             // Undo and Redo take the open drawing's steps here, from a menu as from their keys.
             && !matches!(id, "edit.undo" | "edit.redo")
         {

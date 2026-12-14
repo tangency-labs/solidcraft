@@ -1631,8 +1631,8 @@ projects (see [Hub data sources](hub-sources.md)). It never opens a window. With
 answers `{open, sync, shown, projects: [{id, name, source, settings, sync, files, reading, error}]}`:
 
 - `open: bool` shows or hides the panel, as `view.hub` does.
-- `add: {source, name?, settings?, sync?}` adds a project. `source` is `folder` or `workshop`, and a
-  folder needs `settings: {"path": "D:/Parts"}`. A secret setting is refused: it is typed in the hub's
+- `add: {source, name?, settings?, sync?}` adds a project. `source` is `folder`, which
+  needs `settings: {"path": "D:/Parts"}`. A secret setting is refused: it is typed in the hub's
   settings window and kept in the system keychain. Without `name`, the source names it.
 - `remove: "<id>"` removes a project from the hub. Its files are not touched.
 - `sync: "manual" | "15s" | "30s" | "1m" | "5m" | "15m" | "1h"` sets the hub's synchronisation.
@@ -1642,6 +1642,9 @@ answers `{open, sync, shown, projects: [{id, name, source, settings, sync, files
 - `refresh: true` reads every project again now.
 
 Every part of a call is checked before anything changes, so a refused call changes nothing.
+
+A caller confined to some folders (`--allow-path`) sees only the projects whose folders are inside
+them, may only add such projects, and gets "no project" for the others.
 
 `ui.workspace {workspace?: "design" | "render" | "drawing" | "plugin:<plugin-id>/<workspace-id>"}`
 reads or changes the active workspace. Enabled plugins that declare `runtime.ui.workspaces` add their own

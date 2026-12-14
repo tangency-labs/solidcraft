@@ -449,14 +449,17 @@ impl Layout {
 
     /// Parse entries independently: one hostile row must not discard the rest of the list.
     pub fn from_value(value: &serde_json::Value, defaults: &Self) -> Self {
-        let items = value
-            .get("items")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .take(4096)
+        let saved = || value.get("items").and_then(serde_json::Value::as_array).into_iter().flatten().take(4096);
+        // `documents` was the removed parts library's button: the Hub replaces it, so a layout saved
+        // with it keeps its place, side and visibility for the Hub (unless it has the Hub already).
+        let has_hub = saved().any(|v| v.get("id").and_then(serde_json::Value::as_str) == Some("hub"));
+        let items = saved()
             .filter_map(|v| {
-                let id = v.get("id")?.as_str()?;
+                let id = match v.get("id")?.as_str()? {
+                    "documents" if has_hub => return None,
+                    "documents" => "hub",
+                    id => id,
+                };
                 if !placement_id(id) {
                     return None;
                 }
@@ -527,6 +530,5 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn placement_id(id: &str) -> bool {
-    // `documents` was the removed parts library's button: a layout saved with it drops it.
     valid_id(id) && !matches!(id, "logo" | "tabs" | "more" | "overflow" | "update" | "managed" | "leading" | "documents")
 }

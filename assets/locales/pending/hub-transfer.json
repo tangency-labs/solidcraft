@@ -1,5 +1,6 @@
 {
   "en": {
+    "hub.transfer_blocked": "{name} is a file in the destination, so the copy can't make that folder",
     "hub.transfer_conflict": "Already in the destination: choose what to do",
     "hub.transfer_copy": "Copy {n} files",
     "hub.transfer_copy_one": "Copy 1 file",
@@ -9,6 +10,7 @@
     "hub.transfer_failed": "Copying stopped at {file}: {why}. {n} files were copied.",
     "hub.transfer_kept": "kept as it is",
     "hub.transfer_missing": "Linked files not found, their links stay as they are: {files}",
+    "hub.transfer_not_local": "Its files are not on this computer",
     "hub.transfer_nothing": "There is nothing to copy",
     "hub.transfer_outside": "Files from outside the item's folder go into a “_dependencies” folder, and the links to them are updated.",
     "hub.transfer_planning": "Looking for what “{name}” needs",
@@ -18,12 +20,13 @@
     "hub.transfer_summary": "“{name}” and what it needs: {n} files will be copied into {to}.",
     "hub.transfer_summary_one": "“{name}”: 1 file will be copied into {to}.",
     "hub.transfer_title": "Copy to {to}",
+    "hub.transfer_too_deep": "Folders more than {n} deep can't be copied",
     "hub.transfer_too_many": "More than {n} files: copy a smaller part",
     "hub.transfer_unavailable": "Copying between projects is not available here",
-    "hub.transfer_unsafe": "The path “{name}” can't be used",
-    "hub.transfer_workshop": "Open it from the Workshop first, then add it"
+    "hub.transfer_unsafe": "The path “{name}” can't be used"
   },
   "ar": {
+    "hub.transfer_blocked": "{name} ملف في الوجهة، لذا لا يمكن للنسخ إنشاء هذا المجلد",
     "hub.transfer_conflict": "موجود بالفعل في الوجهة: اختر ما تريد فعله",
     "hub.transfer_copy": "نسخ {n} ملفات",
     "hub.transfer_copy_one": "نسخ ملف واحد",
@@ -33,6 +36,7 @@
     "hub.transfer_failed": "توقف النسخ عند {file}: {why}. تم نسخ {n} ملفات.",
     "hub.transfer_kept": "يُبقى كما هو",
     "hub.transfer_missing": "الملفات المرتبطة غير موجودة، وتبقى روابطها كما هي: {files}",
+    "hub.transfer_not_local": "ملفاته ليست على هذا الحاسوب",
     "hub.transfer_nothing": "لا يوجد ما يُنسخ",
     "hub.transfer_outside": "الملفات القادمة من خارج مجلد العنصر تُنقل إلى مجلد “_dependencies”، وتُحدَّث الروابط إليها.",
     "hub.transfer_planning": "البحث عمّا يحتاجه “{name}”",
@@ -42,12 +46,13 @@
     "hub.transfer_summary": "“{name}” وما يحتاجه: سيُنسخ {n} ملفات إلى {to}.",
     "hub.transfer_summary_one": "“{name}”: سيُنسخ ملف واحد إلى {to}.",
     "hub.transfer_title": "النسخ إلى {to}",
+    "hub.transfer_too_deep": "لا يمكن نسخ المجلدات التي يزيد عمقها على {n} مستويات",
     "hub.transfer_too_many": "أكثر من {n} ملفات: انسخ جزءًا أصغر",
     "hub.transfer_unavailable": "النسخ بين المشاريع غير متاح هنا",
-    "hub.transfer_unsafe": "لا يمكن استخدام المسار “{name}”",
-    "hub.transfer_workshop": "افتحه من Workshop أولًا، ثم أضفه"
+    "hub.transfer_unsafe": "لا يمكن استخدام المسار “{name}”"
   },
   "de": {
+    "hub.transfer_blocked": "{name} ist im Ziel eine Datei, daher kann die Kopie diesen Ordner nicht anlegen",
     "hub.transfer_conflict": "Bereits am Ziel vorhanden: Wählen Sie, was geschehen soll",
     "hub.transfer_copy": "{n} Dateien kopieren",
     "hub.transfer_copy_one": "1 Datei kopieren",
@@ -57,6 +62,7 @@
     "hub.transfer_failed": "Kopieren bei {file} abgebrochen: {why}. {n} Dateien wurden kopiert.",
     "hub.transfer_kept": "unverändert beibehalten",
     "hub.transfer_missing": "Verknüpfte Dateien nicht gefunden, ihre Verknüpfungen bleiben unverändert: {files}",
+    "hub.transfer_not_local": "Seine Dateien liegen nicht auf diesem Computer",
     "hub.transfer_nothing": "Es gibt nichts zu kopieren",
     "hub.transfer_outside": "Dateien außerhalb des Ordners des Elements werden in den Ordner „_dependencies“ kopiert, und die Verknüpfungen zu ihnen werden aktualisiert.",
     "hub.transfer_planning": "Ermittle, was „{name}“ benötigt",
@@ -66,12 +72,13 @@
     "hub.transfer_summary": "„{name}“ und was es benötigt: {n} Dateien werden nach {to} kopiert.",
     "hub.transfer_summary_one": "„{name}“: 1 Datei wird nach {to} kopiert.",
     "hub.transfer_title": "Nach {to} kopieren",
+    "hub.transfer_too_deep": "Ordner, die mehr als {n} Ebenen tief liegen, können nicht kopiert werden",
     "hub.transfer_too_many": "Mehr als {n} Dateien: Kopieren Sie einen kleineren Teil",
     "hub.transfer_unavailable": "Kopieren zwischen Projekten ist hier nicht verfügbar",
-    "hub.transfer_unsafe": "Der Pfad „{name}“ kann nicht verwendet werden",
-    "hub.transfer_workshop": "Öffnen Sie es zuerst im Workshop und fügen Sie es dann hinzu"
+    "hub.transfer_unsafe": "Der Pfad „{name}“ kann nicht verwendet werden"
   },
   "he": {
+    "hub.transfer_blocked": "{name} הוא קובץ ביעד, ולכן ההעתקה אינה יכולה ליצור את התיקייה הזו",
     "hub.transfer_conflict": "כבר קיים ביעד: בחרו מה לעשות",
     "hub.transfer_copy": "העתקת {n} קבצים",
     "hub.transfer_copy_one": "העתקת קובץ אחד",
@@ -81,6 +88,7 @@
     "hub.transfer_failed": "ההעתקה נעצרה ב-{file}: {why}. הועתקו {n} קבצים.",
     "hub.transfer_kept": "נשאר כמות שהוא",
     "hub.transfer_missing": "הקבצים המקושרים לא נמצאו, והקישורים אליהם נשארים כמות שהם: {files}",
+    "hub.transfer_not_local": "הקבצים שלו אינם במחשב זה",
     "hub.transfer_nothing": "אין מה להעתיק",
     "hub.transfer_outside": "קבצים שמחוץ לתיקיית הפריט נכנסים לתיקייה “_dependencies”, והקישורים אליהם מתעדכנים.",
     "hub.transfer_planning": "מחפש מה נדרש ל“{name}”",
@@ -90,12 +98,13 @@
     "hub.transfer_summary": "“{name}” והדברים שהוא צריך: {n} קבצים יועתקו אל {to}.",
     "hub.transfer_summary_one": "“{name}”: קובץ אחד יועתק אל {to}.",
     "hub.transfer_title": "העתקה אל {to}",
+    "hub.transfer_too_deep": "לא ניתן להעתיק תיקיות בעומק של יותר מ-{n} רמות",
     "hub.transfer_too_many": "יותר מ-{n} קבצים: העתיקו חלק קטן יותר",
     "hub.transfer_unavailable": "העתקה בין פרויקטים אינה זמינה כאן",
-    "hub.transfer_unsafe": "לא ניתן להשתמש בנתיב “{name}”",
-    "hub.transfer_workshop": "פתחו אותו מה-Workshop תחילה, ואז הוסיפו אותו"
+    "hub.transfer_unsafe": "לא ניתן להשתמש בנתיב “{name}”"
   },
   "ja": {
+    "hub.transfer_blocked": "{name} はコピー先ではファイルのため、そのフォルダーを作成できません",
     "hub.transfer_conflict": "送信先に既にあります: 対応を選択してください",
     "hub.transfer_copy": "{n} 個のファイルをコピー",
     "hub.transfer_copy_one": "1 個のファイルをコピー",
@@ -105,6 +114,7 @@
     "hub.transfer_failed": "{file} でコピーが停止しました: {why}。{n} 個のファイルはコピー済みです。",
     "hub.transfer_kept": "そのまま残す",
     "hub.transfer_missing": "リンク先のファイルが見つからないため、リンクはそのままです: {files}",
+    "hub.transfer_not_local": "そのファイルはこのコンピューター上にありません",
     "hub.transfer_nothing": "コピーするものがありません",
     "hub.transfer_outside": "アイテムのフォルダの外にあるファイルは「_dependencies」フォルダに入り、それらへのリンクも更新されます。",
     "hub.transfer_planning": "「{name}」に必要なものを確認しています",
@@ -114,12 +124,13 @@
     "hub.transfer_summary": "「{name}」とそれに必要なもの: {n} 個のファイルを {to} にコピーします。",
     "hub.transfer_summary_one": "「{name}」: 1 個のファイルを {to} にコピーします。",
     "hub.transfer_title": "{to} にコピー",
+    "hub.transfer_too_deep": "{n} 階層より深いフォルダーはコピーできません",
     "hub.transfer_too_many": "{n} 個を超えています。少ない範囲でコピーしてください",
     "hub.transfer_unavailable": "ここではプロジェクト間のコピーは利用できません",
-    "hub.transfer_unsafe": "パス「{name}」は使用できません",
-    "hub.transfer_workshop": "先に Workshop から開いてから追加してください"
+    "hub.transfer_unsafe": "パス「{name}」は使用できません"
   },
   "ko": {
+    "hub.transfer_blocked": "{name}은(는) 대상에서 파일이므로 해당 폴더를 만들 수 없습니다",
     "hub.transfer_conflict": "대상에 이미 있습니다: 처리 방법을 선택하세요",
     "hub.transfer_copy": "파일 {n}개 복사",
     "hub.transfer_copy_one": "파일 1개 복사",
@@ -129,6 +140,7 @@
     "hub.transfer_failed": "{file}에서 복사가 중단되었습니다: {why}. 파일 {n}개는 복사되었습니다.",
     "hub.transfer_kept": "그대로 유지",
     "hub.transfer_missing": "연결된 파일을 찾을 수 없어 링크는 그대로 둡니다: {files}",
+    "hub.transfer_not_local": "파일이 이 컴퓨터에 없습니다",
     "hub.transfer_nothing": "복사할 항목이 없습니다",
     "hub.transfer_outside": "항목 폴더 바깥의 파일은 “_dependencies” 폴더로 들어가며, 이 파일들을 가리키는 링크도 업데이트됩니다.",
     "hub.transfer_planning": "“{name}”에 필요한 항목을 찾는 중",
@@ -138,12 +150,13 @@
     "hub.transfer_summary": "“{name}” 및 필요한 항목: 파일 {n}개를 {to}에 복사합니다.",
     "hub.transfer_summary_one": "“{name}”: 파일 1개를 {to}에 복사합니다.",
     "hub.transfer_title": "{to}에 복사",
+    "hub.transfer_too_deep": "{n}단계보다 깊은 폴더는 복사할 수 없습니다",
     "hub.transfer_too_many": "파일이 {n}개를 넘습니다: 더 작은 부분을 복사하세요",
     "hub.transfer_unavailable": "여기에서는 프로젝트 간 복사를 사용할 수 없습니다",
-    "hub.transfer_unsafe": "경로 “{name}”은(는) 사용할 수 없습니다",
-    "hub.transfer_workshop": "먼저 Workshop에서 연 다음 추가하세요"
+    "hub.transfer_unsafe": "경로 “{name}”은(는) 사용할 수 없습니다"
   },
   "vi": {
+    "hub.transfer_blocked": "{name} là một tệp ở nơi đến, nên không thể tạo thư mục đó khi sao chép",
     "hub.transfer_conflict": "Đã có ở đích: chọn cách xử lý",
     "hub.transfer_copy": "Sao chép {n} tệp",
     "hub.transfer_copy_one": "Sao chép 1 tệp",
@@ -153,6 +166,7 @@
     "hub.transfer_failed": "Dừng sao chép tại {file}: {why}. Đã sao chép {n} tệp.",
     "hub.transfer_kept": "giữ nguyên",
     "hub.transfer_missing": "Không tìm thấy các tệp được liên kết, các liên kết giữ nguyên: {files}",
+    "hub.transfer_not_local": "Các tệp của nó không nằm trên máy tính này",
     "hub.transfer_nothing": "Không có gì để sao chép",
     "hub.transfer_outside": "Các tệp nằm ngoài thư mục của mục này sẽ được đưa vào thư mục “_dependencies”, và các liên kết tới chúng sẽ được cập nhật.",
     "hub.transfer_planning": "Đang tìm những gì “{name}” cần",
@@ -162,12 +176,13 @@
     "hub.transfer_summary": "“{name}” và những gì nó cần: {n} tệp sẽ được sao chép vào {to}.",
     "hub.transfer_summary_one": "“{name}”: 1 tệp sẽ được sao chép vào {to}.",
     "hub.transfer_title": "Sao chép sang {to}",
+    "hub.transfer_too_deep": "Không thể sao chép các thư mục sâu hơn {n} cấp",
     "hub.transfer_too_many": "Hơn {n} tệp: hãy sao chép một phần nhỏ hơn",
     "hub.transfer_unavailable": "Không thể sao chép giữa các dự án tại đây",
-    "hub.transfer_unsafe": "Không thể dùng đường dẫn “{name}”",
-    "hub.transfer_workshop": "Hãy mở từ Workshop trước, sau đó thêm"
+    "hub.transfer_unsafe": "Không thể dùng đường dẫn “{name}”"
   },
   "zh": {
+    "hub.transfer_blocked": "{name} 在目标位置是一个文件，因此无法创建该文件夹",
     "hub.transfer_conflict": "目标位置已存在同名内容：请选择处理方式",
     "hub.transfer_copy": "复制 {n} 个文件",
     "hub.transfer_copy_one": "复制 1 个文件",
@@ -177,8 +192,9 @@
     "hub.transfer_failed": "复制在 {file} 处停止：{why}。已复制 {n} 个文件。",
     "hub.transfer_kept": "保持原样",
     "hub.transfer_missing": "未找到链接的文件，其链接保持不变：{files}",
+    "hub.transfer_not_local": "其文件不在本机上",
     "hub.transfer_nothing": "没有可复制的内容",
-    "hub.transfer_outside": "来自项目文件夹之外的文件将放入“_dependencies”文件夹，并更新指向它们的链接。",
+    "hub.transfer_outside": "来自所选条目所在文件夹之外的文件将放入“_dependencies”文件夹，并更新指向它们的链接。",
     "hub.transfer_planning": "正在查找“{name}”所需的内容",
     "hub.transfer_rename": "重命名",
     "hub.transfer_replace": "替换",
@@ -186,9 +202,9 @@
     "hub.transfer_summary": "“{name}”及其所需内容：将复制 {n} 个文件到 {to}。",
     "hub.transfer_summary_one": "“{name}”：将复制 1 个文件到 {to}。",
     "hub.transfer_title": "复制到 {to}",
+    "hub.transfer_too_deep": "无法复制深度超过 {n} 层的文件夹",
     "hub.transfer_too_many": "超过 {n} 个文件：请复制较小的部分",
     "hub.transfer_unavailable": "此处无法在项目之间复制",
-    "hub.transfer_unsafe": "无法使用路径“{name}”",
-    "hub.transfer_workshop": "请先从 Workshop 打开，再添加"
+    "hub.transfer_unsafe": "无法使用路径“{name}”"
   }
 }

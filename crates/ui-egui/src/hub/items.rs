@@ -49,10 +49,14 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
     if places.is_empty() {
         nothing_here(hub, ui);
         hub.places.clear();
+        hub.details = None;
         return None;
     }
     let view = hub.shown_view();
     let mut act = None;
+    // The card hangs from its item: with the item out of sight (scrolled away, moved by a reading,
+    // left out by a search) it closes, so it doesn't keep Esc from the rest of the window.
+    let mut anchored = false;
     // Each folder keeps its own scroll position; the tree has one for the whole hub.
     let salt = ("sc_hub_list", hub.active, hub.folder.filter(|_| view != View::Tree));
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
@@ -76,6 +80,7 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
                 continue;
             }
             let Some(node) = hub.tree().and_then(|t| t.node(place.id)).cloned() else { continue };
+            anchored |= hub.details.as_ref().is_some_and(|d| d.node == node.id);
             let face = face(app, hub, &node);
             let mut cell = ui.new_child(UiBuilder::new().id_salt(("sc_hub_item", hub.active, node.id)).max_rect(rect));
             cell.multiply_opacity(opacity);
@@ -95,6 +100,9 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
         }
         hub.places = drawn;
     });
+    if !anchored {
+        hub.details = None;
+    }
     act
 }
 

@@ -18,7 +18,8 @@ pub enum Crumb {
 /// The way from the top to the folder shown: a home button, then each level's name, the last one
 /// (the folder shown) in a stronger weight. The nearest levels that fit are shown; an ellipsis
 /// stands for the ones above them, and a click on it goes to the level just above the first one
-/// shown. Handles `{key}:top` and `{key}:{level name}`. Returns the level clicked.
+/// shown. Handles `{key}:top`, `{key}:level:{index}` and, when no other level or `top` has it,
+/// `{key}:{level name}`. Returns the level clicked.
 /// Tokens: `control_height, control_radius, hover, font_label, text, text_dim, space_2/4/8`.
 pub fn breadcrumbs(ui: &mut Ui, key: &str, top_tip: &str, levels: &[&str]) -> Option<Crumb> {
     let t = Tokens::get();
@@ -54,7 +55,10 @@ pub fn breadcrumbs(ui: &mut Ui, key: &str, top_tip: &str, levels: &[&str]) -> Op
         let width = natural(ui, name).min(ui.available_width()).max(0.0);
         let (rect, response) = ui.allocate_exact_size(vec2(width, side), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-        solidcraft_ui_registry::publish_target(&format!("{key}:{name}"), rect);
+        solidcraft_ui_registry::publish_target(&format!("{key}:level:{index}"), rect);
+        if name != "top" && levels.iter().filter(|level| **level == name).count() == 1 {
+            solidcraft_ui_registry::publish_target(&format!("{key}:{name}"), rect);
+        }
         if response.hovered() && !current {
             ui.painter().rect_filled(rect, t.control_radius, t.hover);
         }

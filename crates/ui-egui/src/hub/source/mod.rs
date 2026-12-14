@@ -1,7 +1,7 @@
 //! Data sources: where a hub project's folders and files come from.
 //!
 //! A source type ([`SourceType`]) is one kind of storage: a folder on this computer or a share,
-//! the Workshop's listing, and later a Git repository, an S3 bucket or a NAS. It names the settings
+//! and later the Workshop's listing, a Git repository, an S3 bucket or a NAS. It names the settings
 //! a project of its kind needs ([`Field`]) and makes the [`Source`] that reads and changes one
 //! project. Adding a kind of storage is one new file in this folder and one row in [`TYPES`]:
 //! `docs/hub-sources.md` walks through it.
@@ -12,7 +12,6 @@
 
 pub mod context;
 pub mod folder;
-pub mod workshop;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +22,7 @@ pub use context::SourceContext;
 use super::tree::Tree;
 
 /// Every kind of data source, in the order the hub's settings offer them.
-pub static TYPES: &[&dyn SourceType] = &[&folder::FolderType, &workshop::WorkshopType];
+pub static TYPES: &[&dyn SourceType] = &[&folder::FolderType];
 
 /// The source type with id `id`.
 pub fn source_type(id: &str) -> Option<&'static dyn SourceType> {
@@ -86,8 +85,6 @@ impl From<std::io::Error> for SourceError {
 pub enum Fetched {
     /// A file on this computer (or a share it can reach), opened in place.
     Local(PathBuf),
-    /// A Workshop item: it goes through the Workshop's own question, download and checks.
-    Workshop(Box<crate::workshop::index::Resolved>),
 }
 
 /// What to do when a file being added has the name of one already there.
@@ -194,7 +191,7 @@ pub trait SourceType: Sync {
     /// Whether this build can use it (a folder needs a file system: not in the browser).
     fn available(&self) -> bool;
     /// Whether the settings window offers to add a project of this kind. A kind that arrives
-    /// another way (the Workshop, from a link in the browser) says no.
+    /// another way (for example from a link in the browser) says no.
     fn offered(&self) -> bool {
         true
     }

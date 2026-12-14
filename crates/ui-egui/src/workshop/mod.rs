@@ -129,18 +129,6 @@ pub(crate) fn lookup(
     now: i64,
     app_version: &semver::Version,
 ) -> Result<Resolved, Refusal> {
-    let index = current_index(keys, get, seen, now)?;
-    index::resolve(&index, link, app_version)
-}
-
-/// Fetch the index and trust it only when its signature, freshness and sequence check out; the
-/// highest sequence verified is kept in `seen`.
-pub(crate) fn current_index(
-    keys: &[(&str, &str)],
-    get: &dyn Fn(&str) -> Result<Signed, String>,
-    seen: Option<&Path>,
-    now: i64,
-) -> Result<index::Index, Refusal> {
     let answer = get(index::INDEX_URL).map_err(Refusal::Unreachable)?;
     let index = index::verify_with(keys, &answer.body, answer.signature.as_deref(), answer.key_id.as_deref())?;
     let highest = seen.and_then(|path| std::fs::read_to_string(path).ok()).and_then(|s| s.trim().parse::<u64>().ok());
@@ -151,32 +139,14 @@ pub(crate) fn current_index(
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = solidcraft_engine::io::safe_write::write_atomic(path, index.sequence.to_string().as_bytes(), false);
     }
-    Ok(index)
+    index::resolve(&index, link, app_version)
 }
 
-/// Ask the user about an item the hub resolved (a Workshop source's model or parts library): the
-/// same question, download and sha256 checks as a link. Refused while another is in progress.
-pub(crate) fn ask_resolved(app: &mut SolveApp, item: index::Resolved) {
-    if !available(app) {
-        return;
-    }
-    if item.kind == Kind::Plugin && !crate::plugin_install::from_addresses() {
-        file_only(app);
-        return;
-    }
-    if app.workshop.job.is_some() || app.workshop.ask.is_some() {
-        let _language = solidcraft_ui_text::scope(&app.preferences.language);
-        app.set_status(tr!("workshop.busy").to_string(), true);
-        return;
-    }
-    app.workshop.ask = Some(item);
-}
-
-pub(crate) fn sequence_file() -> Option<PathBuf> {
+fn sequence_file() -> Option<PathBuf> {
     solidcraft_engine::recovery::data_dir().map(|d| d.join("workshop").join("index-sequence"))
 }
 
-pub(crate) fn unix_now() -> i64 {
+fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
@@ -453,10 +423,7 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
     let shown = path.to_string_lossy().into_owned();
     app.set_status(String::new(), false);
     match item.kind {
-        Kind::Model => {
-            crate::hub::add_workshop_project(app);
-            app.open_chosen_file_read_only(&shown);
-        }
+        Kind::Model => app.open_chosen_file_read_only(&shown),
         Kind::Plugin if !crate::plugin_install::from_addresses() => {
             let _ = std::fs::remove_file(path);
             file_only(app);

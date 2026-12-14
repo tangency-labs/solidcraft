@@ -420,6 +420,23 @@ fn app_bar_saved_documents_item_of_an_older_version_is_dropped() {
     assert_eq!(Layout::from_value(&saved.to_value(), &defaults), defaults);
 }
 
+/// A layout saved before the Hub, with the parts library's `documents` button moved or hidden: the
+/// Hub takes its place, side and visibility.
+#[test]
+fn app_bar_saved_documents_item_hands_its_place_to_the_hub() {
+    use crate::app_bar_items::{Layout, Zone};
+    let defaults = Layout::default();
+    let mut saved = defaults.to_value();
+    let items = saved["items"].as_array_mut().unwrap();
+    items.retain(|p| p["id"] != "hub");
+    items.push(serde_json::json!({"id": "documents", "zone": "end", "shown": false}));
+    let layout = Layout::from_value(&saved, &defaults);
+    let hubs: Vec<_> = layout.items.iter().filter(|p| p.id == "hub").collect();
+    assert_eq!(hubs.len(), 1, "{layout:?}");
+    assert_eq!((hubs[0].zone, hubs[0].shown), (Zone::End, false));
+    assert!(!layout.items.iter().any(|p| p.id == "documents"));
+}
+
 #[test]
 fn app_bar_separators_repeat_renumber_remove_and_bound_hostile_input() {
     use crate::app_bar_items::{DragRelease, ItemId, Layout, MAX_ITEMS, Placement, Preset, Zone, drag_release};

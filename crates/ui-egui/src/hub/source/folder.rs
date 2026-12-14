@@ -101,7 +101,7 @@ fn bad_name(name: &str) -> SourceError {
 
 fn kept_name(name: &str) -> Result<String, SourceError> {
     checked(name).map_err(|e| match e {
-        NameError::Empty | NameError::Invalid | NameError::Taken => bad_name(name),
+        NameError::Empty | NameError::Invalid | NameError::Hidden | NameError::Taken => bad_name(name),
     })
 }
 
@@ -138,6 +138,15 @@ fn taken(dir: &Path, name: &str, but: Option<&str>) -> bool {
     entries.flatten().any(|e| {
         let found = e.file_name().to_string_lossy().into_owned();
         found.to_lowercase() == key && Some(found.as_str()) != but
+    })
+}
+
+/// The file of `dir` named `name` but for case, when its name is not exactly `name`.
+fn same_but_case(dir: &Path, name: &str) -> Option<PathBuf> {
+    let key = name.to_lowercase();
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let found = e.file_name().to_string_lossy().into_owned();
+        (found != name && found.to_lowercase() == key && e.file_type().is_ok_and(|k| k.is_file())).then(|| e.path())
     })
 }
 
@@ -206,8 +215,11 @@ impl FolderSource {
         let mut files: Vec<(NodeId, PathBuf)> = Vec::new();
         let mut stack: Vec<(PathBuf, Option<NodeId>, String, usize)> = vec![(root.clone(), None, String::new(), 0)];
         while let Some((dir, parent, rel, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            let mut entries: Vec<_> = entries.flatten().collect();
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                tree.unread += 1;
+                continue;
+            };
+            let mut entries: Vec<_> = entries.filter_map(|e| e.inspect_err(|_| tree.unread += 1).ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 if tree.nodes.len() >= MAX_NODES {
@@ -218,7 +230,10 @@ impl FolderSource {
                     continue;
                 }
                 // Links and junctions are followed, as the folder's own files are.
-                let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
+                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                    tree.unread += 1;
+                    continue;
+                };
                 let location = join(Some(&rel), &name);
                 if meta.is_dir() {
                     if depth + 1 > MAX_DEPTH || !seen.insert(canonical(&entry.path())) {
@@ -473,8 +488,13 @@ impl Source for FolderSource {
             return Err(SourceError::Exists(relative.to_string()));
         }
         std::fs::create_dir_all(&dir)?;
+        // The file shown as the conflict may differ in case only (`Pin.step` for `pin.step`): that
+        // one is replaced, not left beside the new file on a disk that tells case apart.
+        let replaced = (conflict == Conflict::Replace).then(|| same_but_case(&dir, &name)).flatten();
         let part = dir.join(format!(".{name}.{}.part", std::process::id()));
-        let written = std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, &file));
+        let written = std::fs::copy(from, &part)
+            .and_then(|_| replaced.as_ref().map_or(Ok(()), std::fs::remove_file))
+            .and_then(|_| std::fs::rename(&part, &file));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&part);
             return Err(e.into());

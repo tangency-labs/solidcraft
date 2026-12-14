@@ -1,7 +1,7 @@
 # Hub data sources
 
 The Hub panel (`crates/ui-egui/src/hub.rs`) lists **projects**. Each project reads one **data
-source**: a folder on this computer or a share, the Workshop, and later Git, S3, a NAS or any other
+source**: today a folder on this computer or a share; later the Workshop, Git, S3, a NAS or any other
 storage. This page explains how to add a new kind of source.
 
 ## The pieces
@@ -10,7 +10,6 @@ storage. This page explains how to add a new kind of source.
 |---|---|
 | `hub/source/mod.rs` | The `Source` and `SourceType` traits, `Caps`, `SourceError`, `Fetched`, `Field`, and the `TYPES` list |
 | `hub/source/folder.rs` | A folder on disk or a share (read and write) |
-| `hub/source/workshop.rs` | The Workshop's signed listing (read-only) |
 | `hub/source/context.rs` | `SourceContext`: the host services a source may use (HTTP, keychain) |
 | `hub/tree.rs` | `Tree` and `Node`: what a source gives back when it reads a project |
 | `hub/config.rs` | `ProjectConfig` and `SyncMode`, as the preferences keep them |
@@ -30,7 +29,7 @@ storage. This page explains how to add a new kind of source.
    - `available()`: whether this build can use the source. For example, the folder source is
      `false` in the browser build.
    - `offered()` (default `true`): whether the settings window's Source list offers it for a new
-     project. The Workshop says `false`: it is added by opening a model from a Workshop link.
+     project. A source added another way (for example from a link in the browser) says `false`.
    - `default_name(settings)`: the name a new project takes from its settings.
    - `create(settings, context)`: checks the settings and returns the `Arc<dyn Source>`. It must
      not read the disk or the network. Read errors belong in `scan`.
@@ -46,16 +45,21 @@ storage. This page explains how to add a new kind of source.
      other call.
    - `fetch(location)`: make a file ready to open or insert. Return `Fetched::Local(path)` with a
      file on this computer, downloading it to a cache first if needed.
-   - The write calls (`create_folder`, `rename`, `move_to`, `copy`, `delete`, `write_file`,
-     `exists`) all default to `SourceError::ReadOnly`, so a read-only source implements none of
-     them.
+   - The write calls (`create_folder`, `rename`, `move_to`, `copy`, `delete`, `write_file`) all
+     default to `SourceError::ReadOnly`, so a read-only source implements none of them.
+   - `exists(folder, name)` defaults to `false`. A writable source **must** implement it: the copy
+     summary uses it to find the files already there and offer Rename, Replace or Reuse. Left at
+     the default, a copy only finds the conflict when `write_file` refuses it, half way through.
 4. Add one row to `TYPES` in `source/mod.rs`.
 5. Put new strings in `assets/locales/pending/<slug>.json`.
 
 ## Rules
 
-- **Every call runs on a worker thread.** The panel never calls a source from the window thread,
-  so blocking I/O is fine inside a source. A source must be `Send + Sync`.
+- **Reading and writing run on a worker thread.** `scan`, `fetch` and the write calls run off the
+  window thread, so blocking I/O is fine inside them. `caps()` and `local_root()` are called while
+  the panel is drawn: they must answer at once from what the source already holds, never from the
+  disk or the network. In the browser build there are no threads and the work runs where it is
+  asked for, so a source for that build keeps its work short. A source must be `Send + Sync`.
 - **Locations are hostile input.** They come back from the panel, but a broken preferences file or
   a future command can send anything. Refuse absolute paths, `..` and anything else that would
   leave the project.

@@ -676,18 +676,16 @@ mod tests {
     }
 
     #[test]
-    fn the_workshop_is_offered_only_to_a_workshop_project_and_a_change_of_source_drops_old_settings() {
+    fn the_kinds_offered_are_the_source_types_and_an_unknown_kind_changes_nothing() {
         let offered: Vec<&str> = kinds_for("folder").iter().map(|k| k.id()).collect();
-        assert_eq!(offered, ["folder"], "the Workshop comes from a link on its site");
-        let own: Vec<&str> = kinds_for("workshop").iter().map(|k| k.id()).collect();
-        assert_eq!(own, ["folder", "workshop"], "a Workshop project still shows its own kind");
+        assert_eq!(offered, ["folder"]);
+        let own: Vec<&str> = kinds_for("gone").iter().map(|k| k.id()).collect();
+        assert_eq!(own, ["folder"], "a kind no build has is not offered");
         let kept = [folder("p1", "/work/rover")];
         let mut d = Draft::new(BTreeSet::new(), true);
         d.edit(&kept, 0);
-        d.set_source("workshop");
-        assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop" && e.project.settings.is_empty()));
         d.set_source("nonsense");
-        assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop"));
+        assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "folder" && e.project.setting("path") == "/work/rover"));
     }
 
     #[test]

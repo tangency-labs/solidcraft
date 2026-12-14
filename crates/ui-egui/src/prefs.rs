@@ -1647,8 +1647,10 @@ all_preferences! {
         agent_chat_side: String = "right".into();
         agent_chat_width: f32 = 380.0;
         agent_chat_minimized: bool = false;
-        // The old Parts Library panel's folder; `migrate` turns it into a Hub folder project.
+        // The old Parts Library panel's folder and whether it was open; `migrate` turns them into a
+        // Hub folder project and the Hub open.
         library_folder: String = String::new();
+        library_open: bool = false;
     }
 }
 
@@ -4743,14 +4745,20 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
-    // The Parts Library panel's folder became a folder project of the Hub.
+    // The Parts Library panel's folder became a folder project of the Hub, read again every 15
+    // seconds as the panel did; the panel left open leaves the Hub open.
+    crate::hub::config::repair_ids(&mut p.hub_projects);
+    if std::mem::take(&mut p.library_open) {
+        p.hub_open = true;
+    }
     if !p.library_folder.is_empty() {
         let folder = std::mem::take(&mut p.library_folder);
         if !p.hub_projects.iter().any(|project| project.source == "folder" && project.setting("path") == folder) {
             let name = std::path::Path::new(&folder).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or(&folder).to_string();
             let id = crate::hub::config::fresh_id(&p.hub_projects);
             let settings = std::iter::once(("path".to_string(), folder)).collect();
-            p.hub_projects.push(crate::hub::config::ProjectConfig { id, name, source: "folder".into(), settings, sync: None });
+            let sync = Some(crate::hub::config::SyncMode::Auto(crate::hub::config::Every::Seconds15));
+            p.hub_projects.push(crate::hub::config::ProjectConfig { id, name, source: "folder".into(), settings, sync });
         }
     }
     // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
@@ -6033,6 +6041,18 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_library_left_open_leaves_the_hub_open_and_the_hub_remembers_it() {
+        let saved = serde_json::json!({"preferences": {"library_open": true}});
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.load_prefs(&saved.to_string());
+        assert!(app.hub.open && app.preferences.hub_open);
+        assert!(!app.prefs().contains("\"library_open\""));
+        let mut again = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        again.load_prefs(&serde_json::json!({"preferences": {"hub_open": false}}).to_string());
+        assert!(!again.hub.open);
+    }
+
+    #[test]
     fn the_old_parts_library_folder_becomes_one_hub_folder_project() {
         use serde_json::json;
         let saved = json!({
@@ -6044,10 +6064,13 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!((projects[0].name.as_str(), projects[0].source.as_str()), ("Fasteners", "folder"));
         assert_eq!(projects[0].setting("path"), "/data/libs/Fasteners");
+        let every_15s = Some(crate::hub::config::SyncMode::Auto(crate::hub::config::Every::Seconds15));
+        assert_eq!(projects[0].sync, every_15s, "read again every 15 seconds, as the panel did");
+        assert!(!app.hub.open, "the panel was closed");
         assert!(app.preferences.library_folder.is_empty());
         let written = app.prefs();
         // `library_places` and `my_library_folder` are the engine's library places (#12982), not the panel's.
-        for key in ["library_folder", "library_sort", "library_subfolder"] {
+        for key in ["library_folder", "library_open", "library_sort", "library_subfolder"] {
             assert!(!written.contains(&format!("\"{key}\"")), "{key} is not written back: {written}");
         }
         // Loading what was written again adds nothing; the same folder already there is not repeated.

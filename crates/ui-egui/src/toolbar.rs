@@ -7432,7 +7432,7 @@ mod app_bar_tests {
             assert!((card.top() - app_bar::height(true) - 12.0).abs() <= 1.0);
             let mut tiles = Vec::new();
             for (column, ids) in [
-                (0, &["documents", "home", "hub", "save", "undo", "redo", "assistant", "settings", "help"][..]),
+                (0, &["home", "hub", "save", "undo", "redo", "assistant", "settings", "help"][..]),
                 (1, &["report", "donate", "discord", "version"][..]),
                 (2, &["separator", "space"][..]),
             ] {

@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::config::{ProjectConfig, SyncMode, fresh_id};
+use super::config::{ProjectConfig, SyncMode, fresh_id_beside};
 use super::source::{FieldKind, source_type};
 use crate::SolveApp;
 
@@ -80,9 +80,18 @@ pub(crate) fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     Ok(state(app))
 }
 
-/// `id` when a project has it.
+/// `id` when a project the caller may reach has it.
 fn known(app: &SolveApp, id: &str) -> Result<String, String> {
-    if app.preferences.hub_projects.iter().any(|c| c.id == id) { Ok(id.to_string()) } else { Err(format!("ui.hub: no project {id}")) }
+    if app.preferences.hub_projects.iter().any(|c| c.id == id && reachable(c)) { Ok(id.to_string()) } else { Err(format!("ui.hub: no project {id}")) }
+}
+
+/// Whether a caller confined to some folders (`vfs::current_scope`) may see or add `project`:
+/// each of its folder settings is inside them. A caller with no scope sees every project; one with
+/// a scope never learns a folder outside it, not even that a project reads it.
+fn reachable(project: &ProjectConfig) -> bool {
+    let Some(scope) = solidcraft_engine::io::vfs::current_scope() else { return true };
+    let Some(kind) = source_type(&project.source) else { return false };
+    kind.fields().iter().filter(|f| f.kind == FieldKind::Folder).all(|f| scope.check(project.setting(f.key)).is_ok())
 }
 
 /// The project `add` describes, checked: a source this build has, its required settings given and
@@ -92,7 +101,7 @@ fn added(app: &SolveApp, v: &Value) -> Result<ProjectConfig, String> {
     if let Some(key) = v.keys().find(|k| !["source", "name", "settings", "sync"].contains(&k.as_str())) {
         return Err(format!("ui.hub: add: unknown key: {key}"));
     }
-    let source = v.get("source").and_then(Value::as_str).ok_or("ui.hub: add needs a source (folder, workshop)")?;
+    let source = v.get("source").and_then(Value::as_str).ok_or("ui.hub: add needs a source (folder)")?;
     let kind = source_type(source).filter(|t| t.available()).ok_or_else(|| format!("ui.hub: add: no source {source} in this build"))?;
     let mut settings = std::collections::BTreeMap::new();
     if let Some(given) = v.get("settings") {
@@ -121,8 +130,13 @@ fn added(app: &SolveApp, v: &Value) -> Result<ProjectConfig, String> {
         None => None,
         Some(s) => sync_mode(s.as_str().ok_or("ui.hub: add: sync must be a text")?, true)?,
     };
-    let id = fresh_id(&app.preferences.hub_projects);
-    Ok(ProjectConfig { id, name, source: source.to_string(), settings, sync })
+    let live: Vec<&str> = app.hub.projects.iter().map(|p| p.config.id.as_str()).collect();
+    let id = fresh_id_beside(&app.preferences.hub_projects, &live);
+    let project = ProjectConfig { id, name, source: source.to_string(), settings, sync };
+    if !reachable(&project) {
+        return Err("ui.hub: add: the folder is outside the folders this caller may use".into());
+    }
+    Ok(project)
 }
 
 /// A synchronisation as a script names it. `hub` (only for a project) follows the hub's.
@@ -140,6 +154,7 @@ fn state(app: &SolveApp) -> Value {
         .preferences
         .hub_projects
         .iter()
+        .filter(|c| reachable(c))
         .map(|c| {
             let live = hub.projects.iter().find(|p| p.config.id == c.id);
             json!({
@@ -154,7 +169,7 @@ fn state(app: &SolveApp) -> Value {
             })
         })
         .collect();
-    let shown = hub.projects.get(hub.active).map(|p| p.config.id.clone());
+    let shown = hub.projects.get(hub.active).filter(|p| reachable(&p.config)).map(|p| p.config.id.clone());
     json!({ "open": hub.open, "sync": app.preferences.hub_sync.id(), "shown": shown, "projects": projects })
 }
 
@@ -181,6 +196,30 @@ mod tests {
         assert_eq!(state["projects"][0]["sync"], "hub");
         control(&mut app, &json!({"remove": id})).unwrap();
         assert!(app.preferences.hub_projects.is_empty());
+    }
+
+    /// A caller confined to some folders sees and adds only projects inside them.
+    #[test]
+    fn a_confined_caller_sees_and_adds_only_projects_inside_its_folders() {
+        let mut app = app();
+        let base = std::env::temp_dir().join(format!("solidcraft-hub-scope-{}", std::process::id()));
+        let (inside, outside) = (base.join("inside"), base.join("outside"));
+        for dir in [&inside, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        control(&mut app, &json!({"add": {"source": "folder", "settings": {"path": path(&outside)}}})).unwrap();
+        let scope = solidcraft_engine::io::vfs::PathScope::new([inside.clone()]);
+        solidcraft_engine::io::vfs::scoped(Some(scope), || {
+            let state = control(&mut app, &json!({})).unwrap();
+            assert_eq!(state["projects"], json!([]), "the outside folder is not told");
+            assert!(control(&mut app, &json!({"remove": "p1"})).is_err());
+            assert!(control(&mut app, &json!({"add": {"source": "folder", "settings": {"path": path(&outside)}}})).is_err());
+            let state = control(&mut app, &json!({"add": {"source": "folder", "settings": {"path": path(&inside)}}})).unwrap();
+            assert_eq!(state["projects"].as_array().map(Vec::len), Some(1));
+        });
+        assert_eq!(app.preferences.hub_projects.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
