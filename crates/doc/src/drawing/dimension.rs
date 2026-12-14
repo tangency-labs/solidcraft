@@ -1060,6 +1060,18 @@ impl Document {
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
+    /// How a command picks edge `edge` on `model` (this design's) now, by its body and index, the
+    /// way back from [`Document::edge_reference`]: what a tool that holds an edge only by its name
+    /// sends, such as the rim of an automatic centre mark (#32487). None while it isn't found as one
+    /// edge.
+    pub fn edge_pick(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePick> {
+        let mut lookup = Lookup::new(self, model);
+        let found = lookup.edges(edge).ok().filter(|found| found.whole)?;
+        let (index, _) = found.pieces.first()?;
+        let body = lookup.state.bodies.get(found.body)?.name.clone();
+        Some(EdgePick::Index { body, index: *index })
+    }
+
     /// How far along `edge` (found on `model`, this design's) the point nearest `at` lies, as a
     /// part of its length from its start: where a balloon's arrow or a note's leader picked on it
     /// ends (#22195). `None` when the edge isn't found as one edge, or has no length.

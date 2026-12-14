@@ -12,7 +12,8 @@
 //! edge of the same view while one is picked takes it as the second pick. A first click on a
 //! pitch circle, nearer than the model line there or as near, picks the circle alone, for its
 //! diameter, the PCD ([`centre_at`]). A centre mark or a centre line picked that way, or one
-//! picked second to a model line, measures between them ([`CentreDraft`]). Where a centre annotation
+//! picked second to a model line, measures between them ([`CentreDraft`]), as does an automatic
+//! centre mark or a hole grid line's end, picked as the hole centre it marks. Where a centre annotation
 //! lies over a model line, Tab takes the line instead, and Tab again the annotation ([`cycle_pick`]).
 //!
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
@@ -26,7 +27,10 @@ use serde_json::{Value, json};
 use solidcraft_engine::drawing_scene::{CentreHit, CentreObject};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::{drawing::dimension::RoundFace, ids},
+    doc::{
+        drawing::dimension::{EdgePick, RoundFace},
+        ids,
+    },
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_theme::Tokens;
@@ -80,8 +84,9 @@ enum CentrePicked {
 
 impl CentrePicked {
     /// The end `drawing.dimension.add` takes for it in a dimension between centres: a centre
-    /// annotation by id, a straight model edge as the line it lies on, or a round one's centre.
-    /// None for anything else, which has no one point or line.
+    /// annotation by id, a straight model edge as the line it lies on, or a round one's centre, as
+    /// the hole centre an automatic mark marks is (its rim, picked as the model has it now). None for
+    /// anything else, which has no one point or line.
     fn end(&self, app: &SolveApp) -> Option<Value> {
         match self {
             CentrePicked::Centre(hit) => match hit.object {
@@ -94,6 +99,11 @@ impl CentrePicked {
                 }
                 // A radius measures only an angle.
                 CentreObject::Radius(..) => None,
+                CentreObject::Automatic(..) => {
+                    let rim = hit.rim.as_ref()?;
+                    let EdgePick::Index { body, index } = app.session.doc.edge_pick(&app.session.model, rim)? else { return None };
+                    Some(json!({"point": {"centre": {"body": body, "index": index}, "path": rim.path}}))
+                }
             },
             CentrePicked::Model(picked) if picked.is_outline() => None,
             CentrePicked::Model(picked) => match picked.on_view() {
@@ -111,7 +121,7 @@ impl CentrePicked {
             CentrePicked::Centre(hit) => match hit.object {
                 CentreObject::Line(id) => Some(json!({"line": ids::encode(id)})),
                 CentreObject::Radius(circle, hole) => Some(json!({"radius": {"circle": ids::encode(circle), "hole": hole}})),
-                CentreObject::Mark(_) | CentreObject::Circle(_) | CentreObject::LineEnd(..) => None,
+                CentreObject::Mark(_) | CentreObject::Circle(_) | CentreObject::LineEnd(..) | CentreObject::Automatic(..) => None,
             },
             CentrePicked::Model(picked) if picked.is_outline() => None,
             CentrePicked::Model(picked) => matches!(picked.on_view(), Shape::Straight(_)).then(|| json!({"edge": picked.edge()})),

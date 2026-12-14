@@ -251,6 +251,21 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
 pub(super) struct AutoDrawn {
     pub mark: Mark,
     pub sources: Vec<ModelEdge>,
+    /// The hole centres it marks that a dimension may end on ([`AutoPoint`]): a cross's own centre,
+    /// a hole grid line's two end holes'. None for a bolt circle or a centre line seen from the side,
+    /// which mark no one hole.
+    pub points: Vec<AutoPoint>,
+}
+
+/// A hole centre an automatic mark or hole grid line marks, which a dimension may end on (#32487):
+/// where it is, as the mark's strokes are drawn; the rim whose centre it is, as the hole's mark
+/// names it; and how far the mark's strokes run from it, so a click on a grid line between its holes
+/// picks neither end.
+#[derive(Clone, Debug)]
+pub(super) struct AutoPoint {
+    pub at: Vec2,
+    pub rim: ModelEdge,
+    pub reach_mm: f64,
 }
 
 /// View `id`'s automatic marks, centre lines and bolt circles, through `placed` (its frame, and
@@ -306,8 +321,10 @@ fn view_automatic(
     let line_group = view.line_group.value;
     let cross = |mark: &MarkCandidate| {
         let centre = frame.to_paper(view.basis.to_world(mark.center)) + at;
-        let result = group_ends(id, centre, mark.radius * frame.scale().factor(), [style.extension_mm; 4], line_group, iso, style, None);
-        AutoDrawn { mark: automatic(id, result.map_err(|e| e.to_string())), sources: mark.sources.clone() }
+        let radius = mark.radius * frame.scale().factor();
+        let result = group_ends(id, centre, radius, [style.extension_mm; 4], line_group, iso, style, None);
+        let points = mark.sources.first().map(|rim| AutoPoint { at: centre, rim: rim.clone(), reach_mm: radius + style.extension_mm });
+        AutoDrawn { mark: automatic(id, result.map_err(|e| e.to_string())), sources: mark.sources.clone(), points: points.into_iter().collect() }
     };
     let hidden: Vec<bool> = candidates.iter().map(|mark| is_excluded(&mark.sources)).collect();
     let holes = hole_marks(&candidates, &edges);
@@ -326,7 +343,7 @@ fn view_automatic(
     for circle in circles.iter().filter(|circle| shown_hole(&circle.holes)) {
         let centre = frame.to_paper(view.basis.to_world(circle.center)) + at;
         let group = bolt_circle_group(id, centre, circle.diameter / 2.0 * frame.scale().factor(), line_group, iso);
-        out.push(AutoDrawn { mark: automatic(id, Ok(group)), sources: Vec::new() });
+        out.push(AutoDrawn { mark: automatic(id, Ok(group)), sources: Vec::new(), points: Vec::new() });
     }
     if kinds.patterns {
         // A line whose holes all lie on one bolt circle drawn (a square of four) is left to it.
@@ -340,7 +357,17 @@ fn view_automatic(
                 kind: ObjectKind::CentreMark,
                 items: vec![stroke(segment, line_group, iso)],
             });
-            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: Vec::new() });
+            // Each end is the centre of the hole on it, the nearest of the line's.
+            let end_hole = |end: Vec2| {
+                line.holes.iter().filter_map(|hole| candidates.get(*hole)).min_by(|p, q| p.center.dist(end).total_cmp(&q.center.dist(end)))
+            };
+            let points = line
+                .ends
+                .iter()
+                .zip([a, b])
+                .zip(reach)
+                .filter_map(|((end, at), reach_mm)| Some(AutoPoint { at, rim: end_hole(*end)?.sources.first()?.clone(), reach_mm }));
+            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: Vec::new(), points: points.collect() });
         }
     }
     // The centre line of each round feature the view sees from the side, kept unless one of its
@@ -353,7 +380,7 @@ fn view_automatic(
                 kind: ObjectKind::CentreMark,
                 items: vec![stroke(segment, line_group, iso)],
             });
-            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: line.sources.clone() });
+            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: line.sources.clone(), points: Vec::new() });
         }
     }
     Ok(out)
