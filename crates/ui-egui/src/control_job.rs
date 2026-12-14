@@ -780,7 +780,11 @@ fn evaluate_ahead_for(
     reads: Vec<(String, Value)>,
 ) -> Option<Evaluation> {
     let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
-    let ahead = session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands));
+    let ahead = if commands.is_empty() {
+        session.ahead()
+    } else {
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+    };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();
@@ -1329,7 +1333,11 @@ fn rolls_back(method: &str, request: &Value) -> bool {
 
 /// How many of a batch's `edit.checkpoint` steps come before `commands`, the last of the steps it
 /// computes ahead ([`batch_ahead`]): those its readings answered first took ([`reads_ahead`]).
+/// 0 when it computes no step ahead: the copy runs nothing then.
 fn checkpoints_before(request: &Value, commands: &[(String, Value)]) -> u64 {
+    if commands.is_empty() {
+        return 0;
+    }
     let ahead = batch_ahead(request);
     let before = ahead.len().saturating_sub(commands.len());
     ahead.iter().take(before).filter(|(_, (command, _))| spec_id(command) == Some("edit.checkpoint")).count() as u64

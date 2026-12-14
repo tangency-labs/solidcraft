@@ -7688,7 +7688,9 @@ impl Session {
         if rollback {
             ahead.1 = Some(ahead.0.checkpoint());
         }
-        ahead.0.next_checkpoint += taken;
+        for _ in 0..taken {
+            ahead.0.checkpoint();
+        }
         ahead
     }
 

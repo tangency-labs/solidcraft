@@ -1557,7 +1557,7 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
 fn agent_batch(
     ahead: bool,
     request: impl Fn(u64) -> serde_json::Value,
-) -> (serde_json::Value, f64, std::sync::Arc<solidcraft_engine::doc::Document>, usize, u64) {
+) -> (serde_json::Value, f64, std::sync::Arc<solidcraft_engine::doc::Document>, usize, usize) {
     fn comparable(v: &mut serde_json::Value) {
         match v {
             serde_json::Value::Object(o) => {
