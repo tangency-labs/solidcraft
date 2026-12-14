@@ -37,7 +37,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "view: id; enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
             "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed centre line along ",
             "the axis of each round feature it sees from the side (a body's cylinder and cone faces on one axis, more than half a turn round it: one line ",
-            "over a stepped shaft or a counterbored hole), 2 mm past each end, which a rim's exclusion drops; and a chain-dashed bolt circle ",
+            "over a stepped shaft or a counterbored hole), the drawing's centre style's extension past each end (2 mm unless ",
+            "drawing.center_style.set sets another), which a rim's exclusion drops; and a chain-dashed bolt circle ",
             "through each body's holes that lie evenly round one circle (three to 64 of them, of any sizes); it stays while any of its holes keeps its mark. ",
             "The answer is inspect's."
         )),

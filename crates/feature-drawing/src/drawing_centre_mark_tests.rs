@@ -202,3 +202,44 @@ fn each_arm_and_line_end_runs_its_own_overshoot() {
         assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [2.0, bad]).is_err(), "past b: {bad}");
     }
 }
+
+/// A cross in a drawing's centre style (#32487). With no gap it is the plain cross to the bit, whatever
+/// the mark size, so a drawing with today's style draws as before. With a gap of 1 and a mark of 2
+/// about a circle of radius 5 at (30, 40): the four arms first, +x, +y, -x, -y, each from 2 out (half
+/// the mark and the gap) to its own overshoot past the circle, then the small cross, 2 across. With no
+/// mark the arms alone, from the gap. A circle too small for the gap keeps the plain cross. A gap or
+/// mark that isn't finite, is negative or is longer than a sheet is refused.
+#[test]
+fn a_styled_cross_has_its_gap_and_mark_size() {
+    let centre = Vec2::new(30.0, 40.0);
+    for mark in [0.0, 3.0] {
+        assert_eq!(
+            styled_strokes(centre, 5.0, [9.0, 1.0, 2.0, 0.0], 0.0, mark).unwrap(),
+            strokes_ends(centre, 5.0, [9.0, 1.0, 2.0, 0.0]).unwrap().to_vec()
+        );
+    }
+    let near = |s: &Seg2, a: (f64, f64), b: (f64, f64)| s.start().dist(Vec2::new(a.0, a.1)) < EPS && s.end().dist(Vec2::new(b.0, b.1)) < EPS;
+    let styled = styled_strokes(centre, 5.0, [2.0, 2.0, 2.0, 4.0], 1.0, 2.0).unwrap();
+    assert_eq!(styled.len(), 6, "{styled:?}");
+    let want = [
+        ((32.0, 40.0), (37.0, 40.0)),
+        ((30.0, 42.0), (30.0, 47.0)),
+        ((28.0, 40.0), (23.0, 40.0)),
+        ((30.0, 38.0), (30.0, 31.0)),
+        ((29.0, 40.0), (31.0, 40.0)),
+        ((30.0, 39.0), (30.0, 41.0)),
+    ];
+    for (stroke, (a, b)) in styled.iter().zip(want) {
+        assert!(near(stroke, a, b), "{stroke:?} should run {a:?} to {b:?}");
+    }
+    let arms = styled_strokes(centre, 5.0, [2.0; 4], 1.0, 0.0).unwrap();
+    assert_eq!(arms.len(), 4, "{arms:?}");
+    assert!(near(&arms[0], (31.0, 40.0), (37.0, 40.0)), "{arms:?}");
+    let small = styled_strokes(centre, 1.0, [0.5; 4], 1.0, 2.0).unwrap();
+    assert_eq!(small, strokes_ends(centre, 1.0, [0.5; 4]).unwrap().to_vec(), "no arm reaches past the gap");
+    for bad in [-1.0, f64::NAN, f64::INFINITY, MAX_SIDE_MM + 1.0] {
+        assert!(styled_strokes(centre, 5.0, [2.0; 4], bad, 2.0).is_err(), "gap {bad}");
+        assert!(styled_strokes(centre, 5.0, [2.0; 4], 1.0, bad).is_err(), "mark {bad}");
+    }
+    assert!(styled_strokes(centre, -1.0, [2.0; 4], 1.0, 2.0).is_err(), "the plain cross's own refusals still hold");
+}

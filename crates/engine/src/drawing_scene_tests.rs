@@ -5859,6 +5859,114 @@ fn a_centre_mark_or_line_with_no_own_ends_draws_as_before_and_one_end_reaches_it
     assert!(near(at(&ends(&scaled, mark_id), "+x"), c + Vec2::new(15.0, 0.0)));
 }
 
+/// A block with a hole seen face on in its front view, and the hole's rim edge, for the centre style
+/// tests (#32487): the front view and its sheet, the top view, and the edge's index.
+fn holed_block_for_centre_style() -> (Session, u64, [u64; 2], usize) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let hole = json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    let state = s.model.state();
+    let mesh = state.body("Block").unwrap().mesh();
+    let centre = cad_values::Vec3::new(40.0, 0.0, 10.0);
+    let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
+    let (s, sheet, views) = front_and_top_of(s);
+    (s, sheet, views, edge)
+}
+
+/// A drawing saved before centre styles has none, and draws today's look item for item (#32487): the
+/// same sheet, its centre style set on the record to the default's own values, draws the same bytes,
+/// manual and automatic marks, automatic side-on lines, a manual line and its break at a dimension
+/// alike. Today's look is pinned by the tests above, unedited: each arm 2 mm past the circle, one
+/// stroke each way, a 1 mm break each side of a dimension line.
+#[test]
+fn old_centre_marks_draw_item_for_item_as_before() {
+    use solidcraft_doc::drawing::centre_mark::CentreStyle;
+    let (mut s, sheet, [front, top], edge) = holed_block_for_centre_style();
+    run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
+    run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [50, 0, 0], "b": [50, 0, 20], "overshoot_mm": 30.0}));
+    for view in [front, top] {
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+    }
+    top_edge(&mut s, front);
+    let before = settled(&mut s, sheet);
+    assert!(s.drawing("test").unwrap().centre_style.is_none(), "an old drawing has no style of its own");
+    let marks = |scene: &Scene| scene.groups.iter().filter(|g| matches!(g.kind, ObjectKind::CentreMark | ObjectKind::CentreLine)).count();
+    assert!(marks(&before.scene) >= 3, "a manual mark and line, and the hole's automatic mark: {}", marks(&before.scene));
+
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    drawing.centre_style = Some(CentreStyle::DEFAULT);
+    s.doc_mut().put_drawing(Arc::new(drawing));
+    let styled = settled(&mut s, sheet);
+    assert_eq!(bytes(&styled.scene), bytes(&before.scene), "the default's values draw what no style draws");
+    assert_eq!(styled.centres, before.centres);
+    assert_eq!(bytes(&built(&s, sheet).scene), bytes(&before.scene));
+}
+
+/// The centre style's extension sets how far automatic marks reach past their circle, and where the
+/// tools start a new mark (#32487); a manual mark keeps the overshoot it was made with. A gap draws
+/// each mark as four arms, each from past the small cross and the gap out to its end, and the small
+/// cross; the sheet's grips stay on the arms' outer ends. Each change is one undo step, and the
+/// provider and a one-shot build agree after each.
+#[test]
+fn the_centre_style_sets_automatic_and_new_manual_extensions() {
+    use solidcraft_kernel::api::record::Seg2;
+    let (mut s, sheet, [front, _], edge) = holed_block_for_centre_style();
+    let mark =
+        run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
+    let mark_id = ids::decode(mark["mark"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let automatic = |scene: &Scene| automatic_scene_groups(scene, front).into_iter().next().unwrap();
+    // Each mark's width across: twice the arm's reach from the centre. The hole is r 3 on paper (1:2).
+    let across = |group: &Group| {
+        let (lo, hi, _) = reach(group);
+        hi.x - lo.x
+    };
+    let plain = settled(&mut s, sheet);
+    for group in [automatic(&plain.scene), group_of(&plain.scene, mark_id).clone()] {
+        assert!((across(&group) - 10.0).abs() < 1e-9, "3 + 2 each way: {group:?}");
+    }
+
+    let steps = s.undo.len();
+    let reply = run(&mut s, "drawing.center_style.set", json!({"extension_mm": 5.0}));
+    assert_eq!((reply["changed"].clone(), reply["own"].clone(), s.undo.len()), (json!(["extension_mm"]), json!(true), steps + 1), "{reply}");
+    let longer = settled(&mut s, sheet);
+    assert!((across(&automatic(&longer.scene)) - 16.0).abs() < 1e-9, "automatic: 3 + 5 each way");
+    assert!((across(group_of(&longer.scene, mark_id)) - 10.0).abs() < 1e-9, "the manual mark keeps its 2 mm");
+    assert_eq!(bytes(&built(&s, sheet).scene), bytes(&longer.scene));
+
+    run(&mut s, "drawing.center_style.set", json!({"gap_mm": 1.0, "mark_mm": 2.0}));
+    let gapped = settled(&mut s, sheet);
+    let manual = group_of(&gapped.scene, mark_id).clone();
+    let strokes: Vec<(Vec2, Vec2)> = manual
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Stroke { path, .. } => match path.as_slice() {
+                [Seg2::Line { a, b }] => (*a, *b),
+                other => panic!("one straight piece: {other:?}"),
+            },
+            other => panic!("a stroke: {other:?}"),
+        })
+        .collect();
+    assert_eq!(strokes.len(), 6, "four arms and the small cross: {strokes:?}");
+    let (lo, hi, _) = reach(&manual);
+    let c = (lo + hi) * 0.5;
+    let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+    // +x first: from 1 + 1 out (half the mark, then the gap) to 3 + 2; the small cross 2 across.
+    assert!(near(strokes[0].0, c + Vec2::new(2.0, 0.0)) && near(strokes[0].1, c + Vec2::new(5.0, 0.0)), "{strokes:?}");
+    assert!(near(strokes[4].0, c - Vec2::new(1.0, 0.0)) && near(strokes[4].1, c + Vec2::new(1.0, 0.0)), "{strokes:?}");
+    let ends = &gapped.centres.iter().find(|state| state.object == mark_id).unwrap().ends;
+    assert_eq!(ends.iter().map(|end| end.key).collect::<Vec<_>>(), ["+x", "+y", "-x", "-y"]);
+    assert!(near(ends[0].end_mm, c + Vec2::new(5.0, 0.0)) && near(ends[2].end_mm, c - Vec2::new(5.0, 0.0)), "{ends:?}");
+    assert_eq!(automatic(&gapped.scene).items.len(), 6, "automatic marks take the gap too");
+    assert!((across(&automatic(&gapped.scene)) - 16.0).abs() < 1e-9);
+    assert_eq!(bytes(&built(&s, sheet).scene), bytes(&gapped.scene));
+
+    run(&mut s, "edit.undo", json!({}));
+    let undone = settled(&mut s, sheet);
+    assert_eq!(bytes(&undone.scene), bytes(&longer.scene), "undo takes the gap back in one step");
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]

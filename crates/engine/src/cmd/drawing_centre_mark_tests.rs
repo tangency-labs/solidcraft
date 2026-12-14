@@ -925,3 +925,47 @@ fn between_adds_in_one_undo_step_and_refuses_bad_pairs() {
     refused_without_change(&mut s, BETWEEN, pair(bottom.clone(), bottom.clone()), "one edge twice");
     refused_without_change(&mut s, BETWEEN, json!({"view": v, "a": bottom.clone(), "b": [40, 0, 30], "overshoot_mm": -1.0}), "overshoot");
 }
+
+/// `drawing.center_style.set` (#32487): with no length it changes nothing, adds no undo step and
+/// answers the default. Each length given replaces the drawing's own and the rest stay, in one undo
+/// step, and the reply names what changed. Set back to the default the drawing keeps no style and
+/// saves as before. A length that is negative, longer than a sheet or not a number, and a key the
+/// style doesn't have, are refused with nothing changed.
+#[test]
+fn center_style_set_changes_only_what_it_names_in_one_undo_step() {
+    let (mut s, _, _) = fixture();
+    let saved = |s: &Session| s.drawing("test").unwrap().to_json().unwrap();
+    let before = saved(&s);
+    let steps = s.undo.len();
+    let read = run(&mut s, STYLE, json!({}));
+    assert_eq!(
+        (read["style"]["extension_mm"].clone(), read["style"]["gap_mm"].clone(), read["own"].clone()),
+        (json!(2.0), json!(0.0), json!(false)),
+        "{read}"
+    );
+    assert_eq!((read["changed"].clone(), s.undo.len(), saved(&s)), (json!([]), steps, before.clone()));
+
+    let set = run(&mut s, STYLE, json!({"gap_mm": 1.5}));
+    assert_eq!((set["changed"].clone(), set["own"].clone(), s.undo.len()), (json!(["gap_mm"]), json!(true), steps + 1), "{set}");
+    assert_eq!(set["style"]["extension_mm"], json!(2.0), "the rest stay: {set}");
+    let both = run(&mut s, STYLE, json!({"extension_mm": 4.0, "mark_mm": 2.5}));
+    assert_eq!(both["changed"], json!(["extension_mm", "mark_mm"]), "{both}");
+    assert_eq!(s.drawing("test").unwrap().centre_style().gap_mm, 1.5);
+    assert_eq!(run(&mut s, STYLE, json!({"extension_mm": 4.0}))["changed"], json!([]), "the same length again");
+    assert_eq!(s.undo.len(), steps + 2, "and no step for it");
+
+    let back = run(&mut s, STYLE, json!({"extension_mm": 2.0, "gap_mm": 0.0, "mark_mm": 3.0}));
+    assert_eq!(back["own"], json!(false), "{back}");
+    assert_eq!(saved(&s), before, "back to the default: saved as before");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().centre_style().extension_mm, 4.0, "undo puts the style back");
+
+    for (params, why) in [
+        (json!({"gap_mm": -1.0}), "centre style"),
+        (json!({"mark_mm": 6000.0}), "centre style"),
+        (json!({"extension_mm": "far"}), "extension_mm"),
+        (json!({"dash_mm": 1.0}), "dash_mm"),
+    ] {
+        refused_without_change(&mut s, STYLE, params, why);
+    }
+}

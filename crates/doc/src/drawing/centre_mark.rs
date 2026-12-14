@@ -1,4 +1,5 @@
-//! Saved intent for manual centre marks. Geometry and reference resolution are derived separately.
+//! Saved intent for manual centre marks, and the style a drawing draws its centre marks and lines in.
+//! Geometry and reference resolution are derived separately.
 
 use std::sync::Arc;
 
@@ -34,6 +35,34 @@ pub struct CentreMark {
 /// A centre mark's arms, as [`CentreMark::end_overshoot_mm`] orders them: out from the centre along
 /// the sheet's +x, +y, -x and -y, as the mark is drawn. They are also the names the edit command takes.
 pub const ARMS: [&str; 4] = ["+x", "+y", "-x", "-y"];
+
+/// How a drawing draws its centre marks and centre lines ([`Drawing::centre_style`]). Each length is
+/// in millimetres on paper, whatever a view's scale.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CentreStyle {
+    /// How far an automatic centre mark runs past its circle, and an automatic centre line past its
+    /// ends. A new mark or line from the Center Mark or Center Line tool starts at it; a manual one
+    /// keeps its own overshoot after that.
+    pub extension_mm: f64,
+    /// The gap between a centre mark's small cross and its arms. None: one stroke each way through
+    /// the centre.
+    pub gap_mm: f64,
+    /// The small cross at a centre mark's centre, end to end, drawn once the mark has a gap.
+    pub mark_mm: f64,
+}
+
+impl CentreStyle {
+    /// Today's look, what a drawing with no style of its own draws: each mark and automatic line
+    /// 2 mm past its circle or ends, one stroke each way through the centre. The mark size shows only
+    /// once a gap is set.
+    pub const DEFAULT: Self = Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0 };
+
+    /// Its lengths, each checked the same way.
+    fn lengths(&self) -> [f64; 3] {
+        [self.extension_mm, self.gap_mm, self.mark_mm]
+    }
+}
 
 impl CentreMark {
     /// How far each arm runs past the circle on paper, in [`ARMS`] order.
@@ -114,6 +143,22 @@ impl Drawing {
 
     pub fn centre_mark_index(&self, id: u64) -> Option<usize> {
         self.centre_marks.index_of(id)
+    }
+
+    /// The style its centre marks and lines are drawn in: its own, else [`CentreStyle::DEFAULT`].
+    pub fn centre_style(&self) -> CentreStyle {
+        self.centre_style.unwrap_or(CentreStyle::DEFAULT)
+    }
+
+    /// Sets the style its centre marks and lines are drawn in. The default is kept as none, so a
+    /// drawing set back to it saves as before.
+    pub fn set_centre_style(&mut self, style: CentreStyle) {
+        self.centre_style = (style != CentreStyle::DEFAULT).then_some(style);
+    }
+
+    pub(super) fn check_centre_style(&self) -> Result<()> {
+        let Some(style) = &self.centre_style else { return Ok(()) };
+        require(ends_on_paper(&style.lengths()), || format!("each length of the drawing's centre style is 0 to {MAX_SIDE_MM} mm"))
     }
 
     pub(super) fn check_centre_marks(&self) -> Result<()> {

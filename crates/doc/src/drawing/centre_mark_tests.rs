@@ -405,3 +405,61 @@ fn a_centre_line_between_edges_round_trips_and_old_lines_save_as_before() {
     let LineEnds::Between { a, b } = &d.centre_line(between).unwrap().runs else { panic!("still a line between edges") };
     assert_eq!((a.body.as_str(), b.body.as_str()), ("Plate", "Plate"));
 }
+
+/// A drawing's centre style (#32487). With none saved, as in every drawing before it, the drawing
+/// draws today's look: 2 mm past the circle and one stroke each way. A style saves as `centre_style`
+/// and reads back as it was. Set back to the default it saves nothing, so the file is the one from
+/// before. A template made from the drawing keeps the style, and so does a drawing made from that
+/// template: the preferred template carries a style into every new drawing. A length that isn't
+/// finite, is negative or is longer than a sheet is refused, and so is a key the style doesn't have.
+#[test]
+fn centre_style_round_trips_and_none_saves_as_before() {
+    use crate::drawing::template;
+    use serde_json::{Value, json};
+
+    let (mut d, _) = marked();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("centre_style"), "{before}");
+    assert_eq!(d.centre_style(), CentreStyle::DEFAULT);
+    assert_eq!((CentreStyle::DEFAULT.extension_mm, CentreStyle::DEFAULT.gap_mm), (2.0, 0.0), "today's look");
+
+    let mut styled = CentreStyle::DEFAULT;
+    (styled.extension_mm, styled.gap_mm, styled.mark_mm) = (3.0, 1.0, 2.0);
+    d.set_centre_style(styled);
+    assert_eq!(d.centre_style, Some(styled));
+    d.validate().unwrap();
+    let text = d.to_json().unwrap();
+    let reopened = Drawing::from_json(&text).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.centre_style(), styled);
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let saved = &file["centre_style"];
+    assert_eq!((saved["extension_mm"].as_f64(), saved["gap_mm"].as_f64(), saved["mark_mm"].as_f64()), (Some(3.0), Some(1.0), Some(2.0)), "{saved}");
+
+    let made_from = template::from_drawing(&d).unwrap();
+    assert_eq!(made_from.centre_style(), styled, "the template keeps the style");
+    let new = template::instantiate(&made_from, "New", &BTreeSet::new(), &mut IdSource::seeded(32487)).unwrap();
+    assert_eq!(new.centre_style(), styled, "a drawing made from the template takes it");
+
+    let mut unknown = file.clone();
+    unknown["centre_style"]["dash_mm"] = json!(1.0);
+    assert!(Drawing::from_value(unknown).is_err(), "a key the style doesn't have");
+
+    d.set_centre_style(CentreStyle::DEFAULT);
+    assert_eq!(d.centre_style, None);
+    assert_eq!(d.to_json().unwrap(), before, "back to the default: saved as before");
+
+    for bad in [f64::NAN, f64::INFINITY, -1.0, MAX_SIDE_MM + 1.0] {
+        let each = [
+            CentreStyle { extension_mm: bad, ..CentreStyle::DEFAULT },
+            CentreStyle { gap_mm: bad, ..CentreStyle::DEFAULT },
+            CentreStyle { mark_mm: bad, ..CentreStyle::DEFAULT },
+        ];
+        for style in each {
+            let mut refused = d.clone();
+            refused.centre_style = Some(style);
+            let error = refused.validate().unwrap_err().to_string();
+            assert!(error.contains("centre style"), "{style:?}: {error}");
+        }
+    }
+}

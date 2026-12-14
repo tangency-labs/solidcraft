@@ -103,6 +103,35 @@ pub struct MarkResult {
     pub param_warnings: Vec<String>,
 }
 
+/// The drawing's centre style: each length on paper, in millimetres. One left out keeps its value.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct StyleParams {
+    /// How far automatic centre marks and lines run past their circle or ends, and where the Center
+    /// Mark and Center Line tools start.
+    #[serde(default)]
+    pub extension_mm: Option<f64>,
+    /// The gap between a centre mark's small cross and its arms; 0 for one stroke each way.
+    #[serde(default)]
+    pub gap_mm: Option<f64>,
+    /// The small cross's size, end to end, drawn once a mark has a gap.
+    #[serde(default)]
+    pub mark_mm: Option<f64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StyleResult {
+    /// The style the drawing's centre marks and lines are drawn in now, each length in millimetres.
+    pub style: Value,
+    /// Whether the drawing keeps a style of its own; false: the default, saved as nothing.
+    pub own: bool,
+    /// The lengths this call changed.
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChangeResult {
     pub mark: String,
