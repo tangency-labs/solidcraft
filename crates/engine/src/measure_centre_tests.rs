@@ -1194,12 +1194,42 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
     assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
     assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
-    // The ball (centre 20 above XY): its lowest point is 15 above XY.
+    let at = |r: &Value, key: &str| {
+        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+        Vec3::new(k(0), k(1), k(2))
+    };
+    // The ball (centre 20 above XY): its lowest point is 15 above XY, on its exact surface.
     let (d, r) = to(&mut s, body("Ball"), "XY");
-    assert!((d - 15.0).abs() < 0.1, "{r}");
+    assert!((d - 15.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    let ball = Vec3::new(30.0, -40.0, 20.0);
+    assert!((at(&r, "from").dist(ball) - 5.0).abs() < 1e-6 && (at(&r, "from").z - 15.0).abs() < 1e-6, "{r}");
+    assert!(at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A face is read off the display mesh, and says so.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
-    assert!((d - 15.0).abs() < 0.1, "{r}");
+    assert!((d - 15.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
     // The pin's side stands 40 - 3 from the XZ plane.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
-    assert!((d - 37.0).abs() < 0.1, "{r}");
+    assert!((d - 37.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    let (d, r) = to(&mut s, body("Pin"), "XZ");
+    assert!((d - 37.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    // Turned, the ball's lowest point is no corner of its display mesh.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [90, -40, 20], "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Turned"], "axis": [1, 0, 0], "angle": "17.3 deg"}));
+    let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
+    let (d, r) = to(&mut s, body("Turned"), "XY");
+    let x = at(&r, "from");
+    assert!((d - (20.0 * cos - 40.0 * sin - 5.0)).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    assert!((x.z - d).abs() < 1e-6 && at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A ball the plane cuts: 0, at a point that is on the ball and on the plane.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [-60, -60, 3], "operation": "new", "body_name": "Cut"}));
+    let (d, r) = to(&mut s, body("Cut"), "XY");
+    let x = at(&r, "from");
+    assert!(d.abs() < 1e-9 && r["closest_exact"].is_null() && x == at(&r, "to"), "{r}");
+    assert!(x.z.abs() < 1e-6 && (x.dist(Vec3::new(-60.0, -60.0, 3.0)) - 5.0).abs() < 1e-6, "{r}");
+    // One body in two pieces, one each side of the plane, meets it nowhere.
+    cube(&mut s, "Split", 100.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, -18], "operation": "new", "body_name": "Under"}));
+    run(&mut s, "solid.combine", json!({"target": "Split", "tools": ["Under"], "operation": "join"}));
+    let (d, r) = to(&mut s, body("Split"), "XY");
+    assert!((d - 8.0).abs() < 1e-6 && (at(&r, "from").z + 8.0).abs() < 1e-6, "{r}");
 }
