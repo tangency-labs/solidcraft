@@ -143,7 +143,7 @@ fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
         Ok(removes) => {
             let revision = app.session.revision;
             draft.refused = None;
-            draft.picks = (!holes.is_empty()).then(|| Picks { sheet, revision, view, holes, removes });
+            draft.picks = (!holes.is_empty()).then_some(Picks { sheet, revision, view, holes, removes });
         }
         Err(why) => {
             app.set_status(why.clone(), true);
