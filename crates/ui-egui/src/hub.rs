@@ -366,6 +366,22 @@ impl HubState {
         self.change = Some(Change { project: self.active, done });
     }
 
+    /// Copy the file at `from` into the folder shown, under a free name.
+    pub(crate) fn import_file(&mut self, from: PathBuf) {
+        let folder = self.tree().and_then(|t| t.location_of(self.folder)).map(str::to_string);
+        let Some(name) = from.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        self.change(move |source| {
+            let path = Path::new(&name);
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            let free = (1..1000)
+                .map(|n| if n < 2 { name.clone() } else { format!("{stem} {n}{ext}") })
+                .find(|candidate| !source.exists(folder.as_deref(), candidate))
+                .ok_or_else(|| SourceError::Exists(name.clone()))?;
+            source.write_file(folder.as_deref(), &free, &from, source::Conflict::Refuse).map(Some)
+        });
+    }
+
     /// Put what is being carried in the folder shown: a move or copy within its project, or a
     /// copy, with what it depends on, into this one.
     fn put_down(&mut self) {
@@ -983,12 +999,10 @@ fn search(hub: &mut HubState, ui: &mut Ui, now: f64) {
     }
 }
 
-/// Why Add can't put the open design in the folder shown; `None` when it can.
-fn no_add(app: &SolveApp, hub: &HubState) -> Option<&'static str> {
+/// Why Add can't put a file in the folder shown; `None` when it can.
+fn no_add(hub: &HubState) -> Option<&'static str> {
     if !hub.caps().write {
         Some(tr!("hub.read_only"))
-    } else if app.home.open {
-        Some(tr!("hub.add_needs_design"))
     } else if hub.project().and_then(Project::local_root).is_none() {
         Some(tr!("hub.add_not_here"))
     } else {
@@ -1000,13 +1014,7 @@ fn no_add(app: &SolveApp, hub: &HubState) -> Option<&'static str> {
 fn actions(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
     let t = Tokens::get();
     ui.spacing_mut().item_spacing.x = t.space_6;
-    let refused = no_add(app, hub);
-    let add = ui_kit::button(ui, tr!("hub.add"), if refused.is_none() { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) });
-    crate::scenario::publish_target("hub:add", add.rect);
-    if add.clicked() && refused.is_none() {
-        add_open_design(app, hub, now);
-    }
-    add.backing_on_hover_text(refused.unwrap_or(tr!("hub.add_tip")));
+    add_menu(app, hub, ui, now);
     let write = hub.caps().write;
     let new = ui_kit::button(ui, tr!("hub.new_folder"), ui_kit::Button::Enabled(write));
     crate::scenario::publish_target("hub:new_folder", new.rect);
@@ -1035,19 +1043,152 @@ fn actions(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
     }
 }
 
-/// Save the open design into the folder shown, under a free name: it is kept there from then on.
-fn add_open_design(app: &mut SolveApp, hub: &mut HubState, now: f64) {
+/// What Add makes in the folder shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Adding {
+    /// A new design of this kind, saved there at once.
+    New(NewKind),
+    /// A drawing file of the design selected, beside it.
+    Drawing,
+    /// A copy of a SolidCraft file from elsewhere.
+    SolidCraft,
+    /// A copy of a file of another program (STEP, meshes…).
+    Foreign,
+}
+
+/// The kinds of new design, as Home offers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewKind {
+    Unified,
+    Part,
+    Assembly,
+}
+
+impl Adding {
+    const ALL: [(&'static str, Adding); 6] = [
+        ("hub:add:design", Adding::New(NewKind::Unified)),
+        ("hub:add:part", Adding::New(NewKind::Part)),
+        ("hub:add:assembly", Adding::New(NewKind::Assembly)),
+        ("hub:add:drawing", Adding::Drawing),
+        ("hub:add:solidcraft", Adding::SolidCraft),
+        ("hub:add:foreign", Adding::Foreign),
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Adding::New(NewKind::Unified) => tr!("hub.add_design"),
+            Adding::New(NewKind::Part) => tr!("hub.add_part"),
+            Adding::New(NewKind::Assembly) => tr!("hub.add_assembly"),
+            Adding::Drawing => tr!("hub.add_drawing"),
+            Adding::SolidCraft => tr!("hub.add_solidcraft"),
+            Adding::Foreign => tr!("hub.add_foreign"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Adding::New(NewKind::Unified) => "new",
+            Adding::New(NewKind::Part) => "box",
+            Adding::New(NewKind::Assembly) => "component",
+            Adding::Drawing => "drawing_base_view",
+            Adding::SolidCraft => "open",
+            Adding::Foreign => "import",
+        }
+    }
+}
+
+/// The local file of the design selected in the hub, the one a new drawing draws.
+fn selected_design(hub: &HubState) -> Option<PathBuf> {
+    let node = hub.tree()?.node(hub.selected?)?;
+    matches!(node.kind, tree::Kind::Design { .. }).then_some(())?;
+    hub.project()?.local_path(&node.location)
+}
+
+/// "+ Add": a menu of the new files and the imports the folder shown can take.
+fn add_menu(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
+    let refused = no_add(hub);
+    let add = ui_kit::button(ui, tr!("hub.add"), if refused.is_none() { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) });
+    crate::scenario::publish_target("hub:add", add.rect);
+    let design = selected_design(hub);
+    let mut items = Vec::new();
+    for (id, adding) in Adding::ALL {
+        if adding == Adding::SolidCraft {
+            items.push(Item::sep());
+        }
+        let mut item = Item::action(id, adding.label(), adding.icon()).alias(id);
+        if adding == Adding::Drawing && design.is_none() {
+            item = item.off_because(Some(tr!("hub.add_drawing_needs_design").to_string()));
+        }
+        items.push(item);
+    }
+    let picked = if refused.is_none() { Menu::button_items(&add, &items) } else { None };
+    add.backing_on_hover_text(refused.unwrap_or(tr!("hub.add_tip")));
+    if let Some(adding) = picked.and_then(|item| Adding::ALL.iter().find(|(id, _)| *id == item.id).map(|(_, a)| *a)) {
+        make(app, hub, adding, design, now);
+    }
+}
+
+/// Make what Add was asked for in the folder shown.
+pub(crate) fn make(app: &mut SolveApp, hub: &mut HubState, adding: Adding, design: Option<PathBuf>, now: f64) {
+    match adding {
+        Adding::New(kind) => new_design(app, hub, kind, now),
+        Adding::Drawing => {
+            let Some(design) = design else { return };
+            let design = design.to_string_lossy().into_owned();
+            let drawing = crate::new_linked::drawing_file_for(&design, false);
+            app.home.open = false;
+            crate::new_linked::make_drawing_file(app, &design);
+            hub.adding = Some((hub.active, PathBuf::from(drawing), now));
+        }
+        Adding::SolidCraft => {
+            if !app.file_picker_busy() {
+                app.pick_open_for(&solidcraft_engine::io::DESIGN_EXTS, |app, path| {
+                    if let Some(path) = path {
+                        app.hub.import_file(PathBuf::from(path));
+                    }
+                });
+            }
+        }
+        Adding::Foreign => {
+            if !app.file_picker_busy() {
+                app.pick_open_for(&solidcraft_engine::io::formats::import_extensions(true), |app, path| {
+                    if let Some(path) = path {
+                        app.hub.import_file(PathBuf::from(path));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Start a new design of `kind` and save it at once in the folder shown, under a free name: it is
+/// kept there from then on.
+fn new_design(app: &mut SolveApp, hub: &mut HubState, kind: NewKind, now: f64) {
     let Some(project) = hub.project() else { return };
     let folder = match project.tree.location_of(hub.folder) {
         Some(location) => project.local_path(location),
         None => project.local_root(),
     };
     let Some(folder) = folder else { return };
-    let extension = app.session.save_extension.unwrap_or(solidcraft_engine::io::DESIGN_EXT);
-    let stem = app.session.save_as_name();
+    app.home.open = false;
+    let (stem, extension) = match kind {
+        NewKind::Unified => {
+            crate::documents::new_design(app);
+            (tr!("hub.new_design_name"), solidcraft_engine::io::DESIGN_EXT)
+        }
+        NewKind::Part => {
+            crate::new_linked::new_part(app);
+            (tr!("hub.new_part_name"), solidcraft_engine::io::PART_EXT)
+        }
+        NewKind::Assembly => {
+            crate::new_linked::new_assembly(app);
+            (tr!("hub.new_assembly_name"), solidcraft_engine::io::ASSEMBLY_EXT)
+        }
+    };
+    let Some(project) = hub.project() else { return };
     let tree = &project.tree;
     let taken = |name: &str| tree.children(hub.folder).iter().any(|id| tree.node(*id).is_some_and(|n| n.name.eq_ignore_ascii_case(name)));
-    let mut name = stem.clone();
+    let mut name = stem.to_string();
     let mut n = 2;
     while (taken(&name) || folder.join(format!("{name}.{extension}")).exists()) && n < 1000 {
         name = format!("{stem} {n}");

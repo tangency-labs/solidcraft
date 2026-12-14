@@ -1,17 +1,20 @@
-//! The hub's settings: a window over the darkened app, opened by the gear in the panel's header,
-//! where projects are added, named, pointed at their data source and given their synchronisation.
+//! The hub's settings: a window over the darkened app, opened by the gear in the panel's header.
+//! The hub's synchronisation at the top, applied as it is chosen; the projects in a table; under
+//! it, the project being edited: its name, its kind of source and that source's settings, its own
+//! synchronisation, and New, Save edit and Delete. Save edit keeps the project at once; a project
+//! left without saving is dropped.
 //!
-//! The window edits a [`Draft`]; OK writes it to the preferences and Cancel drops it. The draft's
-//! rules (add, remove, validate, finish) are plain functions so they are tested without a window.
+//! The rules (new, edit, change of source, what is missing, the project as kept) are plain
+//! functions on [`Draft`], tested without a window.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Id, Sense, Ui, Vec2, vec2};
+use egui::{Id, Ui, Vec2, vec2};
 use solidcraft_theme::Tokens;
 
 use super::HubState;
 use super::config::{Every, ProjectConfig, SyncMode, fresh_id};
-use super::source::{Field, FieldKind, TYPES, source_type};
+use super::source::{Field, FieldKind, SourceType, TYPES, source_type};
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt as _, Container, Surface};
 
@@ -20,120 +23,136 @@ fn secret_name(project: &str, key: &str) -> String {
     format!("hub:{project}:{key}")
 }
 
-/// The settings being edited: kept apart until OK, dropped by Cancel.
+/// The project being edited, apart from the kept one until Save edit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Editing {
+    /// Not kept yet: made by New.
+    new: bool,
+    project: ProjectConfig,
+    /// Secrets typed for it, by keychain name.
+    typed: BTreeMap<String, String>,
+}
+
+/// The window's state: the project being edited, and what the keychain holds.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Draft {
-    sync: SyncMode,
-    projects: Vec<ProjectConfig>,
-    selected: Option<usize>,
-    /// Projects taken out of the list: their secrets are forgotten on OK, their ids not reused.
-    removed: Vec<ProjectConfig>,
-    /// Secrets typed in this window, by keychain name.
-    typed: BTreeMap<String, String>,
-    /// The keychain names that held a secret when the window opened.
+    editing: Option<Editing>,
+    /// The keychain names that held a secret when the window opened, or were saved since.
     stored: BTreeSet<String>,
     /// Whether this build has a keychain at all.
     keychain: bool,
-    /// The project whose removal is being confirmed.
-    removing: Option<usize>,
-    /// Why OK could not save.
+    /// Delete is being confirmed.
+    deleting: bool,
+    /// Why Save edit could not keep the project.
     error: Option<String>,
 }
 
+/// The kinds of source the window can give a project: those offered, and the project's own.
+fn kinds_for(current: &str) -> Vec<&'static dyn SourceType> {
+    TYPES.iter().copied().filter(|ty| ty.available() && (ty.offered() || ty.id() == current)).collect()
+}
+
 impl Draft {
-    pub(crate) fn new(projects: &[ProjectConfig], sync: SyncMode, stored: BTreeSet<String>, keychain: bool) -> Self {
-        Draft {
-            sync,
-            projects: projects.to_vec(),
-            stored,
-            keychain,
-            ..Default::default()
+    pub(crate) fn new(stored: BTreeSet<String>, keychain: bool) -> Self {
+        Draft { stored, keychain, ..Default::default() }
+    }
+
+    /// New: a project of the first kind offered, not kept until Save edit.
+    pub(crate) fn new_project(&mut self, kept: &[ProjectConfig]) {
+        let Some(ty) = kinds_for("").first().copied() else { return };
+        let project = ProjectConfig { id: fresh_id(kept), source: ty.id().into(), ..Default::default() };
+        self.editing = Some(Editing { new: true, project, typed: BTreeMap::new() });
+        (self.deleting, self.error) = (false, None);
+    }
+
+    /// Edit kept project `index`; a second click on the one being edited stops editing it.
+    pub(crate) fn edit(&mut self, kept: &[ProjectConfig], index: usize) {
+        let Some(project) = kept.get(index) else { return };
+        if self.editing.as_ref().is_some_and(|e| !e.new && e.project.id == project.id) {
+            self.editing = None;
+        } else {
+            self.editing = Some(Editing { new: false, project: project.clone(), typed: BTreeMap::new() });
         }
+        (self.deleting, self.error) = (false, None);
     }
 
-    /// Add a project of source type `source` and select it; its index.
-    pub(crate) fn add(&mut self, source: &str) -> Option<usize> {
-        let ty = source_type(source).filter(|t| t.available())?;
-        let taken: Vec<ProjectConfig> = self.projects.iter().chain(&self.removed).cloned().collect();
-        self.projects.push(ProjectConfig { id: fresh_id(&taken), source: ty.id().into(), ..Default::default() });
-        self.selected = Some(self.projects.len() - 1);
-        Some(self.projects.len() - 1)
-    }
-
-    /// Take project `index` out; the selection stays on a project that is still there.
-    pub(crate) fn remove(&mut self, index: usize) {
-        if index >= self.projects.len() {
+    /// Give the project being edited another kind of source: settings it no longer has go.
+    pub(crate) fn set_source(&mut self, id: &str) {
+        let (Some(editing), Some(ty)) = (self.editing.as_mut(), source_type(id)) else { return };
+        if editing.project.source == id {
             return;
         }
-        let gone = self.projects.remove(index);
-        self.typed.retain(|name, _| !name.starts_with(&format!("hub:{}:", gone.id)));
-        self.removed.push(gone);
-        self.selected = match self.selected {
-            _ if self.projects.is_empty() => None,
-            Some(s) if s > index || s >= self.projects.len() => Some(s.saturating_sub(1).min(self.projects.len() - 1)),
-            other => other,
-        };
-        self.removing = None;
+        editing.project.source = id.to_string();
+        let fields = ty.fields();
+        editing.project.settings.retain(|key, _| fields.iter().any(|f| f.key == key));
+        editing.typed.clear();
     }
 
-    /// Open project `index`'s settings, or close them when they are open already.
-    pub(crate) fn select(&mut self, index: usize) {
-        if index < self.projects.len() {
-            self.selected = (self.selected != Some(index)).then_some(index);
+    fn set_setting(&mut self, key: &str, value: String) {
+        if let Some(e) = self.editing.as_mut() {
+            e.project.settings.insert(key.to_string(), value);
         }
     }
 
-    fn set_setting(&mut self, index: usize, key: &str, value: String) {
-        if let Some(p) = self.projects.get_mut(index) {
-            p.settings.insert(key.to_string(), value);
-        }
-    }
-
-    /// A folder picked later, by project id (the project may be gone by then).
+    /// A folder picked later, for project `id` (which may not be edited any more by then).
     fn set_setting_of(&mut self, id: &str, key: &str, value: String) {
-        if let Some(at) = self.projects.iter().position(|p| p.id == id) {
-            self.set_setting(at, key, value);
+        if self.editing.as_ref().is_some_and(|e| e.project.id == id) {
+            self.set_setting(key, value);
         }
     }
 
     fn has_secret(&self, name: &str) -> bool {
-        self.keychain && (self.typed.get(name).is_some_and(|v| !v.is_empty()) || self.stored.contains(name))
+        let typed = self.editing.as_ref().and_then(|e| e.typed.get(name)).is_some_and(|v| !v.is_empty());
+        self.keychain && (typed || self.stored.contains(name))
     }
 
-    /// Whether a required field of project `index` has nothing in it.
-    fn is_empty(&self, index: usize, field: &Field) -> bool {
-        let Some(p) = self.projects.get(index) else { return false };
-        match field.kind {
-            FieldKind::Secret => !self.has_secret(&secret_name(&p.id, field.key)),
-            _ => p.setting(field.key).trim().is_empty(),
-        }
-    }
-
-    /// The required fields still empty, as (project index, field).
-    pub(crate) fn missing(&self) -> Vec<(usize, Field)> {
-        let mut out = Vec::new();
-        for (i, p) in self.projects.iter().enumerate() {
-            let Some(ty) = source_type(&p.source) else { continue };
-            for field in ty.fields().iter().filter(|f| f.required) {
-                if self.is_empty(i, field) {
-                    out.push((i, *field));
+    /// The first required field of the project being edited that has nothing in it.
+    pub(crate) fn missing(&self) -> Option<Field> {
+        let e = self.editing.as_ref()?;
+        let ty = source_type(&e.project.source)?;
+        ty.fields().iter().copied().find(|field| {
+            field.required
+                && match field.kind {
+                    FieldKind::Secret => !self.has_secret(&secret_name(&e.project.id, field.key)),
+                    _ => e.project.setting(field.key).trim().is_empty(),
                 }
+        })
+    }
+
+    /// Whether Save edit would change anything: a new project, a changed one, or a secret typed.
+    pub(crate) fn dirty(&self, kept: &[ProjectConfig]) -> bool {
+        let Some(e) = &self.editing else { return false };
+        e.new || e.typed.values().any(|v| !v.is_empty()) || kept.iter().find(|p| p.id == e.project.id).is_none_or(|p| *p != e.project)
+    }
+
+    /// The project being edited as the preferences keep it: name filled in, settings trimmed,
+    /// empty ones and secrets left out.
+    pub(crate) fn finished(&self) -> Option<ProjectConfig> {
+        let mut p = self.editing.as_ref()?.project.clone();
+        let ty = source_type(&p.source);
+        p.settings.retain(|key, value| {
+            *value = value.trim().to_string();
+            !value.is_empty() && ty.is_none_or(|t| t.fields().iter().all(|f| f.key != key || f.kind != FieldKind::Secret))
+        });
+        p.name = p.name.trim().to_string();
+        if p.name.is_empty()
+            && let Some(ty) = ty
+        {
+            p.name = ty.default_name(&p.settings).trim().to_string();
+            if p.name.is_empty() {
+                p.name = ty.label().to_string();
             }
         }
-        out
+        Some(p)
     }
 
-    pub(crate) fn valid(&self) -> bool {
-        self.missing().is_empty()
-    }
-
-    /// How project `index` is called in the list: its name, else what its settings give, else a
+    /// How the project being edited is called: its name, else what its settings give, else a
     /// placeholder naming its kind.
-    fn display_name(&self, index: usize) -> String {
-        let Some(p) = self.projects.get(index) else { return String::new() };
-        let name = p.name.trim();
-        if !name.is_empty() {
-            return name.to_string();
+    fn display_name(&self) -> String {
+        let Some(e) = &self.editing else { return String::new() };
+        let p = &e.project;
+        if !p.name.trim().is_empty() {
+            return p.name.trim().to_string();
         }
         match source_type(&p.source) {
             Some(ty) => {
@@ -142,50 +161,6 @@ impl Draft {
             }
             None => p.source.clone(),
         }
-    }
-
-    /// The projects and the hub's mode as the preferences keep them: names filled in, empty
-    /// settings and secrets left out.
-    pub(crate) fn finish(&self) -> (Vec<ProjectConfig>, SyncMode) {
-        let projects = self
-            .projects
-            .iter()
-            .map(|p| {
-                let mut p = p.clone();
-                let ty = source_type(&p.source);
-                p.settings.retain(|key, value| {
-                    *value = value.trim().to_string();
-                    !value.is_empty() && ty.is_none_or(|t| t.fields().iter().all(|f| f.key != key || f.kind != FieldKind::Secret))
-                });
-                p.name = p.name.trim().to_string();
-                if p.name.is_empty()
-                    && let Some(ty) = ty
-                {
-                    p.name = ty.default_name(&p.settings).trim().to_string();
-                    if p.name.is_empty() {
-                        p.name = ty.label().to_string();
-                    }
-                }
-                p
-            })
-            .collect();
-        (projects, self.sync)
-    }
-
-    /// What the keychain must do: forget a removed project's secrets (`None`), keep what was typed.
-    pub(crate) fn secret_changes(&self) -> Vec<(String, Option<String>)> {
-        let mut out = Vec::new();
-        for p in &self.removed {
-            for field in source_type(&p.source).map_or(&[][..], |t| t.fields()).iter().filter(|f| f.kind == FieldKind::Secret) {
-                out.push((secret_name(&p.id, field.key), None));
-            }
-        }
-        for (name, value) in &self.typed {
-            if !value.is_empty() {
-                out.push((name.clone(), Some(value.clone())));
-            }
-        }
-        out
     }
 }
 
@@ -223,41 +198,38 @@ pub(super) fn open(app: &SolveApp, hub: &mut HubState) {
             }
         }
     }
-    hub.settings = Some(Draft::new(&app.preferences.hub_projects, app.preferences.hub_sync, stored, store.is_some()));
+    hub.settings = Some(Draft::new(stored, store.is_some()));
 }
 
 /// What the body asked for this frame.
 #[derive(Default)]
 struct Acts {
-    add: Option<String>,
-    select: Option<usize>,
-    remove: Option<usize>,
-    /// Close the settings of the project being edited.
-    close: bool,
+    sync: Option<SyncMode>,
+    edit: Option<usize>,
+    new: bool,
+    save: bool,
+    delete: bool,
     browse: Option<(String, String, String)>,
 }
 
 /// The window, while it is open.
 pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ctx: &egui::Context) {
     let browse = app.services.pick_folder.is_some();
+    let kept = app.preferences.hub_projects.clone();
+    let hub_sync = app.preferences.hub_sync;
     let Some(draft) = hub.settings.as_mut() else { return };
-    let confirming = draft.removing.is_some();
-    let valid = draft.valid();
-    let window = ui_kit::Window::new(Id::unique("sc_hub_settings"), "settings", tr!("hub.settings_title")).actions("OK", tr!("ui.cancel"), None);
+    let window = ui_kit::Window::new(Id::unique("sc_hub_settings"), "settings", tr!("hub.settings_title")).actions("", "ui.close", None);
     let mut acts = Acts::default();
-    let (closed, action) = modal(ctx, &window, valid, |ui| body(ui, draft, browse, &mut acts));
+    let (closed, action) = modal(ctx, &window, |ui| body(ui, draft, &kept, hub_sync, browse, &mut acts));
 
-    if let Some(id) = acts.add.as_deref() {
-        draft.add(id);
+    if let Some(mode) = acts.sync {
+        app.preferences.hub_sync = mode;
     }
-    if let Some(i) = acts.select {
-        draft.select(i);
+    if let Some(i) = acts.edit {
+        draft.edit(&kept, i);
     }
-    if acts.close {
-        draft.selected = None;
-    }
-    if let Some(i) = acts.remove {
-        draft.removing = Some(i);
+    if acts.new {
+        draft.new_project(&kept);
     }
     if let Some((id, key, current)) = acts.browse {
         app.pick_folder(&current, move |app, path| {
@@ -268,66 +240,90 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ctx: &egui::Context) 
             }
         });
     }
+    if acts.save {
+        match save(app, draft) {
+            Ok(()) => hub.reload = true,
+            Err(why) => draft.error = Some(why),
+        }
+    }
+    if acts.delete {
+        // A project not kept yet is only dropped; a kept one is asked about first.
+        match &draft.editing {
+            Some(e) if e.new => draft.editing = None,
+            Some(_) => draft.deleting = true,
+            None => {}
+        }
+    }
 
-    if let Some(index) = draft.removing {
-        let name = draft.display_name(index);
+    if draft.deleting {
+        let name = draft.display_name();
         let question = tr!("hub.settings_remove_question", name = &name);
         let (shut, answer) = ui_kit::Confirm::new(Id::unique("sc_hub_settings_remove"), "delete", tr!("hub.settings_remove_title"))
             .tone(ui_kit::Tone::Danger)
-            .actions(tr!("hub.settings_remove"), tr!("ui.cancel"), None)
+            .actions(tr!("hub.settings_delete"), tr!("ui.cancel"), None)
             .show(ctx, true, |ui| {
                 ui_kit::text(ui, &question, ui_kit::Text::Report("hub:settings:remove_question", false));
             });
         if matches!(answer, ui_kit::Action::Ok) {
-            draft.remove(index);
+            delete(app, draft);
+            hub.reload = true;
         } else if shut || matches!(answer, ui_kit::Action::Cancel) {
-            draft.removing = None;
+            draft.deleting = false;
         }
         return;
     }
-    if confirming {
-        return;
-    }
-    if matches!(action, ui_kit::Action::Ok) && valid {
-        match commit(app, draft) {
-            Ok(()) => {
-                hub.settings = None;
-                hub.reload = true;
-            }
-            Err(why) => draft.error = Some(why),
-        }
-    } else if closed || matches!(action, ui_kit::Action::Cancel) {
+    if closed || matches!(action, ui_kit::Action::Cancel | ui_kit::Action::Ok) {
         hub.settings = None;
     }
 }
 
-/// Write the draft: secrets to the keychain, then the projects to the preferences.
-fn commit(app: &mut SolveApp, draft: &Draft) -> Result<(), String> {
+/// Save edit: the typed secrets to the keychain, then the project to the preferences, in its
+/// place or at the end for a new one.
+fn save(app: &mut SolveApp, draft: &mut Draft) -> Result<(), String> {
+    if let Some(field) = draft.missing() {
+        return Err(tr!("hub.settings_required", project = &draft.display_name(), field = (field.label)()).to_string());
+    }
+    let (Some(project), Some(editing)) = (draft.finished(), draft.editing.as_mut()) else { return Ok(()) };
     if let Some(store) = app.services.secrets.clone() {
-        for (name, value) in draft.secret_changes() {
-            match value {
-                Some(secret) => store.set(&name, &secret).map_err(|e| tr!("hub.settings_keychain_error", error = &e).to_string())?,
-                None => {
-                    let _ = store.delete(&name);
-                }
-            }
+        for (name, value) in editing.typed.iter().filter(|(_, v)| !v.is_empty()) {
+            store.set(name, value).map_err(|e| tr!("hub.settings_keychain_error", error = &e).to_string())?;
+            draft.stored.insert(name.clone());
         }
     }
-    let (projects, sync) = draft.finish();
-    app.preferences.hub_projects = projects;
-    app.preferences.hub_sync = sync;
+    let projects = &mut app.preferences.hub_projects;
+    match projects.iter_mut().find(|p| p.id == project.id) {
+        Some(kept) => *kept = project.clone(),
+        None => projects.push(project.clone()),
+    }
+    *editing = Editing { new: false, project, typed: BTreeMap::new() };
+    draft.error = None;
     Ok(())
+}
+
+/// Delete: the project leaves the hub (its files stay) and its secrets leave the keychain.
+fn delete(app: &mut SolveApp, draft: &mut Draft) {
+    draft.deleting = false;
+    let Some(editing) = draft.editing.take() else { return };
+    let p = &editing.project;
+    app.preferences.hub_projects.retain(|kept| kept.id != p.id);
+    if let Some(store) = app.services.secrets.clone() {
+        for field in source_type(&p.source).map_or(&[][..], |t| t.fields()).iter().filter(|f| f.kind == FieldKind::Secret) {
+            let name = secret_name(&p.id, field.key);
+            let _ = store.delete(&name);
+            draft.stored.remove(&name);
+        }
+    }
 }
 
 /// The kit's window card as an input-blocking modal over the darkened app. Esc and the footer
 /// answer as in any kit window.
-fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, valid: bool, body: impl FnOnce(&mut Ui)) -> (bool, ui_kit::Action) {
+fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, body: impl FnOnce(&mut Ui)) -> (bool, ui_kit::Action) {
     if ui_kit::input_blocked() {
         return (false, ui_kit::Action::None);
     }
     let t = Tokens::get();
     let frame = Container::new(ctx, Surface::Window).frame(ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(0.0);
-    let width = (t.form_card_width * 3.0).min(ctx.content_rect().width() - 2.0 * t.space_24).max(0.0);
+    let width = (t.form_card_width * 2.4).min(ctx.content_rect().width() - 2.0 * t.space_24).max(0.0);
     let inner = (width - frame.total_margin().sum().x).max(0.0);
     let shown = Container::new(ctx, Surface::Window)
         .modal(Id::unique("sc_hub_settings_modal"))
@@ -335,7 +331,7 @@ fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, valid: bool, body
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(inner);
-            let result = window.content(ui, valid, body, |_| {});
+            let result = window.content(ui, true, body, |_| {});
             Container::finish_content(ui, frame);
             result
         });
@@ -343,25 +339,11 @@ fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, valid: bool, body
     shown.inner
 }
 
-/// A list row: the source's icon beside a selectable name.
-fn icon_row(ui: &mut Ui, key: &str, icon: &str, label: &str, selected: bool, width: f32) -> egui::Response {
-    let t = Tokens::get();
-    ui.horizontal(|ui| {
-        let (at, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), Sense::hover());
-        crate::icons::paint_ink(ui.painter(), at.shrink(t.space_4), icon, t.form_dim);
-        ui.allocate_ui(vec2((width - t.control_height - ui.spacing().item_spacing.x).max(0.0), t.control_height), |ui| {
-            ui_kit::list_picker(ui, key, label, selected)
-        })
-        .inner
-    })
-    .inner
-}
-
-fn body(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
+fn body(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], hub_sync: SyncMode, browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
     ui_kit::heading(ui, tr!("hub.settings_sync"));
     ui_kit::text(ui, tr!("hub.settings_sync_hint"), ui_kit::Text::Hint("hub:settings:sync_hint"));
-    let mut mode = mode_index(draft.sync);
+    let mut mode = mode_index(hub_sync);
     let changed = ui_kit::row(ui, tr!("hub.settings_sync_mode"), |ui| {
         ui_kit::segmented(
             ui,
@@ -371,83 +353,22 @@ fn body(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
         )
     });
     if changed {
-        draft.sync = mode_from_index(draft.sync, mode);
+        acts.sync = Some(mode_from_index(hub_sync, mode));
     }
-    if let Some(mut at) = every_of(draft.sync) {
+    if let Some(mut at) = every_of(hub_sync) {
         let labels: Vec<&str> = Every::ALL.iter().map(|e| e.label()).collect();
         let r = ui_kit::choice_row(ui, tr!("hub.settings_every"), "sc_hub_settings_every", &mut at, &labels);
         solidcraft_ui_registry::publish_target("hub:settings:sync:every", r.rect);
-        if let Some(e) = Every::ALL.get(at) {
-            draft.sync = SyncMode::Auto(*e);
+        if let Some(e) = Every::ALL.get(at).filter(|e| SyncMode::Auto(**e) != hub_sync) {
+            acts.sync = Some(SyncMode::Auto(*e));
         }
     }
 
     ui.add_space(t.space_8);
     ui_kit::heading(ui, tr!("hub.settings_projects"));
-
-    // The table fills the width; a project being edited narrows it and its settings open beside it.
-    let editing = draft.selected.filter(|i| *i < draft.projects.len());
-    let key = Id::unique("sc_hub_settings_editor");
-    let open = if super::animated(ui.ctx()) { ui.ctx().animate_bool_with_time(key, editing.is_some(), 0.18) } else { f32::from(u8::from(editing.is_some())) };
-    let full = ui.available_width();
-    let gap = t.space_12;
-    let pane = ((full - gap) * EDITOR_SHARE).max(0.0);
-    let table_w = (full - (pane + gap) * open).max(0.0);
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(vec2(table_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(table_w);
-            projects_table(ui, draft, acts);
-            ui.add_space(t.space_6);
-            add_button(ui, acts);
-        });
-        if let Some(i) = editing.filter(|_| open > 0.0) {
-            ui.add_space(gap);
-            let width = (full - table_w - gap).max(0.0);
-            ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(width);
-                ui.set_opacity(open);
-                editor(ui, draft, i, browse, acts);
-            });
-        }
-    });
-
-    if let Some((i, field)) = draft.missing().first() {
-        let msg = tr!("hub.settings_required", project = &draft.display_name(*i), field = (field.label)());
-        ui.add_space(t.space_4);
-        ui_kit::text(ui, &msg, ui_kit::Text::Error("hub:settings:error"));
-    }
-    if let Some(why) = draft.error.clone() {
-        ui_kit::text(ui, &why, ui_kit::Text::Error("hub:settings:save_error"));
-    }
-}
-
-/// The part of the width a project's settings take beside the table.
-const EDITOR_SHARE: f32 = 0.5;
-
-/// "+ Add project": straight away when one kind of source can be added, else a menu of them.
-fn add_button(ui: &mut Ui, acts: &mut Acts) {
-    let offered: Vec<_> = TYPES.iter().filter(|ty| ty.available() && ty.offered()).collect();
-    let label = tr!("hub.settings_add");
-    let r = if let [only] = offered.as_slice() {
-        let r = ui_kit::button(ui, label, ui_kit::Button::Normal);
-        if r.clicked() {
-            acts.add = Some(only.id().to_string());
-        }
-        r
-    } else {
-        ui_kit::compact_dropdown_menu(ui, "sc_hub_settings_add", label, |ui| {
-            let w = ui.available_width();
-            for ty in &offered {
-                let r = icon_row(ui, &format!("hub_settings_add_{}", ty.id()), ty.icon(), ty.label(), false, w);
-                solidcraft_ui_registry::publish_target(&format!("hub:settings:add:{}", ty.id()), r.rect);
-                if r.clicked() {
-                    acts.add = Some(ty.id().to_string());
-                }
-            }
-        })
-    };
-    solidcraft_ui_registry::publish_target("hub:settings:add", r.rect);
-    drop(r.backing_on_hover_text(tr!("hub.settings_add_tip")));
+    projects_table(ui, draft, kept, hub_sync, acts);
+    ui.add_space(t.space_8);
+    editor(ui, draft, kept, browse, acts);
 }
 
 /// How project `p` synchronises, as its row says it.
@@ -462,76 +383,84 @@ fn sync_text(p: &ProjectConfig, hub: SyncMode) -> String {
     }
 }
 
-/// The projects, a row each: name, kind of source, synchronisation. A click opens its settings,
-/// a second click closes them.
-fn projects_table(ui: &mut Ui, draft: &Draft, acts: &mut Acts) {
+/// A cell's text, not selectable, so a click on it reaches the row (#23396).
+fn cell(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(text).selectable(false).truncate());
+}
+
+/// The projects kept, a row each: name, kind of source, synchronisation. A click edits it.
+fn projects_table(ui: &mut Ui, draft: &Draft, kept: &[ProjectConfig], hub_sync: SyncMode, acts: &mut Acts) {
     let columns = [
         ui_kit::Column::new(tr!("hub.settings_name"), 1.4).flex(),
         ui_kit::Column::new(tr!("hub.settings_column_source"), 1.0).flex(),
         ui_kit::Column::new(tr!("hub.settings_sync"), 1.2).flex(),
     ];
+    let edited = draft.editing.as_ref().filter(|e| !e.new).map(|e| e.project.id.as_str());
     ui_kit::table_fitted(ui, "hub_settings_projects", &columns, tr!("hub.settings_empty"), |ui, table| {
         table.headers(ui, |_, _| false);
-        for (i, p) in draft.projects.iter().enumerate() {
+        for (i, p) in kept.iter().enumerate() {
             let ty = source_type(&p.source);
-            let selected = draft.selected == Some(i);
-            let name = draft.display_name(i);
             let source = ty.map_or_else(|| p.source.clone(), |ty| ty.label().to_string());
-            let sync = sync_text(p, draft.sync);
-            let r = table.row(ui, &p.id, selected, |row| {
+            let sync = sync_text(p, hub_sync);
+            let r = table.row(ui, &p.id, edited == Some(p.id.as_str()), |row| {
                 row.cell(|ui| {
                     let t = Tokens::get();
-                    let (at, _) = ui.allocate_exact_size(Vec2::splat(t.space_14), Sense::hover());
+                    let (at, _) = ui.allocate_exact_size(Vec2::splat(t.space_14), egui::Sense::hover());
                     crate::icons::paint_ink(ui.painter(), at, ty.map_or("folder", |ty| ty.icon()), t.form_dim);
-                    cell(ui, &name);
+                    cell(ui, &p.name);
                 });
                 row.cell(|ui| cell(ui, &source));
                 row.cell(|ui| cell(ui, &sync));
             });
             solidcraft_ui_registry::publish_target(&format!("hub:settings:project:{i}"), r.rect);
             if r.clicked() {
-                acts.select = Some(i);
+                acts.edit = Some(i);
             }
         }
     });
 }
 
-/// A cell's text, not selectable, so a click on it reaches the row (#23396).
-fn cell(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(text).selectable(false).truncate());
-}
-
-/// The settings of project `i`, beside the table: its name and close button, its fields, its
-/// synchronisation, and the button that takes it out of the hub.
-fn editor(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &mut Acts) {
+/// Under the table: the project being edited, then New, Save edit and Delete.
+fn editor(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
-    let left = ui.max_rect().left() - t.space_6;
-    t.secondary_vline(ui.painter(), left, ui.max_rect().y_range(), t.border);
-    // The project's name as the pane's heading, the button that closes the pane at its right.
-    let top = ui.cursor().min.y;
-    let side = t.form_close_size;
-    let close_at = egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - side, top), Vec2::splat(side));
-    ui.allocate_ui(vec2((ui.available_width() - side - t.space_6).max(0.0), side), |ui| {
-        ui_kit::text(ui, &draft.display_name(i), ui_kit::Text::Report("hub:settings:project_name", false));
-    });
-    let close = ui_kit::icon_button_at(ui, close_at, "close", tr!("hub.settings_close_tip"));
-    solidcraft_ui_registry::publish_target("hub:settings:close_project", close.rect);
-    if close.clicked() {
-        acts.close = true;
+    if draft.editing.is_some() {
+        ui_kit::heading(ui, &draft.display_name());
+        project_form(ui, draft, browse, acts);
+    } else {
+        ui_kit::text(ui, tr!("hub.settings_pick"), ui_kit::Text::Hint("hub:settings:pick"));
     }
-    ui.add_space(t.space_4);
-    project_form(ui, draft, i, browse, acts);
+    if let Some(field) = draft.missing() {
+        let msg = tr!("hub.settings_required", project = &draft.display_name(), field = (field.label)());
+        ui.add_space(t.space_4);
+        ui_kit::text(ui, &msg, ui_kit::Text::Error("hub:settings:error"));
+    }
+    if let Some(why) = draft.error.clone() {
+        ui_kit::text(ui, &why, ui_kit::Text::Error("hub:settings:save_error"));
+    }
     ui.add_space(t.space_8);
-    let remove = ui_kit::button(ui, tr!("hub.settings_remove"), ui_kit::Button::DangerOutlined).backing_on_hover_text(tr!("hub.settings_remove_tip"));
-    solidcraft_ui_registry::publish_target("hub:settings:remove", remove.rect);
-    if remove.clicked() {
-        acts.remove = Some(i);
-    }
+    let editing = draft.editing.is_some();
+    let can_save = draft.dirty(kept) && draft.missing().is_none();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = t.space_6;
+        let new = ui_kit::button(ui, tr!("hub.settings_new"), ui_kit::Button::Normal).backing_on_hover_text(tr!("hub.settings_new_tip"));
+        solidcraft_ui_registry::publish_target("hub:settings:new", new.rect);
+        acts.new |= new.clicked();
+        let save = ui_kit::button(ui, tr!("hub.settings_save"), if can_save { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
+            .backing_on_hover_text(tr!("hub.settings_save_tip"));
+        solidcraft_ui_registry::publish_target("hub:settings:save", save.rect);
+        acts.save |= save.clicked() && can_save;
+        let delete =
+            ui_kit::button(ui, tr!("hub.settings_delete"), if editing { ui_kit::Button::DangerOutlined } else { ui_kit::Button::Enabled(false) })
+                .backing_on_hover_text(tr!("hub.settings_remove_tip"));
+        solidcraft_ui_registry::publish_target("hub:settings:delete", delete.rect);
+        acts.delete |= delete.clicked() && editing;
+    });
 }
 
-fn project_form(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &mut Acts) {
+/// The fields of the project being edited.
+fn project_form(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
-    let Some(project) = draft.projects.get(i).cloned() else { return };
+    let Some(project) = draft.editing.as_ref().map(|e| e.project.clone()) else { return };
     let ty = source_type(&project.source);
 
     let mut name = project.name.clone();
@@ -541,8 +470,19 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &m
         solidcraft_ui_registry::publish_target("hub:settings:name", r.response.rect);
         r.inner.1
     });
-    if changed && let Some(p) = draft.projects.get_mut(i) {
-        p.name = name;
+    if changed && let Some(e) = draft.editing.as_mut() {
+        e.project.name = name;
+    }
+
+    // The kind of source: the offered ones, and the project's own.
+    let kinds = kinds_for(&project.source);
+    let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
+    let mut at = kinds.iter().position(|k| k.id() == project.source).unwrap_or(0);
+    let r = ui_kit::choice_row(ui, tr!("hub.settings_column_source"), "sc_hub_settings_source", &mut at, &labels);
+    solidcraft_ui_registry::publish_target("hub:settings:source", r.rect);
+    if let Some(kind) = kinds.get(at).filter(|k| k.id() != project.source) {
+        draft.set_source(kind.id());
+        return;
     }
 
     for field in ty.map_or(&[][..], |ty| ty.fields()) {
@@ -578,18 +518,20 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &m
                     .inner
                 });
                 if changed {
-                    draft.set_setting(i, field.key, value);
+                    draft.set_setting(field.key, value);
                 }
             }
             FieldKind::Secret => {
                 let name = secret_name(&project.id, field.key);
                 if draft.keychain {
-                    let mut typed = draft.typed.get(&name).cloned().unwrap_or_default();
+                    let mut typed = draft.editing.as_ref().and_then(|e| e.typed.get(&name)).cloned().unwrap_or_default();
                     let hint = if draft.stored.contains(&name) { tr!("hub.settings_secret_saved") } else { "" };
                     let r = ui_kit::row(ui, label, |ui| ui_kit::password_field(ui, Id::unique("sc_hub_settings_secret").with(&name), &mut typed, hint));
                     solidcraft_ui_registry::publish_target(&format!("hub:settings:field:{}", field.key), r.rect);
-                    if r.changed() {
-                        draft.typed.insert(name, typed);
+                    if r.changed()
+                        && let Some(e) = draft.editing.as_mut()
+                    {
+                        e.typed.insert(name, typed);
                     }
                 } else {
                     ui_kit::row(ui, label, |ui| ui_kit::text(ui, tr!("hub.settings_keychain_missing"), ui_kit::Text::Hint("hub:settings:keychain")));
@@ -615,8 +557,8 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &m
             },
         )
     });
-    if changed && let Some(p) = draft.projects.get_mut(i) {
-        p.sync = match choice {
+    if changed && let Some(e) = draft.editing.as_mut() {
+        e.project.sync = match choice {
             0 => None,
             1 => Some(SyncMode::Manual),
             _ => Some(mode_from_index(project.sync.unwrap_or_default(), 1)),
@@ -626,91 +568,72 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &m
         let labels: Vec<&str> = Every::ALL.iter().map(|e| e.label()).collect();
         let r = ui_kit::choice_row(ui, tr!("hub.settings_every"), "sc_hub_settings_project_every", &mut at, &labels);
         solidcraft_ui_registry::publish_target("hub:settings:project_sync:every", r.rect);
-        if let (Some(e), Some(p)) = (Every::ALL.get(at), draft.projects.get_mut(i)) {
-            p.sync = Some(SyncMode::Auto(*e));
+        if let (Some(every), Some(e)) = (Every::ALL.get(at), draft.editing.as_mut()) {
+            e.project.sync = Some(SyncMode::Auto(*every));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
     use crate::scenario::{Harness, rect_of};
 
     fn folder(id: &str, path: &str) -> ProjectConfig {
         ProjectConfig {
             id: id.into(),
+            name: String::new(),
             source: "folder".into(),
             settings: std::iter::once(("path".to_string(), path.to_string())).collect(),
-            ..Default::default()
+            sync: None,
         }
     }
 
-    fn draft() -> Draft {
-        Draft::new(&[folder("p1", "/work/rover")], SyncMode::Manual, BTreeSet::new(), true)
+    #[test]
+    fn new_makes_a_folder_project_that_needs_its_folder_and_takes_a_free_id() {
+        let kept = [folder("p1", "/work/rover")];
+        let mut d = Draft::new(BTreeSet::new(), true);
+        d.new_project(&kept);
+        let e = d.editing.as_ref().map(|e| (e.new, e.project.id.clone(), e.project.source.clone()));
+        assert_eq!(e, Some((true, "p2".to_string(), "folder".to_string())));
+        assert!(d.missing().is_some(), "the folder is required");
+        assert!(d.dirty(&kept), "a new project is always worth saving");
+        d.set_setting("path", "  /work/arm ".into());
+        assert!(d.missing().is_none());
+        let p = d.finished().unwrap_or_default();
+        assert_eq!((p.name.as_str(), p.setting("path")), ("arm", "/work/arm"), "the name comes from the folder, the path is trimmed");
     }
 
     #[test]
-    fn adding_selects_a_project_that_needs_its_folder_and_never_reuses_an_id() {
-        let mut d = draft();
-        assert_eq!(d.add("folder"), Some(1));
-        assert_eq!(d.selected, Some(1));
-        assert_eq!(d.add("nonsense"), None);
-        assert_eq!(d.missing().len(), 1);
-        assert!(!d.valid());
-        d.set_setting(1, "path", "/work/arm".into());
-        assert!(d.valid());
-        d.remove(1);
-        d.add("folder");
-        let ids: Vec<_> = d.projects.iter().map(|p| p.id.clone()).collect();
-        assert_eq!(ids, ["p1", "p3"], "a removed project's id is not handed out again");
+    fn a_second_click_stops_editing_and_an_unchanged_project_is_not_dirty() {
+        let kept = [folder("p1", "/work/rover"), folder("p2", "/work/arm")];
+        let mut d = Draft::new(BTreeSet::new(), true);
+        d.edit(&kept, 1);
+        assert_eq!(d.editing.as_ref().map(|e| e.project.id.as_str()), Some("p2"));
+        assert!(!d.dirty(&kept));
+        d.set_setting("path", "/work/other".into());
+        assert!(d.dirty(&kept));
+        d.edit(&kept, 0);
+        assert_eq!(d.editing.as_ref().map(|e| e.project.id.as_str()), Some("p1"), "another row drops the edit");
+        d.edit(&kept, 0);
+        assert!(d.editing.is_none());
+        d.edit(&kept, 9);
+        assert!(d.editing.is_none(), "a row that isn't there edits nothing");
     }
 
     #[test]
-    fn removing_keeps_the_selection_on_a_project_and_asks_to_forget_nothing_for_a_folder() {
-        let mut d = draft();
-        d.add("folder");
-        d.add("folder");
-        d.select(0);
-        d.remove(0);
-        assert_eq!(d.projects.len(), 2);
-        assert_eq!(d.selected, Some(0));
-        d.remove(5);
-        assert_eq!(d.projects.len(), 2);
-        d.remove(0);
-        d.remove(0);
-        assert_eq!(d.selected, None);
-        assert!(d.secret_changes().is_empty(), "a folder has no secrets");
-    }
-
-    #[test]
-    fn finishing_fills_the_name_trims_and_keeps_the_hub_mode() {
-        let mut d = draft();
-        d.sync = SyncMode::Auto(Every::Minutes5);
-        d.set_setting(0, "path", "  /work/rover ".into());
-        let (projects, sync) = d.finish();
-        assert_eq!(sync, SyncMode::Auto(Every::Minutes5));
-        assert_eq!(projects[0].name, "rover");
-        assert_eq!(projects[0].setting("path"), "/work/rover");
-        d.projects[0].name = " Mine ".into();
-        assert_eq!(d.finish().0[0].name, "Mine");
-    }
-
-    #[test]
-    fn the_workshop_is_not_offered_and_a_second_click_closes_a_project() {
-        let offered: Vec<&str> = TYPES.iter().filter(|ty| ty.offered()).map(|ty| ty.id()).collect();
+    fn the_workshop_is_offered_only_to_a_workshop_project_and_a_change_of_source_drops_old_settings() {
+        let offered: Vec<&str> = kinds_for("folder").iter().map(|k| k.id()).collect();
         assert_eq!(offered, ["folder"], "the Workshop comes from a link on its site");
-        let mut d = draft();
-        assert_eq!(d.selected, None, "the table opens full width");
-        d.select(0);
-        assert_eq!(d.selected, Some(0));
-        d.select(0);
-        assert_eq!(d.selected, None);
-        let follows = sync_text(&d.projects[0], SyncMode::Manual);
-        d.projects[0].sync = Some(SyncMode::Manual);
-        assert_ne!(sync_text(&d.projects[0], SyncMode::Manual), follows, "its own setting reads apart from the hub's");
+        let own: Vec<&str> = kinds_for("workshop").iter().map(|k| k.id()).collect();
+        assert_eq!(own, ["folder", "workshop"], "a Workshop project still shows its own kind");
+        let kept = [folder("p1", "/work/rover")];
+        let mut d = Draft::new(BTreeSet::new(), true);
+        d.edit(&kept, 0);
+        d.set_source("workshop");
+        assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop" && e.project.settings.is_empty()));
+        d.set_source("nonsense");
+        assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop"));
     }
 
     #[test]
@@ -721,6 +644,10 @@ mod tests {
         assert_eq!(mode_from_index(SyncMode::Manual, 1), SyncMode::Auto(Every::default()));
         assert_eq!(every_of(auto), Some(5));
         assert_eq!(every_of(SyncMode::Manual), None);
+        let mut p = folder("p1", "/x");
+        let follows = sync_text(&p, SyncMode::Manual);
+        p.sync = Some(SyncMode::Manual);
+        assert_ne!(sync_text(&p, SyncMode::Manual), follows, "its own setting reads apart from the hub's");
     }
 
     /// One frame of the window alone, with `events` and the time `t`.
@@ -742,6 +669,13 @@ mod tests {
             .clear();
     }
 
+    fn settle(h: &mut Harness, t: &mut f64) {
+        for _ in 0..4 {
+            *t += 0.05;
+            frame(h, *t, vec![]);
+        }
+    }
+
     fn click(h: &mut Harness, t: &mut f64, handle: &str) {
         let at = rect_of(handle).unwrap_or_else(|| panic!("no target {handle}")).center();
         for events in [
@@ -752,65 +686,39 @@ mod tests {
             *t += 0.05;
             frame(h, *t, events);
         }
-        for _ in 0..3 {
-            *t += 0.05;
-            frame(h, *t, vec![]);
-        }
+        settle(h, t);
     }
 
     #[test]
-    fn the_window_adds_a_project_and_ok_saves_it_while_cancel_and_escape_drop_it() {
+    fn new_save_edit_and_delete_keep_and_forget_projects_and_escape_closes() {
         let mut h = Harness::new();
         let mut t = 100.0;
-        let _ = json!({});
         let mut hub = std::mem::take(&mut h.app.hub);
         open(&h.app, &mut hub);
         h.app.hub = hub;
-        for _ in 0..4 {
-            t += 0.05;
-            frame(&mut h, t, vec![]);
-        }
-        assert!(h.app.hub.settings.is_some());
-        click(&mut h, &mut t, "hub:settings:add");
-        assert_eq!(h.app.hub.settings.as_ref().map(|d| d.projects.len()), Some(1), "only folders can be added: the button adds one at once");
-        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), Some(0), "the new project's settings open beside the table");
-        // Its settings close, and a click on its row opens them again.
-        click(&mut h, &mut t, "hub:settings:close_project");
-        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), None);
-        for _ in 0..4 {
-            t += 0.05;
-            frame(&mut h, t, vec![]);
-        }
-        click(&mut h, &mut t, "hub:settings:project:0");
-        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), Some(0));
-        assert!(h.app.preferences.hub_projects.is_empty(), "nothing is saved before OK");
-        // A required folder is empty: OK does nothing.
-        click(&mut h, &mut t, "dialog:ok");
-        assert!(h.app.hub.settings.is_some(), "OK is refused while the folder is empty");
+        settle(&mut h, &mut t);
+        click(&mut h, &mut t, "hub:settings:new");
+        assert!(h.app.hub.settings.as_ref().is_some_and(|d| d.editing.is_some()));
+        assert!(h.app.preferences.hub_projects.is_empty(), "nothing is kept before Save edit");
+        // The folder is required: Save edit does nothing.
+        click(&mut h, &mut t, "hub:settings:save");
+        assert!(h.app.preferences.hub_projects.is_empty());
         if let Some(d) = h.app.hub.settings.as_mut() {
-            d.set_setting(0, "path", "/work/rover".into());
+            d.set_setting("path", "/work/rover".into());
         }
-        // The error line goes away and the window settles on its new size before OK is clicked.
-        for _ in 0..4 {
-            t += 0.05;
-            frame(&mut h, t, vec![]);
-        }
-        click(&mut h, &mut t, "dialog:ok");
-        assert!(h.app.hub.settings.is_none() && h.app.hub.reload);
-        assert_eq!(h.app.preferences.hub_projects.len(), 1);
+        settle(&mut h, &mut t);
+        click(&mut h, &mut t, "hub:settings:save");
+        assert_eq!(h.app.preferences.hub_projects.len(), 1, "Save edit keeps the project at once");
         assert_eq!(h.app.preferences.hub_projects[0].name, "rover");
+        assert!(h.app.hub.reload);
 
-        // Escape drops a draft.
-        let mut hub = std::mem::take(&mut h.app.hub);
-        open(&h.app, &mut hub);
-        h.app.hub = hub;
-        for _ in 0..4 {
-            t += 0.05;
-            frame(&mut h, t, vec![]);
-        }
-        if let Some(d) = h.app.hub.settings.as_mut() {
-            d.projects.clear();
-        }
+        // Delete asks, then forgets it.
+        click(&mut h, &mut t, "hub:settings:delete");
+        assert!(h.app.hub.settings.as_ref().is_some_and(|d| d.deleting));
+        click(&mut h, &mut t, "dialog:ok");
+        assert!(h.app.preferences.hub_projects.is_empty(), "the project is gone from the hub");
+
+        // Escape closes the window.
         t += 0.05;
         frame(
             &mut h,
@@ -818,6 +726,5 @@ mod tests {
             vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
         );
         assert!(h.app.hub.settings.is_none());
-        assert_eq!(h.app.preferences.hub_projects.len(), 1, "a dropped draft changes nothing");
     }
 }

@@ -108,6 +108,19 @@ impl Source for Memory {
         self.delete(location)?;
         Ok(made)
     }
+
+    fn write_file(&self, folder: Option<&str>, relative: &str, _from: &Path, _conflict: source::Conflict) -> Result<String, SourceError> {
+        let mut entries = self.entries.lock().map_err(|_| SourceError::Io("lock".into()))?;
+        let at = Memory::join(folder, relative);
+        if !entries.insert(at.clone()) {
+            return Err(SourceError::Exists(at));
+        }
+        Ok(at)
+    }
+
+    fn exists(&self, folder: Option<&str>, relative: &str) -> bool {
+        self.has(&Memory::join(folder, relative))
+    }
 }
 
 fn click(h: &mut Harness, handle: &str) {
@@ -414,7 +427,7 @@ fn a_read_only_project_offers_no_change() {
     settle(&mut h);
     click(&mut h, "hub:new_folder");
     assert!(h.app.hub.edit.is_none());
-    assert_eq!(no_add(&h.app, &h.app.hub), Some(tr!("hub.read_only")));
+    assert_eq!(no_add(&h.app.hub), Some(tr!("hub.read_only")));
 }
 
 /// Opening a file asks its source for it; a source that can't give it says why.
@@ -463,4 +476,27 @@ fn a_model_opened_from_the_workshop_brings_the_workshop_in_once() {
     assert_eq!(projects[0].source, "workshop");
     assert!(!projects[0].name.is_empty());
     assert!(h.app.hub.reload && !h.app.hub.open, "the hub stays as it was");
+}
+
+#[test]
+fn an_imported_file_is_written_by_the_source_under_a_free_name() {
+    let (mut h, team) = opened_panel(false);
+    h.app.hub.import_file(PathBuf::from("C:/elsewhere/Motor flange.sc"));
+    settle(&mut h);
+    h.app.hub.import_file(PathBuf::from("C:/elsewhere/Bracket.step"));
+    settle(&mut h);
+    assert!(team.has("Motor flange 2.sc") && team.has("Bracket.step"), "{:?}", team.entries.lock().unwrap());
+}
+
+#[test]
+fn every_view_has_the_arrow_that_opens_the_card() {
+    let (mut h, _) = opened_panel(false);
+    for view in ["hub:view_compact", "hub:view_grid", "hub:view_tree", "hub:view_large"] {
+        click(&mut h, view);
+        h.frames(40);
+        click(&mut h, "hub:more:Motor flange");
+        h.frames(30);
+        assert!(h.app.hub.details.is_some(), "{view}");
+        press(&mut h, "Escape");
+    }
 }
