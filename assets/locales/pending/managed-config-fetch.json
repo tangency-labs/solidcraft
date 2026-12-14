@@ -1,0 +1,5 @@
+{
+  "en": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  }
+}

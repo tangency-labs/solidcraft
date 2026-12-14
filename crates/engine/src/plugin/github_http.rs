@@ -156,8 +156,14 @@ fn parse_mac_proxy(output: &str) -> MacProxy {
 /// 15 s limit, at most 1 MB, and no headers beyond what GitHub requires (a User-Agent without
 /// the version or anything about this machine, and the API's media type).
 pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
+    get_capped(url, 1 << 20)
+}
+
+/// Bounded HTTPS GET for managed documents and pinned assets. Content type is not restricted:
+/// public repositories commonly serve JSON as plain text. Redirects remain HTTPS-only.
+pub fn get_capped(url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
     let mut response = call(url, std::time::Duration::from_secs(15))?;
-    response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
+    response.body_mut().with_config().limit(max_bytes as u64).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
 }
 
 /// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when

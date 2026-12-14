@@ -216,6 +216,8 @@ pub enum Value {
 /// One level of policy: each field is `None` until the administrator sets it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
+    pub config_url: Option<String>,
+    pub config_signing_key: Option<String>,
     /// The valid values of [`LOCKS`], by the preference they set.
     pub settings: BTreeMap<&'static str, Setting>,
     /// The valid values of [`ALLOWS`], by feature: false turns it off.
@@ -327,6 +329,14 @@ impl Layer {
             None => None,
         };
         Layer {
+            config_url: match get(document::CONFIG_URL) {
+                Some(Value::Text(s)) => clean_feed_url(&s),
+                _ => None,
+            },
+            config_signing_key: match get(document::CONFIG_SIGNING_KEY) {
+                Some(Value::Text(s)) => Some(s),
+                _ => None,
+            },
             settings,
             allowed,
             usage_statistics,
@@ -378,6 +388,8 @@ impl Layer {
             }
         }
         Layer {
+            config_url: self.config_url.or(under.config_url),
+            config_signing_key: self.config_signing_key.or(under.config_signing_key),
             settings: self.settings,
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
@@ -651,7 +663,7 @@ impl Policy {
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
-    fn or(self, under: Policy) -> Policy {
+    pub(crate) fn or(self, under: Policy) -> Policy {
         Policy { mandatory: self.mandatory.or(under.mandatory), recommended: self.recommended.or(under.recommended), own: self.own }
     }
 }
@@ -717,6 +729,19 @@ fn valid_host_port(authority: &str) -> bool {
 /// Update checks run at start and once a day: the administrator's answer, else the person's.
 pub fn check_updates(app: &SolveApp) -> bool {
     app.policy.mandatory.check_for_updates().unwrap_or(app.preferences.check_updates)
+}
+
+/// Replace a remote layer while restoring personal choices for locks it removed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn replace_managed(app: &mut SolveApp, mut policy: Policy) {
+    policy.own = std::mem::take(&mut app.policy.own);
+    let removed: Vec<_> = policy.own.keys().copied().filter(|key| !policy.locks(key)).collect();
+    for key in removed {
+        if let Some(value) = policy.own.remove(key) {
+            set(&mut app.preferences, key, &value);
+        }
+    }
+    app.policy = policy;
 }
 
 /// Give each preference a mandatory value sets that value. A preference that differs is the
@@ -788,6 +813,7 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
 pub fn apply_settings_profile(app: &mut SolveApp) {
     let paths = app.policy.mandatory.settings_profiles.clone();
     if paths.is_empty() {
+        app.managed_config.profile_pending = app.policy.mandatory.config_url.is_some();
         return;
     }
     for path in paths {
@@ -896,6 +922,11 @@ pub fn usage_statistics_allowed(app: &SolveApp) -> bool {
 /// This computer's policy. The host reads it once at start; tests and the web app keep the default.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load() -> Policy {
+    crate::managed_config::with_cached(load_local())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_local() -> Policy {
     let file = std::env::var_os(FILE_ENV).and_then(|path| json_file(std::path::Path::new(&path)));
     system().or(file.unwrap_or_default())
 }
@@ -1011,6 +1042,71 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn managed_config_document_priority_and_failures() {
+        use crate::managed_config::{refresh_with, resolve, validate};
+        let local = Policy::from_json(r#"{"ConfigUrl":"https://example.org/solidcraft.json","DefaultUnits":"mm"}"#);
+        let bytes = br#"{"Policies":{"DefaultUnits":"cm","CheckForUpdates":0,"ConfigUrl":"https://evil.example"},"Recommended":{"Theme":"light"},"Unknown":true}"#;
+        validate(bytes, "", &local).unwrap();
+        let document = resolve(bytes, false).unwrap();
+        assert!(document.mandatory.config_url.is_none());
+        let merged = local.clone().or(document);
+        assert_eq!(merged.mandatory.settings.get("default_units"), Some(&Setting::Text("mm".into())));
+        assert_eq!(merged.mandatory.check_for_updates(), Some(false));
+        assert_eq!(merged.recommended.settings.get("theme"), Some(&Setting::Text("light".into())));
+        assert!(refresh_with(local.clone(), &|_, _| Err("unreachable".into())).is_err());
+        assert!(validate(&vec![b' '; document::MAX_DOCUMENT_BYTES + 1], "", &local).is_err());
+        assert!(validate(b"{", "", &local).is_err());
+        assert!(validate(br#"{"Policies":3}"#, "", &local).is_err());
+
+        let (private, public) = solidcraft_engine::config_signing::keypair().unwrap();
+        let signature = solidcraft_engine::config_signing::sign(bytes, &private).unwrap();
+        let mut signed_local = local;
+        signed_local.mandatory.config_signing_key = Some(public);
+        validate(bytes, &signature, &signed_local).unwrap();
+        let cache = crate::managed_config::identity(&signed_local).unwrap();
+        let envelope = serde_json::to_vec(&(bytes.to_vec(), signature.clone())).unwrap();
+        crate::managed_config::save(&cache, &envelope).unwrap();
+        let cached = crate::managed_config::with_cached(signed_local.clone());
+        assert_eq!(cached.mandatory.check_for_updates(), Some(false));
+        let invalid_signature = refresh_with(signed_local.clone(), &|url, _| {
+            Ok(if url.ends_with(document::SIGNATURE_SUFFIX) { vec![b'0'; 128] } else { bytes.to_vec() })
+        });
+        assert!(invalid_signature.is_err());
+        assert_eq!(crate::managed_config::with_cached(signed_local.clone()), cached);
+        assert!(refresh_with(signed_local.clone(), &|_, _| Err("unreachable".into())).is_err());
+        assert_eq!(crate::managed_config::with_cached(signed_local.clone()), cached);
+        std::fs::remove_file(cache).unwrap();
+
+        assert!(validate(br#"{"Policies":{}}"#, &signature, &signed_local).is_err());
+        // A failed refresh never produces a replacement for the last applied policy.
+        let last_good = merged.clone();
+        let result = refresh_with(signed_local, &|_, _| Err("unreachable".into()));
+        let retained = result.unwrap_or(merged);
+        assert_eq!(retained, last_good);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn managed_config_theme_cached_file_requires_its_pin() {
+        use sha2::{Digest, Sha256};
+        let bytes = br##"{"format":"solidcraft-theme/1","name":"Managed","base":"dark","colors":{"panel":"#010203"}}"##;
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let path = crate::managed_fetch::cache_path("theme", &hash).unwrap();
+        crate::managed_config::save(&path, bytes).unwrap();
+        let doc = serde_json::json!({document::THEME_FILE: {document::URL: "https://example.org/theme.json", document::SHA256: hash}});
+        let applied = crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).unwrap();
+        assert_eq!(applied.mandatory.settings.get("theme_follow"), Some(&Setting::Text(path.to_string_lossy().into_owned())));
+        let entry = doc.get(document::THEME_FILE).unwrap();
+        assert!(crate::managed_config::asset_with(entry, "theme", true, &|_, _, _| Err("unreachable".into())).is_err());
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_ok(), "last good theme survives failed download");
+        crate::managed_config::save(&path, b"tampered").unwrap();
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_err());
     }
 
     #[test]

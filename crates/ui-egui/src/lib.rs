@@ -205,6 +205,8 @@ pub mod log_file;
 mod look_at_tests;
 #[cfg(test)]
 mod manage_dialogs_tests;
+mod managed_config;
+pub mod managed_fetch;
 mod material_card_review;
 mod material_editor;
 
@@ -1105,6 +1107,7 @@ pub struct SolveApp {
     /// What this computer's administrator set (`policy`). The host loads it at start; the default
     /// is an unmanaged computer.
     pub policy: policy::Policy,
+    managed_config: managed_config::Runtime,
     /// Anonymous usage statistics (`usage_stats`): what is kept and the report on its way.
     #[cfg(feature = "usage-stats")]
     pub usage: usage_stats::UsageStats,
@@ -1630,6 +1633,7 @@ impl SolveApp {
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
             policy: policy::Policy::default(),
+            managed_config: managed_config::Runtime::default(),
             #[cfg(feature = "usage-stats")]
             usage: usage_stats::UsageStats::new(None),
             install_steps: None,
@@ -5846,6 +5850,7 @@ impl SolveApp {
         // Tab or Shift+Tab into any text or number box selects its text, app-wide.
         ui_kit::install_keyboard_focus(ctx);
         // A setting the organization's policy sets keeps its value, whatever changed it.
+        managed_config::tick(self, ctx);
         policy::enforce(self);
         // Shortcuts run here, before `ui` installs the language scope: a tool started by its
         // key must build its translated hint in the user's language, not in English.

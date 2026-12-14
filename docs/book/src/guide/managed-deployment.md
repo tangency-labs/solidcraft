@@ -254,6 +254,99 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
 - A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
   statistics choice: use the `UsageStatistics` policy for that.
 
+## One configuration document for many computers
+
+An administrator can point ten or more computers at one public HTTPS document. Set
+`ConfigUrl` locally, under the Windows policy registry key, in the macOS managed
+configuration profile, or in `/etc/solidcraft/policy.json` on Linux and FreeBSD.
+`ConfigUrl` and `ConfigSigningKey` are local policies, never personal preferences
+or values accepted from the downloaded document.
+
+The document uses the same policy names and value types as local policies:
+
+```json
+{
+  "Policies": {
+    "OrganizationName": "Example Corp",
+    "CheckForUpdates": 1,
+    "UpdateCheckInterval": 6,
+    "UpdateMaxVersion": "0.56.0",
+    "UpdateFeedUrl": "https://updates.example.org/solidcraft/latest.json",
+    "Theme": "dark"
+  },
+  "Recommended": {
+    "DefaultUnits": "mm"
+  },
+  "SettingsProfile": {
+    "Url": "https://raw.githubusercontent.com/example/solidcraft-policy/main/profile.json",
+    "Sha256": "REPLACE_WITH_LOWERCASE_SHA256_OF_PROFILE_FILE"
+  }
+}
+```
+
+Local policy keys win over document keys. Within the document the order is
+mandatory policy, the person's saved choice, recommended value, then the default.
+The related update-max-version and policy-recommended changes provide enforcement
+of `UpdateMaxVersion` and application of `Recommended`, respectively. This document
+uses their existing value names; it does not implement those features separately.
+`SettingsProfile` can instead contain an exported settings profile object inline.
+Profiles still apply only to new people, as described above.
+
+For a built-in theme, use `Theme` in `Policies` or `Recommended`. To distribute a
+theme file, add a top-level `ThemeFile` object with `Url` and `Sha256`, like the
+profile reference above. The file downloads away from the window thread and must
+match the lowercase SHA-256 before it replaces the cached theme. A failed download
+or a bad hash leaves the last good theme in use. The ordinary `ThemeFile` policy
+inside `Policies` keeps its existing local-path type.
+
+### Publish and sign the document
+
+1. Generate a signing key pair on the administrator's computer:
+
+   ```sh
+   solidcraft-cli config keygen config-key
+   ```
+
+   Keep `config-key` private. Distribute only the public key in `config-key.pub`.
+   Both files contain lowercase hexadecimal text; the private file contains a
+   32-byte Ed25519 seed and the public file contains its 32-byte public key.
+2. Write `solidcraft.json`, using the example above. Export a profile if needed,
+   publish the referenced files, and replace each hash placeholder with the actual
+   lowercase SHA-256 of that file.
+3. Sign the exact bytes of the document:
+
+   ```sh
+   solidcraft-cli config sign --key config-key solidcraft.json
+   solidcraft-cli config verify --public-key "$(cat config-key.pub)" solidcraft.json
+   ```
+
+   Signing writes a 64-byte Ed25519 signature as hexadecimal text in
+   `solidcraft.json.sig` beside the document. Verification needs
+   only the public key. Editing even one byte of the JSON invalidates the signature;
+   sign again after every change.
+4. Commit `solidcraft.json` and `solidcraft.json.sig` to a public GitHub repository.
+   Do not commit the private key. Use the raw file address:
+   `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/solidcraft.json`.
+   GitHub serves raw JSON as `text/plain`; SolidCraft accepts it without requiring
+   a JSON content type. Redirects must stay on HTTPS. Private repositories and
+   authentication tokens are out of scope.
+5. On each of the ten computers, set `ConfigUrl` to that raw file address and
+   `ConfigSigningKey` to the public key's text. The signature is fetched from the
+   same address with `.sig` appended. When a signing key is configured, unsigned
+   documents and signatures from another key are refused.
+6. To change the fleet later, edit the document, sign it again, and commit both
+   files. Each computer follows the change on its next configuration check.
+
+The document is limited to 256 KiB. An unreachable address, invalid signature,
+oversized response, or invalid JSON keeps the last good cached document in the
+app's configuration directory. SolidCraft tells the person that managed
+configuration could not be updated and that it is using the last good copy.
+With no cached copy, only local policies apply and the notice remains visible.
+Unknown keys are ignored and listed once in the log.
+
+The document cannot disable package verification. Update packages must still match
+`SHA256SUMS`, whatever a configuration document or update feed says.
+
 ## A policy is not a launcher
 
 [Managed by a launcher](updates.md#managed-by-a-launcher) is about a program that installs and
