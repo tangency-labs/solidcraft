@@ -2543,8 +2543,7 @@ fn saved_numbered_shell_wall_axis_reopens() {
     reopened.refresh();
     assert_eq!(error(&reopened, "Axis"), None);
     assert_eq!(crate::view::construction_axes(&reopened), expected_axis);
-    let hit =
-        solidcraft_doc::name_lookup::locate_thread_face_on_body(reopened.model.state(), None, "F2:inner(F1:side)", Vec3::new(8., 0., 10.)).unwrap();
+    let hit = solidcraft_doc::naming::locate_face(reopened.model.state(), "F2:inner(F1:side)", Vec3::new(8., 0., 10.)).unwrap();
     let body = &reopened.model.state().bodies[hit.body];
     assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], "F2:inner(F1:side)");
     // Outer cylinder minus the open cavity: pi * (10² * 20 - 8² * 18).
