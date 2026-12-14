@@ -50,6 +50,24 @@ pub enum FaceSurface {
 }
 
 impl FaceSurface {
+    /// The analytic surface a held body's kernel gave ([`crate::HeldBody::face_surface`]); `None`
+    /// for a spline or other surface, or a direction with no length.
+    #[must_use]
+    pub fn from_held(s: crate::HeldSurface) -> Option<FaceSurface> {
+        use crate::HeldSurface;
+        let unit = |v: [f64; 3]| UnitVec3::from_unit(Vec3::from(v));
+        Some(match s {
+            HeldSurface::Plane { point, normal } => FaceSurface::Plane { normal: unit(normal)?, point: Vec3::from(point) },
+            HeldSurface::Cylinder { origin, axis, radius } => FaceSurface::Cylinder { origin: Vec3::from(origin), axis: unit(axis)?, radius },
+            HeldSurface::Cone { apex, axis, half_angle } => FaceSurface::Cone { apex: Vec3::from(apex), axis: unit(axis)?, half_angle },
+            HeldSurface::Sphere { center, radius } => FaceSurface::Sphere { center: Vec3::from(center), radius },
+            HeldSurface::Torus { center, axis, major, minor } => FaceSurface::Torus { center: Vec3::from(center), axis: unit(axis)?, major, minor },
+            HeldSurface::Spline | HeldSurface::Other => return None,
+        })
+    }
+}
+
+impl FaceSurface {
     /// The point of the whole surface (not only of its face) nearest `p`. `None` where every
     /// point of a ring is as near (on a cylinder's or cone's axis, at a sphere's or torus's
     /// centre), and for a point that is not finite.
@@ -68,7 +86,7 @@ impl FaceSurface {
                 let w = p - apex;
                 let out = normalized(w - axis * dot(w, axis.vec()))?;
                 // The cone's line through the apex that p is nearest, in the plane of the axis and p.
-                let line = axis * half_angle.cos() + out * half_angle.sin();
+                let line = axis * cad_geom::det::cos(half_angle) + out * cad_geom::det::sin(half_angle);
                 Some(apex + line * dot(w, line).max(0.0))
             }
             FaceSurface::Sphere { center, radius } => Some(center + normalized(p - center)? * radius),

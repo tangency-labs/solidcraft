@@ -40,7 +40,8 @@ pub enum SvgShape<'a> {
     },
     /// One curve's exact pieces end to end (a spline, a conic or an ellipse), closed with `Z`
     /// when it ends where it starts. Cubic pieces are written as SVG cubics and parabolas as
-    /// quadratics; the rest (elliptic and hyperbolic conics, Béziers above cubic) as lines.
+    /// quadratics, elliptic conics as elliptical arcs; the rest (hyperbolic conics, Béziers above
+    /// cubic) as lines.
     Curve(Vec<Seg2>),
     /// A closed profile: the outline and the holes cut out of it.
     Region {
@@ -200,14 +201,42 @@ impl Page {
             Seg2::Conic { apex, b, w: 1.0, .. } => {
                 let _ = write!(d, "Q{} {}", self.xy(apex), self.xy(b));
             }
-            // SVG has no rational curves: an elliptic or hyperbolic conic and a Bézier above cubic
-            // stay sampled (the kernel has no conic-to-SVG-arc route yet).
             _ => {
+                if let Some(arc) = self.elliptic_arc(s) {
+                    d.push_str(&arc);
+                    return;
+                }
+                // SVG has no rational curves: a hyperbolic conic, an elliptic one the kernel
+                // cannot certify as an ellipse, and a Bézier above cubic stay sampled.
                 for p in s.polyline(FLATTEN_TOL).into_iter().skip(1) {
                     let _ = write!(d, "L{}", self.xy(p));
                 }
             }
         }
+    }
+
+    /// An elliptic conic piece as an `A` command to its end, on the ellipse the kernel reads the
+    /// conic as ([`solidcraft_kernel::curves::conic_ellipse_arc`]). None for anything else.
+    fn elliptic_arc(&self, s: &Seg2) -> Option<String> {
+        let Seg2::Conic { a, apex, b, w } = *s else { return None };
+        let arc = solidcraft_kernel::curves::conic_ellipse_arc(a, apex, b, w)?;
+        let rx = arc.major.len();
+        let sweep = arc.end - arc.start;
+        if !(rx.is_finite() && rx > 0.0 && sweep.is_finite() && sweep != 0.0 && sweep.abs() < TAU) {
+            return None;
+        }
+        // The parameter grows counter-clockwise. The page's Y points down, so the axis's turn
+        // changes sign and a counter-clockwise arc has SVG's sweep flag 0, as in `arc_to`.
+        let rotation = -arc.major.angle().to_degrees();
+        Some(format!(
+            "A{} {} {} {} {} {}",
+            self.len(rx),
+            self.len(rx * arc.ratio),
+            num(rotation),
+            u8::from(sweep.abs() > PI),
+            u8::from(sweep < 0.0),
+            self.xy(b)
+        ))
     }
 }
 
@@ -314,6 +343,7 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn rect(w: f64, h: f64) -> Loop2 {
         let c = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
@@ -421,16 +451,76 @@ mod tests {
     }
 
     #[test]
-    fn a_parabola_is_a_quadratic_and_an_other_conic_stays_lines() {
+    fn a_parabola_is_a_quadratic_and_a_hyperbola_stays_lines() {
         let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 0.0));
         let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w: 1.0 }])], "mm", 1.0).unwrap();
         let d = path_d(&svg);
         assert_eq!(commands(d, 'Q').len(), 1, "{d}");
         assert!(!d.contains('L'), "{d}");
-        // SVG has no rational curves.
-        for w in [0.5, 2.0] {
-            let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w }])], "mm", 1.0).unwrap();
-            assert!(commands(path_d(&svg), 'L').len() > 2, "{svg}");
+        // SVG has no hyperbolas.
+        let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w: 2.0 }])], "mm", 1.0).unwrap();
+        assert!(commands(path_d(&svg), 'L').len() > 2, "{svg}");
+    }
+
+    /// A turned ellipse away from the origin, as its four quarter conics, is four elliptical arcs
+    /// that read back on the same ellipse.
+    #[test]
+    fn a_turned_ellipse_is_four_elliptical_arcs_that_read_back_on_it() {
+        let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
+        let u = Vec2::new(turn.det_cos(), turn.det_sin()) * 20.0;
+        let v = Vec2::new(-turn.det_sin(), turn.det_cos()) * 10.0;
+        let axes = [u, v, -u, -v];
+        let quarters: Vec<Seg2> = (0..4)
+            .map(|i| Seg2::Conic {
+                a: center + axes[i],
+                apex: center + axes[i] + axes[(i + 1) % 4],
+                b: center + axes[(i + 1) % 4],
+                w: std::f64::consts::FRAC_1_SQRT_2,
+            })
+            .collect();
+        let quarters_start = quarters[0].start();
+        let svg = write_svg(&[SvgShape::Curve(quarters)], "mm", 1.0).unwrap();
+        let d = path_d(&svg);
+        assert!(!d.contains('L') && d.ends_with('Z'), "{d}");
+        let arcs = commands(d, 'A');
+        assert_eq!(arcs.len(), 4, "{d}");
+        for arc in &arcs {
+            // Semi-axes 20 and 10, the first axis at -30 degrees on the page (its Y points down)
+            // or the opposite way, a quarter turn (not SVG's large arc), counter-clockwise (0).
+            assert!((arc[0] - 20.0).abs() < 1e-4 && (arc[1] - 10.0).abs() < 1e-4, "{arc:?}");
+            assert!((arc[2] + 30.0).rem_euclid(180.0).min(180.0 - (arc[2] + 30.0).rem_euclid(180.0)) < 1e-3, "{arc:?}");
+            assert_eq!((arc[3], arc[4]), (0.0, 0.0), "{arc:?}");
+        }
+        // Read back, the arcs are cubics (the reader cuts an arc into pieces of at most a quarter
+        // turn, so a quarter rounded a hair past one is two). The reader's frame is the sketch's
+        // moved by the page's corner, so moving the first point back onto the first quarter's
+        // start puts every piece back. Each piece's ends and middle then lie on the ellipse: a
+        // quarter of an ellipse as one cubic is off it by at most 2.7e-4 of the longer semi-axis
+        // (5.4e-3 here), and the file keeps four decimals.
+        let read = crate::read_svg(&svg).unwrap();
+        let cubics: Vec<[Vec2; 4]> = read
+            .iter()
+            // The closing `Z` meets the start exactly: nothing or a line of no length.
+            .filter(|g| !matches!(g, crate::Geom2::Line(a, b) if a.dist(*b) < 1e-9))
+            .map(|g| match g {
+                crate::Geom2::Spline { pts, control: true, degree: 3 } | crate::Geom2::Nurbs { pts, degree: 3, .. } => {
+                    pts[..].try_into().unwrap_or_else(|_| panic!("not one cubic: {pts:?}"))
+                }
+                other => panic!("not a cubic: {other:?}"),
+            })
+            .collect();
+        assert!((4..=8).contains(&cubics.len()), "{read:?}");
+        let shift = cubics[0][0] - quarters_start;
+        let off = |p: Vec2| {
+            let q = p - shift - center;
+            let (x, y) = ((q.x * u.x + q.y * u.y) / 400.0, (q.x * v.x + q.y * v.y) / 100.0);
+            ((x * x + y * y).sqrt() - 1.0).abs() * 20.0
+        };
+        for (i, [p0, p1, p2, p3]) in cubics.iter().copied().enumerate() {
+            let mid = (p0 + p1 * 3.0 + p2 * 3.0 + p3) * 0.125;
+            for (what, p) in [("start", p0), ("middle", mid), ("end", p3)] {
+                assert!(off(p) < 6e-3, "piece {i} {what}: {} mm off the ellipse", off(p));
+            }
         }
     }
 }

@@ -11,16 +11,27 @@ workspace = true
 [dependencies]
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
-# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
+# Kernel-neutral maths shared with kernels: the placement value types (the unit vector, the box)
+# this crate re-exports, and a sketch segment's ends, points and polyline and its plane's map into
+# space, one implementation (solidcore/docs/layers.md).
 cad-geom = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["alloc"] }
 
-# Compile time only: nothing builds this, as the crate has no build script. zbus_macros (the app's
-# accessibility support on Linux) turns on syn 3's `fold`, so a build with the window in it (the
-# app, ui-egui) got a different syn than every other build (the CLI, `cargo test -p` of any crate
-# below the UI). serde_derive and thiserror-impl are built with that syn, so a build of the app and
-# a build of the CLI in one target directory each compiled solidcore, cadmpeg-ir and about 80 other
-# crates. Every crate that builds solidcore depends on this one, so asking for `fold` here gives
-# them all the same syn, and the second build reuses those crates from the first.
+# Compile time only, from here to the end: math uses none of what follows except serde above (its
+# `alloc` is the same request). Every crate that builds solidcore depends on math, so these
+# entries give every such build the features the app's build turns on for these crates. Without
+# them `cargo build -p solidcraft-cli`, or `cargo test -p` of kernel-solidcore, geom or a feature
+# crate, got different features from the app build, so serde_derive, rayon, spade and every crate
+# above them, solidcore-kernel included, were compiled a second time in the same target directory.
+# The app and the CLI build exactly what they did before. Math has no build script, so nothing is
+# compiled for the build dependencies; they only line up the features.
+either = { version = "1", default-features = false, features = ["use_std"] }
+memchr = { version = "2" }
+num-traits = { version = "0.2", features = ["i128", "libm"] }
+smallvec = { version = "1", features = ["const_generics", "const_new", "serde", "union", "write"] }
+
 [build-dependencies]
-syn3 = { package = "syn", version = "3", default-features = false, features = ["fold"] }
+# The app's build scripts get serde without `rc` (that is the window's, on the target side).
+serde = { version = "1", features = ["alloc", "derive"] }
+syn2 = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit-mut"] }

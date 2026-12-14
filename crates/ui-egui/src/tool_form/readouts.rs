@@ -1,6 +1,6 @@
 //! Copyable, optionally selectable results in a compact table or wrapping rows.
 use crate::ui_kit;
-use solidcraft_panel_layout::form::Readout;
+use solidcraft_ui_intent::form::Readout;
 
 pub(super) fn show(
     ui: &mut egui::Ui,

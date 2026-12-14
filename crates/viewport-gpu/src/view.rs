@@ -127,6 +127,8 @@ pub struct Material {
     /// direction, in the scene's frame. Brushed metal's grooves run around it (rings on a round
     /// face, circles on a flat face across it). `None`: the shader picks a world axis.
     pub turn: Option<[[f32; 3]; 2]>,
+    /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
+    pub sphere: bool,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -144,6 +146,7 @@ impl Material {
             pbr: true,
             two_sided: false,
             turn: None,
+            sphere: false,
         }
     }
 
@@ -154,7 +157,16 @@ impl Material {
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
-            [at[0], at[1], at[2], if self.turn.is_some() { 1.0 } else { 0.0 }],
+            [
+                at[0],
+                at[1],
+                at[2],
+                match (self.turn.is_some(), self.sphere) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                },
+            ],
             [along[0], along[1], along[2], 0.0],
         ]
     }
@@ -2406,8 +2418,8 @@ fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch
 #[derive(Clone)]
 struct PaletteGpu {
     palette: Arc<Palette>,
-    /// Held for the bind group, which views it.
-    _texture: wgpu::Texture,
+    /// Viewed by the bind group, and bound by the GPU cull, which reads the entries' motion slots.
+    texture: wgpu::Texture,
     /// The PBR materials ([`Material`]): `MATERIAL_TEXEL_ROWS` texel rows for each palette row that has any.
     materials: wgpu::Texture,
     material_rows: u32,
@@ -2539,7 +2551,7 @@ impl PaletteGpu {
                 bgl.motions_entry(),
             ],
         });
-        PaletteGpu { palette, _texture: texture, materials, material_rows, bind, rows }
+        PaletteGpu { palette, texture, materials, material_rows, bind, rows }
     }
 
     /// Bring the texture up to `palette`, writing only the rows whose entries changed (or the
@@ -2584,7 +2596,7 @@ impl PaletteGpu {
             *written += bytes.len() as u64;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self._texture,
+                    texture: &self.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d { x: 0, y: first, z: 0 },
                     aspect: wgpu::TextureAspect::All,
@@ -3142,11 +3154,11 @@ impl Batches {
     /// [`LOD_PX`] where it is drawn ([`placement_scale`], [`level_for`]), in a view of `size`
     /// pixels.
     /// Where the device can, the GPU culls instead ([`gpu_cull`]), in `encoder` before the
-    /// frame's passes: here only the see-through looks' placements are, to sort them. A frame
-    /// that moves bodies is culled here too, where their motions put the placements, and the GPU
-    /// cull is made again for the next frame that moves nothing. With `hidden` (the last frame's
-    /// depth pyramid, and whether the depth buffer is 1 at the near plane), it also leaves out the
-    /// placements that frame's depth hides.
+    /// frame's passes: here only the see-through looks' placements are, to sort them. Each
+    /// placement is culled where the frame's motions (`table`, set for this frame) put it, on the
+    /// GPU as here. With `hidden` (the last frame's depth pyramid, and whether the depth buffer is
+    /// 1 at the near plane), it also leaves out the placements that frame's depth hides, in a
+    /// frame that moves nothing: a body moved since that frame may no longer hide what it hid.
     fn cull(
         &mut self,
         device: &wgpu::Device,
@@ -3154,11 +3166,13 @@ impl Batches {
         encoder: &mut wgpu::CommandEncoder,
         vp: &[[f32; 4]; 4],
         size: [f32; 2],
-        motions: &Motions,
+        table: &MotionTable,
         edge_px: f32,
         hidden: Option<(&hiz::Hiz, bool)>,
         hover: Option<&str>,
     ) {
+        let motions = table.held();
+        let hidden = hidden.filter(|_| motions.is_empty());
         // The last frame's hover flag out of the placements first, so a GPU cull made below reads
         // them as the scene has them.
         let flagged = self.hover_cpu.take();
@@ -3168,31 +3182,12 @@ impl Batches {
         self.cull_blocks(vp, motions);
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
-            if motions.is_empty() {
-                if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
-                    self.cull_kernel = gpu_cull::Kernel::new(device).map(Arc::new);
-                    self.cull_kernel_failed = self.cull_kernel.is_none();
-                }
-                if let (Some(kernel), Some(indirect)) = (self.cull_kernel.clone(), self.indirect.as_mut()) {
-                    self.gpu_cull = gpu_cull::GpuCull::new(device, kernel, &self.instanced, indirect, self.edges.as_mut());
-                }
+            if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
+                self.cull_kernel = gpu_cull::Kernel::new(device).map(Arc::new);
+                self.cull_kernel_failed = self.cull_kernel.is_none();
             }
-        }
-        if !motions.is_empty() {
-            // The cull reads the placements as the scene holds them, not where their motions put
-            // them: a frame that moves something is culled where it is drawn on the CPU, in
-            // [`Self::cull_placements`], and the cull is made again for the next frame that
-            // moves nothing.
-            let took_over = self.indirect.as_ref().is_some_and(|i| i.culls_on_gpu()) || self.edges.as_ref().is_some_and(|e| e.culls_on_gpu());
-            self.gpu_cull = None;
-            self.gpu_cull_stale = true;
-            if took_over {
-                // The buffers hold the cull's placements: write every draw's again, where its
-                // motion puts it.
-                for d in &mut self.instanced {
-                    d.shown = None;
-                    d.edges_shown = None;
-                }
+            if let (Some(kernel), Some(indirect)) = (self.cull_kernel.clone(), self.indirect.as_mut()) {
+                self.gpu_cull = gpu_cull::GpuCull::new(device, kernel, &self.instanced, indirect, self.edges.as_mut());
             }
         }
         // The whole-body hover's placement in this scene: flagged in the GPU cull's output when
@@ -3226,7 +3221,8 @@ impl Batches {
             u32::try_from(before + row).ok()
         });
         if let (Some(g), Some(indirect)) = (self.gpu_cull.as_mut(), self.indirect.as_mut()) {
-            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover);
+            let palette = self.palette.as_ref().map(|p| &p.texture);
+            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette, edge_px);
             return;
         }
         if let Some(indirect) = self.indirect.as_mut()
@@ -5257,6 +5253,20 @@ impl TessLater {
         self.ready.clone()
     }
 
+    /// Wait up to `within` for the compile to end; whether it did. One that did not goes on,
+    /// with nothing waiting for it any more.
+    pub fn finish(mut self, within: std::time::Duration) -> bool {
+        let Some(worker) = self.worker.take() else { return true };
+        let start = std::time::Instant::now();
+        while !worker.is_finished() {
+            if start.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Wait for the compile to end.
     #[cfg(test)]
     fn wait(&mut self) {
@@ -5607,7 +5617,7 @@ impl Renderer {
             .as_ref()
             .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
             .map(|h| (h, reversed));
-        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &cb.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
+        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &res.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
         // The frame's own ground (under bodies drawn moved) before the model scene's.
         let ground = cb.ground.or(res.pic.model.ground_input);
         let ground_visible = ground.is_some_and(|ground| ground.visible_from(cb.back));
@@ -5804,6 +5814,12 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tessellate_later(&mut self, later: TessLater) {
         self.tess_later = Some(later);
+    }
+
+    /// The compile [`Renderer::tessellate_later`] was given, if it still waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_tessellation(&mut self) -> Option<TessLater> {
+        self.tess_later.take()
     }
 
     /// [`Renderer::tess`] from [`Renderer::tess_later`] once that has compiled.
@@ -6876,8 +6892,10 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
-        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let held =
+            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let finish =
+            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -7002,7 +7020,7 @@ mod tests {
         };
         // The first texel of the palette texture, as the GPU holds it.
         let first_texel = |batches: &Batches| -> [u8; 4] {
-            let texture = &batches.palette.as_ref().unwrap()._texture;
+            let texture = &batches.palette.as_ref().unwrap().texture;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("test palette read"),
                 size: u64::from(PALETTE_TEXEL),
@@ -7463,6 +7481,28 @@ mod tests {
         }
     }
 
+    /// An app that ends waits for the plan evaluation's compile, but not for one that hangs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ending_waits_for_the_plan_evaluation_only_so_long() {
+        let compiling = |worker| super::TessLater { ready: Default::default(), worker };
+        let (hang, hung) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = hung.recv();
+        });
+        assert!(!compiling(Some(stuck)).finish(std::time::Duration::ZERO), "it goes on without it");
+        drop(hang);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = done.clone();
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            set.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(compiling(Some(slow)).finish(std::time::Duration::from_secs(60)));
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst), "it waited for the compile");
+        assert!(compiling(None).finish(std::time::Duration::ZERO), "nothing to wait for");
+    }
+
     /// The host's `force_cpu` builds bodies on the CPU on a device that would evaluate them.
     #[test]
     fn force_cpu_leaves_the_evaluation_out() {
@@ -7534,6 +7574,27 @@ mod tests {
                 } else if name == "viewport" && matches!(ep.name.as_str(), "vs_tri" | "vs_tri_planned" | "vs_tri_inst" | "vs_tri_inst_flat") {
                     assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
                     saw_invariant_vertex += 1;
+                }
+                // Intel Ivy Bridge OpenGL 4.0 drivers (`ig7icd64.dll`) crash in `glLinkProgram`
+                // (null deref) when a `const vecN` is subscripted dynamically.
+                for line in glsl_out.lines() {
+                    let trimmed = line.trim_start();
+                    let Some(rest) = trimmed.strip_prefix("const ") else { continue };
+                    let mut parts = rest.split_whitespace();
+                    let Some(ty) = parts.next() else { continue };
+                    if !matches!(
+                        ty,
+                        "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4" | "bvec2" | "bvec3" | "bvec4"
+                    ) {
+                        continue;
+                    }
+                    let Some(ident) = parts.next() else { continue };
+                    let subscript = format!("{ident}[");
+                    assert!(
+                        !glsl_out.contains(&subscript),
+                        "{name}::{} subscripts const vector `{ident}` (crashes Intel Ivy Bridge GL 4.0 linker):\n{glsl_out}",
+                        ep.name
+                    );
                 }
             }
         }
@@ -8377,7 +8438,8 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None };
+            let material =
+                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8425,8 +8487,16 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
         let bytes = b.freeze();
-        let material =
-            |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let material = |roughness: f32| Material {
+            base: [0.5, 0.3, 0.2],
+            metallic: 1.0,
+            roughness,
+            ior: 1.5,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+            sphere: false,
+        };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
             blocks: vec![SceneBlock { key: 3, bytes: bytes.clone() }],

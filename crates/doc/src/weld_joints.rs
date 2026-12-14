@@ -32,7 +32,7 @@
 //! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`],
 //! [`open_stretches_among`] and [`Body::open_stretches`], which also cuts an inside corner's run
 //! set off its corner), and where a kept stretch lies along its run, and how far and where the run
-//! is set off its corner, is the weld feature crate's ([`run::fractions`],
+//! is set off its corner, is solidcore's maths ([`run::fractions`],
 //! [`run::corner_standoff`], [`run::off_corner`]): this module only names what they find, as apps
 //! compute no geometry.
 //!
@@ -42,8 +42,8 @@
 //! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
 //! part has no joints.
 
+use cad_geom::run;
 use cad_values::Vec3;
-use solidcraft_feature_weld::run;
 use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
@@ -200,6 +200,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
                     index: Some(face.face),
                     name: None,
                     from_edges: None,
+                    source: None,
                 })
             })
             .collect();
