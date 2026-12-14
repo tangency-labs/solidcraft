@@ -5,7 +5,7 @@ use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, MAX_SIDE_MM};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
-use crate::ui_kit::{self, Button};
+use crate::ui_kit;
 
 const SIDES: [(&str, &str, &str); 4] = [
     ("left_mm", "ui.drawing_panel.left", "drawing:margins:left"),
@@ -99,9 +99,9 @@ impl Editor {
         let changed = patch.as_ref().is_some_and(|p| p != &json!({}));
         let (cancel, apply, ok) = ui
             .horizontal_wrapped(|ui| {
-                let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal);
-                let apply = ui_kit::button(ui, tr!("ui.apply"), Button::Enabled(changed));
-                let ok = ui_kit::button(ui, tr!("ui.heading_ok"), Button::Enabled(patch.is_some()));
+                let cancel = ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal);
+                let apply = ui_kit::button(ui, tr!("ui.apply"), ui_kit::Button::Enabled(changed));
+                let ok = ui_kit::button(ui, tr!("ui.heading_ok"), ui_kit::Button::Enabled(patch.is_some()));
                 for (key, button) in [("drawing:margins:cancel", &cancel), ("drawing:margins:apply", &apply), ("drawing:margins:ok", &ok)] {
                     crate::scenario::publish_target(key, button.rect);
                 }
