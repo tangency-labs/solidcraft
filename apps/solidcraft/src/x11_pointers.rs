@@ -12,8 +12,9 @@
 //!
 //! Hover follows the web's `pointerover` and `pointerleave`: a pen's first event over the window
 //! comes after an Enter, and it gets a Leave when it moves off the window (the master pointer's
-//! Leave, which names the device that caused it) or out of range above it (XInput 1's
-//! ProximityOut; XInput 2 has no proximity events). A thread waits on the connection and wakes the
+//! Leave, which names the device that caused it), or on Xorg when it goes out of range above it
+//! (XInput 1's ProximityOut; XInput 2 has no proximity events). XWayland gives a pen no proximity
+//! class and sends nothing when it goes out of range, so there a pen only leaves by moving off. A thread waits on the connection and wakes the
 //! app for each event, so a pen taken out of range over an idle window still ends its hover.
 //!
 //! Which device is a pen comes from what X says about it: its XInput device type (`TABLET`,
@@ -338,7 +339,7 @@ impl Reader {
     }
 
     /// XInput 1's event class for a device's ProximityOut; `None` when the device has no
-    /// proximity (its pen then leaves only by moving off the window).
+    /// proximity, as every XWayland pen (its pen then leaves only by moving off the window).
     fn proximity_out(&self, device: u16) -> Option<u32> {
         use x11rb::protocol::xinput::{ConnectionExt, InputClass};
 
@@ -587,6 +588,39 @@ mod tests {
         let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
         assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Leave]);
         assert!(events.recv().is_err(), "the thread ends with its source");
+    }
+
+    /// A pen as XWayland reports it: no XInput type, the pressure and tilt axes, and no proximity
+    /// class. It is still a pen, and with no ProximityOut it stays over the window until it moves
+    /// off it.
+    #[test]
+    fn an_xwayland_pen_leaves_only_by_moving_off() {
+        let xwayland = classify(
+            None,
+            &[
+                Valuator { label: "Abs X", axis: axis(0, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Y", axis: axis(1, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Pressure", axis: axis(2, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Tilt X", axis: axis(3, -90.0, 90.0), absolute: true },
+                Valuator { label: "Abs Tilt Y", axis: axis(4, -90.0, 90.0), absolute: true },
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(xwayland.source, Source::Pen);
+        assert!(xwayland.pressure.is_some() && xwayland.tilt_x.is_some());
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        let hover = XEvent { device: 12, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        for _ in 0..3 {
+            over.track(to_event(&xwayland, &hover, 1.0, 0.0).unwrap(), &mut out);
+        }
+        let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Move, Phase::Move], "no Leave until it moves off");
+        out.clear();
+        let off = XEvent { kind: Some(Kind::Leave), ..hover };
+        over.track(to_event(&xwayland, &off, 1.0, 0.0).unwrap(), &mut out);
+        assert_eq!(out.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Leave]);
     }
 
     /// Axis numbers come from the mask's set bits, across words, matched to the values in order.
