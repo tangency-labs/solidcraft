@@ -8317,6 +8317,125 @@ mod drafts {
         }
     }
 
+    /// #32548: the four sides drafted until the top is a small square, its sides up to two
+    /// tolerances long. Opposite corners of it have no edge between them, only two edges and a
+    /// third corner: with a diagonal within the corners' tolerances added (a side up to
+    /// 0.00001414) the stitch glued them, and a top from 0.00001 to 0.00001414 wide was refused.
+    /// Now corners farther than the tolerance from their neighbours stay. At the tolerance, to
+    /// rounding (32 roundings of the largest coordinate, about 7e-14 at 20), and under it the
+    /// top is dropped before the stitch and the block ends in a point: read sharply, the sides
+    /// of a top of 0.00001 fell on either side of it. A top 5e-6 longer than wide, its short
+    /// side within the tolerance and its long side past it, ends in a ridge.
+    /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
+    #[test]
+    fn four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance() {
+        all_fixes();
+        let blocks = [
+            (
+                [30.0, 30.0, 20.0],
+                vec![
+                    (5.0e-6, 0.643_501_028_793_279_6, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.1e-6, 0.643_500_947_193_264_8, 6),
+                    (12.0e-6, 0.643_500_916_793_256_7, 6),
+                    (14.14e-6, 0.643_500_882_553_246, 6),
+                    (14.15e-6, 0.643_500_882_393_246, 6),
+                    (20.0e-6, 0.643_500_788_793_207_6, 6),
+                ],
+            ),
+            (
+                [10.0, 10.0, 10.0],
+                vec![
+                    (9.9e-6, 0.463_647_213_000_727_7, 5),
+                    (10.0e-6, 0.463_647_209_000_726_15, 5),
+                    (10.1e-6, 0.463_647_205_000_724_5, 6),
+                    (12.0e-6, 0.463_647_129_000_690_9, 6),
+                    (14.1e-6, 0.463_647_045_000_647_1, 6),
+                ],
+            ),
+            (
+                [40.0, 40.0, 25.0],
+                vec![
+                    (9.9e-6, 0.674_740_821_491_833_7, 5),
+                    (10.0e-6, 0.674_740_820_272_321_2, 5),
+                    (10.1e-6, 0.674_740_819_052_808_8, 6),
+                    (12.0e-6, 0.674_740_795_882_072_1, 6),
+                    (14.1e-6, 0.674_740_770_272_309_5, 6),
+                ],
+            ),
+            (
+                [0.3, 0.3, 0.2],
+                vec![
+                    (9.9e-6, 0.643_485_268_605_104_2, 5),
+                    (10.0e-6, 0.643_485_108_601_283_4, 5),
+                    (10.1e-6, 0.643_484_948_597_424_1, 6),
+                    (12.0e-6, 0.643_481_908_516_802_6, 6),
+                    (14.1e-6, 0.643_478_548_411_566_5, 6),
+                ],
+            ),
+            (
+                [30_000.0, 30_000.0, 20_000.0],
+                vec![
+                    (9.9e-6, 0.643_501_108_634_884_3, 5),
+                    (10.0e-6, 0.643_501_108_633_284_4, 5),
+                    (10.1e-6, 0.643_501_108_631_684_4, 6),
+                    (12.0e-6, 0.643_501_108_601_284_4, 6),
+                    (14.1e-6, 0.643_501_108_567_684_5, 6),
+                ],
+            ),
+            (
+                [30.0, 20.0, 20.0],
+                vec![
+                    (9.9e-6, 0.463_647_411_000_786_55, 5),
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
+                    (10.1e-6, 0.463_647_407_000_785_7, 6),
+                    (12.0e-6, 0.463_647_369_000_777_24, 6),
+                ],
+            ),
+            (
+                [30.000_005, 30.0, 20.0],
+                vec![
+                    (7.0e-6, 0.643_500_996_793_275, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.1e-6, 0.643_500_947_193_264_8, 6),
+                    (12.0e-6, 0.643_500_916_793_256_7, 6),
+                ],
+            ),
+        ];
+        let mut failed = Vec::new();
+        let rows = blocks
+            .iter()
+            .flat_map(|(size, tops)| tops.iter().map(move |t| (*size, *t)));
+        for ([a, w, h], (top, angle, faces)) in rows {
+            let s = (w - top) / (2.0 * h);
+            let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+            for c in [[0.0; 3], [1000.0, -2000.0, 500.0]] {
+                let b = make_box(c, [a, w, h]).unwrap();
+                let o = order(&b);
+                let sides = [
+                    side(&b, &o, 0, c[0]),
+                    side(&b, &o, 0, c[0] + a),
+                    side(&b, &o, 1, c[1]),
+                    side(&b, &o, 1, c[1] + w),
+                ];
+                let at = format!("{a} x {w} x {h}, top {top} at {c:?}");
+                if let Err(e) = draft(&b, &o, &sides, c, Z, Z, angle) {
+                    failed.push(format!("{at}: {e:?}"));
+                    continue;
+                }
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                let (got, v) = (b.counts().unwrap()[0], volume(&b));
+                let right = got == faces;
+                if !(report.is_valid() && right && rel(v, want) < 1e-9) {
+                    failed.push(format!("{at}: {got} faces, {v} for {want} {}", report.text));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
     /// tolerance, so its corners across the sliver are two tolerances apart and stay four vertices,
     /// for the blocks 0.6 x 0.4 x 0.25, 60 x 40 x 25 and
