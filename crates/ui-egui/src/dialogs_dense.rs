@@ -2488,6 +2488,13 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
+        // A deleted section's planes leave the section with it, as the browser's Delete takes
+        // them (#32599): left on show, the cut stayed on the model with nothing to name it.
+        if cmd == "inspect.section.delete"
+            && let Some(name) = params.get("section").and_then(Value::as_str)
+        {
+            crate::browser::set_saved_section_shown(app, name, false);
+        }
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
