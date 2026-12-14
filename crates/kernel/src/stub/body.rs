@@ -190,6 +190,12 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
     }
 
+    /// Whether face `index`'s normal is its surface's own; the stub holds no surface to turn.
+    #[must_use]
+    pub fn face_forward(&self, _index: usize) -> bool {
+        true
+    }
+
     /// Its edges, as its kernel counts them.
     #[must_use]
     pub fn edge_count(&self) -> usize {
