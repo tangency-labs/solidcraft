@@ -796,8 +796,10 @@ N1's inset and of their drops along that inset onto P is proved past N2's inset 
 its implicit equation in rounded interval arithmetic (`reach::beyond_surface`). For a wall
 x = 25 beside a cylinder of radius 3.75 about (x, z) = (27.5, −2.5) over an opening at z = 0
 that is from a wall of 1/8, where (2.5 + d)² + 2.5² passes (3.75 − d)². The source of the
-inner offset is then cut at P and each side inset as a body of its own, open on P. Each side
-lies on one side of its opening, so an inset face that passes P is cut there by the merge
+inner offset is then cut at P and each side inset as a body of its own, open on P, its seams
+first turned clear of the features on its rims and its seam splits joined (`side_cavity`, as
+the retry below turns the whole body's): the cut gives a side rims on P the whole body does not
+have. Each side lies on one side of its opening, so an inset face that passes P is cut there by the merge
 (§5.2) and its part beyond bounds no region. The two cavities are united, their faces on P
 meeting and going, and the difference takes the input as it is
 (`crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face`,

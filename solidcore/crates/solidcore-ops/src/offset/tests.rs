@@ -1600,8 +1600,13 @@ fn radial_hole_off_seam(off: f64, quarter: bool) -> Body {
 /// π·100·20 − ∫ over the r 2 disc of (√(100 − y²) − 6).
 ///
 /// The shell adds the same faces, edges and vertices to the body as to its quarter-turn twin
-/// where the outside is turned back to its seam (the hole across the seam line keeps the
-/// mouth split there, as the body has it). Where the hole touches the seam, the turn back
+/// where the outside is turned back to its seam. The hole across the seam line keeps the
+/// mouth split there, as the body has it; that face is not turned (its hole crosses the
+/// seam), so its offset has its loops: the inner side's seam crosses the grown mouth as the
+/// outside's crosses the mouth, and the shell adds the twin's faces, edges and vertices plus
+/// the [0, 3, 2] that crossing adds to the body (#29698: before, a curve of that offset face
+/// had its far end, 3.6 away, pulled onto a gap at its other end, and the shell came out
+/// with only the twin's). Where the hole touches the seam, the turn back
 /// fails the loop check and the outside keeps the turned seam, its mouth one inner loop as on
 /// the twin: that shell has the twin's faces, edges and vertices.
 #[test]
@@ -1645,9 +1650,13 @@ fn a_cylinder_with_a_radial_hole_a_hair_off_its_seam_shells_to_its_closed_form()
         } else {
             let added =
                 |a: &[usize; 3], b: &[usize; 3]| [0, 1, 2].map(|i| a[i] as i64 - b[i] as i64);
+            // what the seam across the mouth adds to the body (none 1e-3 off the seam line),
+            // which the offset of the outside keeps on the inside
+            let across = added(input, twin_input);
+            let twin_added = added(twin, twin_input);
             assert_eq!(
                 added(shelled, input),
-                added(twin, twin_input),
+                [0, 1, 2].map(|i| twin_added[i] + across[i]),
                 "off {off}: the faces, edges and vertices the shell adds"
             );
         }
@@ -3463,6 +3472,50 @@ fn the_top_moves_out() {
     let o = order(&b);
     offset_faces(&b, &o, &[top(&b, &o)], 2.0).unwrap();
     assert!(rel(volume(&b), ABC + 2.0 * 600.0) < 1e-9);
+}
+
+/// #29698: a drum r 20 from z = 0 to 60 with a 4.8 mm cube on its top, turned 45 degrees
+/// about z so one corner points out along x, that corner 1e-5 past the rim, on it or 1e-5
+/// inside it (the boolean makes the corner and the rim one vertex). The top moves by each
+/// of the issue's moves, 2.4, 0.1 and -1: the drum to z = 60 + d and the cube's part above
+/// it, 4.8 - d high (its sides reach down to the new top when it moves in). The corner's
+/// part outside the rim is a sliver of at most 2.4 * (1e-5)^2 mm^3, under the bound.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test body, not ops geometry
+fn the_top_moves_out_beside_a_square_pads_corner_at_the_rim() {
+    all_fixes();
+    let (s, c) = det::sin_cos(PI / 4.0);
+    for (past, d) in [1e-5, 0.0, -1e-5]
+        .into_iter()
+        .flat_map(|past| [2.4, 0.1, -1.0].map(|d| (past, d)))
+    {
+        // the cube's centre, 2.4 * sqrt(2) inside its corner
+        let x = 20.0 + past - 2.4 * 2.0_f64.sqrt();
+        let b = turned_cylinder([0.0; 3], 20.0, 60.0);
+        let pad = make_box([x - 2.4, -2.4, 60.0], [4.8, 4.8, 4.8]).unwrap();
+        pad.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x - c * x, -s * x, 0.0, 1.0],
+        ])
+        .unwrap();
+        let b = crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 60.0).abs() < 1e-9 && (bx.max().z - 60.0).abs() < 1e-9 && bx.min().x < 0.0
+        });
+        offset_faces(&b, &o, &[top], d).unwrap_or_else(|e| panic!("{past}, {d}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{past}, {d}");
+        let want = PI * 400.0 * (60.0 + d) + 4.8 * 4.8 * (4.8 - d);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{past}, {d}: {} vs {want}",
+            volume(&b)
+        );
+    }
 }
 
 /// A 60 x 20 plate 5 thick (x from -30 to 30, y from -20 to 0) with a bump on its side
@@ -10395,6 +10448,89 @@ fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
     );
 }
 
+/// solidcraft#31610: the block |x| <= 30, |y| <= 20, 0 <= z <= 12, its upright edges rounded at
+/// 8 and its bottom edge at `r`, with a step 15 wide and 8 deep cut into its front (y = -20)
+/// down to z = `h` about each x of `steps`, shelled `t` inward, open at the top or closed. Where
+/// t = h - r the ceiling under a step (z = h - t) is level with the top of the inset round
+/// (z = r): the front wall's inset has no height left there, its outline runs back along its own
+/// lower edge and falls into one piece on each side of the step. Those walls were refused as "not
+/// a manifold solid", the walls just to either side built. Each body is shelled as it was made and
+/// as read back from its record: read back, the closed shell's wall comes as a net on its plane.
+///
+/// Closed form, by z-slices: at z the part inset by t is the block's outline inset by s(z),
+/// (60 - 2 s)(40 - 2 s) - (4 - pi)(8 - s)^2, with s = t from z = r up and
+/// s = r - sqrt((r - t)^2 - (r - z)^2) on the round below, less 15 + 2 t by 8 + t - s(z) for each
+/// step above z = h - t. The shell is that for t = 0 up to z = 12, less that for t up to the open
+/// top or to z = 12 - t. On the round it is integrated over the angle a, z = r - (r - t) sin a.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_stepped_box_shells_where_the_ceiling_under_the_step_is_level_with_the_bottom_round() {
+    all_fixes();
+    let inset = |r: f64, h: f64, steps: f64, t: f64, top: f64| {
+        let p = r - t;
+        let outline = |s: f64| (60.0 - 2.0 * s) * (40.0 - 2.0 * s) - (4.0 - PI) * (8.0 - s).powi(2);
+        let step = |s: f64| (15.0 + 2.0 * t) * (8.0 + t - s);
+        let on_round = |from: f64, area: &dyn Fn(f64) -> f64| {
+            let end = ((r - from) / p).clamp(0.0, 1.0).asin();
+            integral(0.0, end, |a| area(r - p * a.cos()) * p * a.cos())
+        };
+        on_round(t, &outline) + outline(t) * (top - r)
+            - steps * (on_round(h - t, &step) + step(t) * (top - r.max(h - t)))
+    };
+    let check = |r: f64, h: f64, steps: &[f64], t: f64, open: bool, reread: bool| {
+        let what = format!("r {r}, h {h}, steps {steps:?}, t {t}, open {open}, reread {reread}");
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 12.0]).unwrap();
+        let around = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = around.map(|(x, y)| edge_at(&b, [30.0 * x, 20.0 * y, 6.0]));
+        blend(&b, Blend::Round, &upright, &[8.0], &[], Corners::Filled).unwrap();
+        let d = 8.0 * 0.5_f64.sqrt();
+        let mut rim: Vec<usize> = around
+            .map(|(x, y)| edge_at(&b, [(22.0 + d) * x, (12.0 + d) * y, 0.0]))
+            .to_vec();
+        for p in [[0.0, -20.0], [0.0, 20.0], [-30.0, 0.0], [30.0, 0.0]] {
+            rim.push(edge_at(&b, [p[0], p[1], 0.0]));
+        }
+        blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
+        let b = steps.iter().fold(b, |b, x| {
+            let cut = make_box([x - 7.5, -24.0, h], [15.0, 12.0, 13.0 - h]).unwrap();
+            crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        let n = steps.iter().map(|_| 1.0).sum();
+        let part = inset(r, h, n, 0.0, 12.0);
+        assert!(rel(volume(&b), part) < 1e-9, "{what}: part {}", volume(&b));
+        let b = if reread {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let o = order(&b);
+        let top = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-9);
+        let opened: &[usize] = if open { &[top] } else { &[] };
+        shell(&b, &o, opened, -t).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let want = part - inset(r, h, n, t, if open { 12.0 } else { 12.0 - t });
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{what}: {got} vs {want}");
+    };
+    for open in [true, false] {
+        for reread in [true, false] {
+            for (r, h) in [(5.0, 6.0), (4.5, 6.0), (4.0, 6.0), (5.0, 7.0)] {
+                for t in [h - r - 0.01, h - r, h - r + 0.005] {
+                    check(r, h, &[0.0], t, open, reread);
+                }
+            }
+            // two steps at one level pinch the wall twice: three pieces
+            check(5.0, 6.0, &[-12.0, 11.0], 1.0, open, reread);
+        }
+    }
+}
+
 /// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
 /// one plane, shelled 1 inward open at the left half. The right half is the open face's
 /// neighbour on its plane, its normal the open face's, and its edge with the front face lies
@@ -14109,10 +14245,14 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 ///
 /// Up to 1/8 (walls 0.05, 0.1 and 0.124, which keep the ordinary offset) the shell has the
 /// body's 17 faces, the insets of the 16 that move, and the piece of the open plane that
-/// floors the cavity over the join cylinder's wall: 34. Past it the
-/// inset of the face y = 0 is in two (the box's front and the join cylinder's end), and the
-/// join cylinder's inset is made on each side of the open plane, so it has one face more:
-/// 36.
+/// floors the cavity over the join cylinder's wall: 34. Past it, up to 5/8 where the two
+/// insets stop meeting, the cavity is made on each side of the open plane with that side's
+/// seams turned clear of its rims and its seam splits joined, and has 17 faces too: the box's
+/// five walls and the tower's five, the floor's piece, the notch's end wall, one face for the
+/// cut cylinder (the body's two pieces of it, split by its seam, joined), the join cylinder's
+/// inset on each side of the open plane, and its two ends (the inset of the face y = 0 is in
+/// two, the box's front and the join cylinder's end). From 0.375 the side above the open
+/// plane was refused with the whole body's seams ("the offset of face 4 leaves a gap").
 #[test]
 fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
     all_fixes();
@@ -14120,9 +14260,12 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         (0.05, [34, 88, 58]),
         (0.1, [34, 88, 58]),
         (0.124, [34, 88, 58]),
-        (0.126, [36, 93, 61]),
-        (0.2, [36, 93, 61]),
-        (0.3, [36, 93, 61]),
+        (0.126, [34, 87, 57]),
+        (0.2, [34, 87, 57]),
+        (0.3, [34, 87, 57]),
+        (0.375, [34, 87, 57]),
+        (0.5, [34, 87, 57]),
+        (0.62, [34, 87, 57]),
     ] {
         let (body, o, bottom) = crossed_cut_and_join_cylinders();
         let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));

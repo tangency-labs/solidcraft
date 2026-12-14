@@ -13608,3 +13608,99 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         failures.join("\n")
     );
 }
+
+/// #31839: a cone of base radius 30000 and height 40000 intersected with a sphere of radius
+/// 40000.00002 centred on its apex (dipping 0.00002 through the base plane, cutting a circle of
+/// radius ~1.26 at a ~3e-5 rad graze angle) must produce a valid single solid whose analytic
+/// circle curve passes `SmEllipse::Test #1` (STEP vs NURB agreement) and matches the exact
+/// spherical-sector-minus-cap volume across origin, rotated, and far placements.
+#[test]
+fn issue_31839_sphere_nearly_tangent_to_cone_base_circle_step_nurb() {
+    let r_cone = 30_000.0_f64;
+    let h_cone = 40_000.0_f64;
+    let dip = 0.00002_f64;
+    let r_sphere = h_cone + dip;
+    // Exact volume: spherical sector of half-angle atan(3/4) (cos = 4/5) minus the protruding cap
+    // of height `dip` below z = 0.
+    let cos_alpha = 4.0 / 5.0;
+    let v_sector = (2.0 * PI / 3.0) * r_sphere * r_sphere * r_sphere * (1.0 - cos_alpha);
+    let v_cap = (PI / 3.0) * dip * dip * (3.0 * r_sphere - dip);
+    let want_vol = v_sector - v_cap;
+
+    // Rigid transforms: identity, oblique rotation, and oblique rotation + far translation.
+    let rot: [[f64; 3]; 3] = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0],
+    ];
+    let make_xform = |r: [[f64; 3]; 3], t: [f64; 3]| -> [[f64; 4]; 4] {
+        [
+            [r[0][0], r[0][1], r[0][2], 0.0],
+            [r[1][0], r[1][1], r[1][2], 0.0],
+            [r[2][0], r[2][1], r[2][2], 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ]
+    };
+    let poses: &[(&str, Option<[[f64; 4]; 4]>)] = &[
+        ("origin", None),
+        ("turned", Some(make_xform(rot, [0.0, 0.0, 0.0]))),
+        (
+            "turned+far",
+            Some(make_xform(rot, [100_000.0, -200_000.0, 50_000.0])),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+                .unwrap();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for &(label, xform) in poses {
+            let cone = make_cone([0.0, 0.0, 0.0], r_cone, 0.0, h_cone).unwrap();
+            let apex = if let Some(m) = xform {
+                cone.transform(&m).unwrap();
+                [
+                    h_cone * m[2][0] + m[3][0],
+                    h_cone * m[2][1] + m[3][1],
+                    h_cone * m[2][2] + m[3][2],
+                ]
+            } else {
+                [0.0, 0.0, h_cone]
+            };
+            let sphere = make_sphere(apex, r_sphere).unwrap();
+            match boolean(cone, sphere, BooleanOp::Intersect) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
+                        continue;
+                    }
+                    let solids = res.solid_count().unwrap();
+                    if solids != 1 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: expected 1 solid, got {solids}"
+                        ));
+                        continue;
+                    }
+                    let vol = res.volume(1e-7).unwrap();
+                    if !vol.is_finite() || (vol - want_vol).abs() > want_vol * 1e-9 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                        ));
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: empty result")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#31839 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

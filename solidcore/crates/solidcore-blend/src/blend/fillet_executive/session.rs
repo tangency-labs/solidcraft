@@ -115,6 +115,8 @@ mod outline_rims;
 mod overflow_first;
 mod piecewise;
 mod planar_bands;
+mod planned_end;
+pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
 mod touching_rails;
@@ -781,10 +783,13 @@ impl SessionObjects<'_> {
         Ok(contact.overlapping)
     }
     /// `pFilletSolver->CalcFilletGeom()`; the solver's `RecordFilletError` notes are
-    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`).
+    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`). Not upstream:
+    /// the pieces of the solver's planned end are then made from the traced geometry
+    /// (`planned_end`), here, so that every entry that builds a solver's geometry (the
+    /// executive's stage, the single-solver stage and the surfacing loop) builds the same.
     fn calc_solver_geometry(
         &mut self,
-        k: &Kernel,
+        k: &mut Kernel,
         id: FilletSolverId,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
@@ -792,7 +797,7 @@ impl SessionObjects<'_> {
         let result = self.calc_solver_geometry_noting(k, id, executive, &mut note);
         replay_solver_error(&mut executive.error, &note);
         let Err(error) = result else {
-            return result;
+            return self.apply_end_plans(k, id, executive);
         };
         // not upstream (#18506): a round whose trace found no point, refused where its ball
         // runs off a face it rolls on
@@ -3274,7 +3279,10 @@ impl<'target> FilletSession<'target> {
                 Some((FilletSolverId(id_u32), rolls && !law, solver.base()))
             })
             .collect();
-        crate::blend::blend_corner::tight_corner::classify_tight_corners(k, target, &live, corners)
+        crate::blend::blend_corner::tight_corner::classify_tight_corners(
+            k, target, &live, corners,
+        )?;
+        self.plan_end_supports(k)
     }
 
     /// Build one actual `NByOne` corner's pseudo-topology.
@@ -3341,11 +3349,13 @@ impl<'target> FilletSession<'target> {
     ///
     /// Call after the executive's complete corner-vertex and adjustment stages.
     /// Constant-radius operations use the same owned solver, endpoint corners and
-    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit.
+    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit. A solver
+    /// with a planned end gets its pieces here as in the executive's stage
+    /// ([`Self::calculate_solver_geometry`]), which is why the kernel is taken mutably.
     ///
     /// # Errors
     /// Actual solver/corner resolution, native geometry failures or missing callees.
-    pub fn calc_solver_geometry(&mut self, k: &Kernel, id: FilletSolverId) -> Result<()> {
+    pub fn calc_solver_geometry(&mut self, k: &mut Kernel, id: FilletSolverId) -> Result<()> {
         self.objects
             .calc_solver_geometry(k, id, &mut self.executive)
     }
@@ -10030,6 +10040,44 @@ impl SessionObjects<'_> {
             .get_mut(solver.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("corner solver is not live"))?;
+        // Not upstream: the End of a planned end holds its two rail ends only, which the plan
+        // places after the trace (`planned_end`); the end face cuts the round in the merge
+        let corner_vertex = corners.get(id.0 as usize).and_then(|c| c.vertex);
+        if solver
+            .base()
+            .end_plans
+            .iter()
+            .flatten()
+            .any(|plan| Some(plan.at) == corner_vertex)
+        {
+            let base = solver.base();
+            let corner = corners
+                .get_mut(id.0 as usize)
+                .ok_or_else(|| invalid("corner is not live"))?;
+            let geometry = base.first_fillet_geom()?;
+            for rail in 0..2 {
+                let fv = crate::blend::fillet_corner::topology::new_corner_vertex(k, pseudo, id)?;
+                corner.vertices.push(fv);
+                pseudo
+                    .fillet_vertex_mut(fv)?
+                    .set_fillet_vertex_type(FilletVertexType::Precomputed);
+                pseudo.make_rail_edgeuse_on(
+                    geometry,
+                    rail,
+                    Some(fv),
+                    crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Unknown,
+                    None,
+                    CornerLookup {
+                        this: Some((Some(id), corner)),
+                        ..Default::default()
+                    },
+                    base,
+                    target,
+                )?;
+            }
+            executive.options.global_merge = true;
+            return Ok(());
+        }
         // A chamfer of unequal offsets is sized by a scale, any other blend by a radius.
         let fit_kind = match solver.base().chamfer {
             Some(chamfer)
