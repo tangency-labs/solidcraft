@@ -2885,9 +2885,11 @@ impl OffsetExecutive {
                 .all(|&faceuse| self.faceuse_to_faces.seconds(faceuse).len() == 1)
             && crate::topology::brep::p2::is_manifold_solid(original)?
             && has_edge_within_vertex_pair_tolerance(kernel, result)?
-            && planar_patches_need_no_cuts(kernel, result, &no_ssi)?
         {
-            return self.stitch_assembled_offset(kernel, notifications, false);
+            if let Some(trimmed) = planar_inset_ready_for_stitch(kernel, result, &no_ssi)? {
+                self.offset_brep = Some(trimmed);
+                return self.stitch_assembled_offset(kernel, notifications, false);
+            }
         }
         self.clear_relations();
         // Shrink the geometry - this helps some for self intersections
@@ -4074,17 +4076,54 @@ fn has_edge_within_vertex_pair_tolerance(kernel: &Kernel, body: &Brep) -> Result
     Ok(false)
 }
 
+/// Build the lazy planar trims on a private copy. Only a proved no-cut assembly uses
+/// that copy, so partial trim construction cannot change the inputs to piecewise merge.
+fn planar_inset_ready_for_stitch(
+    kernel: &Kernel,
+    body: &Brep,
+    mated: &Relation<FaceId, FaceId>,
+) -> Result<Option<Brep>> {
+    use crate::topology::face::p3::create_uv_trim_curves;
+
+    for &face in body.face_list() {
+        kernel.check_cancelled(OP)?;
+        if !matches!(
+            body.face(face)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            return Ok(None);
+        }
+    }
+    for &edge in body.edge_list() {
+        kernel.check_cancelled(OP)?;
+        if !matches!(
+            body.edge(edge)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(None);
+        }
+    }
+    let mut trimmed = body.clone_for_trial()?;
+    for &face in body.face_list() {
+        kernel.check_cancelled(OP)?;
+        match create_uv_trim_curves(kernel, &mut trimmed, face, false, None) {
+            Ok(_) => {}
+            Err(error) if error.is_operation_failure() => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(planar_patches_need_no_cuts(kernel, &trimmed, mated)?.then_some(trimmed))
+}
+
 /// Planar faces with straight boundaries lie inside the convex hulls of their edge ends.
-/// For each pair, the planes meet only along an already mated edge, or one hull is proved
-/// to lie off the other's support plane. Stitching these sheets needs no new cuts.
+/// Bound the actual UV trims lifted onto each plane. A pair needs no cuts if a support
+/// plane separates the patches or if each patch reaches the intersection along just the
+/// same mated boundary edge.
 fn planar_patches_need_no_cuts(
     kernel: &Kernel,
     body: &Brep,
     mated: &Relation<FaceId, FaceId>,
 ) -> Result<bool> {
-    use crate::query::distance_bound::plane_side_distance_lower_bound;
-    use crate::surface::plane::Plane;
-
     let mut patches = Vec::new();
     for &face in body.face_list() {
         kernel.check_cancelled(OP)?;
@@ -4092,51 +4131,157 @@ fn planar_patches_need_no_cuts(
         else {
             return Ok(false);
         };
-        let mut hull = Vec::new();
-        for edge in face_edges(body, face)? {
-            let edge = body.edge(edge)?;
-            let Some(curve) = edge.curve.as_ref() else {
+        let Some(faceuse) = crate::topology::face::p2::upward_faceuse(body, face)? else {
+            return Ok(false);
+        };
+        let loops = eu::faceuse_loopuses(body, faceuse, false, None)?;
+        let [boundary] = loops.as_slice() else {
+            return Ok(false);
+        };
+        let mut segments = Vec::new();
+        for use_id in eu::loopuse_edgeuses(body, *boundary)? {
+            kernel.check_cancelled(OP)?;
+            let Some(curve) = eu::uv_trim_curve(body, use_id)?.0 else {
                 return Ok(false);
             };
-            if !matches!(curve.kind(), CurveKind::Line(_)) {
-                return Ok(false);
-            }
-            let Some(ends) = curve.piece_hull_points(&edge.interval) else {
+            let Some(ends) = planar_trim_ends(plane, curve) else {
                 return Ok(false);
             };
-            hull.extend(ends);
+            segments.push(ends);
         }
-        if hull.is_empty() {
+        if segments.len() < 3 {
             return Ok(false);
         }
-        patches.push((face, plane, hull));
+        patches.push((face, plane, segments));
     }
-    let clear = |plane: &Plane, (point, error), reverse| {
-        plane_side_distance_lower_bound(plane, point, reverse)
-            .is_some_and(|depth| depth > body.tolerance() + 2.0 * error)
-    };
-    let apart = |plane: &Plane, hull: &[(Vec3, f64)]| {
-        [false, true]
-            .into_iter()
-            .any(|reverse| hull.iter().all(|&end| clear(plane, end, reverse)))
-    };
-    let distinct = |plane: &Plane, hull: &[(Vec3, f64)]| {
-        hull.iter()
-            .any(|&end| clear(plane, end, false) || clear(plane, end, true))
-    };
-    for (i, (face, plane, hull)) in patches.iter().enumerate() {
-        kernel.check_cancelled(OP)?;
+    let tol = body.tolerance();
+    for (i, (face, plane, segments)) in patches.iter().enumerate() {
         let adjacent = mated.seconds(*face);
-        for (other, other_plane, other_hull) in patches.iter().skip(i + 1) {
-            // A mated pair of coplanar patches can still overlap off the mated edge.
-            let mated_along_line = adjacent.contains(other)
-                && (distinct(plane, other_hull) || distinct(other_plane, hull));
-            if !mated_along_line && !apart(plane, other_hull) && !apart(other_plane, hull) {
-                return Ok(false);
+        for (other, other_plane, other_segments) in patches.iter().skip(i + 1) {
+            kernel.check_cancelled(OP)?;
+            let a = patch_contact(kernel, segments, other_plane, tol)?;
+            let b = patch_contact(kernel, other_segments, plane, tol)?;
+            match (a, b) {
+                (PatchContact::Apart, _) | (_, PatchContact::Apart) => {}
+                (PatchContact::Boundary(a), PatchContact::Boundary(b))
+                    if adjacent.contains(other) && same_planar_trim_edge(a, b, tol) => {}
+                _ => return Ok(false),
             }
         }
     }
     Ok(true)
+}
+
+type TrimSegment = [(Vec3, f64); 2];
+
+/// The unclamped lift of a two-point UV hull is a straight segment. Each coordinate's
+/// distance outside the clamp interval is convex, so its maximum is at a hull end.
+/// The bound covers this displacement, the UV hull error and rounding of the lift.
+fn planar_trim_ends(plane: &crate::surface::plane::Plane, curve: &Curve) -> Option<TrimSegment> {
+    use crate::geom::certified::next_up;
+    use crate::math::Point2;
+    use crate::nurbs::math::gamma;
+
+    let points = curve.piece_hull_points(&curve.natural_interval())?;
+    let [a, z] = points.as_slice() else {
+        return None;
+    };
+    let position = plane.position();
+    let scale = plane.uv_scale();
+    let x = 2.0 * position.x_axis().max_dimension() * scale.x.abs();
+    let y = 2.0 * position.y_axis().max_dimension() * scale.y.abs();
+    let origin = 2.0 * position.origin().max_dimension();
+    let clamp_bound = plane.evaluation_domain().map_or(0.0, |domain| {
+        [a.0, z.0]
+            .into_iter()
+            .map(|p| {
+                let at = Point2::new(p.x, p.y);
+                let clamp = domain.clamp_point(at);
+                (at.x - clamp.x).abs() * x + (at.y - clamp.y).abs() * y
+            })
+            .fold(0.0_f64, f64::max)
+    });
+    let lift = |(uv, error): (Vec3, f64)| {
+        let size = origin + uv.x.abs() * x + uv.y.abs() * y;
+        let bound = next_up(error * (x + y) + clamp_bound + gamma(12) * (size + clamp_bound));
+        bound
+            .is_finite()
+            .then(|| (plane.evaluate_point_fast(Point2::new(uv.x, uv.y)), bound))
+    };
+    Some([lift(*a)?, lift(*z)?])
+}
+
+enum PatchContact {
+    Apart,
+    Boundary(TrimSegment),
+    Undecided,
+}
+
+/// Along the support line, the only possible contact is one boundary segment and the
+/// two incident segments at its endpoints. All other trim ends must clear the plane on
+/// the same side. A second section of a concave loop fails that count.
+fn patch_contact(
+    kernel: &Kernel,
+    segments: &[TrimSegment],
+    plane: &crate::surface::plane::Plane,
+    tol: f64,
+) -> Result<PatchContact> {
+    use crate::query::distance_bound::plane_side_distance_lower_bound;
+
+    for reverse in [false, true] {
+        let mut boundary = None;
+        let mut incident = [None; 2];
+        let (mut boundary_count, mut incident_count) = (0, 0);
+        for (index, &segment) in segments.iter().enumerate() {
+            kernel.check_cancelled(OP)?;
+            let clear = segment.map(|(point, error)| {
+                plane_side_distance_lower_bound(plane, point, reverse)
+                    .is_some_and(|depth| depth > tol + error)
+            });
+            match clear {
+                [true, true] => {}
+                [false, false] => {
+                    boundary_count += 1;
+                    boundary = Some((index, segment));
+                }
+                _ => {
+                    if let Some(slot) = incident.get_mut(incident_count) {
+                        let near = usize::from(clear[0]);
+                        *slot = Some((index, segment[near]));
+                    }
+                    incident_count += 1;
+                }
+            }
+        }
+        match (boundary_count, incident_count, boundary, incident) {
+            (0, 0, _, _) => return Ok(PatchContact::Apart),
+            (1, 2, Some((index, edge)), [Some((i, a)), Some((j, z))]) => {
+                let prev = if index == 0 {
+                    segments.len() - 1
+                } else {
+                    index - 1
+                };
+                let next = (index + 1) % segments.len();
+                if ((i, j) == (prev, next) || (j, i) == (prev, next))
+                    && same_planar_trim_edge([a, z], edge, tol)
+                {
+                    return Ok(PatchContact::Boundary(edge));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(PatchContact::Undecided)
+}
+
+fn same_planar_trim_edge(a: TrimSegment, b: TrimSegment, tol: f64) -> bool {
+    use crate::nurbs::math::gamma;
+
+    let near = |((p, pe), (q, qe)): ((Vec3, f64), (Vec3, f64))| {
+        // Twice the maximum component bounds the norm without squaring small or large values.
+        ((p - q).max_dimension() * 2.0 + pe + qe) * (1.0 + gamma(8)) <= tol
+    };
+    a.into_iter().zip(b).all(near) || a.into_iter().zip(b.into_iter().rev()).all(near)
 }
 
 /// (not upstream, solidcore#3454) Whether face `f` of the offset body `offset` passes
