@@ -92,7 +92,7 @@ fn between(s: &mut Session, p: &Value) -> Result<Value> {
 /// references are drawn in the view, the drawing with it is valid and its ends are found on the
 /// model now; otherwise says why and changes nothing.
 fn add_line(s: &mut Session, cmd: &str, record: &Drawing, view: u64, runs: LineEnds, overshoot_mm: f64) -> Result<Value> {
-    check_drawn(s, record, view, runs.references().into_iter(), cmd)?;
+    check_drawn(s, record, view, runs.references(), cmd)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
     let line = CentreLine { id, view, runs, overshoot_mm, end_overshoot_mm: None };
     let mut probe = record.clone();
@@ -178,7 +178,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         points: r.points.map(|points| points.map(|p| [p.x, p.y, p.z])),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(s, d, line.view, line.runs.references().into_iter()),
+        warnings: centre_warning(s, d, line.view, line.runs.references()),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

@@ -180,7 +180,8 @@ fn kinds_changed(before: &AutoKinds, after: &AutoKinds) -> Vec<String> {
         ("min_arc_deg", before.min_arc_deg != after.min_arc_deg),
     ]
     .into_iter()
-    .filter_map(|(name, changed)| changed.then(|| name.to_owned()))
+    .filter(|(_, changed)| *changed)
+    .map(|(name, _)| name.to_owned())
     .collect()
 }
 
