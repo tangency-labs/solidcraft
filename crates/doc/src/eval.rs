@@ -3165,6 +3165,8 @@ struct CacheEntry {
     feature: u64,
     whole: CachedEval<Arc<ModelState>>,
     bytes: usize,
+    /// A replay is already cached as its change; only an ahead-run result needs the whole state.
+    cache_whole: bool,
     change: Option<(u64, CachedEval<Change>)>,
 }
 
@@ -3282,6 +3284,9 @@ impl CacheEntry {
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
         if let Some(k) = &kept.0 {
             k.put(self.key, &self.whole, self.bytes);
+        }
+        if !self.cache_whole {
+            return;
         }
         let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
         if let Ok(mut m) = cache.lock() {
@@ -3938,6 +3943,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Rib { .. }) {
+        // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
+        // design that comes out differently says so.
+        "rib-end-fill-31260".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
@@ -4604,7 +4614,7 @@ pub fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
 /// An import's records digested as their serialised form; records that will not serialise
 /// digest as nothing (their evaluation fails and says why).
 fn records_digest(records: &kernel::ImportRecords) -> u64 {
-    match records.digest() {
+    match kernel::records_digest(records) {
         Ok(d) => {
             #[cfg(test)]
             cost_tests::count(|c| c.digested += 1);
@@ -8520,8 +8530,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         FeatureKind::SurfaceLoft { sections, rails, .. } => {
             for sec in sections {
-                if sec.body.is_none() {
-                    read_mapped_sketch(&mut reads, sec.sketch.0);
+                match &sec.body {
+                    // A section's edges are taken where the body is shown from the loft's part,
+                    // as the sweep's path edges above are.
+                    Some(body) => reads.placed_body(st, body),
+                    None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
             for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
@@ -9761,6 +9774,13 @@ impl Model {
         self.beads.shown_on(&base).unwrap_or(base)
     }
 
+    /// What weld `id`'s builder said of it when its beads were last laid
+    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
+    /// state replaced since, as a rename replaces it, gives none) or it did not build.
+    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
+        self.beads.notices_on(&self.state_without_beads(), id)
+    }
+
     /// The final model state without the weld beads: what the welds are built on.
     pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
@@ -10873,7 +10893,8 @@ impl Model {
                                 results: r.results,
                             };
                             // Held while a check before it, or its own, runs.
-                            let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
+                            let entry =
+                                CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), cache_whole: true, whole, change: None };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
@@ -10996,6 +11017,8 @@ impl Model {
                 // The face points this feature's references by name moved, put on the state it
                 // starts from: a certified run after a fast one starts from that state again.
                 let mut start_faces = None;
+                // Prefetched work was computed this run; an ordinary replay already has its change cached.
+                let replayed = cached.is_some() && prefetched_change.is_none();
                 let mut warning = cached.as_ref().and_then(|c| c.warning.clone());
                 let mut import_report = cached.as_ref().and_then(|c| c.import_report.clone());
                 let mut repair = cached.as_ref().and_then(|c| c.repair.clone());
@@ -11369,7 +11392,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
+                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) && (!replayed || self.kept.0.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -11385,7 +11408,10 @@ impl Model {
                     // (a change is made again on other bodies: never a build to take unchecked)
                     let change =
                         reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
-                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), whole, change };
+                    // Replay costs no whole-model store. An ahead run still keeps its result and
+                    // charges the bodies it adds against that run's separate memory budget.
+                    let entry =
+                        CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), cache_whole: !replayed, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -12042,6 +12068,8 @@ impl Model {
         }
         self.name_body(doc, at, old, new);
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices follow it
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -12175,6 +12203,8 @@ impl Model {
             }
         }
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices follow it
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -12273,6 +12303,8 @@ impl Model {
             r.state = state;
         }
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices follow it
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -33236,7 +33268,7 @@ fn eval_feature_kind(
             let (imp, digest) = match prepared_import {
                 Some((imp, digest)) => (imp.clone(), digest.clone()),
                 None => match (records, body_index) {
-                    (Some(r), None) => (kernel::records_import_shared(r)?, r.digest()?.sha256.clone()),
+                    (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => (kernel::step_import_selection_shared(step, *index)?, crate::config::payload_digest(step)),
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
