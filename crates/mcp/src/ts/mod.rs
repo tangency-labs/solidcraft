@@ -43,7 +43,11 @@ fn refusal(id: &str, read_only: bool) -> Option<String> {
     {
         return Some(format!("`{c}` changes tabs or the window's layout, which a rollback can't undo: run it on its own"));
     }
-    if read_only && !(c.starts_with("inspect.") || c.starts_with("model.") || matches!(c, "document.inspect" | "timeline.export_script")) {
+    // Reading picks back as selectors rolls the marker to before a fillet and back (the caller
+    // puts the design back from a checkpoint).
+    if read_only
+        && !(c.starts_with("inspect.") || c.starts_with("model.") || matches!(c, "document.inspect" | "timeline.export_script" | "timeline.roll_to" | "timeline.roll_to_end"))
+    {
         return Some(format!("`{c}` is not a read"));
     }
     None
@@ -91,6 +95,11 @@ fn on_worker<T: Send>(
         };
         loop {
             match rx.recv_timeout(POLL) {
+                Ok(req) if req.id == "__plan_id" => {
+                    // A code-backed design's rerun: the next feature takes this id (in process only).
+                    solidcraft_engine::doc::plan_feature_id(req.params["id"].as_u64());
+                    let _ = req.reply.send(Ok(json!({})));
+                }
                 Ok(req) => {
                     let result = if ctx.is_cancelled() {
                         cancelled.store(true, Ordering::Relaxed);
@@ -102,6 +111,7 @@ fn on_worker<T: Send>(
                     } else {
                         exec(b, &req.id, req.params)
                     };
+                    solidcraft_engine::doc::plan_feature_id(None);
                     if result.is_ok() {
                         ran.push(req.id.clone());
                         let n = ran.len();
@@ -198,7 +208,14 @@ pub(crate) fn model_as_code(b: &mut dyn Backend, _a: &Map<String, Value>, opts: 
     if let Some(src) = code::read_code(b, ctx) {
         return text_result(&Value::String(src), false, opts);
     }
-    let (result, _ran) = on_worker(b, ctx, true, |run, _stop| runtime::as_code(run));
+    // Reading picks back as selectors moves the marker: the design goes back exactly.
+    let start = crate::tools::Undo::begin(b);
+    let (result, ran) = on_worker(b, ctx, true, |run, _stop| runtime::as_code(run));
+    if ran.iter().any(|c| c.starts_with("timeline.roll")) {
+        start.rollback(b, ran.len());
+    } else {
+        start.finish(b);
+    }
     match result {
         Ok(code) => text_result(&Value::String(code), false, opts),
         Err(e) => text_result(&json!({"ok": false, "error": e}), true, opts),
@@ -212,7 +229,11 @@ builds, measures and checks in one call. Every engine command is a function taki
 Verbs (they emit native, associative features): `param(name, \"100 mm\" | 100, unit?: \"none\"|\"deg\")` -> Param (use it as a length: `length: span`); \
 `box(bodyName, {length, width, height, corner?: [x,y,z], center?, feature?})` -> Body; `body(name)` -> Body; \
 `Body.face(\"+z\"|\"-x\"|[x,y,z])` -> the one flat face furthest along that direction (none or a tie throws, naming the faces); \
-`Body.faceNamed(\"F1:+z\")`; `Body.measure()`; `Face.inset(d).corners().drillThrough({diameter, name?, sketch?})` -> Holes: one \
+`Body.faceNamed(\"F1:+z\")`; \
+Selectors (picks by meaning, resolved each run, so a parameter change can't make a pick miss; use them instead of points in \
+`edges`, `faces`, `plane`): `edgesOf(\"Pocket\", {type: \"line\", axis: [0,0,1]})` (edges of the faces a feature made), \
+`select({type?, normal?, axis?, furthest?: [x,y,z], feature?, area?, length?, adjacent_to?, body?})`, `face(\"+z\")` (one flat face, \
+furthest that way), `Body.edges({...})`; e.g. `solid.fillet({name, edges: edgesOf(\"Plate\", {type: \"line\", axis: [0,0,1]}), radius: 8})`. `Body.measure()`; `Face.inset(d).corners().drillThrough({diameter, name?, sketch?})` -> Holes: one \
 through hole per corner of a rectangular face, a face sketch whose points are dimensioned to the face's edges, so the holes \
 follow the face; `Holes.count()`, `.allThrough()`, `.centers()`, `.list()`; `check(ok, what)` throws `check failed: what`; \
 `console.log` -> `output`. Model-as-code verbs (what `model_as_code` writes): `sketch(name, \"XY\"|plane, {points: {p1: [x,y]}, lines: [\"p1-p2\"], constraints: [\"length l:l1 = width\"]})`, `extrude(name, {distance, operation?, body?, profiles?})`, `feature(record, params?)` (a raw timeline record; throws if it fails), `expect({bodies, volume_mm3})`. Lengths are mm numbers or expression strings (\"span - 10 mm\"). Reply: `value` (the last \

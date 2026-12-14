@@ -48,14 +48,104 @@ fn norm_expr(e: &Value) -> Value {
         Value::String(s) => {
             let t = s.trim();
             let t2 = t.strip_suffix("mm").map(str::trim_end).unwrap_or(t);
-            match t2.parse::<f64>() {
-                Ok(v) => json!(round(v)),
-                Err(_) => Value::String(t.split_whitespace().collect::<Vec<_>>().join(" ")),
+            match t2.parse::<f64>().ok().or_else(|| const_eval(t)) {
+                Some(v) => json!(round(v)),
+                None => Value::String(t.split_whitespace().collect::<Vec<_>>().join(" ")),
             }
         }
         Value::Number(n) => json!(round(n.as_f64().unwrap_or(0.0))),
         other => other.clone(),
     }
+}
+
+/// A constant length expression's value in mm (`(8 mm) / 2`, `2 * 3.5`): numbers, `mm`, + - * /
+/// and brackets only; anything else (a parameter's name, another unit) is not constant here.
+fn const_eval(s: &str) -> Option<f64> {
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+                self.i += 1;
+            }
+        }
+        fn expr(&mut self) -> Option<f64> {
+            let mut v = self.term()?;
+            loop {
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b'+') => {
+                        self.i += 1;
+                        v += self.term()?;
+                    }
+                    Some(b'-') => {
+                        self.i += 1;
+                        v -= self.term()?;
+                    }
+                    _ => return Some(v),
+                }
+            }
+        }
+        fn term(&mut self) -> Option<f64> {
+            let mut v = self.atom()?;
+            loop {
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b'*') => {
+                        self.i += 1;
+                        v *= self.atom()?;
+                    }
+                    Some(b'/') => {
+                        self.i += 1;
+                        let d = self.atom()?;
+                        if d == 0.0 {
+                            return None;
+                        }
+                        v /= d;
+                    }
+                    _ => return Some(v),
+                }
+            }
+        }
+        fn atom(&mut self) -> Option<f64> {
+            self.ws();
+            match self.b.get(self.i)? {
+                b'(' => {
+                    self.i += 1;
+                    let v = self.expr()?;
+                    self.ws();
+                    (self.b.get(self.i) == Some(&b')')).then(|| self.i += 1)?;
+                    self.unit();
+                    Some(v)
+                }
+                b'-' => {
+                    self.i += 1;
+                    Some(-self.atom()?)
+                }
+                _ => {
+                    let st = self.i;
+                    while self.i < self.b.len() && (self.b[self.i].is_ascii_digit() || self.b[self.i] == b'.') {
+                        self.i += 1;
+                    }
+                    let v = std::str::from_utf8(&self.b[st..self.i]).ok()?.parse::<f64>().ok()?;
+                    self.unit();
+                    Some(v)
+                }
+            }
+        }
+        fn unit(&mut self) {
+            self.ws();
+            if self.b[self.i..].starts_with(b"mm") && !self.b.get(self.i + 2).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                self.i += 2;
+            }
+        }
+    }
+    let mut p = P { b: s.as_bytes(), i: 0 };
+    let v = p.expr()?;
+    p.ws();
+    (p.i == p.b.len()).then_some(v)
 }
 
 fn round(v: f64) -> f64 {
@@ -75,7 +165,21 @@ fn norm_record(v: &Value, names: &BTreeMap<u64, String>, key: &str) -> Value {
                 }
                 // Ids and what is named after them (persistent face and edge names carry the
                 // making feature's id, which a rerun of the code changes).
-                if matches!(k.as_str(), "id" | "param_names" | "counters" | "face_names" | "edge_names" | "edge_refs") {
+                // Ids differ between builds; persistent names don't any more (a rerun keeps each
+                // call site's feature id), so picks compare by name, not by the point clicked.
+                if matches!(k.as_str(), "id" | "param_names" | "counters" | "edge_refs") {
+                    continue;
+                }
+                let named = |n: &str| o.get(n).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+                if (k == "edges" && named("edge_names")) || (k == "faces" && named("face_names")) {
+                    continue;
+                }
+                if matches!(k.as_str(), "edge_names" | "face_names")
+                    && let Value::Array(a) = x
+                {
+                    let mut v: Vec<String> = a.iter().map(|n| n.as_str().map_or_else(|| n.to_string(), String::from)).collect();
+                    v.sort();
+                    out.insert(k.clone(), json!(v));
                     continue;
                 }
                 let x = match (k.as_str(), x) {
@@ -96,11 +200,14 @@ fn norm_record(v: &Value, names: &BTreeMap<u64, String>, key: &str) -> Value {
     }
 }
 
+/// A versioned, stable digest (FNV-1a 64 of the normalized record's JSON text).
 fn digest(v: &Value) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.to_string().hash(&mut h);
-    format!("{:016x}", h.finish())
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in v.to_string().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("v2:{h:016x}")
 }
 
 /// What the model is now: parameters, features in order, normalized records, volume.
@@ -211,11 +318,15 @@ fn wipe(b: &mut dyn Backend) -> Result<(), String> {
 
 /// Call sites per feature and per parameter, from the commands a run made.
 fn provenance(calls: &[CallRec]) -> Value {
-    let fr = |c: &CallRec| json!(c.frames.iter().map(|f| json!([f.line, f.col, f.callee])).collect::<Vec<_>>());
+    let fr = |c: &CallRec| json!(c.sites);
     let mut features = Map::new();
     let mut params = Map::new();
+    let mut ids = Map::new();
     for c in calls {
-        if c.frames.is_empty() {
+        if let Some((k, id)) = &c.made {
+            ids.insert(k.clone(), json!(id));
+        }
+        if c.sites.is_empty() {
             continue;
         }
         match c.id.as_str() {
@@ -246,7 +357,14 @@ fn provenance(calls: &[CallRec]) -> Value {
             }
         }
     }
-    json!({"features": features, "params": params})
+    json!({"features": features, "params": params, "ids": ids})
+}
+
+/// The feature ids a stored code's last run gave each site key: its rerun's plan.
+fn plan_of(st: Option<&Value>) -> BTreeMap<String, u64> {
+    st.and_then(|s| s["prov"]["ids"].as_object())
+        .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect())
+        .unwrap_or_default()
 }
 
 struct Ran {
@@ -258,14 +376,14 @@ struct Ran {
 
 /// Clear the design and run `source`. `keep`: the result stays (and the code is stored);
 /// else the design is put back as it was. Any error, or a feature left failing, rolls back.
-fn run_code(b: &mut dyn Backend, ctx: &CallContext, source: &str, keep: bool) -> Result<Ran, Value> {
+fn run_code(b: &mut dyn Backend, ctx: &CallContext, source: &str, keep: bool, plan: BTreeMap<String, u64>) -> Result<Ran, Value> {
     let start = Undo::begin(b);
     if let Err(e) = wipe(b) {
         start.rollback(b, 0);
         return Err(json!({"name": "Internal", "message": format!("could not clear the design to run its code: {e}")}));
     }
     let src = source.to_owned();
-    let (result, ran) = super::on_worker(b, ctx, false, move |run, stop| runtime::run(&src, run, stop));
+    let (result, ran) = super::on_worker(b, ctx, false, move |run, stop| runtime::run_planned(&src, run, stop, plan));
     let fail = |b: &mut dyn Backend, start: Undo, mut e: Value| {
         start.rollback(b, ran.len());
         if let Some(l) = e.get("line").and_then(Value::as_u64)
@@ -316,16 +434,13 @@ struct Edit {
     unit: String,
 }
 
-fn frames_of(v: &Value) -> Vec<(u32, u32, String)> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| Some((f[0].as_u64()? as u32, f[1].as_u64()? as u32, f[2].as_str().unwrap_or("").to_string())))
-        .collect()
+/// The calls of the code (indices, innermost first) a value was made through.
+fn frames_of(v: &Value) -> Vec<usize> {
+    v.as_array().into_iter().flatten().filter_map(|f| f.as_u64().map(|i| i as usize)).collect()
 }
 
 /// The call sites that made a parameter's value: its own call, or its feature's.
-fn param_frames(prov: &Value, name: &str, p: &Value) -> Vec<(u32, u32, String)> {
+fn param_frames(prov: &Value, name: &str, p: &Value) -> Vec<usize> {
     let own = frames_of(&prov["params"][name]);
     if !own.is_empty() {
         return own;
@@ -382,9 +497,12 @@ fn text<'s>(src: &'s str, s: (u32, u32)) -> &'s str {
 }
 
 /// Follow a changed value from the call that made it out to the literal that holds it.
-fn resolve(ix: &Index, src: &str, frames: &[(u32, u32, String)], e: &Edit) -> Result<Site, String> {
-    let (l, c, callee) = frames.first().ok_or("no call site was recorded for it")?;
-    let call = ix.call_at(*l, *c, callee).ok_or_else(|| format!("no call found at line {l}:{c}"))?;
+fn resolve(ix: &Index, src: &str, frames: &[usize], e: &Edit) -> Result<(Site, Inverse), String> {
+    let call = *frames.first().ok_or("no call site was recorded for it")?;
+    if call >= ix.calls.len() {
+        return Err("the recorded call is not in the code".into());
+    }
+    let l = ix.line_of(ix.calls[call].span.0);
     let cand = ix.nodes_in(call);
     let call_text = text(src, ix.calls[call].span);
     let want_label = e.input.as_deref().map(label_norm).unwrap_or_default();
@@ -418,6 +536,18 @@ fn resolve(ix: &Index, src: &str, frames: &[(u32, u32, String)], e: &Edit) -> Re
             Some((i, (start, start + tail.len() as u32)))
         })
         .collect();
+    // A stored field made from another argument (per-command inverse): `cylinder({diameter})`
+    // keeps `radius: "(7 mm) / 2"`.
+    let by_inverse = |from: &str| -> Vec<usize> { cand.iter().copied().filter(|&i| ix.nodes[i].key.as_deref() == Some(from)).collect() };
+    if by_key.is_empty() {
+        for (stored, arg, inv) in [("radius", "diameter", Inverse::Double), ("diameter", "radius", Inverse::Half)] {
+            if want_label == stored
+                && let [one] = by_inverse(arg)[..]
+            {
+                return follow(ix, src, frames, one, 0, e).map(|s| (s, inv));
+            }
+        }
+    }
     let chosen = if by_key.len() == 1 {
         by_key[0]
     } else if let [one] = by_key.iter().copied().filter(|i| by_val.contains(i)).collect::<Vec<_>>()[..] {
@@ -425,7 +555,7 @@ fn resolve(ix: &Index, src: &str, frames: &[(u32, u32, String)], e: &Edit) -> Re
     } else if by_val.len() == 1 {
         by_val[0]
     } else if tails.len() == 1 {
-        return Ok(Site::Tail { span: tails[0].1, depth: 0 });
+        return Ok((Site::Tail { span: tails[0].1, depth: 0 }, Inverse::Same));
     } else {
         return Err(format!(
             "can't tell which argument of `{}` (line {l}) holds {} = {}",
@@ -434,10 +564,35 @@ fn resolve(ix: &Index, src: &str, frames: &[(u32, u32, String)], e: &Edit) -> Re
             e.old
         ));
     };
-    follow(ix, src, frames, chosen, 0, e)
+    follow(ix, src, frames, chosen, 0, e).map(|s| (s, Inverse::Same))
 }
 
-fn follow(ix: &Index, src: &str, frames: &[(u32, u32, String)], mut node: usize, mut k: usize, e: &Edit) -> Result<Site, String> {
+/// How the argument written relates to the stored field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Inverse {
+    Same,
+    /// The argument is twice the field (a diameter for a stored radius).
+    Double,
+    /// The argument is half the field.
+    Half,
+}
+
+impl Inverse {
+    fn apply(self, new: &str, unit: &str) -> String {
+        let t = new.trim();
+        let t2 = if unit == "mm" { t.strip_suffix("mm").map(str::trim_end).unwrap_or(t) } else { t };
+        let num = t2.parse::<f64>().ok();
+        match (self, num) {
+            (Inverse::Same, _) => new.to_string(),
+            (Inverse::Double, Some(v)) => format!("{}", v * 2.0),
+            (Inverse::Half, Some(v)) => format!("{}", v / 2.0),
+            (Inverse::Double, None) => format!("2 * ({t})"),
+            (Inverse::Half, None) => format!("({t}) / 2"),
+        }
+    }
+}
+
+fn follow(ix: &Index, src: &str, frames: &[usize], mut node: usize, mut k: usize, e: &Edit) -> Result<Site, String> {
     for _ in 0..32 {
         let n = ix.nodes[node].clone();
         let line = ix.line_of(n.span.0);
@@ -457,8 +612,11 @@ fn follow(ix: &Index, src: &str, frames: &[(u32, u32, String)], mut node: usize,
                         }
                     });
                     if let Some((i, key, default)) = hit {
-                        let (cl, cc, ccallee) = frames.get(k + 1).ok_or_else(|| format!("`{name}` (line {line}) is an argument, but its caller wasn't recorded"))?;
-                        let call = ix.call_at(*cl, *cc, ccallee).ok_or_else(|| format!("no call at line {cl}:{cc}"))?;
+                        let call = *frames.get(k + 1).ok_or_else(|| format!("`{name}` (line {line}) is an argument, but its caller wasn't recorded"))?;
+                        if call >= ix.calls.len() {
+                            return Err("the recorded caller is not in the code".into());
+                        }
+                        let cl = ix.line_of(ix.calls[call].span.0);
                         let Some(arg) = ix.calls[call].args.get(i).copied() else {
                             if let Some(d) = default {
                                 node = ix.node_at(d).ok_or("the default value is not a literal")?;
@@ -521,17 +679,6 @@ fn render(site: &Site, new: &str, unit: &str) -> String {
         Site::Literal { num: true, .. } | Site::ParamRef { .. } => plain.unwrap_or_else(|| json!(t).to_string()),
         Site::Literal { num: false, .. } => json!(t).to_string(),
     }
-}
-
-/// The source line holding a span, with the span replaced: for "apply to every copy" options.
-fn line_edit(src: &str, span: (u32, u32), new: &str) -> Value {
-    let s = span.0 as usize;
-    let ls = src[..s].rfind('\n').map_or(0, |i| i + 1);
-    let le = src[span.1 as usize..].find('\n').map_or(src.len(), |i| span.1 as usize + i);
-    let old = &src[ls..le];
-    let mut neu = old.to_string();
-    neu.replace_range(s - ls..span.1 as usize - ls, new);
-    json!({"old": old, "new": neu})
 }
 
 /// Bring the code up to date with the model: write back what changed outside it.
@@ -638,7 +785,7 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
             (Some(f), Some(i)) => format!("{f} {i}"),
             _ => e.param.clone(),
         };
-        let site = match resolve(&ix, &source, &frames, e) {
+        let (site, inv) = match resolve(&ix, &source, &frames, e) {
             Ok(s) => s,
             Err(why) => {
                 problems.push(format!("{what} {} -> {}: {why}", e.old, e.new));
@@ -647,19 +794,19 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
         };
         // Copies: values of the same role made through the same call sites up to the site.
         let k = site.depth();
-        let mine: Vec<(u32, u32)> = frames.iter().take(k + 1).map(|f| (f.0, f.1)).collect();
+        let mine: Vec<usize> = frames.iter().take(k + 1).copied().collect();
         let r = role(&cp[&e.param]);
         let copies: Vec<String> = cp
             .iter()
             .filter(|(n, p)| {
                 role(p) == r && {
                     let f = param_frames(prov, n, p);
-                    f.len() > k && f.iter().take(k + 1).map(|f| (f.0, f.1)).collect::<Vec<_>>() == mine
+                    f.len() > k && f.iter().take(k + 1).copied().collect::<Vec<_>>() == mine
                 }
             })
             .map(|(n, _)| n.clone())
             .collect();
-        let new_text = render(&site, &e.new, &e.unit);
+        let new_text = render(&site, &inv.apply(&e.new, &e.unit), &e.unit);
         let same_everywhere = copies.iter().all(|n| changed.get(n).is_some_and(|v| norm_expr(&json!(v)) == norm_expr(&json!(e.new))));
         if copies.len() > 1 && !same_everywhere {
             let line = ix.line_of(site.span().0);
@@ -671,8 +818,7 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
                 copies.len(),
                 text(&source, site.span())
             ));
-            options.push(json!({"do": "apply_to_all", "what": format!("write {} at line {line}, so every copy gets it: {}", new_text, who.join(", ")),
-                                "call": {"tool": "set_design_code", "arguments": {"edits": [line_edit(&source, site.span(), &new_text)]}}}));
+            apply_to_all_options(b, ctx, &ix, &source, &site, &e.old, &new_text, &who, plan_of(Some(&st)), &mut options);
             continue;
         }
         if let Some((prev, _)) = patches.get(&site.span())
@@ -704,7 +850,14 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
     }
     for n in &added {
         let q = format!("featureCode({})", json!(n));
-        let (r, _) = super::on_worker(b, ctx, true, move |run, stop| runtime::run(&q, run, stop));
+        // Reading a pick back as a selector rolls the marker: the design goes back exactly.
+        let u = Undo::begin(b);
+        let (r, ran) = super::on_worker(b, ctx, true, move |run, stop| runtime::run(&q, run, stop));
+        if ran.iter().any(|c| c.starts_with("timeline.roll")) {
+            u.rollback(b, ran.len());
+        } else {
+            u.finish(b);
+        }
         match r {
             Ok(o) => {
                 let line = o.value.as_str().unwrap_or("").to_string();
@@ -718,7 +871,8 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
         }
     }
     // The patched code must rebuild exactly the model the window has.
-    let ran = match run_code(b, ctx, &code, false) {
+    let plan = plan_of(Some(&st));
+    let ran = match run_code(b, ctx, &code, false, plan.clone()) {
         Ok(r) => r,
         Err(e) => {
             return diverged(
@@ -730,7 +884,7 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
     let diffs = differences(&cur, &ran.snap);
     if diffs.is_empty() {
         // The code rebuilds exactly the window's model: keep the model (and its feature ids).
-        if let Err(e) = store(b, &json!({"lang": "ts", "source": code, "prov": ran.prov, "baseline": baseline_of(&cur)})) {
+        if let Err(e) = store(b, &json!({"lang": "ts", "source": code, "prov": window_ids(ran.prov, &ran.snap, &cur), "baseline": baseline_of(&cur)})) {
             return json!({"status": "error", "message": e});
         }
         return json!({"status": "synced", "written": written});
@@ -751,10 +905,143 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
         p.extend(diffs);
         return diverged(p, options);
     }
-    match run_code(b, ctx, &code, true) {
+    match run_code(b, ctx, &code, true, plan) {
         Ok(_) => json!({"status": "synced", "written": written,
                         "also_changed": diffs, "note": "the code computes more from the changed values than the window moved: the model is now what the code builds"}),
         Err(e) => diverged(vec![format!("the code with the window's changes written in fails: {} (line {})", e["message"], e["line"])], options),
+    }
+}
+
+/// The side run's ids, made the window's: the window's model is kept, so each site key maps to
+/// the id the window's feature of the same name has (a feature added outside keeps its id).
+fn window_ids(mut prov: Value, side: &Value, cur: &Value) -> Value {
+    let name_of: BTreeMap<u64, String> = side["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["id"].as_u64()?, f["name"].as_str()?.to_string())))
+        .collect();
+    let id_of: BTreeMap<String, u64> = cur["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["name"].as_str()?.to_string(), f["id"].as_u64()?)))
+        .collect();
+    if let Some(ids) = prov["ids"].as_object_mut() {
+        for v in ids.values_mut() {
+            if let Some(w) = v.as_u64().and_then(|i| name_of.get(&i)).and_then(|n| id_of.get(n)) {
+                *v = json!(w);
+            }
+        }
+    }
+    prov
+}
+
+/// Other places in the same function as `site` (or at the top level) that hold the same number
+/// as `old`: a numeric literal, or a number inside an expression string (`"wall + 8 mm"`). They
+/// may mean the same thing (a post's height and where its hole starts).
+fn coupled(ix: &Index, src: &str, site: &Site, old: f64) -> Vec<(u32, u32)> {
+    let at = site.span().0;
+    let scope = ix.func_at(at).map(|f| f.span);
+    let same_scope = |p: u32| match (scope, ix.func_at(p).map(|f| f.span)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    };
+    let mut out = Vec::new();
+    for n in &ix.nodes {
+        if n.span == site.span() || !same_scope(n.span.0) {
+            continue;
+        }
+        match &n.kind {
+            Kind::Num(v) if (v - old).abs() < 1e-9 && n.key.as_deref() != Some("name") => out.push(n.span),
+            Kind::Str(s) if s.contains(['+', '-', '*', '/']) => {
+                // A number token in an expression string: its span inside the quotes.
+                let lit = text(src, n.span);
+                let bytes = lit.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.')) {
+                        let j = (i..bytes.len()).find(|&j| !(bytes[j].is_ascii_digit() || bytes[j] == b'.')).unwrap_or(bytes.len());
+                        if lit[i..j].parse::<f64>().is_ok_and(|v| (v - old).abs() < 1e-9) {
+                            out.push((n.span.0 + i as u32, n.span.0 + j as u32));
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The "apply to every copy" options for a value a loop or helper makes several of, each tried on
+/// the side first: the literal alone, and with the other places that hold the same number. Each
+/// says whether its code runs and which features it leaves failing.
+#[allow(clippy::too_many_arguments)]
+fn apply_to_all_options(
+    b: &mut dyn Backend,
+    ctx: &CallContext,
+    ix: &Index,
+    source: &str,
+    site: &Site,
+    old: &Value,
+    new_text: &str,
+    who: &[String],
+    plan: BTreeMap<String, u64>,
+    options: &mut Vec<Value>,
+) {
+    let line = ix.line_of(site.span().0);
+    let mut tries: Vec<(&str, Vec<(u32, u32)>, String)> = vec![("apply_to_all", vec![site.span()], format!("write {new_text} at line {line}, so every copy gets it: {}", who.join(", ")))];
+    let old_n = num_of(old);
+    let new_n = num_of(&json!(new_text));
+    if let (Some(o), Some(_)) = (old_n, new_n) {
+        let more = coupled(ix, source, site, o);
+        if !more.is_empty() {
+            let places: Vec<String> = more.iter().map(|s| format!("line {} `{}`", ix.line_of(s.0), source.lines().nth(ix.line_of(s.0) as usize - 1).unwrap_or("").trim())).collect();
+            let mut spans = vec![site.span()];
+            spans.extend(more.iter().copied());
+            tries.push(("apply_to_all_with_coupled", spans, format!("also write {new_text} where the same function holds the same number {o}: {}", places.join("; "))));
+        }
+    }
+    for (what, spans, why) in tries {
+        let mut code = source.to_string();
+        let mut sorted = spans.clone();
+        sorted.sort();
+        for (s, e) in sorted.iter().rev() {
+            let plain = new_text.trim_matches('"');
+            code.replace_range(*s as usize..*e as usize, if text(source, (*s, *e)).starts_with('"') { new_text } else { plain });
+        }
+        let verdict = match run_code(b, ctx, &code, false, plan.clone()) {
+            Ok(_) => json!({"runs": true}),
+            Err(e) => json!({"runs": false, "error": e["message"], "line": e["line"], "failing": e["failing"]}),
+        };
+        let edits: Vec<Value> = {
+            // One edit per line touched, applied together.
+            let mut by_line: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+            for s in &sorted {
+                by_line.entry(ix.line_of(s.0)).or_default().push(*s);
+            }
+            by_line
+                .values()
+                .map(|ss| {
+                    let s0 = ss[0].0 as usize;
+                    let ls = source[..s0].rfind('\n').map_or(0, |i| i + 1);
+                    let le = source[s0..].find('\n').map_or(source.len(), |i| s0 + i);
+                    let old_line = &source[ls..le];
+                    let mut neu = old_line.to_string();
+                    for (s, e) in ss.iter().rev() {
+                        let plain = new_text.trim_matches('"');
+                        neu.replace_range(*s as usize - ls..*e as usize - ls, if text(source, (*s, *e)).starts_with('"') { new_text } else { plain });
+                    }
+                    json!({"old": old_line, "new": neu})
+                })
+                .collect()
+        };
+        options.push(json!({"do": what, "what": why, "tried": verdict, "call": {"tool": "set_design_code", "arguments": {"edits": edits}}}));
     }
 }
 
@@ -771,6 +1058,9 @@ fn leading_comments_end(code: &str) -> usize {
 }
 
 fn diverged(problems: Vec<String>, mut options: Vec<Value>) -> Value {
+    // One option per distinct code edit (several copies changed give the same one).
+    let mut seen = BTreeSet::new();
+    options.retain(|o| seen.insert(o["call"].to_string()));
     options.push(json!({"do": "revert", "what": "run the code again: the changes listed are dropped", "call": {"tool": "set_design_code", "arguments": {"revert": true}}}));
     options.push(json!({"do": "detach", "what": "keep the model as it is, as plain features: the design stops being defined by its code (undo brings the code back)",
                         "call": {"tool": "set_design_code", "arguments": {"detach": true}}}));
@@ -829,7 +1119,8 @@ pub(crate) fn set_design_code(b: &mut dyn Backend, a: &Map<String, Value>, ctx: 
     } else {
         return (json!({"ok": false, "error": "give `source` (the whole code), `edits` ([{old, new}]), `revert: true` or `detach: true`"}), true);
     };
-    match run_code(b, ctx, &source, true) {
+    let plan = plan_of(stored(b).as_ref());
+    match run_code(b, ctx, &source, true, plan) {
         Ok(r) => {
             let feats: Vec<Value> = r.snap["features"].as_array().into_iter().flatten().map(|f| f["name"].clone()).collect();
             let mut reply = json!({"ok": true, "features": feats, "bodies": r.snap["bodies"], "volume_mm3": r.snap["volume"], "lines": source.lines().count()});
@@ -872,4 +1163,8 @@ commands: helpers, loops and variables stay in the code); any error, or a featur
 the short way to change a value; `revert: true`: run the stored code again; `detach: true`: keep the model as plain features \
 and drop the code. Edits made outside the code (the window, call_command, batch, run_script) are written back into it \
 automatically: each changed value goes to the literal that made it (through helper arguments); a value a loop makes for \
-several features can't be changed for one of them alone, and is reported with options. model_as_code returns the code.";
+several features can't be changed for one of them alone, and is reported with options (each tried first). A change in the \
+parameters table reruns the code, so what the code computes from a parameter (`L.value`) follows it. Each feature keeps its id \
+and its faces' and edges' persistent names across reruns (by the call that makes it), so drawings, mates and selections keep \
+their references. Pick edges and faces with selectors (`edgesOf`, `select`, `face`), not points: a point can miss after a \
+parameter moves the geometry. model_as_code returns the code.";
