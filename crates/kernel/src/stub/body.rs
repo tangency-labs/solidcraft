@@ -517,6 +517,15 @@ impl Body {
         refused("face normal angles")
     }
 
+    /// The angles face `face_index`'s normals make with `direction`, rounds that run a whole
+    /// turn included.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normal_angle_interval_on_rounds(&self, _face_index: usize, _direction: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face normal angles")
+    }
+
     /// Flat face `face`'s outward unit normal.
     ///
     /// # Errors
@@ -690,6 +699,15 @@ impl Body {
     /// The first point [`Body::classify_point`] refuses.
     pub fn classify_points(&self, points: &[Vec3]) -> Result<Vec<PointClass>> {
         points.iter().map(|p| self.classify_point(*p)).collect()
+    }
+
+    /// Points strictly inside its material, one under each of up to `max` faces: refused, the
+    /// stub has no kernel to step under a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
+        refused("Body::material_points")
     }
 
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the

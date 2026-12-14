@@ -1175,6 +1175,42 @@ impl HeldBody for Loopback {
         Some(self.body.face_normal_at(face, at).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
     }
 
+    fn material_sides_at(
+        &self,
+        point: [f64; 3],
+        normal: [f64; 3],
+    ) -> Option<Result<solidcraft_kernel_api::body_values::MaterialSides, BackendError>> {
+        // solidcore's sides on its own body.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.material_sides_at(v(point), v(normal)).map_err(BackendError::from))
+    }
+
+    fn fire_rays(&self, rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<solidcraft_kernel_api::HeldRayPick>, BackendError>>> {
+        // solidcore's rays at its own body; ids are its record's indices.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        let rays: Vec<(solidcore_record::Vec3, solidcore_record::Vec3)> = rays.iter().map(|&(o, d)| (v(o), v(d))).collect();
+        let id = |i: usize| i as u64;
+        Some(
+            self.body
+                .fire_rays(&rays)
+                .into_iter()
+                .map(|hit| {
+                    hit.map(|hit| {
+                        hit.map(|h| solidcraft_kernel_api::HeldRayPick {
+                            face: id(h.face),
+                            edge: h.edge.map(id),
+                            vertex: h.vertex.map(id),
+                            point: [h.point.x, h.point.y, h.point.z],
+                            normal: [h.normal.x, h.normal.y, h.normal.z],
+                            depth: h.depth,
+                        })
+                    })
+                    .map_err(BackendError::from)
+                })
+                .collect(),
+        )
+    }
+
     fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
@@ -1726,6 +1762,90 @@ mod tests {
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
         }
         assert!(normals > 0, "normals found ({normals}; {refused} refused alike)");
+    }
+
+    /// Which sides of a plane through a point enter a held body's material is its kernel's answer
+    /// ([`HeldBody::material_sides_at`]), the same as solidcore's on its own body, with no record
+    /// made: on the faces of a drilled box, in it, outside it and at the hole's wall.
+    #[test]
+    fn a_held_bodys_material_sides_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for p in
+            [Vec3::new(5.0, 15.0, 30.0), Vec3::new(5.0, 15.0, 0.0), Vec3::new(1.0, 15.0, 15.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(8.0, 5.0, 15.0)]
+        {
+            for n in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)] {
+                let want = drilled.material_sides_at(p, n).unwrap();
+                seen.insert((want.negative, want.positive));
+                assert_eq!(held.material_sides_at(p, n).unwrap(), want, "{p:?} along {n:?}");
+            }
+        }
+        assert!(seen.len() >= 3, "material on neither, one and both sides: {seen:?}");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The face nearest a point on a held body, and how far, is found from its kernel's face
+    /// distances ([`HeldBody::face_distances`]), the same as solidcore's on its own body, with no
+    /// record made: points on, near and away from the faces of a drilled box.
+    #[test]
+    fn a_held_bodys_face_at_a_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut found = 0;
+        for p in [
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(5.0, 15.0, 30.01),
+            Vec3::new(50.0, 50.0, 50.0),
+        ] {
+            for tol in [1e-3, 0.05] {
+                let want = drilled.face_and_dist_at(p, tol);
+                found += usize::from(want.is_some());
+                assert_eq!(held.face_and_dist_at(p, tol).map(|(d, f)| (d.to_bits(), f)), want.map(|(d, f)| (d.to_bits(), f)), "{p:?} within {tol}");
+            }
+        }
+        assert!(found > 0, "some faces found");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Rays fired at a held body meet it where its kernel says ([`HeldBody::fire_rays`]), the same
+    /// as solidcore's at its own body: the face, the edge or vertex passed through, the point,
+    /// normal and depth, a miss and an invalid ray's error alike, with no record made.
+    #[test]
+    fn a_held_bodys_ray_picks_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let rays = [
+            (Vec3::new(1.0, 15.0, 40.0), down),
+            (Vec3::new(5.0, 5.0, 40.0), down),
+            (Vec3::new(10.0, 20.0, 40.0), down),
+            (Vec3::new(5.0, 20.0, 40.0), down),
+            (Vec3::new(-5.0, 5.0, 15.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
+        ];
+        let want = drilled.fire_rays(&rays);
+        let got = held.fire_rays(&rays);
+        assert_eq!(got.len(), want.len());
+        let (mut hits, mut through) = (0, 0);
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            match (got, want) {
+                (Ok(got), Ok(want)) => {
+                    hits += usize::from(want.is_some());
+                    through += usize::from(want.is_some_and(|w| w.edge.is_some() || w.vertex.is_some()));
+                    assert_eq!(got, want, "ray {i}");
+                }
+                (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string(), "ray {i}"),
+                _ => panic!("ray {i}: held {got:?}, solidcore {want:?}"),
+            }
+        }
+        assert!(hits >= 3 && through >= 1, "faces met ({hits}), an edge or a vertex passed through ({through})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
