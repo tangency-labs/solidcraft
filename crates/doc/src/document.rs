@@ -7857,6 +7857,7 @@ impl Document {
             marker,
             next_id,
             reserved_body_names,
+            first_box_picks,
             deleted_feature_names,
             components,
             next_component_color_index,
@@ -7875,6 +7876,7 @@ impl Document {
             point_clouds,
             param_comments,
             materials,
+            file_materials,
             print_faces,
             plugin_screens,
             collision_shapes,
@@ -7939,6 +7941,7 @@ impl Document {
             && *certify_geometry == other.certify_geometry
             && *kernel == other.kernel
             && *reserved_body_names == other.reserved_body_names
+            && *first_box_picks == other.first_box_picks
             && *deleted_feature_names == other.deleted_feature_names
             && *next_component_color_index == other.next_component_color_index
             && *sheet == other.sheet
@@ -7953,6 +7956,7 @@ impl Document {
             && *point_clouds == other.point_clouds
             && *param_comments == other.param_comments
             && *materials == other.materials
+            && *file_materials == other.file_materials
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes
