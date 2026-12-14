@@ -1142,7 +1142,10 @@ impl<'d> NetSurface<'d> {
                     return Err(refused("a definition's face in use"));
                 };
                 let smooth = crate::blend::fillet_section::definition_box::leader_continuous_over(
-                    &face, w0.x.lo, w0.x.hi, w0.y.lo, w0.y.hi, 2,
+                    &face,
+                    n,
+                    [w0.x.lo, w0.x.hi, w0.y.lo, w0.y.hi],
+                    2,
                 )
                 .unwrap_or(false);
                 if !smooth {

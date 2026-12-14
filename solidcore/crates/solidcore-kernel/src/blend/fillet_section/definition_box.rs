@@ -45,14 +45,14 @@
 
 use super::certificate::{
     every_crossing_face_held, feet_cross_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using,
-    is_foot_past_domain_end, knot_cuts, no_part_of_the_box, partials_hull, Enclosure,
-    EndContinuation, NurbsCurve, SpanAt,
+    is_foot_past_domain_end, knot_cuts, no_part_of_the_box, onto_leader_ends, partials_hull,
+    Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
 use super::interval::{cmax, cmin, Ivl};
 use super::series::{Trunc, MAX_S, V3};
-use super::station::{as_b_spline, gn_solve_station, smax, Nurbs, Partials};
+use super::station::{as_b_spline, gn_solve_station, knot, smax, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -488,6 +488,67 @@ pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
     out
 }
 
+/// Not upstream (#20432): the box `[ua, ub] x [va, vb]` cut to the net's knots in each
+/// direction where it overlaps them. The face is the net's domain mapped onto the definition, so
+/// a probe box around a point on the net's edge reaches past it (by 2e-12 on `wr698`'s chamfer)
+/// into definition that is not the face: there, the chamfer's net ends on an inner knot of its
+/// leader where the leader is only `C^0`, and the uncut box crossed it and was refused. The cut
+/// box holds every point of the face the whole box does. A side wholly past the knots is left as
+/// it is, for the knots' check to refuse.
+pub(crate) fn onto_net(net: &Nurbs, [ua, ub, va, vb]: [f64; 4]) -> [f64; 4] {
+    let cut = |lo: f64, hi: f64, knots: &[f64], p: usize, n: usize| {
+        let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+        if hi < first || lo > last {
+            (lo, hi)
+        } else {
+            (lo.max(first), hi.min(last))
+        }
+    };
+    let (ua, ub) = cut(ua, ub, &net.u, net.p, net.nu);
+    let (va, vb) = cut(va, vb, &net.v, net.q, net.nv);
+    [ua, ub, va, vb]
+}
+
+/// Not upstream (#20432): the box `[ua, ub] x [va, vb]` of the net's `(u, v)`, cut to the net
+/// ([`onto_net`]), in the definition's `(s, t)`; where the box ends at the net's end along `s`
+/// and that end is a station on a leader knot, rounded past it (by 2 ulp on `wr698`'s chamfer,
+/// whose net ends at an inner `C^0` knot of its leader), `s` ends on that knot. The face has no
+/// point past its end station, so the box keeps every point of the face; a box that ends
+/// anywhere else is left as `box_st` gives it.
+fn net_box_st(
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+) -> Result<(Ivl, Ivl)> {
+    let [ua, ub, va, vb] = onto_net(net, [ua, ub, va, vb]);
+    let (mut s, t) = box_st(d, ua, ub, va, vb)?;
+    let (lo, hi, knots, p, n) = if d.swapped {
+        (va, vb, &net.v, net.q, net.nv)
+    } else {
+        (ua, ub, &net.u, net.p, net.nu)
+    };
+    let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+    // the end of s each net end maps to (the map's slope may reverse s)
+    let at_net_end = if d.b[0] < 0.0 {
+        (hi == last, lo == first)
+    } else {
+        (lo == first, hi == last)
+    };
+    let near = |x: f64, k: f64| (x - k).abs() <= 8.0 * f64::EPSILON * (1.0 + k.abs());
+    for &k in &d.leader.u {
+        if at_net_end.0 && near(s.lo, k) && s.lo < k && k <= s.hi {
+            s = Ivl::new(k, s.hi);
+        }
+        if at_net_end.1 && near(s.hi, k) && s.lo <= k && k < s.hi {
+            s = Ivl::new(s.lo, k);
+        }
+    }
+    Ok((s, t))
+}
+
 /// The box `[ua, ub] x [va, vb]` of the definition's `(u, v)` in its `(s, t)`.
 fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl, Ivl)> {
     let (ps, pt) = if d.swapped {
@@ -512,6 +573,7 @@ fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl,
 /// that of one polynomial piece of the leader, exact (#2570).
 fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
     let l = &d.leader;
+    let s = onto_leader_ends(l, s);
     Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, 0)?
         .into_iter()
         .map(|(a, b, k)| (Ivl::new(a, b), k))
@@ -529,14 +591,13 @@ fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
 /// Those of the box's `(s, t)`.
 pub(crate) fn leader_continuous_over(
     d: &GnDefFace<'_>,
-    ua: f64,
-    ub: f64,
-    va: f64,
-    vb: f64,
+    net: &Nurbs,
+    [ua, ub, va, vb]: [f64; 4],
     continuity: usize,
 ) -> Result<bool> {
-    let (s, _) = box_st(d, ua, ub, va, vb)?;
+    let (s, _) = net_box_st(d, net, ua, ub, va, vb)?;
     let l = &d.leader;
+    let s = onto_leader_ends(l, s);
     Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, continuity).is_ok())
 }
 
@@ -573,7 +634,7 @@ pub fn definition_partials_naive(
     lk: usize,
 ) -> Result<Partials<Ivl>> {
     let kk = if d.swapped { kv } else { ku };
-    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let (s, t) = net_box_st(d, net, ua, ub, va, vb)?;
     let mut out: Option<Partials<Ivl>> = None;
     for (part, leader) in leader_parts(d, s)? {
         let (p, _, _) = partials_on(k, d, net, kk, part, leader, t, lk, lk)?;
@@ -1055,7 +1116,8 @@ pub(crate) fn definition_partials_over_box_centred(
         ));
     }
     let kk = if d.swapped { kv } else { ku };
-    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let (s, t) = net_box_st(d, net, ua, ub, va, vb)?;
+    let [ua, ub, va, vb] = onto_net(net, [ua, ub, va, vb]);
     let parts = leader_parts(d, s)?;
     let single_mid = (parts.len() == 1).then_some((0.5 * (ua + ub), 0.5 * (va + vb)));
     let mut out: Option<Partials<Ivl>> = None;
