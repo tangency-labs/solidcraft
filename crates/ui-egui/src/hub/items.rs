@@ -279,7 +279,9 @@ fn clicks(hub: &HubState, response: &Response, node: &Node, face: &Face) -> Opti
 
 /// The button at the end of a design's row that opens the design's card.
 fn arrow(hub: &mut HubState, ui: &mut Ui, item: Rect, rect: Rect, node: &Node) -> Option<Act> {
-    let response = ui_kit::icon_button_at(ui, rect, "chevron", tr!("hub.details"));
+    // The kit's disclosure: right while the card is closed, down while it is open.
+    let open = hub.details.as_ref().is_some_and(|d| d.node == node.id);
+    let response = ui.push_id(("hub_details", node.id), |ui| ui_kit::disclosure_button_at(ui, rect, open, &tr!("hub.details"))).inner;
     crate::scenario::publish_target(&format!("hub:more:{}", node.name), rect);
     // The click that closes the card is the button's: the card is not drawn to take it as well.
     if response.clicked() { Some(Act::Details(node.id)) } else { details::show(hub, &response, item, node) }

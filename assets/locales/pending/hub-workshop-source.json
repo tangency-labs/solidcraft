@@ -3,5 +3,40 @@
     "hub.workshop_libraries": "Parts libraries",
     "hub.workshop_models": "Models",
     "hub.workshop_no_service": "The Workshop can't be reached from this build."
+  },
+  "ar": {
+    "hub.workshop_libraries": "مكتبات الأجزاء",
+    "hub.workshop_models": "النماذج",
+    "hub.workshop_no_service": "لا يمكن الوصول إلى Workshop من هذا الإصدار."
+  },
+  "de": {
+    "hub.workshop_libraries": "Teilebibliotheken",
+    "hub.workshop_models": "Modelle",
+    "hub.workshop_no_service": "Der Workshop ist aus dieser Version nicht erreichbar."
+  },
+  "he": {
+    "hub.workshop_libraries": "ספריות חלקים",
+    "hub.workshop_models": "מודלים",
+    "hub.workshop_no_service": "אי אפשר להגיע ל-Workshop מהגרסה הזו."
+  },
+  "ja": {
+    "hub.workshop_libraries": "パーツライブラリ",
+    "hub.workshop_models": "モデル",
+    "hub.workshop_no_service": "このビルドでは Workshop に接続できません"
+  },
+  "ko": {
+    "hub.workshop_libraries": "파트 라이브러리",
+    "hub.workshop_models": "모델",
+    "hub.workshop_no_service": "이 빌드에서는 Workshop에 연결할 수 없습니다"
+  },
+  "vi": {
+    "hub.workshop_libraries": "Thư viện chi tiết",
+    "hub.workshop_models": "Mô hình",
+    "hub.workshop_no_service": "Không thể kết nối tới Workshop từ bản dựng này."
+  },
+  "zh": {
+    "hub.workshop_libraries": "零件库",
+    "hub.workshop_models": "模型",
+    "hub.workshop_no_service": "此版本无法连接到 Workshop"
   }
 }

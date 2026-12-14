@@ -443,9 +443,6 @@ undo	false
 unfold	false
 unisolate	false
 update	false
-view_compact	false
-view_list	false
-view_tree	false
 warning	false
 web	false
 wedge	false

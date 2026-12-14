@@ -6046,7 +6046,10 @@ mod tests {
         assert_eq!(projects[0].setting("path"), "/data/libs/Fasteners");
         assert!(app.preferences.library_folder.is_empty());
         let written = app.prefs();
-        assert!(!written.contains("\"library_"), "no library key is written back: {written}");
+        // `library_places` and `my_library_folder` are the engine's library places (#12982), not the panel's.
+        for key in ["library_folder", "library_sort", "library_subfolder"] {
+            assert!(!written.contains(&format!("\"{key}\"")), "{key} is not written back: {written}");
+        }
         // Loading what was written again adds nothing; the same folder already there is not repeated.
         let mut again = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         again.load_prefs(&written);

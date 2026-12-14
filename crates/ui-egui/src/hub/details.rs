@@ -97,7 +97,7 @@ fn head(ui: &Ui, rect: Rect, node: &Node) {
     let t = Tokens::get();
     let inner = rect.shrink2(vec2(t.space_14, t.space_12));
     let line = |top: f32, height: f32| Rect::from_min_size(inner.min + vec2(0.0, top), vec2(inner.width(), height));
-    ui_kit::paint_text(ui, line(0.0, 22.0), &node.name, ui_kit::type_face::semibold(t.font_heading + 2.0), t.text, false);
+    ui_kit::paint_text(ui, line(0.0, 22.0), &node.name, ui_kit::type_face::semibold(t.font_subtitle), t.text, false);
     let kind = line(24.0, 18.0);
     let icon = Rect::from_center_size(pos2(kind.left() + 7.0, kind.center().y), egui::Vec2::splat(14.0));
     crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
