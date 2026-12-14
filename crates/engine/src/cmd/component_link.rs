@@ -1787,6 +1787,12 @@ struct SelectedConfiguration {
     parameters: Option<&'static LinkParameters>,
 }
 
+/// Why the row a link selected no longer matches its source: the source deleted the row (nothing
+/// has its id), or another row now has that id (a row made again after an undo).
+fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
+    if doc.configs.rows.iter().any(|r| r.id == row) { "was replaced" } else { "was deleted from the source design" }
+}
+
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     let parameters = LinkParameters::intern(&link.parameters);
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
@@ -2851,7 +2857,8 @@ fn evaluate_parsed_design(
         && let Some(row) = selected.row
         && doc.configs.row_identity(row) != selected.identity
     {
-        return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
+        let why = configuration_mismatch(&doc, row);
+        return Err(EngineError::Other(format!("{shown}: configuration `{row}` {why}; select a configuration again")));
     }
     let has_own_links = !doc.links.is_empty();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
@@ -4829,9 +4836,22 @@ pub(crate) fn kept_occurrence_refusal(s: &Session, occurrence: u64) -> Option<St
     ))
 }
 
+/// What a refused command wanted of a linked subassembly's own joint ([`linked_joint_refusal`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkedJointAsk {
+    /// Its limits or its definition changed.
+    Change,
+    /// The joint gone.
+    Delete,
+}
+
 /// Why joint `joint` can't be deleted or changed here: a flexible occurrence of a linked
 /// subassembly has it from its linked design. `None` for any other joint.
-pub(crate) fn linked_joint_refusal(s: &Session, joint: u64) -> Option<String> {
+///
+/// The way out it names is the one that does what was asked (#31970): a change is made in the
+/// linked design and brought back with Update Links. Making the occurrence rigid takes that
+/// occurrence's joints out of this assembly, so it is offered only to a delete, and says so.
+pub(crate) fn linked_joint_refusal(s: &Session, joint: u64, ask: LinkedJointAsk) -> Option<String> {
     let (top, _) = s
         .doc
         .links
@@ -4839,7 +4859,17 @@ pub(crate) fn linked_joint_refusal(s: &Session, joint: u64) -> Option<String> {
         .find(|(_, link)| link.tree.as_ref().is_some_and(|tree| tree.flexible.values().any(|joints| joints.values().any(|j| *j == joint))))?;
     let top = s.doc.components.iter().find(|c| c.id == *top).map(|c| c.name.clone()).unwrap_or_default();
     let name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.name.clone()).unwrap_or_default();
-    Some(format!("joint {name} is the linked subassembly {top}'s own: change it in that design, or make the occurrence rigid (component.link_mode)"))
+    Some(match ask {
+        LinkedJointAsk::Change => {
+            format!(
+                "joint {name} is the linked subassembly {top}'s own: change it in that design (Open Linked Design), then use Update Links (component.update_links)"
+            )
+        }
+        LinkedJointAsk::Delete => format!(
+            "joint {name} is the linked subassembly {top}'s own: delete it in that design (Open Linked Design), then use Update Links (component.update_links); \
+             or make the occurrence rigid (component.link_mode), which takes that occurrence's joints from the linked design out of this assembly"
+        ),
+    })
 }
 
 /// Why a motion link between joints `a` and `b` can't be made, changed or deleted here: both
