@@ -166,6 +166,29 @@ fn a_joint_no_longer_found_has_no_tie() {
     assert_eq!(weld_tie(&settings, &[("base", &base)]).unwrap(), None);
 }
 
+/// pg2, 14 Dec: a V butt on a backing strip may stand open up to 22 mm (AWS D1.1:2000 Figure 3.4,
+/// B-U2-S), past the usual 5 mm reach: 12 mm open, its symbol is still tied to the joint. With no
+/// strip (4 mm allowed, ISO 9692-1:2004 Table 1 ref. 1.3) the same joint has none.
+#[test]
+fn a_butt_on_a_backing_strip_open_past_5_mm_keeps_its_symbol() {
+    let (left, right) = (cuboid([-40.0, -8.0, 0.0], [-6.0, 0.0, 120.0]), cuboid([6.0, -8.0, 0.0], [40.0, 0.0, 120.0]));
+    let up = [0.0, 1.0, 0.0];
+    let groove = vec![
+        pick(None, Some([-20.0, 0.0, 60.0]), Some("left"), Some(face(&left, up))),
+        pick(None, Some([20.0, 0.0, 60.0]), Some("right"), Some(face(&right, up))),
+    ];
+    let butt = |root: &str| WeldSettings {
+        weld_type: "butt".into(),
+        groove: "v".into(),
+        root: root.into(),
+        picks: [("groove".to_owned(), groove.clone())].into_iter().collect(),
+        ..Default::default()
+    };
+    let tie = |s: &WeldSettings| weld_tie(s, &[("left", &left), ("right", &right)]).unwrap();
+    assert!(tie(&butt("backing_permanent")).is_some(), "on a strip");
+    assert_eq!(tie(&butt("as_welded")), None, "no strip");
+}
+
 #[test]
 fn a_spot_s_symbol_sits_at_its_saved_point_not_at_its_sheet_pick() {
     let spot = |picks: Vec<(&str, WeldPick)>| WeldSettings {
