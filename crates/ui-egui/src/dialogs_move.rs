@@ -1164,7 +1164,8 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
         }
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point))
+            .or_else(|| feature.is_none().then(|| app.session.origin_point(name)).flatten()),
         _ => None,
     }
 }

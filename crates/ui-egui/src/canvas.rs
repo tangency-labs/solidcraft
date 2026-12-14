@@ -4019,7 +4019,8 @@ fn angle_pivot_point(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
             .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
-            .map(|(_, _, p)| p),
+            .map(|(_, _, p)| p)
+            .or_else(|| feature.is_none().then(|| app.session.origin_point(name)).flatten()),
         _ => None,
     }
 }

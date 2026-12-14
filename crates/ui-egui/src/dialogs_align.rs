@@ -112,6 +112,11 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
                 p[key] = json!("origin")
             }
             (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
+            (Some(Sel::ConstructionPoint { name, feature }), _) => {
+                let point = crate::dialogs::point_of_pick(s, name, *feature)
+                    .ok_or("pick faces, edges, vertices, planes, construction points or sketch points")?;
+                p[key] = pt(point);
+            }
             // A plane stays a plane, so the bodies follow it when it moves.
             (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
             _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),

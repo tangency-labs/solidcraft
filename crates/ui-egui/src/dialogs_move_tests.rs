@@ -270,6 +270,53 @@ fn point_to_point_takes_the_origin_point() {
     assert_eq!(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), -hi, "the corner goes onto the origin");
 }
 
+/// #32392: Point-to-Point Move and Align both resolve another component's origin point
+/// (`Sel::ConstructionPoint { name: "o:<occ>/origin/O", feature: None }`) so moving or aligning
+/// a component to another component's origin enables OK and translates onto that origin.
+#[test]
+fn point_to_point_and_align_move_a_component_to_another_components_origin() {
+    let mut h = crate::scenario::Harness::new();
+    let occ_a = h.app.run("component.create", json!({"name": "CompA", "parent": "root", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occ_a, "translate": [40, 25, 10]})).unwrap();
+    let occ_b = h.app.run("component.create", json!({"name": "CompB", "parent": "root", "activate": true, "grounded": false})).unwrap()["occurrence"]
+        .as_u64()
+        .unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+
+    let origin_a = Sel::ConstructionPoint { name: format!("o:{occ_a}/origin/O"), feature: None };
+    let corner_b = Sel::Vertex { body: "CompB:1/Body1".into(), point: Vec3::new(10.0, 10.0, 10.0) };
+
+    // 1. Move -> Point-to-Point: move CompB from its corner to CompA's origin.
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        set_object(d, OBJECT_COMPONENTS);
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Occurrence { path: vec![occ_b] }];
+        d.inputs[1].items = vec![corner_b.clone()];
+        d.inputs[2].items = vec![origin_a.clone()];
+    }
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).expect("Move Point-to-Point to component origin must produce a move command");
+    assert_eq!(cmds[0].0, "occurrence.move");
+    let translate: [String; 3] = serde_json::from_value(cmds[0].1["translate"].clone()).unwrap();
+    let delta = Vec3::from(translate.map(|s| len(&h.app, &s).unwrap()));
+    assert!((delta - Vec3::new(30.0, 15.0, 0.0)).len() < 1e-6, "translation delta [30, 15, 0], got {delta:?}");
+
+    // 2. Align (Components): align CompB from its corner to CompA's origin.
+    let mut align = Dialog::for_command(&h.app, "occurrence.align").unwrap();
+    assert!(crate::dialogs::fits(align.inputs[2].accept, &origin_a), "Align To input must accept component origin");
+    align.inputs[0].items = vec![Sel::Occurrence { path: vec![occ_b] }];
+    align.inputs[1].items = vec![corner_b];
+    align.inputs[2].items = vec![origin_a];
+    let align_cmds = crate::dialogs::apply_commands(&h.app, &align).expect("Align to component origin must produce an align command");
+    assert_eq!(align_cmds[0].0, "occurrence.align");
+    assert_eq!(align_cmds[0].1["to"], json!([40.0, 25.0, 10.0]));
+}
+
 #[test]
 fn point_placement_picks_planar_spatial_and_construction_points() {
     let mut h = crate::scenario::Harness::new();

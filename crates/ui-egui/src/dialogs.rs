@@ -241,7 +241,8 @@ const PROJECT_GEOMETRY: Accept = EDGES
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
-const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
+const ALIGN_PICKS: Accept =
+    FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | selection::CONSTRUCTION_POINTS | CURVES;
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
@@ -1628,7 +1629,11 @@ impl Dialog {
                 let picked = !s.selection.is_empty();
                 let objects_tip = crate::dialogs_align::objects_tip(components);
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                let picks = if components {
+                    FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::CONSTRUCTION_POINTS
+                } else {
+                    ALIGN_PICKS
+                };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
                 // so a click on a face takes the face (flush and facing), not a snap point near it.
                 let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
@@ -6624,7 +6629,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
@@ -8977,10 +8982,16 @@ fn shown_origin_plane_for(app: &SolveApp, name: &str, component: u64) -> Option<
 
 /// The world place of a construction point by name, where it is shown.
 fn point_by_name(s: &Session, name: &str) -> Option<Vec3> {
-    crate::open_meshing::session_world(s).construct.iter().find(|c| c.name == name).and_then(|c| match &c.geom {
-        solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
-        _ => None,
-    })
+    crate::open_meshing::session_world(s)
+        .construct
+        .iter()
+        .find(|c| c.name == name)
+        .and_then(|c| match &c.geom {
+            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
+            _ => None,
+        })
+        .or_else(|| solidcraft_engine::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p))
+        .or_else(|| if s.doc.find_feature(name).is_none() { s.origin_point(name) } else { None })
 }
 
 /// The world plane of an origin plane or a construction plane by name, where it is shown.
