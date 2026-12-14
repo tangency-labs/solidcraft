@@ -212,6 +212,134 @@ pub fn plan(
     picked: &[EdgeId],
     tangent: f64,
 ) -> Result<Option<PinchedWall>> {
+    plan_with(k, b, picked, tangent, |k, b, v, first, second| {
+        let Some(on_wall) = pinched_at(k, b, v, first, second, tangent)? else {
+            return Ok(false);
+        };
+        // the picked edges convex, and the ridge standing on the wall (its faces' edges with
+        // the wall concave); convexity may give the edges their UV trims: on a copy
+        b.with_rollback_untouched(
+            |copy| {
+                for e in [first, second] {
+                    if is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                for &e in &on_wall {
+                    if !is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+            |_| false,
+        )
+    })
+}
+
+/// (tangency-labs/solidcore#3314) The vertices of the edges `picked` where two of them run on
+/// into each other and their rounds would meet in a step ([`run_on_at`]), and the turn each
+/// picked edge is built in: the same two turns as [`plan`]'s, split at those vertices. Each
+/// side alone ends there as the End of one edge does, on the face across the vertex.
+///
+/// # Errors
+/// Cancellation, and failures reading the B-rep or classifying an edge's convexity.
+pub fn plan_run_on(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    tangent: f64,
+) -> Result<Option<PinchedWall>> {
+    plan_with(k, b, picked, tangent, |k, b, v, first, second| {
+        if !run_on_at(k, b, v, first, second, tangent)? {
+            return Ok(false);
+        }
+        b.with_rollback_untouched(
+            |copy| {
+                for e in [first, second] {
+                    if is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+            |_| false,
+        )
+    })
+}
+
+/// Whether `v` is a vertex of four edges where the picked edges `first` and `second` run on
+/// into each other (#3314): they share one face `F`, their other faces differ (a plane and an
+/// earlier round tangent to it), and the two edges not picked lie off `F`, one on each of those
+/// faces, and share a face across the vertex (the end face `E`). Rounded together the two
+/// rounds would meet in a step on `F`; each alone ends at `v` on `E`.
+fn run_on_at(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    first: EdgeId,
+    second: EdgeId,
+    tangent: f64,
+) -> Result<bool> {
+    let edges = vertex::edges(b, v, None)?;
+    if edges.len() != 4 {
+        return Ok(false);
+    }
+    let (Some(fa), Some(fb)) = (two_faces(b, first)?, two_faces(b, second)?) else {
+        return Ok(false);
+    };
+    let Some(&shared) = fa.iter().find(|f| fb.contains(f)) else {
+        return Ok(false);
+    };
+    let other = |faces: [FaceId; 2]| {
+        if faces[0] == shared {
+            faces[1]
+        } else {
+            faces[0]
+        }
+    };
+    let (w1, w2) = (other(fa), other(fb));
+    if w1 == w2 || fb.contains(&w1) {
+        return Ok(false);
+    }
+    let mut rest = Vec::new();
+    for &e in &edges {
+        if e == first || e == second {
+            continue;
+        }
+        let Some(faces) = two_faces(b, e)? else {
+            return Ok(false);
+        };
+        if faces.contains(&shared) {
+            return Ok(false);
+        }
+        rest.push(faces);
+    }
+    let [r1, r2] = rest[..] else {
+        return Ok(false);
+    };
+    let ends = |r: [FaceId; 2], w: FaceId| r.contains(&w);
+    let across = (ends(r1, w1) && ends(r2, w2)) || (ends(r1, w2) && ends(r2, w1));
+    let end_face = r1.iter().any(|f| r2.contains(f) && *f != w1 && *f != w2);
+    if !(across && end_face) {
+        return Ok(false);
+    }
+    let (Some(d1), Some(d2)) = (leaving(k, b, first, v)?, leaving(k, b, second, v)?) else {
+        return Ok(false);
+    };
+    Ok(angle(d1, -d2) < tangent)
+}
+
+/// The vertices of the edges `picked` that `at` plans (it is given the vertex and the two
+/// picked edges that end there), and the turn each picked edge is built in: the chains
+/// coloured over the planned vertices (module docs, "The turns").
+fn plan_with(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    tangent: f64,
+    mut at: impl FnMut(&Kernel, &mut Brep, VertexId, EdgeId, EdgeId) -> Result<bool>,
+) -> Result<Option<PinchedWall>> {
     k.check_cancelled(OP)?;
     if picked.len() < 2 || !(tangent > 0.0 && tangent < std::f64::consts::FRAC_PI_2) {
         return Ok(None);
@@ -240,28 +368,7 @@ pub fn plan(
         let (Some(&first), Some(&second)) = (picked.get(i), picked.get(j)) else {
             continue;
         };
-        let Some(on_wall) = pinched_at(k, b, *v, first, second, tangent)? else {
-            continue;
-        };
-        // the picked edges convex, and the ridge standing on the wall (its faces' edges with
-        // the wall concave); convexity may give the edges their UV trims: on a copy
-        let ridge = b.with_rollback_untouched(
-            |copy| {
-                for e in [first, second] {
-                    if is_concave_edge(k, copy, e)? {
-                        return Ok(false);
-                    }
-                }
-                for &e in &on_wall {
-                    if !is_concave_edge(k, copy, e)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            },
-            |_| false,
-        )?;
-        if ridge {
+        if at(k, b, *v, first, second)? {
             pinches.push(Pinch {
                 vertex: *v,
                 at: vertex::point(b, *v)?,

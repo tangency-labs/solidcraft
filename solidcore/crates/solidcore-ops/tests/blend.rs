@@ -25724,3 +25724,58 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.join("\n")
     );
 }
+
+/// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
+/// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
+/// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on
+/// tangentially into the bottom edge of the 30 mm round at x = 40 and x = 60: four edges meet
+/// there, the two picked running on into each other, and rounded together their rounds would
+/// meet in a step on the bottom face, which no corner builds (`EndFaceMitreRailsRunOn`, the
+/// refusal on main). Built in two turns (the middle and the outer sides), each ending at the
+/// vertex, it is one valid solid whose volume is the closed form's: the plane/plane round
+/// `(1 - pi/4) r^2` per mm on the 80 mm outside the slot, and on the 20 mm under it the
+/// section between the bottom, the 30 mm circle and a 5 mm circle tangent to both, worked
+/// out exactly (the ball's arc there turns back past its foot, so its inside is taken off).
+#[test]
+fn a_round_running_on_into_an_earlier_round_builds_in_turns() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let block = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+    let slot = make_box([40.0, -10.0, 30.0], [20.0, 60.0, 20.0]).unwrap();
+    let body = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+    blend(
+        &body,
+        Blend::Round,
+        &[edge_at(&body, [50.0, 0.0, 30.0])],
+        &[30.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let before = body.volume(1e-12).unwrap();
+    let edges = [[20.0, 0.0, 0.0], [50.0, 0.0, 0.0], [80.0, 0.0, 0.0]].map(|p| edge_at(&body, p));
+    let made = blend(&body, Blend::Round, &edges, &[5.0; 3], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("the run-on round is refused: {e:?}"));
+    assert_eq!(made.dropped, [false; 3]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // the closed form: under the slot, the 30 mm circle centred (y 30, z 0), a 5 mm ball on
+    // the bottom tangent to it inside, its centre at y = 30 - sqrt(25^2 - 5^2)
+    let (big, r) = (30.0_f64, 5.0_f64);
+    let yc = big - ((big - r).powi(2) - r * r).sqrt();
+    let yt = big + (yc - big) * big / (big - r);
+    let area = |u: f64, a: f64| (u * (a * a - u * u).sqrt() + a * a * (u / a).asin()) / 2.0;
+    let under_circle = area(yt - big, big) - area(-big, big);
+    let under_ball = r * (yc - yt) - (area(0.0, r) - area(yt - yc, r));
+    let ball_inside = 2.0 * (area(yt - yc, r) - area(-r, r));
+    let section = under_circle + under_ball - ball_inside;
+    let removed = 20.0 * section + 80.0 * (1.0 - PI / 4.0) * r * r;
+    let after = body.volume(1e-12).unwrap();
+    assert!(
+        rel(after, before - removed) < 1e-9,
+        "removed {} for {removed}",
+        before - after
+    );
+}
