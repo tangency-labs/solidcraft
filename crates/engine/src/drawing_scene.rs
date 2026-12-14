@@ -2905,6 +2905,9 @@ struct Assembly {
     /// Each manual centre mark and centre line that joined, with its ends.
     centres: Vec<CentreState>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
+    /// For each centre annotation a dimension measures, by id, the places of that dimension's lines
+    /// and boxes among [`Assembly::gap_obstacles`]: they never break it.
+    gap_spares: BTreeMap<u64, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>>,
     /// How far each centre annotation breaks each side of a dimension's line or text it crosses: the
     /// drawing's centre style's break, set before [`Assembly::add_centre_annotations`].
     centre_break_mm: f64,
@@ -2964,6 +2967,7 @@ impl Assembly {
                         drawn = true;
                         self.beside.entry(one.view).or_default().push(Aabb2 { min: bounds_mm.min - centre, max: bounds_mm.max - centre });
                         if one.kind == ObjectKind::Dimension {
+                            let (lines, boxes) = (self.gap_obstacles.lines.len(), self.gap_obstacles.boxes.len());
                             for points in &one.layout.painted_dimension_lines {
                                 self.gap_obstacles.lines.extend(points.windows(2).filter_map(|p| {
                                     let (a, b) = (*p.first()?, *p.get(1)?);
@@ -2971,6 +2975,10 @@ impl Assembly {
                                 }));
                             }
                             self.gap_obstacles.boxes.extend(one.layout.text_boxes.iter().map(|corners| corners.map(|p| p + centre)));
+                            let own = (lines..self.gap_obstacles.lines.len(), boxes..self.gap_obstacles.boxes.len());
+                            for &annotation in &one.layout.measures {
+                                self.gap_spares.entry(annotation).or_default().push(own.clone());
+                            }
                         }
                         self.objects.extend(SheetObject::on_paper(one.dimension, one.kind, bounds_mm, None).map(banded(DrawnFor::View)));
                     }
@@ -3030,8 +3038,11 @@ impl Assembly {
             return;
         }
         let obstacles = std::mem::take(&mut self.gap_obstacles);
+        let spares = std::mem::take(&mut self.gap_spares);
         let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, self.centre_break_mm);
         for mark in marks {
+            // A dimension never breaks the centre annotation it measures.
+            gaps.spare(spares.get(&mark.object).into_iter().flatten().cloned());
             self.add_centre_annotation(mark, &mut gaps);
         }
     }
@@ -3403,6 +3414,7 @@ fn assemble<D: Borrow<Drawn>>(
         annotation_failures: Vec::new(),
         centres: Vec::new(),
         gap_obstacles: Default::default(),
+        gap_spares: BTreeMap::new(),
         centre_break_mm: solidcraft_doc::drawing::centre_mark::CentreStyle::DEFAULT.break_mm,
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();

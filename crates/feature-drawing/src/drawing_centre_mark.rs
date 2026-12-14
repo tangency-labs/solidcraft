@@ -3,6 +3,7 @@
 //! reference resolution and gaps against other annotations belong to the scene builder.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use cad_geom::circle_points::{cross_turn, gapped_cross, radial_through, turned_about};
 use cad_values::{Seg2, Vec2, Vec3};
@@ -179,12 +180,27 @@ pub struct GapCutter<'a> {
     index: Result<(Bvh, Vec<Aabb3>), Invalid>,
     margin: f64,
     remaining: usize,
+    /// The obstacles [`Self::spare`] leaves out of the next strokes, by their places among the lines
+    /// then the boxes.
+    spared: Vec<Range<usize>>,
 }
 
 impl<'a> GapCutter<'a> {
     /// Prepare the paper bounds. Malformed obstacles are refused even if they lie far from a stroke.
     pub fn new(obstacles: &'a GapObstacles, margin: f64) -> Self {
-        Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK }
+        Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK, spared: Vec::new() }
+    }
+
+    /// Leave the obstacles at `spared`, each a range of lines and one of boxes by their places in
+    /// [`GapObstacles`], out of every stroke cut until the next call: a dimension never breaks the
+    /// centre annotation it measures.
+    pub fn spare(&mut self, spared: impl IntoIterator<Item = (Range<usize>, Range<usize>)>) {
+        let lines = self.obstacles.lines.len();
+        self.spared.clear();
+        for (line, boxes) in spared {
+            self.spared.push(line);
+            self.spared.push(boxes.start.saturating_add(lines)..boxes.end.saturating_add(lines));
+        }
     }
 
     /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
@@ -222,12 +238,14 @@ impl<'a> GapCutter<'a> {
             remaining.set(left);
             left.is_some()
         };
+        let spared = &self.spared;
         let mut nearby = Vec::new();
         tree.visit(
             |node| remaining.get().is_some() && node.meets(&stroke),
             |id| {
                 let id = id as usize;
-                if spend() && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
+                let kept = !spared.iter().any(|range| range.contains(&id));
+                if spend() && kept && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
                     nearby.push(id);
                 }
             },

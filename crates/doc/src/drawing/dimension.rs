@@ -472,6 +472,13 @@ impl AngleLine {
             AngleLine::Line(_) => None,
         }
     }
+    /// The centre annotation it lies on, by id: a centre line, or a radius's pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            AngleLine::Line(id) | AngleLine::Radius { circle: id, .. } => Some(*id),
+            AngleLine::Edge(_) => None,
+        }
+    }
 }
 
 /// Whether an angle between `a` and `b` is at a pitch circle's centre, between two of its radii,
@@ -519,6 +526,13 @@ impl CentreEnd {
             CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => Vec::new(),
         }
     }
+    /// The centre annotation it is, by id: a mark, a line (or one of its ends) or a pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            CentreEnd::Mark(id) | CentreEnd::LineEnd { line: id, .. } | CentreEnd::Line(id) | CentreEnd::Circle(id) => Some(*id),
+            CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
 }
 
 /// The rule of a dimension between centres beyond a linear one's: to a line it is measured square to
@@ -555,6 +569,26 @@ impl DimensionKind {
     /// The occurrence path of each model reference it measures, in its order.
     pub fn paths(&self) -> Vec<&[u64]> {
         self.references().into_iter().map(Reference::path).collect()
+    }
+    /// The drawing's centre annotations it measures, by id: what its lines and text never break.
+    pub fn centre_annotations(&self) -> Vec<u64> {
+        match self {
+            DimensionKind::Pitch { circle, .. } => vec![*circle],
+            DimensionKind::Centres { a, b, .. } => [a, b].into_iter().filter_map(CentreEnd::annotation).collect(),
+            DimensionKind::CentreAngle { a, b, .. } => [a, b].into_iter().filter_map(AngleLine::annotation).collect(),
+            DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Angle { .. }
+            | DimensionKind::Radial { .. }
+            | DimensionKind::Chain { .. }
+            | DimensionKind::Baseline { .. }
+            | DimensionKind::Ordinate { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Sphere { .. }
+            | DimensionKind::Cone { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Faces { .. } => Vec::new(),
+        }
     }
 
     /// Whether it reads an angle, as its label says: between two edges, or a cone's.
