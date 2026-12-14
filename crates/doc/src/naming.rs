@@ -326,7 +326,7 @@ impl Drop for NameCell {
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
     EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
-    locate_face_on_body, locate_one, locate_vertex, successor_edge,
+    locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 

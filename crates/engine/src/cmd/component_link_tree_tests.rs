@@ -3076,8 +3076,21 @@ fn an_exploded_view_lifts_a_flexible_occurrences_part_from_its_pose() {
     run(&mut s, "explode.create", json!({"name": "Lift", "moves": [{"occurrence": arm, "translate": [0, 0, 30]}]}));
     run(&mut s, "explode.show", json!({"view": "Lift"}));
     assert_eq!(boxes(&s), mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 85, 2, 40, 89]]), "the arm stays turned up");
+    // The design as it is shown has each part there too (#32223).
+    for (_, path, shown) in s.placed_document().placements() {
+        if !path.is_empty() {
+            assert_eq!(shown, s.occurrence_placement(&path).unwrap().world, "placement {path:?}");
+        }
+    }
     run(&mut s, "explode.show", json!({}));
     assert_eq!(boxes(&s), up);
+
+    // Commands read a pick where the view shows the part: a turn about the arm's top turns it on
+    // the spot (z 85..89 to 74..104), and an edge is found.
+    run(&mut s, "explode.show", json!({"view": "Lift"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Arm"], "axis": [1, 0, 0], "origin": [0, 25, 89], "angle": "90 deg"}));
+    assert_eq!(boxes(&s), mm(&[[0, 0, 50, 40, 20, 55], [-2, 25, 74, 2, 29, 104]]));
+    run(&mut s, "solid.fillet", json!({"body": "Arm", "edges": [[2, 27, 104]], "radius": 1}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

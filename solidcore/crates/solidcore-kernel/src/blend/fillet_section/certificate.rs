@@ -2525,6 +2525,17 @@ pub struct GnVarying {
     pub w: [f64; 2],
 }
 
+impl GnVarying {
+    /// Takes in what `other`, a copy of this one that certified other spans, worked out: the
+    /// enclosures of I it computed that this one has not ([`GnAreaCells::absorb`]), and its
+    /// thumbweight's enclosure (the union). Not upstream.
+    pub fn absorb(&mut self, other: &GnVarying) {
+        self.cells.absorb(&other.cells);
+        let ([lo, hi], [olo, ohi]) = (self.w, other.w);
+        self.w = [cmin(lo, olo), cmax(hi, ohi)];
+    }
+}
+
 /// `sm_GnRowTerms`: the largest `|(sum_ik dg_ikj c'_ik)|` (`x`) and `|W_j|` (`y`),
 /// the least `W_j` (`w_lo`) per row, the largest `|S - O|` (`r`), and the equal area
 /// thumbweight's proved enclosure over the pieces (`w`).
@@ -3538,6 +3549,16 @@ fn covering(level: &CertifiedLevel, a: f64, b: f64) -> Option<Vec<&CertifiedPiec
     });
     let covers = joined && first.s[0] <= a && last.s[1] >= b;
     covers.then_some(meet)
+}
+
+impl SpanReuse<'_> {
+    /// Whether [`gn_certify_span_reusing`] reads `start` for the span from `a` to `b`: not
+    /// where `inherit`'s pieces cover the span, whose levels then go on from that level
+    /// whatever `start` is (the same test it makes).
+    #[must_use]
+    pub fn reads_start(&self, a: f64, b: f64) -> bool {
+        self.inherit.and_then(|l| covering(l, a, b)).is_none()
+    }
 }
 
 /// What [`gn_certify_span_reusing`] knows of a span for every level: its length, the jets
@@ -4666,6 +4687,8 @@ pub fn gn_certify_span_reusing(
     // a halved span's pieces over this half: its level one coarser than theirs
     let mut start = reuse.start.min(SPAN_MAX_LEVEL);
     let inherit = reuse.inherit;
+    // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
+    // out ahead from another start where this one does not read it)
     if let Some(pieces) = inherit.and_then(|l| covering(l, a.s, b.s)) {
         start = inherit.map_or(1, |l| l.level.max(1));
         let mut acc = LevelAcc::new(bar.w.len());

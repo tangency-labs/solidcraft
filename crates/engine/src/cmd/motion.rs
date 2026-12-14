@@ -1929,7 +1929,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact: r.stopped_by_contact,
             stopped_by_loop: r.stopped_by_loop,
             positions: {
-                let (rows, short) = export_positions(&t, samples, cmd)?;
+                let (rows, short) = export_positions(&t, samples);
                 left_out |= short;
                 rows.iter().map(|(n, x)| part_pose(n, x)).collect()
             },
@@ -1990,23 +1990,25 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// Most rows (samples × placements) of an export that lists a part more than once: a few
-/// sub-assemblies placed again and again inside each other give many placements.
-const MAX_EXPORT_ROWS: usize = 1_000_000;
+/// Most rows (samples × placements) an export adds placements up to: a few sub-assemblies placed
+/// again and again inside each other give many placements. The rows of [`positions`] are always
+/// written, past it too.
+const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 
 /// [`positions`], and every other placement of the parts of a sub-assembly placed more than once:
 /// each named by its path of occurrences (`Sub:2/Part:1`), as the copies of a flexible occurrence
 /// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first. An
 /// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
 /// says whether that left rows out: it does where a sub-assembly is placed more than once.
-fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<(Vec<(String, Mat)>, bool)> {
+/// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
+fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
     let mut all = positions(s);
     if !s.doc.placements_complete() {
         // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
         let holding: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
         let mut placed = BTreeSet::new();
         let short = s.doc.occurrences.iter().any(|o| holding.contains(&o.component) && !placed.insert(o.component));
-        return Ok((all, short));
+        return (all, short);
     }
     let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
     let posed = s.doc.posed_paths();
@@ -2019,12 +2021,12 @@ fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<(Vec<(Stri
             continue;
         }
         let names: Vec<&str> = path.iter().filter_map(|id| occurrences.get(id).map(|o| o.name.as_str())).collect();
-        all.push((names.join("/"), world));
-        if all.len().saturating_mul(samples) > MAX_EXPORT_ROWS {
-            return Err(bad(cmd, format!("more than {MAX_EXPORT_ROWS} rows (samples × placements): give fewer `samples`")));
+        if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
+            return (all, true);
         }
+        all.push((names.join("/"), world));
     }
-    Ok((all, false))
+    (all, false)
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
@@ -2476,7 +2478,10 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
 fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.show";
     if p.get("view").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|x| x.eq_ignore_ascii_case("none"))) {
-        s.clear_pending_moves();
+        // Only the view's placements go: moves not captured yet are the user's.
+        let own = s.uncaptured_moves().into_owned();
+        s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
+        s.pending_moves = own;
         s.exploded.clear();
         s.revision += 1;
         return typed_reply(cmd, ExplodeShown { view: None, name: None, param_warnings: Vec::new() });
@@ -2487,10 +2492,24 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     if !moves.values().all(solidcraft_doc::is_placement) {
         return Err(bad(cmd, format!("exploded view `{}` moves an occurrence out of range", v.name)));
     }
+    // A move not captured yet stays beside the view. The view can't be shown over one: its
+    // placement would take the move's place, and nothing would bring the move back.
+    // What a view put there is what `exploded` says, not what a saved view's numbers match.
+    let mut own = s.uncaptured_moves().into_owned();
+    let over: Vec<&str> =
+        s.doc.occurrences.iter().filter(|o| moves.contains_key(&o.id) && own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+    if !over.is_empty() {
+        let over = over.join(", ");
+        let why = format!(
+            "{over} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then show the view"
+        );
+        return Err(bad(cmd, why));
+    }
+    s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
     // Shown only: `exploded` marks these as the view's, so the design's placements leave them out.
     s.exploded.clone_from(&moves);
-    s.pending_moves = moves;
-    s.pending_move_records.clear();
+    own.extend(moves);
+    s.pending_moves = own;
     s.revision += 1;
     typed_reply(cmd, ExplodeShown { view: Some(v.id), name: Some(v.name), param_warnings: Vec::new() })
 }

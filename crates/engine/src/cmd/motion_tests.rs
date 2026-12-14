@@ -6130,10 +6130,10 @@ fn motion_export_lists_each_placement_of_a_shared_part() {
     }
 }
 
-/// Sub-assemblies placed twice inside each other give many placements from few occurrences: an
-/// export with too many rows is refused.
+/// Sub-assemblies placed twice inside each other give many placements from few occurrences: at
+/// the cap on rows the export stops adding placements and says so.
 #[test]
-fn motion_export_refuses_more_rows_than_it_can_hold() {
+fn motion_export_stops_adding_placements_at_its_row_cap() {
     let mut s = rail();
     for level in 0..8 {
         run(&mut s, "component.create", json!({"name": format!("L{level}")}));
@@ -6147,9 +6147,13 @@ fn motion_export_refuses_more_rows_than_it_can_hold() {
     }
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
-    let e = s.execute("motion.export", &json!({"study": "Push", "samples": 10_000})).unwrap_err().to_string();
-    assert!(e.contains("give fewer `samples`"), "{e}");
+    // 100 samples leave room for 20 rows in each.
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 100}));
+    assert_eq!(e["samples"].as_array().unwrap().len(), 100);
+    assert_eq!(e["samples"][99]["positions"].as_array().unwrap().len(), 20);
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
     let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert!(e.get("warnings").is_none(), "{e}");
     let leaves = e["samples"][0]["positions"]
         .as_array()
         .unwrap()
@@ -6157,6 +6161,24 @@ fn motion_export_refuses_more_rows_than_it_can_hold() {
         .filter(|p| p["occurrence"].as_str().is_some_and(|n| n.rsplit('/').next().unwrap().starts_with("L7:")))
         .count();
     assert_eq!(leaves, 256);
+}
+
+/// The rows of the occurrences alone can pass the cap: all of them are written, and only the
+/// further placements of a repeated part are left out.
+#[test]
+fn motion_export_writes_every_occurrence_past_its_row_cap() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 500}));
+    assert!(500 * s.doc.occurrences.len() > 2_000);
+    assert_eq!(e["samples"][499]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
 }
 
 /// A joint inside a sub-assembly placed twice moves both placements, and each row of the shared
@@ -6223,4 +6245,65 @@ fn motion_export_writes_an_assembly_deeper_than_the_placement_walk() {
     let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
     assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
     assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}
+
+/// Showing an exploded view and leaving it keeps the moves not captured yet: they are the
+/// user's work, not the view's. A view that would move such a part is refused.
+#[test]
+fn explode_show_keeps_moves_not_captured() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (b, c) = (occ(&s, "B"), occ(&s, "C"));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    let moved = s.pending_moves[&c];
+    for _ in 0..2 {
+        // A view of another part is shown beside the move, and leaving it leaves the move.
+        run(&mut s, "explode.show", json!({"view": "Apart"}));
+        assert_eq!(s.pending_moves.get(&c), Some(&moved));
+        assert!(s.pending_moves.contains_key(&b) && s.moved_uncaptured());
+        run(&mut s, "explode.show", json!({"view": "none"}));
+        assert_eq!(s.pending_moves.iter().collect::<Vec<_>>(), vec![(&c, &moved)]);
+    }
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves.get(&c), Some(&moved));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "explode.show", json!({"view": "Lift C"}));
+    run(&mut s, "explode.show", json!({}));
+    assert!(s.pending_moves.is_empty() && !s.moved_uncaptured());
+}
+
+/// What a view put there is told by the view, not by its numbers: a move by the same
+/// translation a saved view gives is still the user's. Undo keeps telling the two apart.
+#[test]
+fn explode_show_keeps_a_move_equal_to_a_saved_views() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 20], "capture": false}));
+    let moved = s.pending_moves.clone();
+    run(&mut s, "explode.show", json!({"view": "none"}));
+    assert_eq!(s.pending_moves, moved);
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves, moved);
+    // Undo to a shown view with the move beside it: hiding the view leaves the move alone.
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let both = s.pending_moves.clone();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.pending_moves, both);
+    let save = s.execute("file.save_as", &json!({"path": std::env::temp_dir().join("sc-explode-own.sc").to_string_lossy()})).unwrap_err().to_string();
+    assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(s.pending_moves, moved);
 }
