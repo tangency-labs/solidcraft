@@ -919,10 +919,12 @@ fn is_grounded(app: &SolveApp, id: u64) -> bool {
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
+/// A grounded component carries the parts joined to it the same way (`carried_group`), so the
+/// preview and a move left for Capture Position take them along, not only the captured result.
 fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let mut expanded: Vec<Vec<u64>> = Vec::new();
     for path in places {
-        let group = app.session.drag_group(path).unwrap_or_else(|_| vec![path.clone()]);
+        let group = app.session.carried_group(path).unwrap_or_else(|_| vec![path.clone()]);
         for member in group {
             if let Some(&occ) = member.last()
                 && !expanded.iter().any(|p| p.last() == Some(&occ))
@@ -1353,10 +1355,10 @@ fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Whether Keep Axes With Body is ticked. It starts ticked in Creative Mode and unticked
-/// otherwise, so an ordinary Move moves what it always did.
-pub(crate) fn keeps_axes(app: &SolveApp, d: &Dialog) -> bool {
-    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or_else(|| crate::creative_mode::on(app))
+/// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
+/// always did.
+pub(crate) fn keeps_axes(_app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The construction axes held only by fixed points (a Center Pole) whose line runs through one
@@ -1385,19 +1387,14 @@ pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[Strin
     through
 }
 
-/// Whether the construction axis `feature` is a Center Pole: drawn through two fixed points (or
-/// the origin), or square to a body's face through a fixed point on it, as Creative Mode's face
-/// pole is. A Move takes neither along unless it is carried; an axis from a point of a body out to
-/// a fixed point (a tether) is neither, and stays.
+/// Whether the construction axis `feature` is drawn through two fixed points (or the origin), so
+/// nothing a Move does takes it along unless it is carried.
 fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
-    use solidcraft_engine::doc::FeatureKind::ConstructionAxis;
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
-    app.session.doc.feature(feature).is_some_and(|f| match &f.kind {
-        ConstructionAxis { def: AxisDef::TwoPoints { a, b } } => fixed(a) && fixed(b),
-        ConstructionAxis { def: AxisDef::NormalToFace { face: GeoRef::Face { .. }, point } } => fixed(point),
-        _ => false,
-    })
+    app.session.doc.feature(feature).is_some_and(
+        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b } } if fixed(a) && fixed(b)),
+    )
 }
 
 /// The current type's move, or what it still needs picked.
@@ -1705,15 +1702,22 @@ pub fn step_value_field(d: &mut Dialog, step: i64) {
 
 /// Show the value `handle` drives in the box: the distance along an arrow, the angle of a ring
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
-pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) {
+/// Whether the box now shows the handle's value.
+pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(d, handle) else { return false };
+    d.extra.insert("value_field".into(), json!(field));
+    true
+}
+
+/// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
+/// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
+pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
         crate::gizmo::Handle::Axis(i) => i.min(2),
         crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
-        _ => return,
+        _ => return None,
     };
-    if fields(d).contains(&field) {
-        d.extra.insert("value_field".into(), json!(field));
-    }
+    fields(d).contains(&field).then_some(field)
 }
 
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
@@ -1851,8 +1855,9 @@ pub fn for_feature(
         .iter()
         .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
-    // dialog works in world space while the reference stays as saved, so it is not carried there.
-    let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
+    // dialog shows the pivot and axis in world space while the reference stays as saved: the
+    // command finds it in the component's own frame, as it saved it.
+    let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {

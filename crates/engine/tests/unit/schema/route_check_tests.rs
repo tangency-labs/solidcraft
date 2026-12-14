@@ -22,6 +22,7 @@ fn route_check_params_list_their_keys() {
             "solved_against",
             "study",
             "to",
+            "wall",
         ],
     );
 }

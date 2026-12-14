@@ -1,11 +1,10 @@
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
 use solidcraft_kernel_api::Vec3;
 
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::services::tess::EvalSurface;
-use solidcraft_viewport_gpu::{GpuError, PackedPlans, SHADER, TessGpu, VERTEX_STRIDE, open_headless};
+use solidcraft_viewport_gpu::{GpuError, PackedPlans, SHADER, TessGpu, VERTEX_STRIDE};
 
 /// The adapter policy this crate's GPU tests run under: the host's, from its environment.
 pub(crate) fn policy() -> solidcraft_viewport_gpu::select::Policy {
@@ -26,9 +25,21 @@ fn gpu_form(plan: &GeomPlan) -> TessPlan {
 /// The GPU, or `None` with a note when the machine has no adapter (CI runners without a GPU).
 /// A device that cannot build the pipeline fails the test: that is a shader the device rejects
 /// (as D3D12's FXC once did), not a missing GPU. `SOLIDCRAFT_REQUIRE_GPU=1` (the Windows CI job,
-/// on the WARP software adapter) fails without an adapter too.
+/// on the WARP software adapter) fails without an adapter too. The device is the one this
+/// module's tests share ([`shared_device`]).
 fn gpu() -> Option<TessGpu> {
-    match TessGpu::headless(crate::tests::policy()) {
+    usable(shared_device().and_then(|(adapter, device, queue)| TessGpu::new(adapter.get_info().name, device, queue)))
+}
+
+/// [`gpu`] on a device of its own, which closes when the `TessGpu` is dropped: for the test of
+/// device lifetimes, which must open and close a device each time.
+fn fresh_gpu() -> Option<TessGpu> {
+    usable(TessGpu::headless(crate::tests::policy()))
+}
+
+/// The tessellator `opened` gave, or `None` with a note when there is no adapter ([`gpu`]).
+fn usable(opened: Result<TessGpu, GpuError>) -> Option<TessGpu> {
+    match opened {
         Ok(g) => {
             eprintln!("GPU: {}", g.adapter_name());
             Some(g)
@@ -40,6 +51,73 @@ fn gpu() -> Option<TessGpu> {
             None
         }
     }
+}
+
+/// The device this module's tests share, opened by the first test that asks while none is open.
+/// It closes when the last test thread that asked for it ends.
+///
+/// With a device each, every test closed one as it ended. NVIDIA's Linux driver deadlocks when
+/// one thread ends while another closes a Vulkan device, and libtest ends a thread with every
+/// test, so the test run froze now and then. `solidcraft-viewport-gpu`'s own tests share their
+/// device for the same reason (#10232).
+fn shared_device() -> Result<Opened, GpuError> {
+    shared().map(|opened| (*opened).clone())
+}
+
+/// An adapter, device and queue, as [`solidcraft_viewport_gpu::open_headless`] hands them out.
+type Opened = (wgpu::Adapter, wgpu::Device, wgpu::Queue);
+
+/// [`shared_device`]'s device as its sharers hold it: one allocation for each open device.
+fn shared() -> Result<std::sync::Arc<Opened>, GpuError> {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    static SHARED: Mutex<Weak<Opened>> = Mutex::new(Weak::new());
+    thread_local! {
+        /// The shared device this thread asked for, held until the thread ends.
+        static HELD: std::cell::RefCell<Option<Arc<Opened>>> = const { std::cell::RefCell::new(None) };
+    }
+    // Held while a device opens, so tests that start together open one device, not one each.
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    let opened = match shared.upgrade() {
+        Some(opened) => opened,
+        None => {
+            let opened = Arc::new(solidcraft_viewport_gpu::open_headless(crate::tests::policy())?);
+            *shared = Arc::downgrade(&opened);
+            opened
+        }
+    };
+    drop(shared);
+    // The last thread to end closes the device from `HELD`'s destructor, and closing it takes
+    // wgpu's snatch lock, which a debug build records in a thread-local of wgpu's. A poll uses
+    // that thread-local before `HELD`, so it outlives `HELD` (thread-locals are destroyed in the
+    // reverse order of their first use).
+    // On Metal, closing the queue waits for it inside an autorelease pool, which a debug build
+    // of objc2 records in a thread-local of its own; making a buffer opens a pool on Metal (and
+    // does nothing of the kind elsewhere), so that thread-local outlives `HELD` too. As
+    // `solidcraft-viewport-gpu`'s `test_env::shared_headless` does.
+    let _ = opened.1.poll(wgpu::PollType::Poll);
+    opened
+        .1
+        .create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        .destroy();
+    HELD.with(|held| *held.borrow_mut() = Some(opened.clone()));
+    Ok(opened)
+}
+
+/// A test that asks twice gets one device, not a second one: its first device stays open, and
+/// no test closes a device while another runs (#31228). The allocations are compared, not the
+/// devices: wgpu compares a device by an id that the first device of every instance shares.
+#[test]
+fn a_test_thread_gets_the_same_shared_device_each_time_it_asks() {
+    let first = match shared() {
+        Ok(opened) => opened,
+        Err(e) => {
+            assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "a GPU is required here: {e}");
+            eprintln!("skipping: {e}");
+            return;
+        }
+    };
+    let second = ok(shared());
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "a second request opened a second device");
 }
 
 /// Native teardown can fail after the test body returns, so verify a fresh process's exit too.
@@ -66,7 +144,7 @@ fn fresh_headless_devices_finish_and_their_process_exits() {
                 let _together = Together(&barrier);
                 let mut made = 0;
                 for _ in 0..5 {
-                    let Some(device) = gpu() else { return made };
+                    let Some(device) = fresh_gpu() else { return made };
                     assert!(!device.adapter_name().is_empty());
                     drop(device);
                     made += 1;
@@ -199,7 +277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// mesh), not a panic in the device's uncaptured-error handler; and the device stays usable.
 #[test]
 fn a_pipeline_the_device_rejects_is_an_error_not_a_crash() {
-    let (adapter, device, queue) = match open_headless(crate::tests::policy()) {
+    let (adapter, device, queue) = match shared_device() {
         Ok(d) => d,
         Err(e) => {
             assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "a GPU is required here: {e}");
@@ -219,7 +297,7 @@ fn a_pipeline_the_device_rejects_is_an_error_not_a_crash() {
     let gpu = ok(TessGpu::new(name, device, queue));
     let body = ok(solidcraft_kernel::torus(Vec3::ZERO, 6.0, 1.5));
     let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-    assert_eq!(ok(gpu.evaluate(&gpu_form(&plan))).positions.len(), plan.evaluate_mesh().positions.len());
+    assert_eq!(ok(gpu.evaluate(&gpu_form(&plan))).positions.len(), ok(solidcraft_kernel::evaluate::plan_mesh(&plan)).positions.len());
 }
 
 /// The shader as the D3D12 backend translates it (naga's HLSL for shader model 5.1, the FXC
@@ -439,13 +517,13 @@ fn rational_sphere_pole_normals_follow_rigid_placements_on_cpu_and_gpu() {
     let Some(gpu) = gpu() else { return };
     let body = ok(solidcraft_kernel::sphere(Vec3::new(0.0, 1.0, 2.0), 3.0));
     let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: (body.size() * 1e-3).max(1e-3), angle: Some(20f64.to_radians()) }));
-    let local = plan.evaluate_mesh();
+    let local = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
     for matrix in [
         solidcraft_engine::doc::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7),
         solidcraft_engine::doc::rigid(Vec3::new(-4.0, 5.0, 1.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X, 1.1),
     ] {
         let placed = solidcraft_kernel::transformed_plan(&plan, &matrix);
-        let cpu = placed.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&placed));
         let gpu = ok(gpu.evaluate(&gpu_form(&placed)));
         assert_eq!(cpu.normals.len(), local.normals.len());
         assert_eq!(gpu.normals.len(), local.normals.len());
@@ -461,7 +539,7 @@ fn gpu_evaluation_matches_the_cpu() {
     let Some(gpu) = gpu() else { return };
     for (name, body) in bodies() {
         let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
         let got = ok(gpu.evaluate(&gpu_form(&plan)));
         assert_eq!(got.triangles, cpu.triangles, "{name}");
         assert_eq!(got.tri_face, cpu.tri_face, "{name}");
@@ -517,7 +595,7 @@ fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let state = session.model.state();
     let body = ok(state.bodies.first().ok_or("no cone"));
     let plan = ok(body.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-    let cpu = plan.evaluate_mesh();
+    let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
     let got = ok(gpu.evaluate(&gpu_form(&plan)));
     let (mut corners, mut across) = (0, std::collections::BTreeSet::new());
     for (k, ((p, n), m)) in got.positions.iter().zip(&got.normals).zip(&cpu.normals).enumerate() {
@@ -538,7 +616,7 @@ fn a_resident_mesh_matches_the_cpu() {
     let Some(gpu) = gpu() else { return };
     for (name, body) in bodies() {
         let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: 0.01, angle: Some(std::f64::consts::PI / 9.0) }));
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
         let mesh = ok(gpu.prepare(&gpu_form(&plan)));
         assert_eq!(mesh.vertex_count as usize, cpu.positions.len(), "{name}");
         assert_eq!(mesh.index_count as usize, cpu.triangles.len() * 3, "{name}");
@@ -603,7 +681,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
     ok(d.poll(wgpu::PollType::wait_indefinitely()));
     let out: Vec<f32> = ok(slice.get_mapped_range()).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     for ((plan, part), (name, _)) in plans.iter().zip(&mesh.parts).zip(bodies()) {
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(plan));
         assert_eq!((part.vertices.end - part.vertices.start) as usize, cpu.positions.len(), "{name}");
         assert_eq!((part.indices.end - part.indices.start) as usize, cpu.triangles.len() * 3, "{name}");
         for (k, p) in cpu.positions.iter().enumerate() {
@@ -655,7 +733,7 @@ fn bench_plate() {
             let plan = ok(plate.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(tol)));
             p.push(ms(t));
             let t = std::time::Instant::now();
-            let m = plan.evaluate_mesh();
+            let m = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
             c.push(ms(t));
             np = m.triangles.len();
             if let Some(gpu) = &gpu {
@@ -672,12 +750,8 @@ fn bench_plate() {
 /// Plans that use every packed field: a plane face with a pinned node, a flipped rational NURBS
 /// face closed along u, and a revolved face with its parameters swapped under a mirroring transform.
 fn synthetic_plans() -> Vec<KernelPlan> {
-    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan, to_kernel};
-    let plane = EvalSurface::Plane {
-        origin: to_kernel(Vec3::new(1.0, 2.0, 3.0)),
-        du: to_kernel(Vec3::new(0.5, 0.0, 0.0)),
-        dv: to_kernel(Vec3::new(0.0, 0.25, 0.0)),
-    };
+    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan};
+    let plane = EvalSurface::Plane { origin: Vec3::new(1.0, 2.0, 3.0), du: Vec3::new(0.5, 0.0, 0.0), dv: Vec3::new(0.0, 0.25, 0.0) };
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let ctrl = vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 2.0, 1.0], [w, w, 2.0 * w, w], [0.0, 1.0, 2.0, 1.0]];
     let nurbs = EvalSurface::Nurbs {
@@ -690,8 +764,8 @@ fn synthetic_plans() -> Vec<KernelPlan> {
     let profile = EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 1.5, 1.0]] };
     let revolved = EvalSurface::Revolved {
         profile,
-        origin: to_kernel(Vec3::new(0.0, 0.0, -1.0)),
-        axis: to_kernel(Vec3::Z),
+        origin: Vec3::new(0.0, 0.0, -1.0),
+        axis: Vec3::Z,
         transform: [[-1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5]],
         swap: true,
     };

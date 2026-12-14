@@ -32,11 +32,11 @@
     "home.kind_drawing": "لوحة",
     "home.kind_part": "قطعة",
     "home.new_assembly": "تجميع جديد",
-    "home.new_assembly_hint": "تصميم مرتبط · ملف ‎.scasm يربط الأجزاء",
+    "home.new_assembly_hint": "تصميم مرتبط · ملف .scasm يربط الأجزاء",
     "home.new_drawing_file": "رسم جديد",
-    "home.new_drawing_file_hint": "تصميم مرتبط · ملف ‎.scdwg لملف جزء أو تجميع",
+    "home.new_drawing_file_hint": "تصميم مرتبط · ملف .scdwg لملف جزء أو تجميع",
     "home.new_part": "جزء جديد",
-    "home.new_part_hint": "تصميم مرتبط · ملف ‎.scprt",
+    "home.new_part_hint": "تصميم مرتبط · ملف .scprt",
     "home.new_unified_hint": "تصميم موحد · مليمترات",
     "home.new_unified_inches_hint": "تصميم موحد · بوصات",
     "new_linked.existing_message": "{drawing} موجود بالفعل بجانب {design}. هل تفتحه أم تنشئ رسمًا جديدًا؟",
@@ -57,7 +57,7 @@
     "home.new_assembly_hint": "Verknüpftes Design · eine .scasm-Datei, die Teile verknüpft",
     "home.new_drawing_file": "Neue Zeichnung",
     "home.new_drawing_file_hint": "Verknüpftes Design · eine .scdwg eines Teils oder einer Baugruppe",
-    "home.new_part": "Neues Teil",
+    "home.new_part": "Neues Bauteil",
     "home.new_part_hint": "Verknüpftes Design · eine .scprt-Datei",
     "home.new_unified_hint": "Einheitliches Design · Millimeter",
     "home.new_unified_inches_hint": "Einheitliches Design · Zoll",
@@ -177,5 +177,16 @@
     "ui.new_assembly": "新建装配",
     "ui.new_drawing_file": "新建绘图文件",
     "ui.new_part": "新建零件"
+  },
+  "uk": {
+    "home.new_assembly": "Нове складання",
+    "home.new_assembly_hint": "Пов'язаний проєкт · файл .scasm, що зв'язує деталі",
+    "home.new_drawing_file": "Нове креслення",
+    "home.new_drawing_file_hint": "Пов'язаний проєкт · файл .scdwg для файла деталі або складання",
+    "home.new_part": "Нова деталь",
+    "home.new_part_hint": "Пов'язаний проєкт · файл .scprt",
+    "ui.new_assembly": "Нове складання",
+    "ui.new_drawing_file": "Новий файл креслення",
+    "ui.new_part": "Нова деталь"
   }
 }
