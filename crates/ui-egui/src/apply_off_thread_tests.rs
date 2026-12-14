@@ -657,7 +657,7 @@ fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
 /// checks: a frame that waits for them on the window thread hangs, and the test runner's timeout
 /// fails the test.
 fn a_background_design_being_checked()
--> (Harness, String, u64, serde_json::Value, impl FnOnce() + Send + 'static, std::sync::mpsc::Sender<crate::ControlRequest>) {
+-> (Harness, String, u64, serde_json::Value, Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<crate::ControlRequest>) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
@@ -671,7 +671,9 @@ fn a_background_design_being_checked()
     h.frames(1);
     assert_ne!(h.app.session.document_id, doc_a);
     let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
-    let end = slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO);
+    // Boxed: the closure is `'static`, but it comes from a borrow of the harness, which an
+    // `impl FnOnce` returned from here could not name.
+    let end: Box<dyn FnOnce() + Send> = Box::new(slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO));
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_rx = Some(rx);
     (h, doc_a, tab_a, before, end, tx)
