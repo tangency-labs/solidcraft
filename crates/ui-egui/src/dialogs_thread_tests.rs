@@ -1994,7 +1994,7 @@ fn a_modelled_tapped_holes_dialog_takes_a_thread_clearance() {
     assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["thread_clearance"], "0.2");
     h.app.edit_feature(id);
     h.frames(3);
-    assert_eq!(params(&h)["params"]["thread_clearance"], "0.2 mm", "the saved clearance comes back");
+    assert_eq!(params(&h)["params"]["thread_clearance"], "0.2", "the saved clearance comes back");
 
     let mut plain = tapped_hole_dialog();
     click(&mut plain, &["dialog:Modeled"]);
