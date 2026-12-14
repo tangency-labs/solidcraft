@@ -15,7 +15,7 @@ use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::record::brep::Surface;
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
-pub use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis, ConeSectionLine};
+pub use solidcraft_kernel_api::axes::{AxialPiece, AxialSectionLine, AxisSpread, CommonAxis};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -58,12 +58,12 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
 ///
 /// # Errors
 /// As [`axial_face_section`].
-pub fn cone_section_lines(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<ConeSectionLine>>> {
+pub fn axial_section_lines(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialSectionLine>>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.cone_section_lines(body, face, plane),
+        Which::Solidcore => Solidcore.axial_section_lines(body, face, plane),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Err(crate::KernelError::Failed(format!("cone_section_lines: {NO_KERNEL}"))),
+        Which::Stub => Err(crate::KernelError::Failed(format!("axial_section_lines: {NO_KERNEL}"))),
     }
 }
 

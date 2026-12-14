@@ -627,33 +627,41 @@ pub fn points_round_axis(
     )
 }
 
-/// A line of a cone's section, its ends ordered from the axis outwards.
+/// A line of a cone's or cylinder's section.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ConeLine {
-    /// The end nearer the axis, then the farther one.
+pub struct AxialLine {
+    /// The ends: on a cone the one nearer the axis first; on a cylinder, whose ends are as far
+    /// from it, the one reached first going along the plane's normal × `outward`.
     pub ends: [Point3; 2],
     /// The unit direction from the axis out to the line: which half of the plane it is on.
     pub outward: Vec3,
     /// Which of the cuts lie at each end.
     pub cuts: [Vec<usize>; 2],
+    /// Whether it is a line of a cylinder.
+    pub on_cylinder: bool,
 }
 
-/// Each of `pieces`, a section of the cone `on` by a plane through its axis, as a [`ConeLine`]
-/// with the `cuts` within `gap` of each end. `None` for any other surface, a piece that is no
-/// line, or a line whose ends are as far from the axis as each other.
+/// Each of `pieces`, a section of the cone or cylinder `on` by a plane through its axis with the
+/// normal `plane_normal`, as an [`AxialLine`] with the `cuts` within `gap` of each end. `None`
+/// for any other surface, a piece that is no line, a line of no length, and a cone's line whose
+/// ends are as far from the axis as each other.
 #[must_use]
-pub fn cone_lines(
+pub fn axial_lines(
     on: &Revolved,
+    plane_normal: Vec3,
     pieces: &[AxialPiece],
     cuts: &[Point3],
     gap: f64,
-) -> Option<Vec<ConeLine>> {
-    let Revolved::Cone { apex, axis, .. } = on else {
-        return None;
+) -> Option<Vec<AxialLine>> {
+    let (on_axis, axis, on_cylinder) = match on {
+        Revolved::Cone { apex, axis, .. } => (*apex, *axis, false),
+        Revolved::Cylinder { origin, axis, .. } => (*origin, *axis, true),
+        _ => return None,
     };
     let along = axis.unitize().ok()?;
+    let normal = plane_normal.unitize().ok()?;
     let from_axis = |p: Point3| {
-        let d = p - *apex;
+        let d = p - on_axis;
         d - along * d.dot(along)
     };
     let at = |end: Point3| {
@@ -669,16 +677,26 @@ pub fn cone_lines(
             let AxialPiece::Line { start, end } = *piece else {
                 return None;
             };
-            let (a, b) = (from_axis(start).length(), from_axis(end).length());
-            if (a - b).abs().partial_cmp(&gap) != Some(std::cmp::Ordering::Greater) {
+            // How far the end lies past the start, in the order the ends are given in.
+            let past = if on_cylinder {
+                (end - start).dot(normal.cross(from_axis(start).unitize().ok()?))
+            } else {
+                from_axis(end).length() - from_axis(start).length()
+            };
+            if past.abs().partial_cmp(&gap) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
-            let ends = if a < b { [start, end] } else { [end, start] };
+            let ends = if past > 0.0 {
+                [start, end]
+            } else {
+                [end, start]
+            };
             let outward = from_axis(ends[1]).unitize().ok()?;
-            Some(ConeLine {
+            Some(AxialLine {
                 ends,
                 outward,
                 cuts: [at(ends[0]), at(ends[1])],
+                on_cylinder,
             })
         })
         .collect()

@@ -446,20 +446,20 @@ fn section_with_cuts(b: &Body, face: usize, plane: &solidcore_record::Plane) -> 
     Ok(pieces.map(|pieces| CutSection { on, pieces, cuts, edges }))
 }
 
-/// The lines of a cone face's section, each with the edges of the face that end it.
+/// The lines of a cone or cylinder face's section, each with the edges of the face that end it.
 ///
-/// `None` as [`revolved_face_section`], for a face that is no cone and for a section that holds
-/// anything but lines leaving the axis.
+/// `None` as [`revolved_face_section`], for a face that is neither and for a section that holds
+/// anything but lines.
 ///
 /// # Errors
 ///
 /// As [`axial_face_section`].
-pub fn cone_section_lines(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<ConeSectionLine>>> {
+pub fn axial_section_lines(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialSectionLine>>> {
     let Some(section) = section_with_cuts(b, face, plane)? else {
         return Ok(None);
     };
     let gap = SECTION_WELD * b.record().tolerance;
-    let Some(lines) = solidcore_ops::axial_section::cone_lines(&section.on, &section.pieces, &section.cuts, gap) else {
+    let Some(lines) = solidcore_ops::axial_section::axial_lines(&section.on, arr(plane.normal()), &section.pieces, &section.cuts, gap) else {
         return Ok(None);
     };
     Ok(Some(
@@ -472,19 +472,21 @@ pub fn cone_section_lines(b: &Body, face: usize, plane: &solidcore_record::Plane
                     edges.dedup();
                     edges
                 });
-                ConeSectionLine { ends: line.ends, outward: line.outward, edges }
+                AxialSectionLine { ends: line.ends, outward: line.outward, edges, on_cylinder: line.on_cylinder }
             })
             .collect(),
     ))
 }
 
-/// A line of [`cone_section_lines`]: its ends ordered from the axis outwards, the direction from
-/// the axis out to it, and the face's edges at each end.
+/// A line of [`axial_section_lines`]: its ends ordered as
+/// [`solidcore_ops::axial_section::AxialLine`] orders them, the direction from the axis out to it,
+/// and the face's edges at each end.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ConeSectionLine {
+pub struct AxialSectionLine {
     pub ends: [[f64; 3]; 2],
     pub outward: [f64; 3],
     pub edges: [Vec<usize>; 2],
+    pub on_cylinder: bool,
 }
 
 /// How many model tolerances apart two ends of section pieces of one body may be and still be

@@ -1,6 +1,6 @@
-//! The section lines of an `Intersect` link on a cone face, told apart by what they run between.
+//! The section lines of an `Intersect` link on a cone or cylinder face, told apart by what they run between.
 //!
-//! A line of a cone cut through its axis runs from one neighbouring face to another. A link saves
+//! A line of a cone or cylinder cut through its axis runs from one neighbouring face to another. A link saves
 //! those two neighbours and the side of the axis for each of its lines, so that once the face is in
 //! several pieces the same lines can be found on the pieces, at whatever length they have now.
 //! Nothing is taken for being near: every saved line has one line of today that could be it, or the
@@ -29,7 +29,7 @@ fn out_along(side: Vec2, p: Vec2) -> f64 {
 /// A line of today's section.
 #[derive(Clone, Debug)]
 pub(crate) struct Line {
-    /// The ends in the sketch, the one nearer the axis first.
+    /// The ends in the sketch, in the kernel's order: see its axial section lines.
     pub ends: [Vec2; 2],
     /// The unit direction in the sketch from the axis out to the line.
     pub side: Vec2,
@@ -37,6 +37,7 @@ pub(crate) struct Line {
     pub edges: [Vec<usize>; 2],
     /// The faces the line lies on.
     pub on: Vec<u32>,
+    pub on_cylinder: bool,
 }
 
 /// The neighbour at one end of a line: its name without a piece part, when that name is proven.
@@ -63,21 +64,21 @@ fn neighbour_name(name: &str, verified: bool) -> Neighbour {
     Some(face.to_string())
 }
 
-/// Each line of the sections of the cone faces `faces` of `body`. `None` when one of them has no
+/// Each line of the sections of the cone or cylinder faces `faces` of `body`. `None` when one of them has no
 /// section of lines.
 fn face_lines(body: &ModelBody, plane: &Plane, faces: &[u32]) -> Option<Vec<Line>> {
     let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
     let origin = local([0.0; 3]);
     let mut lines = Vec::new();
     for &face in faces {
-        let section = solidcraft_kernel::cone_section_lines(&body.body, face as usize, plane).ok()??;
+        let section = solidcraft_kernel::axial_section_lines(&body.body, face as usize, plane).ok()??;
         if lines.len() + section.len() > MAX_LINES {
             return None;
         }
         lines.extend(section.into_iter().map(|line| {
             let [inner, outer] = line.ends;
             let side = local(line.outward) - origin;
-            Line { ends: [local(inner), local(outer)], side, edges: line.edges, on: vec![face] }
+            Line { ends: [local(inner), local(outer)], side, edges: line.edges, on: vec![face], on_cylinder: line.on_cylinder }
         }));
     }
     Some(lines)
@@ -108,17 +109,26 @@ pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usiz
     }
 }
 
-/// The neighbour at each end of `line`: the face across the one edge there. `None` for an end on a
-/// corner, on no edge, or beside a face whose name proves nothing.
+/// The neighbour at each end of `line`: the one face across the edges there, leaving out a seam
+/// of the line's own face. `None` for an end on a corner of two faces, on no edge, or beside a
+/// face whose name proves nothing.
 fn neighbours(line: &Line, pair: impl Fn(usize) -> Option<[u32; 2]>, name: impl Fn(u32) -> Neighbour) -> [Neighbour; 2] {
     let at = |edges: &[usize]| {
-        let [edge] = edges else { return None };
-        let [a, b] = pair(*edge)?;
-        match (line.on.contains(&a), line.on.contains(&b)) {
-            (true, false) => name(b),
-            (false, true) => name(a),
-            _ => None,
+        let mut beyond = None;
+        for &edge in edges {
+            let [a, b] = pair(edge)?;
+            let other = match (line.on.contains(&a), line.on.contains(&b)) {
+                (true, false) => b,
+                (false, true) => a,
+                (true, true) => continue,
+                (false, false) => return None,
+            };
+            if beyond.is_some_and(|found| found != other) {
+                return None;
+            }
+            beyond = Some(other);
         }
+        name(beyond?)
     };
     [at(&line.edges[0]), at(&line.edges[1])]
 }
@@ -160,7 +170,7 @@ fn held_lines(sk: &Sketch, link: &str) -> Option<Vec<(String, Vec2, Vec2)>> {
 }
 
 /// What to save for each line of the `Intersect` link `link`, just made or picked again, from the
-/// face it was picked on: empty when the link is no section of one whole cone face in lines, or one
+/// face it was picked on: empty when the link is no section of one whole cone or cylinder face in lines, or one
 /// of the lines does not run between two proven neighbours.
 #[must_use]
 pub fn section_lines(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Vec<SectionLine> {
@@ -232,7 +242,12 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
         held.iter().map(|(curve, _, _)| l.section_lines.iter().find(|line| line.curve == *curve)).collect::<Option<_>>()?;
     let topology = target.body.topology();
     let pair = |edge| topology.edge_face_pair(edge);
-    let lines = join_lines(face_lines(target, plane, &pieces)?, &pieces, pair)?;
+    let found = face_lines(target, plane, &pieces)?;
+    // Only a cone's lines are followed onto pieces of their face.
+    if found.iter().any(|line| line.on_cylinder) {
+        return None;
+    }
+    let lines = join_lines(found, &pieces, pair)?;
     let today: Vec<([Neighbour; 2], Vec2)> = lines
         .iter()
         .map(|line| (neighbours(line, pair, |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize))), line.side))
@@ -248,4 +263,57 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
             Some(if outwards { LinkGeom::Line(p, q) } else { LinkGeom::Line(q, p) })
         })
         .collect()
+}
+
+/// Where the ends of the lines of the link `l` went, on its face `face` of `body` now in more
+/// lines than the link holds: for each end with a saved neighbour, where it was and the one end
+/// of today's lines on the same side, at the same end of its line, beside the same neighbour.
+/// `None` in its place when there is no such end or more than one: nothing is taken for being
+/// near. Empty when no line was cut, or the link saved no neighbours.
+pub(crate) fn cut_ends(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str, face: usize) -> Vec<(Vec2, Option<Vec2>)> {
+    found_cut_ends(st, plane, sk, l, body, face).unwrap_or_default()
+}
+
+fn found_cut_ends(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str, face: usize) -> Option<Vec<(Vec2, Option<Vec2>)>> {
+    if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES)?;
+    let face = u32::try_from(face).ok()?;
+    let held = held_lines(sk, &l.id)?;
+    let lines = face_lines(target, plane, &[face])?;
+    if lines.len() <= held.len() {
+        return None;
+    }
+    let on_cylinder = lines.first()?.on_cylinder;
+    let names = crate::naming::names(target);
+    let topology = target.body.topology();
+    let today: Vec<[Neighbour; 2]> = lines
+        .iter()
+        .map(|line| neighbours(line, |e| topology.edge_face_pair(e), |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize))))
+        .collect();
+    let mut ends = Vec::new();
+    for (curve, a, b) in held {
+        let Some(saved) = l.section_lines.iter().find(|line| line.curve == curve) else { continue };
+        // The held curve may be drawn either way round: its inner end first.
+        // On a cylinder both are as far from the axis, and the order runs a quarter turn from
+        // `side`.
+        let along = if on_cylinder { saved.side.perp() } else { saved.side };
+        let [p, q] = if out_along(along, a) <= out_along(along, b) { [a, b] } else { [b, a] };
+        for (end, was, neighbour) in [(0, p, &saved.inner), (1, q, &saved.outer)] {
+            // An end of unknown neighbour may be the same face, so it competes and is never taken.
+            let mut could = lines
+                .iter()
+                .zip(&today)
+                .filter(|(line, _)| same_side(line.side, saved.side))
+                .filter_map(|(line, between)| Some((line.ends.get(end)?, between.get(end)?)))
+                .filter(|(_, name)| name.as_ref().is_none_or(|name| name == neighbour));
+            let now = match (could.next(), could.next()) {
+                (Some((at, Some(_))), None) => Some(*at),
+                _ => None,
+            };
+            ends.push((was, now));
+        }
+    }
+    Some(ends)
 }

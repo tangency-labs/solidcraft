@@ -294,7 +294,7 @@ pub mod topology;
 pub mod validity;
 
 pub use axes::{
-    AxialPiece, AxisSpread, CommonAxis, ConeSectionLine, axial_face_section, common_axis, cone_section_lines, extended_levels, face_neighbours,
+    AxialPiece, AxialSectionLine, AxisSpread, CommonAxis, axial_face_section, axial_section_lines, common_axis, extended_levels, face_neighbours,
     faces_about_axis, meeting_levels, meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface,
     same_surface, turns_about, walls_draft_to, weld_section_ends,
 };

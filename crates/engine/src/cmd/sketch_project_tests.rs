@@ -7947,3 +7947,167 @@ fn saved_section_lines_are_kept_by_a_release_that_does_not_know_them() {
     assert_eq!(lines(&raw).len(), 1);
     assert_eq!(lines(&saved), lines(&raw));
 }
+
+/// A round wall (radius 10, height 20) with a window cut into it on each side from z = `gz`
+/// upwards, a sketch holding the wall's section by XZ, and a line of the sketch's own tied to
+/// the far end of the first section line, where the wall meets the window's floor.
+fn tied_wall() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gz", "expression": "12 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "20 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "gz", "name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S2"}));
+    run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "10 mm - 40*(12 mm - gz)", "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}], "construction": false}));
+    run(&mut s, "sketch.line", json!({"points": [[14, -12], [16, -25]], "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": "l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+/// How far from the XY plane the start of the sketch's own line is, and its x.
+fn tie(s: &Session, sketch: u64) -> (f64, f64) {
+    assert!(s.model.result(sketch).unwrap().error.is_none(), "{:?}", s.model.result(sketch));
+    let state = s.model.state();
+    let held = &state.sketch(sketch).unwrap().sketch;
+    let line = held.curves.iter().find(|c| c.link.is_none()).unwrap();
+    let solidcraft_sketch::CurveKind::Line { a, .. } = line.kind else { panic!("line") };
+    let p = held.points[a].pos;
+    (p.y.abs(), p.x)
+}
+
+fn assert_tie(s: &Session, sketch: u64, far: f64, x: f64) {
+    let found = tie(s, sketch);
+    assert!((found.0 - far).abs() < 1e-6 && (found.1 - x).abs() < 1e-6, "{found:?} != ({far}, {x})");
+}
+
+fn gz(s: &mut Session, value: &str) {
+    run(s, "parameters.change", json!({"name": "gz", "expression": value}));
+}
+
+#[test]
+fn a_tie_stays_where_its_section_line_meets_the_same_face_when_the_line_is_cut() {
+    for (value, far) in [("11.8 mm", 11.8), ("11.95 mm", 11.95)] {
+        let (mut s, sketch) = tied_wall();
+        let x = tie(&s, sketch).1;
+        assert_tie(&s, sketch, 12.0, x);
+        gz(&mut s, value);
+        assert_tie(&s, sketch, far, x);
+        run(&mut s, "edit.undo", json!({}));
+        assert_tie(&s, sketch, 12.0, x);
+        run(&mut s, "edit.redo", json!({}));
+        assert_tie(&s, sketch, far, x);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_tie(&reopened, sketch, far, x);
+    }
+}
+
+#[test]
+fn a_tie_goes_when_the_face_it_met_is_gone_from_a_cut_section_line() {
+    let (mut s, sketch) = tied_wall();
+    let x = tie(&s, sketch).1;
+    // Two more windows: one across the old floor, one lower down, so the line is in two pieces
+    // and neither ends on the floor the tie was on.
+    for (from, depth) in [("3 mm", "1 mm"), ("9 mm", "4 mm")] {
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": from, "name": format!("at {from}")}));
+        run(&mut s, "sketch.create", json!({"plane": format!("at {from}"), "name": format!("w {from}")}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": format!("w {from}"), "distance": depth, "operation": "cut"}));
+        let made = s.doc.features.len();
+        let extrude = s.doc.features[made - 1].id;
+        let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
+        for name in [format!("at {from}"), format!("w {from}")] {
+            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            run(&mut s, "timeline.reorder", json!({"feature": id, "position": at}));
+        }
+        let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
+        run(&mut s, "timeline.reorder", json!({"feature": extrude, "position": at}));
+    }
+    // It stays where it was, tied to nothing.
+    assert_tie(&s, sketch, 12.0, x);
+    let state = s.model.state();
+    let held = &state.sketch(sketch).unwrap().sketch;
+    assert!(held.constraints.is_empty(), "{:?}", held.constraints);
+    let warning = s.model.result(sketch).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("removed 1 constraint") && warning.contains("k1"), "{warning}");
+}
+
+#[test]
+fn a_tie_saved_without_the_neighbours_moves_as_before_until_the_link_is_picked_again() {
+    for picked_again in [false, true] {
+        let (s, sketch) = tied_wall();
+        let x = tie(&s, sketch).1;
+        let mut doc = (*s.doc).clone();
+        let mut old = saved_sketch(&s, sketch);
+        old.links[0].section_lines.clear();
+        for feature in &mut doc.features {
+            if feature.id == sketch
+                && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            {
+                *sketch = old.clone();
+            }
+        }
+        let mut s = Session::new(doc);
+        if picked_again {
+            run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+            run(&mut s, "sketch.repair_link", json!({"link": old.links[0].id, "ref": {"face": [0, 10, 5]}}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        gz(&mut s, "11.8 mm");
+        // Today's result without the field: the far end of the whole link.
+        assert_tie(&s, sketch, if picked_again { 11.8 } else { 20.0 }, x);
+    }
+}
+
+#[test]
+fn a_tie_where_the_wall_meets_its_top_stays_there_when_the_line_is_cut_below() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "20 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "9 mm", "name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S2"}));
+    run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "2 mm", "operation": "cut"}));
+    let window = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": window, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}], "construction": false}));
+    let sketch = s.doc.features.last().unwrap().id;
+    let top = saved_sketch(&s, sketch).points.iter().filter(|p| p.link.is_some() && p.pos.x > 0.0).map(|p| p.pos.y).fold(0.0, f64::min);
+    assert!((top + 20.0).abs() < 1e-6, "{top}");
+    run(&mut s, "sketch.line", json!({"points": [[14, -22], [16, -25]], "connect": false}));
+    let end = saved_sketch(&s, sketch)
+        .curves
+        .iter()
+        .filter(|c| c.link.is_some())
+        .find_map(|c| {
+            let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { return None };
+            let held = saved_sketch(&s, sketch);
+            [(a, "start"), (b, "end")].into_iter().find_map(|(p, at)| {
+                let p = held.points[p].pos;
+                (p.x > 0.0 && (p.y + 20.0).abs() < 1e-6).then(|| format!("{}.{at}", c.id))
+            })
+        })
+        .unwrap();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": end}));
+    run(&mut s, "sketch.finish", json!({}));
+    let x = tie(&s, sketch).1;
+    assert_tie(&s, sketch, 20.0, x);
+    run(&mut s, "timeline.suppress", json!({"feature": window, "suppressed": false}));
+    assert_tie(&s, sketch, 20.0, x);
+    assert_eq!(s.model.state().sketch(sketch).unwrap().sketch.constraints.len(), 1);
+}

@@ -3480,6 +3480,12 @@ pub(crate) fn refresh_sketch_links_with(
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let proven = on_pieces.is_some();
+        // Where the ends of section lines cut since the link was picked went, read before the
+        // link is made again.
+        let cut_ends = match &named_face {
+            Some((body, index, _)) if relative.is_none() => crate::section_lines::cut_ends(st, plane, sk, l, body, *index),
+            _ => Vec::new(),
+        };
         let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry(&source);
             // A static text's stored source describes its stored curves. Explicit edits generate
@@ -3607,7 +3613,7 @@ pub(crate) fn refresh_sketch_links_with(
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
-                        sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
+                        sk.update_link_cut_lines(&l.id, &geom, &edge_names, &pieces, &cut_ends)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
                     }

@@ -1810,6 +1810,7 @@ fn a_section_line_is_joined_back_onto_a_piece_it_left() {
         side: Vec2::new(1.0, 0.0),
         edges: [vec![edges[0]], vec![edges[1]]],
         on: vec![face],
+        on_cylinder: false,
     };
     // Edges 11 and 12 lie between pieces 1 and 2; 10 and 13 lead to other faces.
     let pair = |edge| match edge {
