@@ -12,8 +12,9 @@
 //! - **free** (one use): it moves with its face;
 //! - **seam** (both uses on one picked face, a closed face): one boundary row is made the other's
 //!   exactly;
-//! - **inner** (two picked faces): the second face's row is made the first's exactly, which needs
-//!   one degree and one span count along it on both, or it is refused ([`EditRefusal::SpansDiffer`]);
+//! - **inner** (two picked faces): the second face's row is made the first's exactly, on one knot
+//!   vector (up to the affine map between the faces' domains), which needs one degree and one
+//!   span count along it on both, or it is refused ([`EditRefusal::SpansDiffer`]);
 //! - **held** (a neighbour not picked, and the face's own boundary row a curve of the refit's
 //!   space along that side: the kernel's [`held_row`]): the row is the old one, raised and refined
 //!   exactly on the knots it comes with, and the edge does not move at all;
@@ -25,11 +26,13 @@
 //!   edge's stored tolerance is its own (the larger of the old edge's and the refit's), not the
 //!   one it is proved to.
 //!
-//! The rows are set held first, then each seam's and inner edge's second row made its first
-//! (from the face whose held rows reach that edge's ends, so they are the held corners); a held
-//! row an inner or seam row then changes (two held corners at one end of it, at different
-//! points) is refused ([`EditRefusal::CornerHeld`]): the shared rows stay one curve and the held
-//! ones exact.
+//! The rows are set held first. Then the faces an inner edge links take one knot vector along it
+//! (a held row's where one has one: a held row keeps its own, which must match), and each vertex
+//! that seams and inner edges share takes one agreed corner point (a held row's corner where one
+//! has one: two held corners there at different points are refused,
+//! [`EditRefusal::CornerHeld`]). Only then is each seam's and inner edge's second row made its
+//! first, so rows copied in any order meet at their corners: the shared rows stay one curve and
+//! the held ones exact.
 //!
 //! Every face is certified after its rows are set, and the result is spliced into the record by
 //! the move edits' [`splice`]: the faces, edges and vertices stay where they are in the record, so
@@ -48,7 +51,9 @@ use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::math::CPoint;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::nurbs::srf_deviation::certified_distance_in;
-use solidcore::nurbs::srf_rebuild::{held_row, refit, refit_budget, refit_certificate, HeldRow};
+use solidcore::nurbs::srf_rebuild::{
+    held_row, knots_match, knots_onto, refit, refit_budget, refit_certificate, HeldRow,
+};
 use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
 use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
@@ -187,7 +192,9 @@ pub enum EditRefusal {
         /// The refit's certified bound.
         bound: f64,
     },
-    /// An edge of two picked faces with another degree or span count along it on each.
+    /// An edge of two picked faces with another degree or span count along it on each; or one
+    /// whose faces' held rows keep knots that do not match along it (as they would have to for
+    /// its two rows to be one curve).
     SpansDiffer {
         /// The edge.
         edge: usize,
@@ -202,13 +209,14 @@ pub enum EditRefusal {
         /// The face not picked.
         neighbour: usize,
     },
-    /// An edge between two picked faces (or a closed face's seam: the face twice) one of whose
-    /// ends two held rows put at different points: the row shared there cannot be one curve of
-    /// both faces with each held row exact.
+    /// A vertex of picked faces that two held rows put at different points: the rows shared
+    /// there cannot meet with each held row exact. Named by an edge between picked faces (or a
+    /// closed face's seam) that reaches the vertex.
     CornerHeld {
         /// The edge.
         edge: usize,
-        /// Its faces: the one its row is taken from, then the one it is given to.
+        /// The face whose held row sets the vertex's point, then the face whose held row puts it
+        /// elsewhere (the same face twice for two held rows of one face).
         faces: [usize; 2],
     },
     /// A side of a face's box holding more than one edge, which the refit does not hold
@@ -377,35 +385,16 @@ pub fn edit_faces(
             }
         }
     }
-    // the rows: each held row first (exact, on the knots it comes with), then a seam's second
-    // row its first and an inner edge's second face's row the first's, taken from the face whose
-    // held rows reach the edge; a held row such a copy changes is refused
+    // the rows: each held row first (exact, on the knots it comes with); then every inner edge's
+    // two rows on one knot vector, and every corner shared across a seam or an inner edge at one
+    // agreed point; then a seam's second row made its first and an inner edge's second face's row
+    // the first's
     for (f, side, row) in &held {
         let p = picked.get_mut(f).ok_or(Error::Argument)?;
         set_row(&mut p.fit, *side, &row.points).map_err(status)?;
         set_knots(&mut p.fit, *side, &row.knots).map_err(status)?;
     }
-    for &(e, f, s1, s2) in &seams {
-        let across = matches!(
-            (s1, s2),
-            (Boundary::Left, Boundary::Right)
-                | (Boundary::Right, Boundary::Left)
-                | (Boundary::Bottom, Boundary::Top)
-                | (Boundary::Top, Boundary::Bottom)
-        );
-        if !across {
-            return Err(EditRefusal::Argument("a seam not across its face"));
-        }
-        let p = picked.get_mut(&f).ok_or(Error::Argument)?;
-        let row = row_of(&p.fit, s1).map_err(status)?;
-        set_row(&mut p.fit, s2, &row).map_err(status)?;
-        if !held_kept(&held, f, &p.fit)? {
-            return Err(EditRefusal::CornerHeld {
-                edge: e,
-                faces: [f, f],
-            });
-        }
-    }
+    let mut shared: Vec<Shared> = Vec::new();
     for (&e, sharing) in &inner {
         let &[(f, sf, rf), (g, sg, rg)] = sharing.as_slice() else {
             return Err(EditRefusal::Argument(
@@ -428,16 +417,35 @@ pub fn edit_faces(
                 faces: [f, g],
             });
         }
-        // the row from the face a held row reaches it on (the first face where both or neither)
-        let ((from, side_from), (to, side_to)) = if !reaches(&held, f, sf) && reaches(&held, g, sg)
-        {
-            ((g, sg), (f, sf))
-        } else {
-            ((f, sf), (g, sg))
-        };
+        shared.push((e, (f, sf), (g, sg), rf != rg));
+    }
+    share_knots(&mut picked, &held, &shared)?;
+    agree_corners(&mut picked, &held, &seams, &shared)?;
+    for &(e, f, s1, s2) in &seams {
+        let across = matches!(
+            (s1, s2),
+            (Boundary::Left, Boundary::Right)
+                | (Boundary::Right, Boundary::Left)
+                | (Boundary::Bottom, Boundary::Top)
+                | (Boundary::Top, Boundary::Bottom)
+        );
+        if !across {
+            return Err(EditRefusal::Argument("a seam not across its face"));
+        }
+        let p = picked.get_mut(&f).ok_or(Error::Argument)?;
+        let row = row_of(&p.fit, s1).map_err(status)?;
+        set_row(&mut p.fit, s2, &row).map_err(status)?;
+        if !held_kept(&held, f, &p.fit)? {
+            return Err(EditRefusal::CornerHeld {
+                edge: e,
+                faces: [f, f],
+            });
+        }
+    }
+    for &(e, (from, side_from), (to, side_to), reversed) in &shared {
         let source = picked.get(&from).ok_or(Error::Argument)?;
         let mut row = row_of(&source.fit, side_from).map_err(status)?;
-        if rf != rg {
+        if reversed {
             row.reverse();
         }
         let target = picked.get_mut(&to).ok_or(Error::Argument)?;
@@ -763,13 +771,254 @@ fn set_knots(s: &mut NurbSurface, side: Boundary, knots: &[f64]) -> solidcore::R
     Ok(())
 }
 
-/// Whether a held row of face `face` meets side `side` at a corner of its box (runs across it).
-fn reaches(held: &[(usize, Boundary, HeldRow)], face: usize, side: Boundary) -> bool {
-    let across = |a: Boundary, b: Boundary| {
-        matches!(a, Boundary::Left | Boundary::Right)
-            != matches!(b, Boundary::Left | Boundary::Right)
+/// The parameter direction a row along side `side` runs in: 0 for `u` (the bottom and top
+/// rows), 1 for `v`.
+fn direction(side: Boundary) -> usize {
+    match side {
+        Boundary::Left | Boundary::Right => 1,
+        Boundary::Bottom | Boundary::Top => 0,
+    }
+}
+
+/// A side of a face's box whose row runs in direction `d` ([`direction`]).
+fn side_along(d: usize) -> Boundary {
+    if d == 0 {
+        Boundary::Bottom
+    } else {
+        Boundary::Left
+    }
+}
+
+/// The net index of the corner where the row of `s` along `side` starts (in the order
+/// [`row_of`] reads it), or where it ends for `last`.
+fn corner_at(s: &NurbSurface, side: Boundary, last: bool) -> (usize, usize) {
+    let (n, m) = (s.n(), s.m());
+    let end = |far: usize| if last { far } else { 0 };
+    match side {
+        Boundary::Left => (0, end(m)),
+        Boundary::Right => (n, end(m)),
+        Boundary::Bottom => (end(n), 0),
+        Boundary::Top => (end(n), m),
+    }
+}
+
+/// An inner edge as the rows are set: the edge, each of its two faces with the side it runs
+/// along there, and whether the two rows run opposite ways.
+type Shared = (usize, (usize, Boundary), (usize, Boundary), bool);
+
+/// Each member's links ([`groups`]): another member, whether the two run opposite ways, and the
+/// edge between them.
+type Links<K> = BTreeMap<K, Vec<(K, bool, usize)>>;
+
+/// One group of linked members ([`groups`]): each member with whether it runs the other way to
+/// the first (the links' flips along the way), and the edge it was reached across (`None` for
+/// the first); with an edge that closes a loop of links whose flips disagree, if one does.
+struct Group<K> {
+    members: Vec<(K, bool, Option<usize>)>,
+    odd: Option<usize>,
+}
+
+/// The members of `links` (each member's links: another member, whether the two run opposite
+/// ways, and the edge between them) in groups of linked members, each group's first member its
+/// least, the rest in the order they are reached.
+fn groups<K: Ord + Copy>(links: &Links<K>) -> Vec<Group<K>> {
+    let mut seen: BTreeMap<K, bool> = BTreeMap::new();
+    let mut out = Vec::new();
+    for &root in links.keys() {
+        if seen.contains_key(&root) {
+            continue;
+        }
+        seen.insert(root, false);
+        let mut group = Group {
+            members: vec![(root, false, None)],
+            odd: None,
+        };
+        let mut next = 0_usize;
+        while let Some(&(at, way, _)) = group.members.get(next) {
+            next = next.saturating_add(1);
+            for &(to, flip, e) in links.get(&at).map_or(&[][..], Vec::as_slice) {
+                let way_to = way != flip;
+                if let Some(&known) = seen.get(&to) {
+                    if known != way_to && group.odd.is_none() {
+                        group.odd = Some(e);
+                    }
+                } else {
+                    seen.insert(to, way_to);
+                    group.members.push((to, way_to, Some(e)));
+                }
+            }
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// Every inner edge's two rows (`shared`: the edge, its two faces' sides, and whether the rows
+/// run opposite ways) put on one knot vector, up to the affine map between the two faces'
+/// domains ([`knots_onto`]). The faces' directions an inner edge links are one group
+/// ([`groups`]), whose knots are the first held row's along it ([`HeldRow::knots`]) where one
+/// has one, or else its least member's. Each other member takes them, except that a held row
+/// keeps its own knots, which must match the group's ([`knots_match`]) or the edit is refused
+/// ([`EditRefusal::SpansDiffer`], naming the edge that reached it). A group whose links run a
+/// direction both ways round takes knots that read the same reversed, or is refused the same
+/// way. Degrees and counts are already one along each link.
+fn share_knots(
+    picked: &mut BTreeMap<usize, Picked>,
+    held: &[(usize, Boundary, HeldRow)],
+    shared: &[Shared],
+) -> Result<(), EditRefusal> {
+    let mut links: Links<(usize, usize)> = BTreeMap::new();
+    for &(e, (f, sf), (g, sg), reversed) in shared {
+        let (a, b) = ((f, direction(sf)), (g, direction(sg)));
+        links.entry(a).or_default().push((b, reversed, e));
+        links.entry(b).or_default().push((a, reversed, e));
+    }
+    let held_along = |(f, d): (usize, usize)| {
+        held.iter()
+            .find(|(hf, hs, _)| *hf == f && direction(*hs) == d)
+            .map(|(_, _, row)| row.knots.as_slice())
     };
-    held.iter().any(|&(f, s, _)| f == face && across(s, side))
+    let knots_of = |picked: &BTreeMap<usize, Picked>, (f, d): (usize, usize)| {
+        picked
+            .get(&f)
+            .map(|p| along(&p.fit, side_along(d)).1.to_vec())
+            .ok_or(EditRefusal::Failed(Error::Argument))
+    };
+    for group in groups(&links) {
+        let Some(&(lead, lead_way, _)) = group
+            .members
+            .iter()
+            .find(|m| held_along(m.0).is_some())
+            .or_else(|| group.members.first())
+        else {
+            continue;
+        };
+        let knots = knots_of(picked, lead)?;
+        if let Some(edge) = group.odd {
+            if !knots_match(&knots, &knots, true).map_err(status)? {
+                return Err(EditRefusal::SpansDiffer {
+                    edge,
+                    faces: [lead.0, lead.0],
+                });
+            }
+        }
+        for &(member, way, via) in &group.members {
+            if member == lead {
+                continue;
+            }
+            let reversed = way != lead_way;
+            let edge = via.unwrap_or_default();
+            if let Some(own) = held_along(member) {
+                if !knots_match(&knots, own, reversed).map_err(status)? {
+                    return Err(EditRefusal::SpansDiffer {
+                        edge,
+                        faces: [lead.0, member.0],
+                    });
+                }
+                continue;
+            }
+            let onto = knots_of(picked, member)?;
+            let carried = knots_onto(&knots, &onto, reversed).map_err(status)?;
+            let p = picked.get_mut(&member.0).ok_or(Error::Argument)?;
+            set_knots(&mut p.fit, side_along(member.1), &carried).map_err(status)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every corner of a picked face's net that a seam or an inner edge shares with another
+/// (`seams`; `shared`, as [`share_knots`] takes it) set to one agreed point, so the rows copied
+/// across those edges after meet there whichever order they are copied in. The corners one
+/// vertex shares are one group ([`groups`]); its point is the first held row's corner there
+/// ([`HeldRow::points`]) where one has one, or else its least corner's. A held corner elsewhere
+/// in the group is refused ([`EditRefusal::CornerHeld`], naming the edge that reached it and the
+/// two faces), as are two held rows of one face that end at one corner at different points.
+fn agree_corners(
+    picked: &mut BTreeMap<usize, Picked>,
+    held: &[(usize, Boundary, HeldRow)],
+    seams: &[(usize, usize, Boundary, Boundary)],
+    shared: &[Shared],
+) -> Result<(), EditRefusal> {
+    type Corner = (usize, (usize, usize));
+    let fit = |f: usize| {
+        picked
+            .get(&f)
+            .map(|p| &p.fit)
+            .ok_or(EditRefusal::Failed(Error::Argument))
+    };
+    // each held corner's point (a held row's first or last point), its own face's held rows agreeing
+    let mut fixed: BTreeMap<Corner, CPoint> = BTreeMap::new();
+    for (f, side, row) in held {
+        let s = fit(*f)?;
+        for (last, point) in [(false, row.points.first()), (true, row.points.last())] {
+            let Some(&point) = point else {
+                continue;
+            };
+            let corner = (*f, corner_at(s, *side, last));
+            if fixed.insert(corner, point).is_some_and(|was| was != point) {
+                let edge = picked
+                    .get(f)
+                    .and_then(|p| p.uses.iter().find(|u| u.1 == *side))
+                    .map_or(0, |u| u.0);
+                return Err(EditRefusal::CornerHeld {
+                    edge,
+                    faces: [*f, *f],
+                });
+            }
+        }
+    }
+    let mut links: Links<Corner> = BTreeMap::new();
+    let mut link = |a: Corner, b: Corner, e: usize| {
+        links.entry(a).or_default().push((b, false, e));
+        links.entry(b).or_default().push((a, false, e));
+    };
+    for &(e, f, s1, s2) in seams {
+        let s = fit(f)?;
+        for last in [false, true] {
+            link((f, corner_at(s, s1, last)), (f, corner_at(s, s2, last)), e);
+        }
+    }
+    for &(e, (f, sf), (g, sg), reversed) in shared {
+        let (a, b) = (fit(f)?, fit(g)?);
+        for last in [false, true] {
+            link(
+                (f, corner_at(a, sf, last)),
+                (g, corner_at(b, sg, last != reversed)),
+                e,
+            );
+        }
+    }
+    for group in groups(&links) {
+        let lead = group
+            .members
+            .iter()
+            .find(|m| fixed.contains_key(&m.0))
+            .or_else(|| group.members.first())
+            .map(|m| m.0);
+        let Some(lead) = lead else {
+            continue;
+        };
+        let point = if let Some(&p) = fixed.get(&lead) {
+            p
+        } else {
+            let (f, (i, j)) = lead;
+            let p = picked.get(&f).ok_or(Error::Argument)?;
+            p.fit.cpt(i, j).map_err(status)?
+        };
+        for &(corner, _, via) in &group.members {
+            if fixed.get(&corner).is_some_and(|&p| p != point) {
+                return Err(EditRefusal::CornerHeld {
+                    edge: via.unwrap_or_default(),
+                    faces: [lead.0, corner.0],
+                });
+            }
+        }
+        for &((f, (i, j)), _, _) in &group.members {
+            let p = picked.get_mut(&f).ok_or(Error::Argument)?;
+            *p.fit.cpt_mut(i, j).map_err(status)? = point;
+        }
+    }
+    Ok(())
 }
 
 /// Whether each held row of face `face` is still its row in `fit`, exactly.

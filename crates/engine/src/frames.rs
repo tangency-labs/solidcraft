@@ -1251,6 +1251,20 @@ pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
 }
 
+/// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
+/// name), as a pick on that body is read: the frame `Mapper::pick` takes a pick into when that
+/// body is the one under it. For a command that chooses among the bodies under a pick itself (a
+/// shown one, say), so the point is read in the frame of the body it chose. `None` for a body
+/// with no frame.
+pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3> {
+    let frames = s.body_frames();
+    let (_, _, m) = frames.iter().find(|(w, _, _)| w == body)?;
+    if is_identity(m) {
+        return Some(world);
+    }
+    Some(apply_point(&mat_inverse(m)?, world))
+}
+
 /// Start a command with picks from the viewport and map them into their components' frames.
 pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
     PICKS.with(|picks| picks.borrow_mut().clear());

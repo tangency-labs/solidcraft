@@ -25,7 +25,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::crv_basic::Boundary;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
@@ -410,6 +410,72 @@ pub fn held_row(
     }))
 }
 
+/// `knots`, a knot vector, carried affinely onto the domain of `onto` (its first knot to its
+/// last), the other way round for `reversed`: each knot at the same place along the domain,
+/// measured from its end for `reversed`, the result rising. A row on `knots` and the same row
+/// on the result (reversed for `reversed`) are one curve. Each end knot is `onto`'s end exactly,
+/// and an interior knot is within rounding of its place. Where the domains are the same and
+/// `reversed` is not set, it is `knots` itself, exactly.
+///
+/// # Errors
+/// `InvalidInput` for knot vectors of different lengths, or a domain with no length.
+pub fn knots_onto(knots: &[f64], onto: &[f64], reversed: bool) -> Result<Vec<f64>> {
+    if knots.len() != onto.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "knot vectors of different lengths",
+        ));
+    }
+    let [first, last] = ends(knots)?;
+    let [a, b] = ends(onto)?;
+    if !(last > first && b > a) {
+        return Err(SolidError::invalid_input(OP, "a domain with no length"));
+    }
+    if !reversed && first == a && last == b {
+        return Ok(knots.to_vec());
+    }
+    let (span, to) = (last - first, b - a);
+    let place = |k: f64| {
+        if k == first {
+            if reversed {
+                b
+            } else {
+                a
+            }
+        } else if k == last {
+            if reversed {
+                a
+            } else {
+                b
+            }
+        } else if reversed {
+            a + to * ((last - k) / span)
+        } else {
+            a + to * ((k - first) / span)
+        }
+    };
+    Ok(if reversed {
+        knots.iter().rev().map(|&k| place(k)).collect()
+    } else {
+        knots.iter().map(|&k| place(k)).collect()
+    })
+}
+
+/// Whether knot vectors `a` and `b` are one up to an affine map (`b` reversed for `reversed`):
+/// each knot's place along its domain is the same on both to the kernel's zero for parameters
+/// ([`EFF_ZERO_PARAM`]), as the seam check asks of two rows that are one curve.
+///
+/// # Errors
+/// Those of [`knots_onto`].
+pub fn knots_match(a: &[f64], b: &[f64], reversed: bool) -> Result<bool> {
+    let [first, last] = ends(a)?;
+    let span = last - first;
+    let mapped = knots_onto(b, a, reversed)?;
+    Ok(a.iter()
+        .zip(&mapped)
+        .all(|(&x, &y)| (x - y).abs() <= EFF_ZERO_PARAM * span))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +681,31 @@ mod tests {
         let refined = insert_knots(&with_knot, &[1.75, 3.25], Direction::V).unwrap();
         assert_eq!(refined.v_knots(), held.knots.as_slice());
         assert_eq!(refined.row(0).unwrap(), held.points.as_slice());
+    }
+
+    /// Knots carried onto another domain keep their places, their ends exact: the same domain
+    /// gives the knots themselves, a reversal reads them from the other end, and knots that are
+    /// one up to the map match while a knot moved off its place does not.
+    #[test]
+    fn knots_carried_onto_a_domain_keep_their_places() {
+        let own = [0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0];
+        assert_eq!(knots_onto(&own, &own, false).unwrap(), own.to_vec());
+        let onto = [2.0, 2.0, 2.0, 2.5, 3.0, 6.0, 6.0, 6.0];
+        let carried = knots_onto(&own, &onto, false).unwrap();
+        assert_eq!(carried.first(), Some(&2.0));
+        assert_eq!(carried.last(), Some(&6.0));
+        assert!((carried[3] - 3.0).abs() <= 1e-15 && (carried[4] - 4.0).abs() <= 1e-14);
+        assert!(knots_match(&carried, &own, false).unwrap());
+        let back = knots_onto(&own, &onto, true).unwrap();
+        assert_eq!(back.first(), Some(&2.0));
+        assert_eq!(back.last(), Some(&6.0));
+        assert!((back[3] - 4.0).abs() <= 1e-14 && (back[4] - 5.0).abs() <= 1e-14);
+        assert!(back.windows(2).all(|w| w[0] <= w[1]));
+        assert!(knots_match(&back, &own, true).unwrap());
+        let mut moved = carried.clone();
+        moved[3] += 1e-6;
+        assert!(!knots_match(&moved, &own, false).unwrap());
+        assert!(knots_onto(&own, &onto[1..], false).is_err());
     }
 
     /// A row with an inner knot the space lacks is not held; one whose knot the space has is.

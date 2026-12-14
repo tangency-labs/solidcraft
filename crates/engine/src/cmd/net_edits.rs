@@ -79,9 +79,10 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
-    // The faces, all on one body. A point was taken into the frame of the body under it
-    // (`frames`); the body is the shown one nearest where it was picked, so a hidden body never
-    // takes the pick. A name is looked up in the model, where `model.faces` lists it.
+    // The faces, all on one body. The body is the shown one nearest where the point was picked,
+    // so a hidden body never takes the pick, and the point is read in that body's frame: `frames`
+    // took it into the frame of the body under it, which can be a hidden one in another frame. A
+    // name is looked up in the model, where `model.faces` lists it.
     let world = s.world_state()?;
     let model = s.model.state();
     let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
@@ -97,10 +98,15 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             RebuildFace::Point(at) => {
                 // the same point given earlier in this call was another pick seen there
                 let nth = faces.iter().take(i).filter(|f| matches!(f, RebuildFace::Point(p) if p == at)).count();
-                let seen = crate::frames::picked_world(*at, nth).unwrap_or(*at);
+                let picked = crate::frames::picked_world(*at, nth);
+                let seen = picked.unwrap_or(*at);
                 let b = face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
                     .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
-                (b.name.clone(), b.definition_name().to_owned(), *at)
+                let own = match picked {
+                    Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
+                    None => *at,
+                };
+                (b.name.clone(), b.definition_name().to_owned(), own)
             }
             RebuildFace::Name(name) => {
                 let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;

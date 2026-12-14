@@ -434,9 +434,10 @@ pub enum NetEditRefused {
     /// the edit reaches, the best it does at the asked degrees and spans.
     #[error("face {face} would move up to {bound:.3e}, past the tolerance")]
     PastTolerance { face: usize, bound: f64 },
-    /// An edge between two edited faces runs along u on one and along v on the other, at another
-    /// degree or span count, so their boundary rows cannot be one curve.
-    #[error("edge {edge} between faces {} and {} has another degree or span count along it on each face", faces[0], faces[1])]
+    /// An edge between two edited faces has another degree or span count along it on each, or
+    /// each face holds another of its edges exactly on knots spaced differently along it, so
+    /// their boundary rows cannot be one curve.
+    #[error("edge {edge} between faces {} and {} has another degree, span count or knot spacing along it on each face", faces[0], faces[1])]
     SpansDiffer { edge: usize, faces: [usize; 2] },
     /// An edge between an edited face and face `neighbour`, which is not edited: the refitted
     /// boundary leaves the neighbour's surface, and the new net cannot hold the old edge exactly.
@@ -444,9 +445,9 @@ pub enum NetEditRefused {
     #[error("edge {edge} leaves face {neighbour}, which is not edited, and the new net cannot hold it where it is")]
     HeldEdge { edge: usize, neighbour: usize },
     /// An edge between two edited faces (or a closed face's seam, the face twice) one of whose ends
-    /// two held edges put at different points: the edge's row cannot be one curve of both faces
-    /// with each held edge exactly where it was. Pick spans that move those held edges, or edit
-    /// one face.
+    /// two held edges put at different points (one face's two held edges: the face twice): the
+    /// edge's row cannot be one curve of both faces with each held edge exactly where it was.
+    /// Pick spans that move those held edges, or edit one face.
     #[error("edge {edge} between faces {} and {} ends where two held edges put its end at different points", faces[0], faces[1])]
     CornerHeld { edge: usize, faces: [usize; 2] },
     /// A side of the face holds more than one edge, and the new net cannot hold that side where it

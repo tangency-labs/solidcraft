@@ -1093,6 +1093,177 @@ fn walls_rebuilt_together_share_their_held_corners_or_name_the_edge() {
     }
 }
 
+/// A quadratic Bezier from `a` to `b`, its middle point halfway moved by `bow` (straight for
+/// none).
+fn bowed(a: [f64; 3], b: [f64; 3], bow: [f64; 3]) -> Curve3 {
+    let mid = [0, 1, 2].map(|k| (a[k] + b[k]) / 2.0 + bow[k]);
+    Curve3::Nurbs {
+        degree: 2,
+        points: vec![
+            [a[0], a[1], a[2], 1.0],
+            [mid[0], mid[1], mid[2], 1.0],
+            [b[0], b[1], b[2], 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// A panel with a corner at the origin, lofted at degree 2 through three quadratics: from the
+/// straight one from the origin to `along`, across to `across` (its side from the origin there
+/// straight too), each bowed by `bow` times its place across (so a spline, not a plane).
+fn corner_panel(along: [f64; 3], across: [f64; 3], bow: [f64; 3]) -> Body {
+    let at = |t: f64| {
+        let from = across.map(|x| x * t);
+        let to = [0, 1, 2].map(|i| along[i] + from[i]);
+        vec![bowed(from, to, bow.map(|x| x * t))]
+    };
+    loft(&[at(0.0), at(0.5), at(1.0)], 2, false).unwrap()
+}
+
+/// The panels whose sides `along` and `across` are given, sewn at 1e-6 in the order `order`
+/// (which sets the record's face and edge indices); with the sewn record and each panel's face
+/// in it, in the order given.
+fn sewn_at_origin(
+    panels: &[([f64; 3], [f64; 3], [f64; 3])],
+    order: &[usize],
+) -> (Brep, Vec<usize>) {
+    let bodies: Vec<Body> = panels
+        .iter()
+        .map(|&(along, across, bow)| corner_panel(along, across, bow))
+        .collect();
+    let given: Vec<&Body> = order.iter().map(|&k| &bodies[k]).collect();
+    let r = record(&sew(&given, 1e-6).unwrap().body);
+    assert_eq!(r.faces.len(), panels.len());
+    // each panel's face: the one whose net's middle is its own
+    let middle = |n: &Net| -> [f64; 3] {
+        let sum = n
+            .points
+            .iter()
+            .fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+        sum.map(|x| x / n.points.len() as f64)
+    };
+    let faces = bodies
+        .iter()
+        .map(|b| {
+            let own = middle(&face_net(&record(b), 0).unwrap());
+            (0..r.faces.len())
+                .find(|&f| near(middle(&face_net(&r, f).unwrap()), own, 1e-6))
+                .expect("the panel's face")
+        })
+        .collect();
+    (r, faces)
+}
+
+/// The panels of `panels` sewn in the order `order`, the first two's own corner points at the
+/// origin then moved a nanometre or two (within the body's tolerance, so the input is shut), all
+/// rebuilt together into their own spaces: every edge between them is inner, every refit's
+/// corner point at the origin is the same point exactly, and each inner edge's two rows are one
+/// curve's.
+fn corner_agreed(panels: &[([f64; 3], [f64; 3], [f64; 3])], order: &[usize]) {
+    let (mut r, faces) = sewn_at_origin(panels, order);
+    for (f, by) in [(faces[0], [1e-9, 0.0, 0.0]), (faces[1], [0.0, 0.0, -2e-9])] {
+        let Surface::Spline { points, .. } = &mut r.faces[f].surface else {
+            panic!("a spline panel")
+        };
+        let corner = points
+            .iter_mut()
+            .flatten()
+            .find(|p| near(**p, [0.0; 3], 1e-12))
+            .expect("a corner at the origin");
+        for k in 0..3 {
+            corner[k] += by[k];
+        }
+    }
+    let corner = |r: &Brep, f: usize| {
+        let n = face_net(r, f).unwrap();
+        n.points
+            .iter()
+            .copied()
+            .filter(|p| p.iter().all(|x| x.abs() < 1e-6))
+            .collect::<Vec<_>>()
+    };
+    let before: Vec<_> = faces.iter().map(|&f| corner(&r, f)).collect();
+    assert!(before.iter().all(|c| c.len() == 1), "{order:?}: {before:?}");
+    assert!(
+        before[0] != before[1] && before[1] != before[2] && before[0] != before[2],
+        "the corners differ to begin with: {before:?}"
+    );
+    let limits = EditLimits {
+        tolerance: 1e-6,
+        keep: None,
+    };
+    let all: Vec<FaceRebuild> = faces.iter().map(|&f| rebuild_as(&r, f, own)).collect();
+    let (after, report) = edit_faces(&r, &all, &limits).unwrap();
+    let inner: Vec<usize> = kinds(&report)
+        .iter()
+        .filter(|(_, kind)| *kind == EdgeKind::Inner)
+        .map(|&(e, _)| e)
+        .collect();
+    assert_eq!(inner.len(), panels.len(), "{report:?}");
+    let at: Vec<_> = faces.iter().map(|&f| corner(&after, f)).collect();
+    assert!(
+        at.iter().all(|c| c.len() == 1 && c[0] == at[0][0]),
+        "{order:?}, one corner: {at:?}"
+    );
+    let tied = tied_points(&after).unwrap();
+    for e in &inner {
+        assert!(
+            tied.iter().any(|t| t.edge == *e && t.ties.is_ok()),
+            "{order:?}, {e}: {tied:?}"
+        );
+    }
+    Body::from_record(&after, false).unwrap();
+}
+
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for shorter in orders(n - 1) {
+        for at in 0..n {
+            let mut o = shorter.clone();
+            o.insert(at, n - 1);
+            all.push(o);
+        }
+    }
+    all
+}
+
+/// solidcraft#32569's review: where three rebuilt faces meet at one vertex (three panels at a
+/// box's corner, on `z = 0`, `y = 0` and `x = 0`), the rows copied across their shared edges end
+/// at one agreed corner, whichever order the panels are indexed in.
+#[test]
+fn three_faces_rebuilt_at_one_corner_agree_on_it() {
+    let panels = [
+        ([3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 0.5]),
+        ([3.0, 0.0, 0.0], [0.0, 0.0, 3.0], [0.0, 0.5, 0.0]),
+        ([0.0, 3.0, 0.0], [0.0, 0.0, 3.0], [0.5, 0.0, 0.0]),
+    ];
+    for order in orders(3) {
+        corner_agreed(&panels, &order);
+    }
+}
+
+/// solidcraft#32569's review: four rebuilt faces round one vertex (four panels, one in each
+/// quadrant round the origin, bowed up) agree on it too, whichever order they are indexed in:
+/// with two faces that do not meet both lower than the two between them, a copy across one edge
+/// used to overwrite a corner an earlier copy across another had set.
+#[test]
+fn four_faces_rebuilt_round_one_corner_agree_on_it() {
+    let bow = [0.0, 0.0, 0.5];
+    let panels = [
+        ([3.0, 0.0, 0.0], [0.0, 3.0, 0.0], bow),
+        ([0.0, 3.0, 0.0], [-3.0, 0.0, 0.0], bow),
+        ([-3.0, 0.0, 0.0], [0.0, -3.0, 0.0], bow),
+        ([0.0, -3.0, 0.0], [3.0, 0.0, 0.0], bow),
+    ];
+    for order in orders(4) {
+        corner_agreed(&panels, &order);
+    }
+}
+
 /// The wavy wall rebuilt as a quadratic: its edges on the caps cannot be held (a cubic is no
 /// quadratic) but stay in the caps' planes exactly (every refitted point an affine combination of
 /// samples in the plane), so the caps follow; its straight edges are held. The solid stays closed

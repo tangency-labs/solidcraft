@@ -390,3 +390,27 @@ fn a_hidden_body_does_not_take_a_pick() {
     let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
     assert_eq!(r["body"], json!("Shadow"), "{r}");
 }
+
+/// T16: a point picked on a shown body is read in that body's own frame, even where a hidden
+/// body in another frame lies at the same place. A component's lens, moved 100 back in its own
+/// frame and its component 100 on, is shown where a root lens is; with either hidden, the wall
+/// picked there is the shown lens's and is rebuilt.
+#[test]
+fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
+    for hide_root in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "solid.move", json!({"bodies": ["Lens"], "translate": [-100, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "LensPart:1", "space": "world", "translate": [100, 0, 0]}));
+        spline(&mut s, json!("XY"), "Shadow sketch", json!([[60, 0], [70, 8], [80, 0], [70, -8]]), true);
+        run(&mut s, "solid.extrude", json!({"sketch": "Shadow sketch", "distance": 20, "body_name": "Shadow"}));
+        let (hidden, shown) = if hide_root { ("Shadow", "Lens") } else { ("Lens", "Shadow") };
+        run(&mut s, "browser.visibility", json!({"items": [hidden], "visible": false}));
+        let r =
+            run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+        assert_eq!(r["body"], json!(shown), "{hidden} hidden: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{hidden} hidden: {r}");
+    }
+}
