@@ -21,9 +21,9 @@
 //! that folds over itself, a fit past the tolerance) are refused.
 
 use solidcore_ops::curve::OffsetSide;
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
@@ -285,7 +285,7 @@ impl OnFace<'_> {
         let votes = |side: OffsetSide, range: [f64; 2]| -> usize {
             let Ok(o) = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2) else { return 0 };
             let Some([lo, hi]) = curve_range(&o.curve) else { return 0 };
-            let Ok(e) = CurveEval::new(&o.curve) else { return 0 };
+            let Ok(e) = ExactCurve::read(&o.curve) else { return 0 };
             (1..SIDE_VOTES).filter(|&k| e.point(lo + (hi - lo) * k as f64 / SIDE_VOTES as f64).is_some_and(|p| self.inside(p))).count()
         };
         // The whole edge; where its offset leaves the surface on both sides, its middle half.
@@ -305,7 +305,7 @@ impl OnFace<'_> {
 
     /// Refused unless the curve lies on the face at every sample.
     fn check_on_face(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
-        let c = CurveEval::new(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
+        let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
         if !(a.is_finite() && b.is_finite() && b > a) {
             return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
         }
@@ -323,7 +323,7 @@ impl OnFace<'_> {
     /// The parts of `curve` over `[a, b]` inside the face, each cut where it crosses the face's
     /// boundary (found by bisection between samples), and whether anything was cut off.
     fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
-        let c = CurveEval::new(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
+        let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
         let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
         let inside = |t: f64| c.point(t).is_some_and(|p| self.inside(p));
         let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();

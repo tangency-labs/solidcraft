@@ -64,14 +64,19 @@ use crate::blend::fillet_section::certificate::{
 };
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::station::{nurbs_partials, span, Nurbs};
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
     inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
     NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::srf_basic::Direction;
+use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::surface::implicit::Implicit;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -231,11 +236,11 @@ enum Form {
 impl Net {
     /// `surface` as a bare net: a B-spline surface, an extrusion (its net is made from its
     /// generator's exact form) or a surface of revolution (its net is its generator turned
-    /// and weighted, exactly), with no analytic label and no definition (a blend's or sweep's
-    /// net is only its approximation), or a drafted extrusion's wall (#22809: its certified
-    /// ruled net is the surface the local operation moves the face onto, so the neighbours
-    /// are extended to meet that net); or an offset surface of such a net ([`Net::offset`]);
-    /// `None` for any other. A revolution's sides round its axis are not extended, as the
+    /// and weighted, exactly), with no analytic label and no definition, or an exact round
+    /// whose form is proved to be its definition. A drafted extrusion's wall also qualifies
+    /// (#22809: its certified ruled net is the surface the local operation moves the face onto).
+    /// An offset surface of such a net ([`Net::offset`]) qualifies too. Returns `None` for
+    /// other surfaces. A revolution's sides round its axis are not extended, as the
     /// executive leaves them (`SideExtension::AroundAxis`; one of a single circle arc it turns
     /// on, which only makes this enclosure short of it):
     /// past them the net's end span continued is enclosed only within `tolerance` of the side
@@ -291,12 +296,16 @@ impl Net {
                 | SurfaceKind::SurfOfExtrusion(_)
                 | SurfaceKind::SurfOfRevolution(_)
         ) || crate::surface::implicit::AnalyticSupport::of(surface).is_some()
-            || surface
-                .procedural_blend()
-                .is_some_and(|blend| blend.draft().is_none())
             || (!as_offset_base && surface.procedural_sweep().is_some())
         {
             return Ok(None);
+        }
+        if let Some(blend) = surface.procedural_blend() {
+            if let Some(round) = blend.exact() {
+                round.recertify(k, surface)?;
+            } else if blend.draft().is_none() {
+                return Ok(None);
+            }
         }
         let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
             return Ok(None);
@@ -1288,6 +1297,53 @@ impl Net {
 }
 
 impl Net {
+    /// The original trim coordinates still address this form, including its knot domains.
+    pub(super) fn keeps_trim_parameters(&self, form: &BSplineSurface) -> bool {
+        self.offset.is_none() && form.gw_nurb() == Some(&self.nurb)
+    }
+
+    /// A straight, isoparametric trim along a clamped boundary of the net. The
+    /// extracted control row lies on the net and the UV trim supplies its range.
+    pub(super) fn boundary_trim(&self, trim: &Curve) -> Result<Option<(BSplineCurve, Extent1d)>> {
+        let line;
+        let form = match trim.kind() {
+            CurveKind::BSpline(form) => form,
+            CurveKind::Line(curve) => {
+                line = curve.base_with_nurb()?;
+                &*line
+            }
+            _ => return Ok(None),
+        };
+        let Some(nurb) = form.gw_nurb() else {
+            return Ok(None);
+        };
+        if nurb.degree() != 1 || nurb.cpts().len() != 2 || nurb.is_rational() {
+            return Ok(None);
+        }
+        let ends = form.ends()?;
+        let (a, b) = (ends.start, ends.end);
+        let [(u0, u1), (v0, v1)] = self.range;
+        let (at, direction, start, end, lower, upper) = if a.x == b.x && (a.x == u0 || a.x == u1) {
+            (a.x, Direction::V, a.y, b.y, v0, v1)
+        } else if a.y == b.y && (a.y == v0 || a.y == v1) {
+            (a.y, Direction::U, a.x, b.x, u0, u1)
+        } else {
+            return Ok(None);
+        };
+        if !(start.is_finite() && end.is_finite()) {
+            return Ok(None);
+        }
+        let (lo, hi) = (start.min(end), start.max(end));
+        if !(lower <= lo && lo < hi && hi <= upper) {
+            return Ok(None);
+        }
+        let curve = extract_iso_crv(&self.nurb, at, direction)?;
+        Ok(Some((
+            BSplineCurve::from_nurb(curve, 3, false),
+            Extent1d::from_min_max(lo, hi),
+        )))
+    }
+
     /// The sides (`BoxSide::ALL` order) whose boundary row lies on the plane `plane` within
     /// `tolerance` and passes the vertex `p` within it: the row is then where the plane and
     /// the net meet at that vertex, the corner's curve there. On the plane: every control
@@ -1324,6 +1380,33 @@ impl Net {
             3 => (v1, true, (u0, u1)),
             _ => return None,
         })
+    }
+
+    /// A closed direction runs round its knots, however far the face is extended. A
+    /// finite ball holding the whole row therefore holds every possible crossing on it.
+    /// An open row can reach a crossing past either end; its knots do not bound it.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn closed_row_within(&self, side: usize, ball: super::Horizon) -> Result<bool> {
+        let Some((fixed, along_u, (lo, hi))) = self.row(side) else {
+            return Ok(false);
+        };
+        let closed = if along_u {
+            self.closed[0]
+        } else {
+            self.closed[1]
+        };
+        if !closed {
+            return Ok(false);
+        }
+        let t = Ivl::new(lo, hi);
+        let fixed = Ivl::from(fixed);
+        let (u, v) = if along_u { (t, fixed) } else { (fixed, t) };
+        Ok(self.jet_near(u, v, ball.pivot)?.is_some_and(|j| {
+            crate::geom::interval_vector::norm(sub(j.p, point(ball.pivot))).hi <= ball.radius
+        }))
     }
 
     /// An upper bound on the distance from `p` of the row of `side` over its range: the
@@ -2646,6 +2729,101 @@ mod tests {
             vec![2]
         );
         assert_eq!(n.rows_through(plane, 1e-6, Vec3::ZERO).unwrap(), vec![2]);
+    }
+
+    /// The net x = 0 ends at z = 5. A plane parallel to that row's plane and apart
+    /// from it cannot make a corner. A plane tilted by less than the angular tolerance
+    /// still cuts the row: z = 5 + (d - y)/1024 crosses it `d` from the vertex, even
+    /// on the extension beyond y = 5.
+    #[test]
+    fn a_row_meets_a_nearly_parallel_plane_but_not_a_disjoint_one() {
+        use super::super::{corner_with_net, CornerMeeting, Tangent};
+        let k = Kernel::default();
+        let wall = net(&k, &plane_net_at_x(0.0));
+        let p = Vec3::new(0.0, 0.0, 5.0);
+        let plane = |point, raw: Vec3| Tangent {
+            point,
+            normal: raw.unitize().unwrap(),
+            raw,
+        };
+        let cap = plane(p, Vec3::Z);
+        let slope = 1.0 / 1024.0;
+        for crossing in [None, Some(1.0), Some(6.0)] {
+            let other = match crossing {
+                None => plane(p + Vec3::Z * slope, -Vec3::Z),
+                Some(d) => plane(p + Vec3::Z * (d * slope), Vec3::new(0.0, slope, 1.0)),
+            };
+            for (a, b) in [(cap, other), (other, cap)] {
+                let mut horizons = Vec::new();
+                let hit = corner_with_net(p, a, b, &wall, 0.01, 1e-6, &mut horizons).unwrap();
+                if let Some(d) = crossing {
+                    assert!(
+                        matches!(hit, CornerMeeting::Within(r) if (d..d + 1e-8).contains(&r)),
+                        "{hit:?}"
+                    );
+                    let ball = super::super::planes_apart_near(a, b, 1e-6).unwrap();
+                    assert!(ball.radius < (ball.pivot - Vec3::new(0.0, d, 5.0)).length());
+                } else {
+                    assert_eq!(hit, CornerMeeting::Nowhere);
+                }
+                assert!(horizons.is_empty());
+            }
+        }
+    }
+
+    /// The closed rim is inside the separation ball, but the planes really do meet at
+    /// y = 64. The corner must pass the finite ball back to the full-face check, not
+    /// declare the planes globally parallel. The bottom of this wall is outside it.
+    #[test]
+    fn a_disjoint_closed_row_records_the_limit_of_the_separation() {
+        use super::super::{corner_with_net, CornerMeeting, Tangent};
+        let rows = [
+            (0.0, -5.0),
+            (0.0, 5.0),
+            (1.0, 5.0),
+            (1.0, -5.0),
+            (0.0, -5.0),
+        ]
+        .map(|(x, y)| vec![CPoint::new(x, y, -100.0, NOW), CPoint::new(x, y, 5.0, NOW)]);
+        let patch = Patch::new(
+            rows.into(),
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let wall = net(
+            &Kernel::default(),
+            &Surface::from(BSplineSurface::from_gw_nurb(&patch)),
+        );
+        let p = Vec3::new(0.0, 0.0, 5.0);
+        let cap = Tangent {
+            point: p,
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let raw = Vec3::new(0.0, 1.0 / 1024.0, 1.0);
+        let tilted = |y: f64| Tangent {
+            point: p + Vec3::Z * (y / 1024.0),
+            normal: raw.unitize().unwrap(),
+            raw,
+        };
+        let mut horizons = Vec::new();
+        let hit = corner_with_net(p, cap, tilted(64.0), &wall, 0.01, 1e-6, &mut horizons).unwrap();
+        assert_eq!(hit, CornerMeeting::Nowhere);
+        assert!(
+            matches!(&horizons[..], [ball] if ball.pivot == p && (sqrt(26.0)..64.0).contains(&ball.radius)),
+            "{horizons:?}"
+        );
+        // The same tilt with the line at y = 1 cuts the closed rim.
+        horizons.clear();
+        let hit = corner_with_net(p, cap, tilted(1.0), &wall, 0.01, 1e-6, &mut horizons).unwrap();
+        assert!(
+            matches!(hit, CornerMeeting::Within(r) if (1.0..1.0 + 1e-8).contains(&r)),
+            "{hit:?}"
+        );
+        assert!(horizons.is_empty());
     }
 
     /// Newton's start for Krawczyk's box settles wherever the part lies: a quarter cylinder

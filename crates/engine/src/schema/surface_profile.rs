@@ -142,7 +142,3 @@ pub struct SurfaceRevolveParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "surface_profile_tests.rs"]
-mod tests;

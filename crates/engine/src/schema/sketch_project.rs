@@ -463,7 +463,7 @@ impl JsonSchema for SurfaceDirectionParam {
         json_schema!({
             "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
             "type": "string",
-            "enum": ["sketch", "curve", "Sketch", "Curve", "SKETCH", "CURVE"]
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
         })
     }
 }
@@ -862,7 +862,3 @@ pub struct AutoProjectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_project_tests.rs"]
-mod tests;

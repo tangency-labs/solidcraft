@@ -1,0 +1,1 @@
+blend: prune detached far-side extension pieces and require endpoint-and-chord alignment when matching post-imprint crease edges (#31631)

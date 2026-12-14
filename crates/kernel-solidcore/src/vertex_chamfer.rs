@@ -30,19 +30,7 @@ const REACH: f64 = 1e-3;
 /// corner's tetrahedron), or the result fails the check.
 pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_vertices");
-    let checked = || -> Result<()> {
-        if vertices.is_empty() {
-            return Err(KernelError::Invalid("Vertex Chamfer: pick a vertex".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Chamfer.name()) {
-        asked?;
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Chamfer, |k, h| k.chamfer_vertices(h, vertices, distances)) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::chamfer_vertices(vertices);
     body.require_brep("vertex chamfer")?;
     checked()?;
     let rec = body.record();
@@ -126,8 +114,11 @@ fn cut_corner(body: &Body, cut: &solidcore_ops::vertex_chamfer::Cut, edges: Opti
     let Some(result) = crate::boolean(body, &tool, crate::BoolOp::Cut)? else {
         return Err(refused("takes the whole body away"));
     };
-    if let Some(failure) = crate::validation::failing_check(&result)? {
-        return Err(refused(&format!("leaves a body that fails the check ({failure})")));
+    // GATE: the cut is kept only on a check that ran and passed.
+    match crate::validation::failing_check(&result)? {
+        crate::validation::Checked::Passed | crate::validation::Checked::NotChecked(crate::validation::NotChecked::Mesh) => {}
+        crate::validation::Checked::Failed(failure) => return Err(refused(&format!("leaves a body that fails the check ({failure})"))),
+        crate::validation::Checked::NotChecked(why) => return Err(refused(&format!("leaves a body the check cannot verify ({why})"))),
     }
     let (Some(history), Some(edges)) = (result.history().cloned(), edges) else { return Ok(result.without_history()) };
     let corner: Vec<FaceOrigin> = edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect();

@@ -11,7 +11,7 @@ design wherever that is more correct than upstream's (§4b). People: [CONTRIBUTI
 
 ```
 crates/solidcore       the kernel (pure Rust, no unsafe, wasm-ok)
-crates/goldens         every unit's cases, checked against expected/<unit>.jsonl (the goldens)
+crates/goldens         every unit's cases, run nightly against the night before's results
 ```
 
 ## 0. What to work on: read this before choosing anything
@@ -23,8 +23,8 @@ paths nobody reaches.
 
 **What to work on: what has been reported.** Take an open issue someone reported (a user, a
 maintainer, a failing rig case or sweep), in this order, and claim it before you start:
-1. **`urgent` issues.** A red goldens job on main comes first: every pull request's goldens
-   job stays red until main is green.
+1. **`urgent` issues.** A red nightly on main comes first (its issue, "SolidCore nightly:
+   results moved", names the rows and the day's pull requests).
 2. **`help wanted` issues**, oldest first among equals.
 3. **The rig's failures and unported operations** with an issue: the case names its operation
    and the result it expects (`cargo test -p solidcore-ops --test kernel_cases -- --ignored`).
@@ -130,23 +130,19 @@ anywhere (including dependencies; `deny.toml` bans copyleft crates).
 and invariants say so, not because it matches the C++ or a golden. Every fix comes with a
 regression test that fails without it.
 
-**The gate.** CI gates on fmt, clippy, the tests, the wasm build and the goldens. A pull
+**The gate.** CI gates on fmt, clippy, the tests, the kernel rig and the wasm build. A pull
 request is green when they pass.
 
-**Goldens.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each runner's
-seeded generator) run on solidcore in `crates/goldens`, and each output is checked against the
-unit's golden, `crates/goldens/expected/<unit>.jsonl`: the case's status and a few measures of
-what solidcore produced when the golden was blessed. A case fails when its output changed
-(status, deferrals, integers, topology counts and array lengths exactly; float measures within
-`1e-6` relative, as `crates/goldens/README.md` defines, plus an absolute floor only where the
-unit documents one per key in `abs_floors()`), when it is added or missing, and
-when it breaks (a harness error or a panic). Check with
-`cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0` for every
-unit). A golden proves a result unchanged, not correct. When your change moves a result on
-purpose, bless the unit (`--unit <id> --bless`) and commit the golden with its justification:
-in the commit message and the pull request, the cases that changed with their old and new
-values, why the new ones are right, and pictures before and after for geometry. A golden
-change without that is not reviewed. Never loosen a tolerance or a floor to keep a golden.
+**The nightly results check.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`,
+each runner's seeded generator) run on solidcore in `crates/goldens` once a night on main, and
+each result is compared with the night before's (no outputs are committed;
+`crates/goldens/README.md`, "The nightly results check"). Pull requests do not run them. A case
+that breaks always fails, and so does a result body that turns unsound. A case that built and is
+refused now fails unless a PR body names it on a `New refusal: <unit>/<case>: <why>` line, and
+any other move fails unless a PR body says `Results change: yes` with the cases, why the new
+results are right, and pictures before and after for geometry. A speed-up or refactor moves
+nothing. A result is right because closed forms, geometric checks and invariants say so, never
+because it matches an earlier run. Never loosen a tolerance or a floor to hide a move.
 
 **The C++ is a reading reference.** `upstream/` is read for test inputs, expected values and
 known constructions (§4b). Nothing in this repository builds, links or runs it.
@@ -198,12 +194,12 @@ the draft and say where the WIP is.
 
 **Verify** (under `nice -n 10`): `cargo fmt --all --check`; `cargo clippy --workspace
 --all-targets -- -D warnings`; `cargo test -p solidcore`; `cargo check -p solidcore --target
-wasm32-unknown-unknown`; and, for kernel changes, the goldens of every unit you touched
-(`cargo run --profile goldens -p goldens -- --unit <id> --goldens`). Every case your change
-moves is fixed, or blessed with the justification §1 asks for.
+wasm32-unknown-unknown`; and, for kernel changes, every unit you touched against
+main's results (`crates/goldens/README.md`, "The nightly results check"). Every case your change
+moves is fixed, or declared with the justification §1 asks for.
 
 **Finish:** bring the branch up to date with the latest `origin/main` (merging `main` in or rebasing are both fine; merging costs less CI, see the root `CONTRIBUTING.md`; never force-push over someone else's history), re-verify, put the
-goldens summary lines in the description, and mark the PR ready. CI is the merge gate.
+results comparison's summary in the description, and mark the PR ready. CI is the merge gate.
 
 **A defect is recorded where it is fixed.** The fix's commit message says what was wrong, where
 (the file and function, or the C++ symbol), what triggered it and how it was confirmed; its
@@ -247,7 +243,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
   removed here, never held off in SolidCraft.
 - **Name upstream defects, don't hide them.** When solidcore is more correct than the C++ for
   a case, the fix's commit message names the C++ defect (its symbol, trigger and how it was
-  confirmed), and the goldens the fix moves are blessed with their justification (§1). Never
+  confirmed), and the results the fix moves are declared with their justification (§1). Never
   loosen a tolerance.
 - **Cases with images.** A pull request that makes a kernel case pass, or turns a known failure
   into a correct refusal, updates the case's entry (its expectation, and its `gallery_note` if the

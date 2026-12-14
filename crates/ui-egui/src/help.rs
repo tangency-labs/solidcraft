@@ -8,8 +8,24 @@ use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
-pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+static BUILD: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+
+/// Records the running program's commit (short, with `+` when its tree had changes) and its UTC
+/// build date (`YYYY-MM-DD`). The program stamps both in its own build script and calls this when
+/// it starts, so a new commit rebuilds the program and not this crate. The first call wins.
+pub fn set_build(commit: &'static str, date: &'static str) {
+    let _ = BUILD.set((commit, date));
+}
+
+/// The commit [`set_build`] recorded: `"unknown"` without Git, or before a program set it (tests).
+pub fn commit() -> &'static str {
+    BUILD.get().map_or("unknown", |build| build.0)
+}
+
+/// The build date [`set_build`] recorded, `"unknown"` like [`commit`].
+pub fn build_date() -> &'static str {
+    BUILD.get().map_or("unknown", |build| build.1)
+}
 /// The user and developer guide (docs/book, published by .github/workflows/pages.yml).
 pub const DOCS_URL: &str = "https://docs.solidcraft.io/";
 const ATTRIBUTION: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/ATTRIBUTION.md"));
@@ -21,8 +37,8 @@ use solidcraft_engine::licences::{LICENSE_APACHE, LICENSE_MIT, NOTICE, THIRD_PAR
 pub struct HelpState {
     pub menu: bool,
     pub about: bool,
-    /// The result of Connect AI assistants, one line per client, while its window is open.
-    pub connect: Option<Vec<String>>,
+    /// Connect AI assistants, while its window is open.
+    pub connect: Option<ConnectView>,
     /// The GPU the window renders with (set by the host).
     pub gpu: Option<String>,
 }
@@ -43,7 +59,9 @@ pub(crate) fn diagnostics_for_session(
     let renderer = if has_gpu { "GPU" } else { "CPU" };
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     format!(
-        "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\n{}\nWindow: {}\nDesign: {} ({}, {}){}",
+        "SolidCraft {VERSION} ({}, built {})\nOS: {} {}\nRenderer: {renderer}{}\n{}\nWindow: {}\nDesign: {} ({}, {}){}",
+        commit(),
+        build_date(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         gpu.map(|g| format!(", {g}")).unwrap_or_default(),
@@ -103,7 +121,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
             app.keymap.open = true;
         }
         "crashes" => crate::crash_ui::open(app),
-        "connect" => app.help.connect = Some(connect_assistants()),
+        "connect" => app.help.connect = Some(connect_view(None)),
         "install_cli" => {
             let (msg, error) = crate::cli_link::install_from_menu();
             app.set_status(msg, error);
@@ -121,48 +139,140 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
     }
 }
 
-/// Add SolidCraft's MCP server to the AI assistants installed here (`solidcraft-cli mcp setup`),
-/// with the `solidcraft-cli` beside this program. One line per client.
+/// The Connect AI assistants window: the assistants found when it opened, each with its state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConnectView {
+    /// The `solidcraft-cli` written into the assistants' files, or why there is none.
+    pub cli: Option<String>,
+    pub problem: Option<String>,
+    pub assistants: Vec<solidcraft_engine::agent_setup::Assistant>,
+    /// What the last Connect did, and whether it failed.
+    pub result: Option<(String, bool)>,
+}
+
+/// The `solidcraft-cli` beside this program, as the path to write into an assistant's settings.
 #[cfg(not(target_arch = "wasm32"))]
-fn connect_assistants() -> Vec<String> {
+fn lasting_cli() -> Result<String, String> {
     use solidcraft_engine::agent_setup as setup;
-    let Some(cli) = crate::agent_chat::find_cli() else {
-        return vec!["solidcraft-cli was not found next to SolidCraft; run `solidcraft-cli mcp setup` from a terminal.".into()];
-    };
-    let cli = cli.canonicalize().unwrap_or(cli).to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    let Some(cli) = setup::lasting_cli(&cli) else {
-        return vec![setup::NO_LASTING_CLI.into()];
-    };
-    match setup::setup(&[], &setup::Env::from_process(), &cli) {
-        Ok((lines, _)) => lines,
-        Err(e) => vec![e],
-    }
+    let cli = crate::agent_chat::find_cli()
+        .ok_or_else(|| "solidcraft-cli was not found next to SolidCraft; run `solidcraft-cli mcp setup` from a terminal.".to_owned())?;
+    let cli = setup::plain_path(&cli.canonicalize().unwrap_or(cli));
+    setup::lasting_cli(&cli).ok_or_else(|| setup::NO_LASTING_CLI.to_owned())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn connect_assistants() -> Vec<String> {
-    vec!["Connecting AI assistants needs the desktop app.".into()]
+fn lasting_cli() -> Result<String, String> {
+    Err("Connecting AI assistants needs the desktop app.".into())
 }
 
-/// The Connect AI assistants result window.
+/// Look for the assistants on this computer now (the same detection as the start-up
+/// registration and `solidcraft-cli mcp setup`), writing nothing.
+fn connect_view(result: Option<(String, bool)>) -> ConnectView {
+    use solidcraft_engine::agent_setup as setup;
+    match lasting_cli() {
+        Ok(cli) => {
+            let assistants = setup::assistants(&setup::Env::from_process(), &cli);
+            ConnectView { cli: Some(cli), problem: None, assistants, result }
+        }
+        Err(problem) => ConnectView { cli: None, problem: Some(problem), assistants: Vec::new(), result },
+    }
+}
+
+/// Add the `solidcraft` server to one assistant, then look again so every row is current.
+fn connect_one(view: &ConnectView, client: &'static str, file: &std::path::Path) -> ConnectView {
+    use solidcraft_engine::agent_setup as setup;
+    let name = crate::ai_connect::client_name(client);
+    let result = match &view.cli {
+        Some(cli) => match setup::connect(&setup::Env::from_process(), cli, client, file) {
+            Ok(()) => (tr!("help.connect_done", name = name).to_string(), false),
+            Err(e) => (format!("{name}: {e}"), true),
+        },
+        None => (view.problem.clone().unwrap_or_default(), true),
+    };
+    connect_view(Some(result))
+}
+
+fn state_label(state: &solidcraft_engine::agent_setup::State) -> String {
+    use solidcraft_engine::agent_setup::State;
+    match state {
+        State::Connected => tr!("help.connect_state_connected").to_string(),
+        State::NotConnected => tr!("help.connect_state_not_connected").to_string(),
+        State::Outdated => tr!("help.connect_state_outdated").to_string(),
+        State::Custom => tr!("help.connect_state_custom").to_string(),
+        State::Unreadable(_) => tr!("help.connect_state_unreadable").to_string(),
+    }
+}
+
+/// The Connect AI assistants window.
 fn connect(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(lines) = app.help.connect.clone() else {
+    let Some(view) = app.help.connect.clone() else {
         return;
     };
+    let mut picked: Option<(&'static str, std::path::PathBuf)> = None;
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_connect_assistants"), "help", solidcraft_ui_text::tr_label("Connect AI assistants"))
             .cards(2.0)
             .actions("", "ui.close", None)
             .show(ctx, true, |ui| {
-                ui_kit::text(
-                    ui,
-                    solidcraft_ui_text::tr_label(
-                        "Restart each assistant to load the SolidCraft server. Each file was backed up as .bak before it changed.",
-                    ),
-                    ui_kit::Text::Note("connect_note"),
-                );
-                ui_kit::text(ui, &lines.join("\n"), ui_kit::Text::Report("connect", false));
+                if let Some(problem) = &view.problem {
+                    ui_kit::text(ui, problem, ui_kit::Text::Error("connect_problem"));
+                    return;
+                }
+                ui_kit::text(ui, tr!("help.connect_found_note"), ui_kit::Text::Note("connect_note"));
+                let columns = [
+                    ui_kit::Column::new(tr!("help.connect_assistant"), 1.0).flex(),
+                    ui_kit::Column::new(tr!("help.connect_state"), 1.0).flex(),
+                    ui_kit::Column::new("", 1.0).flex(),
+                ];
+                ui_kit::table_fitted(ui, "connect_assistants", &columns, tr!("help.connect_none"), |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for (i, a) in view.assistants.iter().enumerate() {
+                        let name = crate::ai_connect::client_name(a.client);
+                        let path = a.file.display().to_string();
+                        table.row(ui, &i.to_string(), false, |row| {
+                            row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell).backing_on_hover_text(&path));
+                            let state = state_label(&a.state);
+                            row.cell(|ui| {
+                                let r = ui_kit::text(ui, &state, ui_kit::Text::Cell);
+                                if let solidcraft_engine::agent_setup::State::Unreadable(why) = &a.state {
+                                    r.backing_on_hover_text(why);
+                                }
+                            });
+                            row.cell(|ui| {
+                                if a.state.connectable() {
+                                    let b = ui_kit::button(ui, tr!("help.connect_action"), ui_kit::Button::Normal).backing_on_hover_text(&path);
+                                    crate::scenario::publish_target(&format!("connect:{}:{i}", a.client), b.rect);
+                                    if b.clicked() {
+                                        picked = Some((a.client, a.file.clone()));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some((said, error)) = &view.result {
+                    ui_kit::text(
+                        ui,
+                        said,
+                        if *error { ui_kit::Text::Error("connect_result") } else { ui_kit::Text::Report("connect_result", false) },
+                    );
+                }
+                if let Some(cli) = &view.cli {
+                    ui.add_space(solidcraft_theme::Tokens::get().space_8);
+                    ui_kit::text(ui, tr!("help.connect_other"), ui_kit::Text::Heading("connect_other"));
+                    ui_kit::text(ui, tr!("help.connect_other_note"), ui_kit::Text::Note("connect_other_note"));
+                    let snippet = solidcraft_engine::agent_setup::snippet(cli);
+                    ui_kit::read_only_text(ui, &snippet);
+                    let copy = ui_kit::button(ui, tr!("ui.copy"), ui_kit::Button::Normal);
+                    crate::scenario::publish_target("connect:copy_snippet", copy.rect);
+                    if copy.clicked() {
+                        ctx.copy_text(snippet);
+                    }
+                }
             });
+    if let Some((client, file)) = picked {
+        app.help.connect = Some(connect_one(&view, client, &file));
+    }
     if closed || action == ui_kit::Action::Cancel {
         app.help.connect = None;
     }
@@ -228,7 +338,7 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(2.0)
         .actions("", "ui.close", None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = COMMIT, date = BUILD_DATE), ui_kit::Text::Report("version", false));
+            ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = commit(), date = build_date()), ui_kit::Text::Report("version", false));
             ui_kit::text(
                 ui,
                 solidcraft_ui_text::tr_label("Open-source parametric 3D CAD in Rust. Licensed MIT OR Apache-2.0."),
@@ -330,7 +440,7 @@ mod tests {
 
     #[test]
     fn about_knows_its_build_and_diagnostics_say_where_it_runs() {
-        assert!(!COMMIT.is_empty() && BUILD_DATE.len() == 10, "{COMMIT} {BUILD_DATE}");
+        assert!(!commit().is_empty() && !build_date().is_empty(), "{} {}", commit(), build_date());
         assert!(ATTRIBUTION.contains("ATTRIBUTION") || ATTRIBUTION.contains("Attribution"));
         let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let d = diagnostics(&app);

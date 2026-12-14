@@ -182,6 +182,8 @@ pub trait BackingTooltipExt: Sized {
     fn backing_on_disabled_hover_ui(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_ui_at_pointer(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_text(self, text: impl Into<WidgetText>) -> Self;
+    /// Form help with shared paragraph placement, without assigning an accessible name.
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_hover_text_at_pointer(self, text: impl Into<WidgetText>) -> Self;
     /// The tooltip opens beside `beside` (left of it, else right), not over the widget: for a row of
@@ -224,6 +226,18 @@ fn show_backing_tooltip(parent: Id, tip: egui::Tooltip<'_>, body: impl FnOnce(&m
     });
 }
 
+// Footer geometry is retained for the following frame because fields draw before actions.
+// Layer keys isolate separate dialogs and keep toolbar help on its native path.
+pub(crate) fn dialog_footer_id(layer: egui::LayerId) -> Id {
+    Id::unique(("tooltip_dialog_footer", layer))
+}
+
+pub(crate) fn remember_dialog_footer(ui: &egui::Ui, rect: egui::Rect) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let id = dialog_footer_id(ui.layer_id());
+    ui.data_mut(|data| data.insert_temp(id, (frame, rect)));
+}
+
 impl BackingTooltipExt for egui::Response {
     fn backing_on_hover_ui(self, body: impl FnOnce(&mut egui::Ui)) -> Self {
         show_backing_tooltip(self.id, egui::Tooltip::for_enabled(&self), body);
@@ -250,6 +264,46 @@ impl BackingTooltipExt for egui::Response {
             ui.set_max_width(ui.spacing().tooltip_width);
             ui.label(text);
         })
+    }
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self {
+        let text = text.into();
+        let mut tip = egui::Tooltip::for_enabled(&self);
+        let style = self.ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        let avoid_footer = tip.popup.is_open()
+            && self.ctx.data(|data| data.get_temp::<(u64, egui::Rect)>(dialog_footer_id(self.layer_id))).is_some_and(|(frame, footer)| {
+                if self.ctx.cumulative_frame_nr().saturating_sub(frame) > 1 {
+                    return false;
+                }
+                let (line_height, size) = self.ctx.fonts_mut(|fonts| {
+                    (
+                        fonts.row_height(&font),
+                        fonts.layout(text.text().to_owned(), font, style.visuals.text_color(), style.spacing.tooltip_width).size(),
+                    )
+                });
+                if size.y <= 2.0 * line_height {
+                    return false;
+                }
+                let margin = Container::new(&self.ctx, Surface::Toast).tooltip_frame(&self.ctx).total_margin().sum();
+                let predicted = egui::RectAlign::BOTTOM_START.align_rect(&self.rect, size + margin, 4.0);
+                predicted.intersects(footer) || !self.ctx.content_rect().contains_rect(predicted)
+            });
+        if avoid_footer {
+            tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[
+                egui::RectAlign::TOP_END,
+                egui::RectAlign::RIGHT_START,
+                egui::RectAlign::LEFT_START,
+            ]);
+        }
+        show_backing_tooltip(self.id, tip, |ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            if avoid_footer {
+                ui.add(egui::Label::new(text).wrap());
+            } else {
+                ui.label(text);
+            }
+        });
+        self
     }
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self {
         self.backing_on_disabled_hover_ui(|ui| {
@@ -705,6 +759,29 @@ impl Container {
         let parent = response.id;
         let mut tip = egui::Tooltip::for_enabled(response);
         tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START).frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
+        let slot = tip
+            .popup
+            .is_open()
+            .then(|| BackingSlot::reserve(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::next_tooltip_id(tip.popup.ctx(), parent))))
+            .flatten();
+        tip.show(|ui| {
+            let body = |ui: &mut egui::Ui| {
+                add(ui);
+                solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
+            };
+            match slot {
+                Some(slot) => slot.body(ui, body),
+                None => body(ui),
+            }
+        });
+    }
+
+    /// [`Self::tooltip`] holding what `add` draws (a swatch and rows, say), at the pointer.
+    pub fn pointer_tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+        let ctx = &response.ctx;
+        let parent = response.id;
+        let mut tip = egui::Tooltip::for_enabled(response).at_pointer();
+        tip.popup = tip.popup.frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
         let slot = tip
             .popup
             .is_open()

@@ -36,7 +36,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
-use crate::math::{max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -334,7 +334,7 @@ impl OffsetExecutive {
         let r = self.close_loop_gaps_in(kernel, original, &mut b, notifications);
         self.set_offset_brep(b);
         let segments = r?;
-        self.cap_vertex_gaps(kernel, &segments, notifications)?;
+        self.cap_vertex_gaps(kernel, original, &segments, notifications)?;
         Ok(segments.iter().flat_map(|s| [s.from, s.to]).collect())
     }
 
@@ -561,6 +561,7 @@ impl OffsetExecutive {
                         e,
                         true,
                         point,
+                        None,
                         tol,
                         notifications,
                         closed_edges,
@@ -807,6 +808,10 @@ impl OffsetExecutive {
         b: &mut Brep,
         closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
     ) -> Result<(Vec<FaceId>, BTreeSet<FaceId>)> {
+        if self.recharted_shell_triangles {
+            self.check_closed_rim_edges(kernel, original, b, closed_edges)?;
+            return Ok((Vec::new(), BTreeSet::new()));
+        }
         // offset faces closed to nothing, in the order they closed, and the original faces
         // they were offset from
         let mut gone_list: Vec<FaceId> = Vec::new();
@@ -835,14 +840,74 @@ impl OffsetExecutive {
         Ok((gone_list, gone))
     }
 
-    /// (#1126) Whether the edge of `face` closed to a point (the original edge and the
-    /// original face beside it, `across`) is one edge closed on both its sides: `face`'s
-    /// only closed edge, the face across having closed exactly one edge, that same
-    /// original edge across from `face`, and both faces keeping a loop of three edges or
-    /// more. The point is then a vertex where the faces either side meet the two faces
-    /// whose edge closed (an offset that just reaches where its neighbours converge). An
-    /// edge of a face that closed more than once, or that leaves a face fewer than three
-    /// edges, is no such vertex.
+    /// An inward shell can close edges on its rim in distinct pairs. Check every
+    /// source edge once for disjointness and every affected face once for surviving loops.
+    fn check_closed_rim_edges(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
+    ) -> Result<()> {
+        let mut sides = BTreeMap::new();
+        let mut paired = BTreeSet::new();
+        let mut source_vertices = BTreeSet::new();
+        let mut checked_faces = BTreeSet::new();
+        for &(face, across) in closed_edges {
+            kernel.check_cancelled(OP)?;
+            let refusal = || self.edge_vanishes(original, face, None);
+            let Some((edge, across)) = across else {
+                return Err(refusal());
+            };
+            let source_uses = self.faceuse_to_faces.firsts(face);
+            let [source_use] = source_uses.as_slice() else {
+                return Err(refusal());
+            };
+            let Some(source) = eu::faceuse_face(original, *source_use)? else {
+                return Err(refusal());
+            };
+            if let Some(&(first, first_source, first_across)) = sides.get(&edge) {
+                if face == first
+                    || source != first_across
+                    || across != first_source
+                    || !paired.insert(edge)
+                {
+                    return Err(refusal());
+                }
+            } else {
+                let (Some(a), Some(z)) = edge::start_end_vertices(original, edge)? else {
+                    return Err(refusal());
+                };
+                if !source_vertices.insert(a) || !source_vertices.insert(z) {
+                    return Err(refusal());
+                }
+                sides.insert(edge, (face, source, across));
+            }
+            if checked_faces.insert(face) {
+                let loops = face2::loops(b, face, false, None)?;
+                if loops.is_empty() || face3::is_degenerate(kernel, b, face, false, None)? {
+                    return Err(refusal());
+                }
+                for loop_id in loops {
+                    kernel.check_cancelled(OP)?;
+                    let edges = crate::topology::loopuse::loop_edges(b, loop_id)?;
+                    if edges.iter().flatten().count() < 3 {
+                        return Err(refusal());
+                    }
+                }
+            }
+        }
+        for (edge, (face, _, _)) in sides {
+            kernel.check_cancelled(OP)?;
+            if !paired.contains(&edge) {
+                return Err(self.edge_vanishes(original, face, Some(edge)));
+            }
+        }
+        Ok(())
+    }
+
+    /// (#1126) A closed edge must close on both sides across the same original edge.
+    /// Each face closes only that edge and both faces retain at least three edges.
     ///
     /// # Errors
     ///
@@ -966,6 +1031,8 @@ impl OffsetExecutive {
             original_vertex,
             pinched,
         } = gap;
+        let close_edges =
+            self.operation() == OffsetOperation::LocalOperation || self.recharted_shell_triangles;
         let e = eu::edge(b, u)?.ok_or_else(|| null("edge use without edge"))?;
         let surface = b
             .face(f)?
@@ -1001,12 +1068,9 @@ impl OffsetExecutive {
                     // (fork ccbf77a, WR-566) the vertex moved to the edge's other end, where
                     // the edge's other vertex is: the edge closed to a point. That is sound
                     // only where a face closes to nothing with it, which `close_loop_gaps`
-                    // checks once every gap is closed. The edge is squeezed out, its two
-                    // vertices one, and noted with the original face across it. Only a
-                    // local operation moves a wall's top onto another face's plane: in a
-                    // shell or offset an edge closed to a point is where the result meets
-                    // itself along a line (no sound solid), refused below by name.
-                    if self.operation() == OffsetOperation::LocalOperation
+                    // checks once every gap is closed. A local move can close a wall and
+                    // an open inset can close an edge on both sides of the raised rim.
+                    if close_edges
                         && self.squeeze_closed_edge(
                             kernel,
                             original,
@@ -1016,6 +1080,7 @@ impl OffsetExecutive {
                             e,
                             at_start,
                             vertex_point,
+                            None,
                             tol,
                             notifications,
                             closed_edges,
@@ -1041,7 +1106,7 @@ impl OffsetExecutive {
         // reaches where its neighbours converge). It is squeezed out like a closed edge
         // above; `closed_faces` takes it only where its edge on the face across closed
         // with it. Only a straight edge (`squeezes_to_its_vertex`).
-        if self.operation() == OffsetOperation::LocalOperation
+        if close_edges
             && squeezes_to_its_vertex(&trimmed, tol)?
             && self.squeeze_closed_edge(
                 kernel,
@@ -1052,6 +1117,7 @@ impl OffsetExecutive {
                 e,
                 at_start,
                 vertex_point,
+                None,
                 tol,
                 notifications,
                 closed_edges,
@@ -1077,6 +1143,7 @@ impl OffsetExecutive {
                 gap_end,
                 tol,
                 notifications,
+                closed_edges,
             )?
         {
             return Ok(None);
@@ -1094,7 +1161,8 @@ impl OffsetExecutive {
             .clone();
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol)?;
+        let exact = self.create_offset_solid();
+        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: straight
         // where that lies on the face's surface, else the face's section by the plane of
@@ -1177,6 +1245,18 @@ impl OffsetExecutive {
             ));
         }
         output.vertex.ok_or_else(|| null("split without vertex"))?;
+        // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
+        // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
+        // the offset edge a sheet's side wall is built on (a thickened sheet only)
+        if let Some([kept, rest]) = output.edges.filter(|_| self.create_offset_solid()) {
+            let mut kept_is_segment = false;
+            for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
+                kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
+            }
+            if kept_is_segment {
+                self.move_edgeuse_sources(b, kept, rest)?;
+            }
+        }
         // the segment as the face's loop runs: from the vertex to the gap where the gap is
         // at the edge use's start, else from the gap to the vertex
         Ok(Some(if at_start {
@@ -1184,6 +1264,40 @@ impl OffsetExecutive {
         } else {
             (gap_end, vertex_point, reversed(bridge)?)
         }))
+    }
+
+    /// (#29124) The original edge uses related to the uses of offset edge `from`, related
+    /// instead to the use of edge `to` on the same face with the same orientation (`from`
+    /// and `to` the two parts of one split edge). A use with no such match keeps its
+    /// relation.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the relation.
+    fn move_edgeuse_sources(&mut self, b: &Brep, from: EdgeId, to: EdgeId) -> Result<()> {
+        let to_uses = b.edge(to)?.edgeuses.clone();
+        for old in b.edge(from)?.edgeuses.clone() {
+            let sources = self.edgeuse_to_edgeuses.firsts(old);
+            if sources.is_empty() {
+                continue;
+            }
+            let face = eu::face(b, old)?;
+            let orient = eu::orientation(b, old)?;
+            let mut matched = None;
+            for &new in &to_uses {
+                if eu::face(b, new)? == face && eu::orientation(b, new)? == orient {
+                    matched = Some(new);
+                }
+            }
+            let Some(new) = matched else {
+                continue;
+            };
+            for source in sources {
+                self.edgeuse_to_edgeuses.remove_pair(source, old)?;
+                self.edgeuse_to_edgeuses.relate_pair(source, new)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether offset face `f`'s upward loops run against the loops of the input's face use
@@ -1214,7 +1328,9 @@ impl OffsetExecutive {
     /// to `gap_end`. Without the trim the gap's edge would run
     /// on to the vertex along `other` and the loop come back over it.
     ///
-    /// Returns whether it trimmed; `false` where `gap_end` is not on `other`'s curve.
+    /// Returns whether it trimmed or closed the edge; `false` where `gap_end` is not on
+    /// `other`'s curve. In an open inset, an edge whose end vertices meet takes the
+    /// closed-edge path so the two incident loops are checked together.
     ///
     /// # Errors
     ///
@@ -1232,6 +1348,7 @@ impl OffsetExecutive {
         gap_end: Point3,
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
+        closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
     ) -> Result<bool> {
         let e = eu::edge(b, other)?.ok_or_else(|| null("edge use without edge"))?;
         let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
@@ -1257,7 +1374,25 @@ impl OffsetExecutive {
             Extent1d::from_min_max(ivl.min(), at)
         };
         if keep.length() <= EFF_ZERO * (1.0 + ivl.max_dimension()) {
-            // the gap's end at the other edge's far end: that edge vanishes
+            if self.recharted_shell_triangles {
+                let at_start = edgeuse_vertex(b, other)? == v;
+                if self.squeeze_closed_edge(
+                    kernel,
+                    original,
+                    b,
+                    f,
+                    other,
+                    e,
+                    at_start,
+                    vertex_point,
+                    Some(gap_end),
+                    tol,
+                    notifications,
+                    closed_edges,
+                )? {
+                    return Ok(true);
+                }
+            }
             let input_edge = self.original_edge(original, b, other).ok().flatten();
             return Err(self.edge_vanishes(original, f, input_edge));
         }
@@ -1483,8 +1618,9 @@ impl OffsetExecutive {
                     piece.reverse_parameterization(&whole)?;
                 }
                 let ext_dom = ext.natural_uv_domain_with_nurb(kernel)?;
-                let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol)?;
-                let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol)?;
+                let exact = self.create_offset_solid();
+                let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol, exact)?;
+                let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol, exact)?;
                 if ok_ext && ok_g {
                     if found.is_some() {
                         ambiguous = true;
@@ -1505,8 +1641,8 @@ impl OffsetExecutive {
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at
     /// `vertex_point`, the edge is squeezed into the vertex at the gap and noted with
-    /// `face`, and the original edge and the original face across it (`None` where the
-    /// edge use maps to no single original edge use); `false` (nothing done) otherwise.
+    /// `face`, and the original edge and the original face across it. A trim can
+    /// consume the whole edge when it reaches the far vertex of a mapped rim edge.
     #[allow(clippy::too_many_arguments)] // one fork branch
     fn squeeze_closed_edge(
         &mut self,
@@ -1518,6 +1654,7 @@ impl OffsetExecutive {
         e: EdgeId,
         at_start: bool,
         vertex_point: Point3,
+        trim_end: Option<Point3>,
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
         closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
@@ -1533,9 +1670,27 @@ impl OffsetExecutive {
         let Some(far) = edge::other_vertex(b, e, Some(at))? else {
             return Ok(false);
         };
-        if far == at || b.vertex(far)?.point.distance(vertex_point) > tol {
+        if far == at {
             return Ok(false);
         }
+        let far_point = b.vertex(far)?.point;
+        let move_to_far = if let Some(trim_end) = trim_end {
+            let delta = far_point - vertex_point;
+            let meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
+            if !meets {
+                let delta = far_point - trim_end;
+                let trim_meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
+                if !trim_meets {
+                    return Ok(false);
+                }
+            }
+            !meets
+        } else {
+            if far_point.distance(vertex_point) > tol {
+                return Ok(false);
+            }
+            false
+        };
         let mut across = None;
         let mut orig_eus = self.edgeuse_to_edgeuses.firsts(u);
         if orig_eus.is_empty() {
@@ -1546,11 +1701,33 @@ impl OffsetExecutive {
             let orig_edge =
                 eu::edge(original, *orig_eu)?.ok_or_else(|| null("edge use without edge"))?;
             let orig_face = eu::face(original, *orig_eu)?;
-            for of in edge::faces(original, orig_edge, None)? {
+            let adjacent = edge::faces(original, orig_edge, None)?;
+            if self.operation() != OffsetOperation::LocalOperation
+                && !adjacent.iter().any(|f| self.shell_faces().contains(f))
+            {
+                return Ok(false);
+            }
+            for of in adjacent {
                 if Some(of) != orig_face {
                     across = Some((orig_edge, of));
                 }
             }
+        }
+        if self.operation() != OffsetOperation::LocalOperation && across.is_none() {
+            return Ok(false);
+        }
+        if move_to_far {
+            let key_of = notifications.result_key_of;
+            crate::topology::vertex::set_point(
+                b,
+                at,
+                far_point,
+                &mut *notifications.records,
+                &mut *notifications.attributes,
+                None,
+                key_of(EntityRef::Vertex(at)),
+                &|vu| key_of(EntityRef::Vertexuse(vu)),
+            )?;
         }
         let mut stores = NotificationStores {
             records: &mut *notifications.records,
@@ -2038,7 +2215,8 @@ fn straight_edge_ends(
 /// the surface only where a proved bound on its distance from it over the whole chord,
 /// every rounding counted, is within `tol` (`curve_surface_gap_bound_within`; on a plane the
 /// chord's control points bound it at once, so a chord on a plane stays straight). `false`
-/// where the bound is not proved.
+/// where the bound is not proved. `exact_offset` (a thickened sheet, #29124) bounds an offset
+/// surface through its base's exact net.
 ///
 /// # Errors
 ///
@@ -2049,6 +2227,7 @@ fn chord_on_surface(
     ext_domain: &Extent2d,
     chord: &BSplineCurve,
     tol: f64,
+    exact_offset: bool,
 ) -> Result<bool> {
     let ivl = chord.natural_interval();
     for ii in 1..4 {
@@ -2074,6 +2253,7 @@ fn chord_on_surface(
         [ivl.min(), ivl.max()],
         CHORD_BOUND_FLOOR * tol,
         [tol, tol],
+        exact_offset,
     )?;
     Ok(bound.is_some_and(|g| g <= tol))
 }
@@ -2270,7 +2450,12 @@ impl OffsetExecutive {
     /// one other within the larger of the two segments' tolerances. A chain that does not
     /// close is closed by the straight stretch from its last end to its first only where an
     /// offset edge runs along all of it: a straight edge with both its ends within the
-    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A polygon of three or more corners on one plane within the
+    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A chain at a corner
+    /// of a sheet's rim, where a thickened sheet's side walls are built (`create_offset_solid`,
+    /// the vertex of two lamina edges), is closed through the corner instead: the two walls
+    /// end there on the straight lines from the corner to the ends of their offset edges,
+    /// which the chain joins (a loft from a circle to a rectangle, whose faces' offsets meet
+    /// the top edges' offsets at two points of their crease). A polygon of three or more corners on one plane within the
     /// chain's tolerance, twice its area more than that tolerance times its perimeter, is
     /// filled; any other chain is left as it is (the result is then judged as before). The
     /// face is kept out of the face extensions: it closes the gap exactly.
@@ -2281,10 +2466,12 @@ impl OffsetExecutive {
     fn cap_vertex_gaps(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         segments: &[GapSegment],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        if segments.len() < 2 {
+        // (#29124) a thickened sheet's rim corner closes a single segment's chain
+        if segments.is_empty() || (segments.len() < 2 && !self.create_offset_solid()) {
             return Ok(());
         }
         let mut polygons: Vec<CapPolygon> = Vec::new();
@@ -2350,7 +2537,22 @@ impl OffsetExecutive {
                     sides.push(reversed(c.bridge.clone())?);
                 }
                 let mut along = None;
-                if !closed {
+                // (#29124) at a corner of a sheet's rim the side walls of its two edges end
+                // on the original vertex: their ends close the chain through it
+                let rim = match s
+                    .vertex
+                    .filter(|_| !closed && self.create_offset_solid())
+                    .filter(|_| chain.iter().all(|c| c.vertex == s.vertex))
+                {
+                    Some(v) => rim_corner(original, v)?,
+                    None => None,
+                };
+                if let Some(corner) = rim {
+                    corners.push(end);
+                    sides.push(None);
+                    corners.push(corner);
+                    sides.push(None);
+                } else if !closed {
                     if chain.len() < 2 {
                         continue;
                     }
@@ -2906,6 +3108,25 @@ fn bordered_elsewhere(b: &Brep, s: &GapSegment) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// (#29124) The point of original vertex `v` where it is a corner of a sheet's rim: the
+/// vertex of two lamina edges, the two side walls of a thickened sheet ending on it there.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn rim_corner(original: &Brep, v: VertexId) -> Result<Option<Point3>> {
+    let mut lamina = 0_usize;
+    for e in crate::topology::vertex::edges(original, v, None)? {
+        if eu::edge_is_lamina(original, e)? {
+            lamina += 1;
+        }
+    }
+    if lamina != 2 {
+        return Ok(None);
+    }
+    Ok(Some(original.vertex(v)?.point))
 }
 
 /// Whether the curve of edge `e` over its interval and `bridge` over its own are proved
@@ -4225,7 +4446,7 @@ mod tests {
                 sols[0].solution_value
             );
         }
-        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol).unwrap());
+        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol, false).unwrap());
 
         let ruling = BSplineCurve::create_line_segment(
             3,
@@ -4233,7 +4454,7 @@ mod tests {
             Point3::new(0.5, 0.5, 0.0),
         )
         .unwrap();
-        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol).unwrap());
+        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol, false).unwrap());
 
         let mut plane = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
@@ -4245,7 +4466,7 @@ mod tests {
         plane.make_nurb().unwrap();
         let plane = Surface::from(plane);
         let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
-        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol).unwrap());
+        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol, false).unwrap());
     }
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
