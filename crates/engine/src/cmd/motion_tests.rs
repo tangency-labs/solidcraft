@@ -6156,3 +6156,69 @@ fn motion_export_refuses_more_rows_than_it_can_hold() {
         .count();
     assert_eq!(leaves, 256);
 }
+
+/// A joint inside a sub-assembly placed twice moves both placements, and each row of the shared
+/// part follows its own sub-assembly at every sample.
+#[test]
+fn motion_export_moves_a_shared_part_with_each_sub_assembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    for (name, x) in [("Base", 0), ("Slide", 20)] {
+        let sub = s.doc.find_component("Sub").unwrap();
+        run(&mut s, "component.activate", json!({"component": sub}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 7]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 3}));
+    let mut seen = Vec::new();
+    for sample in e["samples"].as_array().unwrap() {
+        let at = |name: &str| {
+            let row = sample["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == name).unwrap_or_else(|| panic!("{name}: {sample}"));
+            [row["pose"]["origin"][0].as_f64().unwrap(), row["pose"]["origin"][1].as_f64().unwrap()]
+        };
+        let (first, second) = (at("Slide:1"), at("Sub:2/Slide:1"));
+        assert!((second[0] - first[0]).abs() < 1e-9 && (second[1] - first[1] - 40.0).abs() < 1e-9, "{first:?} {second:?}");
+        seen.push(first[0]);
+    }
+    assert!((seen[2] - seen[0]).abs() > 6.0, "the part moves: {seen:?}");
+}
+
+/// A design file can nest more levels than the placement walk goes down: the export still has
+/// a row for each occurrence, and warns only where a repeated sub-assembly is then short of rows.
+#[test]
+fn motion_export_writes_an_assembly_deeper_than_the_placement_walk() {
+    let mut s = rail();
+    let mut levels = Vec::new();
+    for level in 0..70 {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        levels.push(run(&mut s, "component.create", json!({"name": format!("D{level}")}))["component"].as_u64().unwrap());
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A lone part placed twice: both placements are occurrences, so no row is missing.
+    let lone = occ(&s, "A");
+    run(&mut s, "occurrence.copy", json!({"occurrence": lone, "translate": [0, 80, 0]}));
+    // The commands refuse to nest this deep, so the nesting is made as a file would hold it.
+    for pair in levels.windows(2) {
+        s.doc_mut().occurrences.iter_mut().filter(|o| o.component == pair[1]).for_each(|o| o.parent = pair[0]);
+    }
+    assert!(!s.doc.placements_complete());
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e.get("warnings").is_none(), "{e}");
+    run(&mut s, "component.create", json!({"name": "Rep"}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let outer = occ(&s, "Rep");
+    run(&mut s, "occurrence.copy", json!({"occurrence": outer, "translate": [0, 10, 0]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}

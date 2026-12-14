@@ -1901,6 +1901,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
+    let mut left_out = false;
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1927,9 +1928,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             step,
             stopped_by_contact: r.stopped_by_contact,
             stopped_by_loop: r.stopped_by_loop,
-            positions: export_positions(&t, samples, cmd)?.iter().map(|(n, x)| part_pose(n, x)).collect(),
+            positions: {
+                let (rows, short) = export_positions(&t, samples, cmd)?;
+                left_out |= short;
+                rows.iter().map(|(n, x)| part_pose(n, x)).collect()
+            },
         });
     }
+    let warnings: Vec<String> = left_out
+        .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
+        .into_iter()
+        .collect();
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {
@@ -1967,12 +1976,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, warnings, param_warnings: Vec::new() },
         );
     }
     typed_reply(
         cmd,
-        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+        StudyExported {
+            export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows },
+            unmoved,
+            warnings,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
@@ -1982,24 +1996,26 @@ const MAX_EXPORT_ROWS: usize = 1_000_000;
 
 /// [`positions`], and every other placement of the parts of a sub-assembly placed more than once:
 /// each named by its path of occurrences (`Sub:2/Part:1`), as the copies of a flexible occurrence
-/// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first.
-fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<Vec<(String, Mat)>> {
+/// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first. An
+/// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
+/// says whether that left rows out: it does where a sub-assembly is placed more than once.
+fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<(Vec<(String, Mat)>, bool)> {
     let mut all = positions(s);
-    let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
-    let posed = s.doc.posed_worlds();
-    let mut first: HashMap<u64, Vec<u64>> = HashMap::new();
     if !s.doc.placements_complete() {
-        return Err(bad(cmd, "the assembly has too many placements to list"));
+        // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
+        let holding: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
+        let mut placed = BTreeSet::new();
+        let short = s.doc.occurrences.iter().any(|o| holding.contains(&o.component) && !placed.insert(o.component));
+        return Ok((all, short));
     }
+    let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    let posed = s.doc.posed_paths();
+    let mut first: HashMap<u64, Vec<u64>> = HashMap::new();
     for (_, path, world) in s.doc.placements() {
         let Some((leaf, above)) = path.split_last() else { continue };
         let Some(occurrence) = occurrences.get(leaf) else { continue };
-        if first.entry(occurrence.parent).or_insert_with(|| s.doc.first_path(occurrence.parent)).as_slice() == above {
-            continue;
-        }
-        // A flexible copy that [`positions`] already names.
-        let same = |m: &Mat| m.iter().flatten().zip(world.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
-        if posed.iter().any(|c| c.inner == *leaf && path.contains(&c.occurrence) && same(&c.world)) {
+        // Listed by `positions` already: the first placement, and each flexible copy.
+        if first.entry(occurrence.parent).or_insert_with(|| s.doc.first_path(occurrence.parent)).as_slice() == above || posed.contains(&path) {
             continue;
         }
         let names: Vec<&str> = path.iter().filter_map(|id| occurrences.get(id).map(|o| o.name.as_str())).collect();
@@ -2008,7 +2024,7 @@ fn export_positions(s: &Session, samples: usize, cmd: &str) -> Result<Vec<(Strin
             return Err(bad(cmd, format!("more than {MAX_EXPORT_ROWS} rows (samples × placements): give fewer `samples`")));
         }
     }
-    Ok(all)
+    Ok((all, false))
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
