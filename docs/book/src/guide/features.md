@@ -557,7 +557,8 @@ when you make one. An arrow in the view shows which way the plane faces or the a
 - A plane stays where it is, and its normal points the other way. Sketches on it turn over, and
   offset planes from it go to the other side.
 - An axis stays where it is, and points the other way. A plane at an angle about it, and a
-  circular pattern of less than a full turn about it, turn the other way.
+  circular pattern of less than a full turn about it, turn the other way. A revolve about it
+  stays as it is: it turns the way its own direction option says.
 
 The plane or axis stays the same feature, so you don't need to fix what is built on it one by
 one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.

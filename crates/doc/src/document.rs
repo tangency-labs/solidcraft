@@ -2181,8 +2181,9 @@ pub enum FeatureKind {
     ConstructionAxis {
         def: AxisDef,
         /// The axis points the other way from the way its definition gives it (#30164): what
-        /// turns or runs along it (a revolve, a circular pattern, a plane at an angle) goes the
-        /// other way. Absent in older designs.
+        /// turns about it (a circular pattern, a plane at an angle) turns the other way. A
+        /// revolve turns its own way, by its direction option, and stays as it was. Absent in
+        /// older designs.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reverse: bool,
     },

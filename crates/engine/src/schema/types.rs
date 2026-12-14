@@ -2482,8 +2482,9 @@ pub struct AxisCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
-    /// Reverse direction (#30164): the axis points the other way, so a revolve, a circular
-    /// pattern or a plane at an angle about it turns the other way. Default false.
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
     #[serde(default)]
     pub reverse: Option<bool>,
 }

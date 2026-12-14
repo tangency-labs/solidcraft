@@ -513,6 +513,25 @@ fn reverse_normal_stays_through_a_new_method_and_the_preview_arrow_shows_it() {
     assert!(matches!(plane.unreversed(), (solidcraft_engine::doc::PlaneRef::ThreePoints { .. }, Some(false))), "{plane:?}");
 }
 
+/// #30164: an Offset Plane made through a construction point opens in Edit Feature with its
+/// arrow on the plane, at the point's height, not at a Distance the window keeps unused.
+#[test]
+fn an_offset_plane_through_a_construction_point_has_its_arrow_on_the_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":25,"body_name":"Box"})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point":{"vertex":[40,30,25]},"name":"P"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","through":{"construct_point":"P"},"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    assert!((plane_of(&h, "Datum").origin.z - 25.0).abs() < 1e-6, "{:?}", plane_of(&h, "Datum"));
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let d = h.app.dialog.as_ref().expect("the plane's editor opens");
+    assert!(matches!(crate::dialogs::offset_through_point(d), Some(Sel::ConstructionPoint { .. })), "{:?}", d.inputs);
+    let arrows = crate::canvas::normal_arrows(&h.app, d);
+    assert!(arrows.len() == 1 && (arrows[0].0.z - 25.0).abs() < 1e-6 && arrows[0].1.z > 0.999, "{arrows:?}");
+}
+
 /// #30164: an axis's Edit Feature form has Reverse direction, ticked for a reversed axis; the
 /// window says so in its row, its preview draws the axis with its arrow at the head, the way it
 /// points, and OK keeps it.

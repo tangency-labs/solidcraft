@@ -1073,11 +1073,8 @@ pub(crate) fn sketch_point_at(app: &SolveApp, st: &solidcraft_engine::doc::Model
 /// base's way or, with Reverse normal, the other way (#30164).
 fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>) -> Option<(Vec3, Vec3)> {
     let (Kind::OffsetPlane { offset }, Some(n)) = (&d.kind, dir) else { return None };
-    let through = crate::dialogs::offset_through_point(d).and_then(|p| match p {
-        Sel::Vertex { point, .. } => Some(*point),
-        Sel::SketchPoint { id } => sketch_point_at(app, &crate::open_meshing::session_world(&app.session), id),
-        _ => None,
-    });
+    // A vertex, a sketch point or a construction point (one Edit Feature finds saved).
+    let through = crate::dialogs::offset_through_point(d).and_then(|p| crate::dialogs_cell_grid::anchor_point(app, p));
     let height = |p| cad_geom::symmetry::MirrorPlane::through(base, n).map(|plane| plane.height(p));
     let off = through.and_then(height).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())?;
     Some((base + n * off, if d.reverse { -n } else { n }))
@@ -3764,7 +3761,15 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             let plane = profile_plane(app, *sketch)?;
             return Some((plane.origin, if name == "x" { plane.x } else { plane.y }));
         }
-        return crate::dialogs::axis_of(app, selected);
+        // A revolve takes a construction axis the way its definition points it, before its
+        // Reverse direction (#30164), as the model does: its handles turn the way the solid does.
+        let feature = match selected {
+            Sel::Axis { feature: Some(id), .. } => app.session.doc.feature(*id),
+            Sel::Axis { name, .. } => app.session.doc.find_feature(name),
+            _ => None,
+        };
+        let reversed = feature.is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { reverse: true, .. }));
+        return crate::dialogs::axis_of(app, selected).map(|(o, dir)| if reversed { (o, -dir) } else { (o, dir) });
     }
     let Kind::Revolve { axis: Some(axis), .. } = &d.kind else { return None };
     let vector = |key: &str| -> Option<Vec3> {
