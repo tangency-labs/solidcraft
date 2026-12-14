@@ -12,6 +12,7 @@
 use crate::math::det;
 use core::ops::{Add, Div, Mul, Sub};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::interval::Ivl;
 use super::series::{GnScalar, VSer};
@@ -406,22 +407,54 @@ pub fn gn_invert<S: Ring>(tg: &Tay<S>, d: &Tay<S>, w0: S) -> Tay<S> {
 /// point of w (the root's guess) too: each once, kept by its ends' bits (the same w, the
 /// same sum; f9b133a, smlib#109), an interval's ends first widened to a grid matched to
 /// its width ([`snap_out`], #13383).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct GnAreaCells {
     /// `lOrder`: n.
     pub order: usize,
     /// `sE`: the cells' ends.
     pub ends: Vec<f64>,
+    /// `sHave`, `sI`, `sOff`, `sAt`: the enclosures computed so far, one store shared by this
+    /// one's copies (not upstream: the section build's spans certified beside each other
+    /// read and add to one store, [`super::section`]'s `SpanAhead`). Each is worked out
+    /// from its cell, its interval or its point alone, so which copy computed it first
+    /// changes no bit of it; two copies that compute one at once keep the first.
+    memo: Arc<Mutex<AreaMemo>>,
+}
+
+/// [`GnAreaCells`]' enclosures computed so far.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AreaMemo {
     /// `sHave`, `sI`: the cells' series, once computed.
-    pub series: Vec<Option<Tay<Ivl>>>,
+    series: Vec<Option<Tay<Ivl>>>,
     /// `sOff`: the intervals off the grid, by their ends' bits.
-    pub off: BTreeMap<(u64, u64), Tay<Ivl>>,
+    off: BTreeMap<(u64, u64), Tay<Ivl>>,
     /// `sAt`: I at points of w, by their bits.
-    pub at: BTreeMap<u64, Ivl>,
+    at: BTreeMap<u64, Ivl>,
+}
+
+impl PartialEq for GnAreaCells {
+    /// The same grid and the same enclosures computed (one store, or two that hold the same).
+    fn eq(&self, other: &Self) -> bool {
+        if self.order != other.order || self.ends != other.ends {
+            return false;
+        }
+        if Arc::ptr_eq(&self.memo, &other.memo) {
+            return true;
+        }
+        let mine = self.memo().clone();
+        mine == *other.memo()
+    }
 }
 
 impl GnAreaCells {
-    /// `Init`: `cells` cells over `[lo, hi]`.
+    /// The store, also after a panic on another thread that held it (every entry in it was
+    /// whole when put there).
+    fn memo(&self) -> MutexGuard<'_, AreaMemo> {
+        self.memo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `Init`: `cells` cells over `[lo, hi]`, with a store of its own (copies taken before
+    /// keep the one they share).
     pub fn init(&mut self, n: usize, lo: f64, hi: f64, cells: u16) {
         self.order = n;
         self.ends.clear();
@@ -429,18 +462,55 @@ impl GnAreaCells {
             self.ends
                 .push(lo + (hi - lo) * f64::from(k) / f64::from(cells));
         }
-        self.series = vec![None; usize::from(cells)];
-        self.off.clear();
-        self.at.clear();
+        self.memo = Arc::new(Mutex::new(AreaMemo {
+            series: vec![None; usize::from(cells)],
+            ..AreaMemo::default()
+        }));
+    }
+
+    /// Takes in the enclosures `other`, cells on the same grid, computed and this one has
+    /// not (nothing where they share this one's store). Each is worked out from its cell,
+    /// its interval or its point alone, so either one's is the other's: what this one holds
+    /// afterwards only saves work. Another grid's are left out. Not upstream.
+    pub fn absorb(&mut self, other: &GnAreaCells) {
+        if Arc::ptr_eq(&self.memo, &other.memo)
+            || self.order != other.order
+            || self.ends != other.ends
+        {
+            return;
+        }
+        let theirs = other.memo().clone();
+        let mut mine = self.memo();
+        for (m, t) in mine.series.iter_mut().zip(theirs.series) {
+            if m.is_none() {
+                *m = t;
+            }
+        }
+        for (key, series) in theirs.off {
+            mine.off.entry(key).or_insert(series);
+        }
+        for (key, value) in theirs.at {
+            mine.at.entry(key).or_insert(value);
+        }
+    }
+
+    /// How many cells, intervals off the grid and points have their enclosures kept.
+    #[cfg(test)]
+    fn kept(&self) -> (usize, usize, usize) {
+        let m = self.memo();
+        (m.series.iter().flatten().count(), m.off.len(), m.at.len())
     }
 
     /// `At`: I at `w`, an enclosure.
     pub fn at(&mut self, k: &Kernel, w: f64) -> Ivl {
-        let order = self.order;
-        *self.at.entry(w.to_bits()).or_insert_with(|| {
-            count_area_sum(k);
-            gn_area_sum::<Ivl>(order, Ivl::from(w))
-        })
+        let key = w.to_bits();
+        let kept = self.memo().at.get(&key).copied();
+        if let Some(value) = kept {
+            return value;
+        }
+        count_area_sum(k);
+        let value = gn_area_sum::<Ivl>(self.order, Ivl::from(w));
+        *self.memo().at.entry(key).or_insert(value)
     }
 
     /// `Over`'s interval off the grid, taken on its own once, and the interval it is summed
@@ -455,13 +525,15 @@ impl GnAreaCells {
         } else {
             wide
         };
-        let series = *self
-            .off
-            .entry((w.lo.to_bits(), w.hi.to_bits()))
-            .or_insert_with(|| {
-                count_area_sum(k);
-                gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)))
-            });
+        let key = (w.lo.to_bits(), w.hi.to_bits());
+        let kept = self.memo().off.get(&key).copied();
+        let series = if let Some(series) = kept {
+            series
+        } else {
+            count_area_sum(k);
+            let series = gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)));
+            *self.memo().off.entry(key).or_insert(series)
+        };
         (series, w)
     }
 
@@ -493,12 +565,19 @@ impl GnAreaCells {
                 continue;
             };
             let order = self.order;
-            let Some(slot) = self.series.get_mut(k) else {
+            let Some(kept) = self.memo().series.get(k).copied() else {
                 continue;
             };
-            let sk = *slot.get_or_insert_with(|| {
-                gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
-            });
+            let sk = if let Some(sk) = kept {
+                sk
+            } else {
+                let sk = gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)));
+                let mut memo = self.memo();
+                match memo.series.get_mut(k) {
+                    Some(slot) => *slot.get_or_insert(sk),
+                    None => sk,
+                }
+            };
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
             }
@@ -610,10 +689,56 @@ mod tests {
         for (ri, ai) in r.c.iter().zip(&at.c) {
             assert!(ri.lo <= *ai && *ai <= ri.hi);
         }
-        assert!(cells.series.iter().filter(|s| s.is_some()).count() >= 1);
+        assert!(cells.kept().0 >= 1);
         // off the grid: taken on its own
         let off = cells.over(&k, Ivl::new(0.6, 0.7));
         assert!(off.c[0].lo <= gn_area_sum(2, 0.65) && gn_area_sum(2, 0.65) <= off.c[0].hi);
+    }
+
+    /// Copies of the cells share what any of them computed (the section build's spans
+    /// certified beside each other): a sum one copy computed is the other's, bit for bit,
+    /// and not computed again. Cells set up apart on the same grid take in each other's
+    /// ([`GnAreaCells::absorb`]); another grid's are left out; `init` starts a store of its
+    /// own, and the copies taken before keep theirs.
+    #[test]
+    fn copies_of_the_cells_share_what_either_computed() {
+        let k = Kernel::default();
+        let bits = |t: &Tay<Ivl>| t.c.map(|c| (c.lo.to_bits(), c.hi.to_bits()));
+        let mut a = GnAreaCells::default();
+        a.init(3, -1.0, 0.5, 8);
+        let mut b = a.clone();
+        let off = a.over(&k, Ivl::new(0.6, 0.7));
+        let at = b.at(&k, -0.4);
+        let cell = b.over(&k, Ivl::new(0.15, 0.3));
+        assert_eq!(k.blend_counts.get().area_sums, 2);
+        assert_eq!(bits(&b.over(&k, Ivl::new(0.6, 0.7))), bits(&off));
+        assert_eq!(a.at(&k, -0.4).lo.to_bits(), at.lo.to_bits());
+        assert_eq!(bits(&a.over(&k, Ivl::new(0.15, 0.3))), bits(&cell));
+        assert_eq!(k.blend_counts.get().area_sums, 2);
+        assert_eq!(a, b);
+        assert_eq!(a.kept(), (1, 1, 1));
+        // set up apart on the same grid: taken in, the same sums, not computed again
+        let mut c = GnAreaCells::default();
+        c.init(3, -1.0, 0.5, 8);
+        let at_c = c.at(&k, -0.6);
+        let off_c = c.over(&k, Ivl::new(0.75, 0.8));
+        a.absorb(&c);
+        let counted = k.blend_counts.get().area_sums;
+        assert_eq!(a.at(&k, -0.6).hi.to_bits(), at_c.hi.to_bits());
+        assert_eq!(bits(&b.over(&k, Ivl::new(0.75, 0.8))), bits(&off_c));
+        assert_eq!(k.blend_counts.get().area_sums, counted);
+        assert_eq!(b.kept(), (1, 2, 2));
+        // another grid's are left out
+        let mut other = GnAreaCells::default();
+        other.init(3, -1.0, 0.25, 8);
+        let _ = other.at(&k, -0.7);
+        a.absorb(&other);
+        assert_eq!(a.kept(), (1, 2, 2));
+        // a store of its own after init; the copy keeps the one it shared
+        a.init(3, -1.0, 0.5, 8);
+        assert_eq!(a.kept(), (0, 0, 0));
+        assert_eq!(b.kept(), (1, 2, 2));
+        assert_ne!(a, b);
     }
 
     /// f9b133a (smlib#109): an interval off the grid and a point of w are each summed once,
@@ -647,7 +772,7 @@ mod tests {
         let _ = cells.over(&k, Ivl::new(0.6, 0.71));
         assert_eq!(k.blend_counts.get().area_sums, 4);
         cells.init(3, -1.0, 0.5, 8);
-        assert!(cells.off.is_empty() && cells.at.is_empty());
+        assert_eq!((cells.kept().1, cells.kept().2), (0, 0));
         let _ = cells.at(&k, -0.25);
         assert_eq!(k.blend_counts.get().area_sums, 5);
     }
