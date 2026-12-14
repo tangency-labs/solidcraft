@@ -1447,17 +1447,18 @@ fn body_contact_checks_every_material_region_for_containment() {
     let remote = box_solid(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(-15.0, 5.0, 5.0)).unwrap();
     let inner = box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
     let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let pieces = join_apart(&[remote, inner]).unwrap().unwrap();
-
-    // The second region sits 2 mm inside the outer box. Neither boundary crosses the
-    // other body, and the first region of the compound is wholly outside the box.
-    for angle in [0.0, 0.6] {
-        let pieces = transform(&pieces, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
-        let outer = transform(&outer, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
-        let m = measure(&pieces).unwrap();
-        assert_eq!((pieces.material_region_count(), m.faces, m.edges, m.vertices), (2, 12, 24, 16));
-        assert!(pieces.meets(&outer).unwrap(), "compound at {angle} rad");
-        assert!(outer.meets(&pieces).unwrap(), "box at {angle} rad");
+    // One region sits 2 mm inside the outer box. Neither boundary crosses the
+    // other body, and the remote region is wholly outside the box.
+    for (order, regions) in [[remote.clone(), inner.clone()], [inner, remote]].iter().enumerate() {
+        let pieces = join_apart(regions).unwrap().unwrap();
+        for angle in [0.0, 0.6] {
+            let pieces = transform(&pieces, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let outer = transform(&outer, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let m = measure(&pieces).unwrap();
+            assert_eq!((pieces.material_region_count(), m.faces, m.edges, m.vertices), (2, 12, 24, 16));
+            assert!(pieces.meets(&outer).unwrap(), "compound order {order} at {angle} rad");
+            assert!(outer.meets(&pieces).unwrap(), "box against compound order {order} at {angle} rad");
+        }
     }
 }
 
