@@ -127,10 +127,12 @@ const AHEAD_AREAS: &[&str] = &[
 const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder", "url", "out"];
 
 /// Whether the command `id` (as registered) only reads the file its `params` name: a saved design
-/// Insert Design or Relink Source links, which writes nothing and runs no plugin. Its `path` does
-/// not keep it here: an agent's batch that inserted a part and checked its clearances ran whole
-/// on the window thread, which measured every pair there and froze for up to a minute and a
-/// half. A file an importer plugin reads (another extension, or a `format`) still runs here.
+/// Insert Design or Relink Source links, which saves no file and runs no importer plugin. Its
+/// `path` does not keep it here: an agent's batch that inserted a part and checked its clearances
+/// ran whole on the window thread, which measured every pair there and froze for up to a minute
+/// and a half. A file an importer plugin reads (another extension, or a `format`) still runs
+/// here. The copy has no file of its own (`Session::scratch`): a design linked into itself is
+/// refused by the window's run, as before, not by the copy.
 fn only_reads_a_design(id: &str, params: &Value) -> bool {
     let Some(given) = params.as_object() else { return false };
     let path = given.get("path").and_then(Value::as_str).unwrap_or_default();
