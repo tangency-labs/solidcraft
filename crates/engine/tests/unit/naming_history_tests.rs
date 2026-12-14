@@ -11,6 +11,32 @@ use solidcraft_geom::MeshGeom;
 
 use crate::Session;
 
+/// Refs #7843: both flat walls of a cornered sweep accept attached sketches.
+#[test]
+fn cornered_sweep_walls_accept_attached_sketches() {
+    for face in [[10, 5, 0], [35, 10, 0]] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "prof"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [5, -5], [5, 5], [-5, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.sweep", json!({"sketch": "prof", "path_sketch": "path", "path": ["l1", "l2"], "operation": "new"}));
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": face}, "name": "wall"}));
+        assert_eq!(made["attachment"], "exact_face", "wall at {face:?}: {made}");
+        assert_eq!(made["created"]["curves"].as_array().unwrap().len(), 4, "wall at {face:?}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+        // A 10×10 section follows two 30 mm legs. At the mitre, the
+        // outer half's extra material balances the inner half's missing material.
+        let state = s.world_state().unwrap();
+        let body = &state.body("Body1").unwrap().body;
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - 100.0 * (30.0 + 30.0)).abs() < 1e-6, "wall at {face:?}: expected 6000 mm³, measured {} mm³", measured.volume);
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -2359,6 +2385,30 @@ fn a_round_lists_every_edge_an_upstream_edit_removed() {
     assert_eq!(error(&s, "Round"), None);
 }
 
+/// A rounded clearance barely enters the walls of a pocket. Its small spherical caps
+/// are new cut faces, even when their entire display mesh lies near a pocket plane.
+#[test]
+fn rounded_combine_corner_patches_keep_their_own_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"body_name":"Part"}));
+    run(&mut s, "solid.box", json!({"corner":[10,10,5],"length":20,"width":20,"height":20,"operation":"cut","targets":["Part"],"name":"Pocket"}));
+    run(&mut s, "solid.box", json!({"corner":[11.999,11.999,6.999],"length":16.002,"width":16.002,"height":10,"body_name":"Tool"}));
+    let before = run(&mut s, "model.faces", json!({"body":"Part"}));
+    let floor =
+        before["faces"].as_array().unwrap().iter().find(|f| f["centroid"][2].as_f64().is_some_and(|z| (z - 5.0).abs() < 1e-8)).unwrap()["name"]
+            .clone();
+    run(&mut s, "solid.combine", json!({"target":"Part","tools":["Tool"],"operation":"cut","offset":2,"offset_edges":"round","name":"Clearance"}));
+    let prefix = format!("F{}:", id(&s, "Clearance"));
+    let after = run(&mut s, "model.faces", json!({"body":"Part"}));
+    let faces = after["faces"].as_array().unwrap();
+    let patches: Vec<_> = faces.iter().filter(|f| f["surface_type"] == "sphere").collect();
+    assert!(!patches.is_empty(), "the clearance leaves corner patches");
+    for patch in patches {
+        assert!(patch["name"].as_str().unwrap().starts_with(&prefix), "{patch}");
+    }
+    assert!(faces.iter().any(|f| f["name"] == floor), "the unsplit pocket floor keeps {floor}: {after}");
+}
+
 fn symmetric_thicken_skin_copy() -> Session {
     let mut s = Session::default();
     for (command, params) in [
@@ -2475,6 +2525,53 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
             let built = state.body(body).unwrap();
             assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
         }
+    }
+}
+
+/// Inserting a chamfer before an existing mirror reverses their id order. The old colon
+/// spelling puts the mirror suffix on the blend itself, despite its smaller feature id.
+#[test]
+fn saved_projection_of_a_chamfer_inserted_before_a_mirror_reopens() {
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ", "name": "Mirror"}));
+    run(&mut s, "timeline.roll_to", json!({"feature": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 1, "name": "Chamfer"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(id(&s, "Chamfer") > id(&s, "Mirror"));
+    let profile = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [-40, 15, 9]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.model.state();
+    let expected = state.sketch(profile).unwrap().sketch.clone();
+    let block = id(&s, "Block");
+    let chamfer = id(&s, "Chamfer");
+    let mirror = id(&s, "Mirror");
+    let old = format!("F{block}:side:l2@F{mirror}.1|F{chamfer}:blend:F{block}:side:l2|F{block}:top@F{mirror}.1");
+    for on_edge in [true, false] {
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(old.clone());
+        if !on_edge {
+            let solidcraft_sketch::LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+            at.z += 3.0;
+        }
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        if !on_edge {
+            assert!(error(&cold, "Projection").is_some());
+            continue;
+        }
+        assert_eq!(error(&cold, "Projection"), None);
+        let reopened = cold.model.state();
+        let actual = &reopened.sketch(profile).unwrap().sketch;
+        assert!(actual.links.iter().all(|link| !link.lost));
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.points, expected.points);
+        // Each block loses a triangular prism: (1 * 1 / 2) * 30 = 15 mm³.
+        let volume = run(&mut cold, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 23970.0).abs() < 1e-5, "{volume}");
     }
 }
 

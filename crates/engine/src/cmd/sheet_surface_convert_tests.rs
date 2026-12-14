@@ -309,6 +309,56 @@ fn a_refused_face_is_named_so_skip_can_leave_it_out() {
     }
 }
 
+/// The faces a refusal tells the user to skip are named as well (#29448's sibling refusals): the
+/// point given for each is on its edge, which the face beside it shares, so given back as `skip`
+/// it may leave out that face instead. The block 20 x 20 x 1:
+/// - whole, under a rule 0.45 thick (gap 0.1), its four sides are left no material (each mitred in
+///   0.45 + 0.1/√2 = 0.520711 from both long edges, 1.041421 > 1): their points are the block's
+///   vertical corner edges, each two sides', and skipping those points skipped one side twice and
+///   left another. Skipped by the names given, the top and the bottom are two panels, 0.45 + 0.45
+///   = 0.9 < 1 apart: no overlap.
+/// - its four sides skipped, under a rule 0.6 thick, the top and the bottom overlap (z 0.4 … 0.6);
+///   the bottom's point (0, 10, 0) is on its edge with the skipped −x side. Skipping either name
+///   given leaves one panel.
+#[test]
+fn the_faces_a_refusal_says_to_skip_are_named_so_skip_leaves_them_out() {
+    let names_in = |e: &str, after: &str| -> Vec<String> {
+        e.split(after)
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .map_or_else(Vec::new, |r| r.split(", ").map(|n| n.trim_matches('`').to_string()).collect())
+    };
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thin", 0.45, TEST.k_factor, 0.45, 0.1);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.matches("the panel from the face at").count() == 4 && refused.contains("leave it no material"), "{refused}");
+    let sides = names_in(&refused, "skip those faces (");
+    let distinct: std::collections::BTreeSet<&String> = sides.iter().collect();
+    assert!(sides.len() == 4 && distinct.len() == 4, "four sides, each named: {refused}");
+    run(&mut s, "sheet.convert", json!({"body": "Block", "skip": sides}));
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets.first().map(|k| k.sheet.panels.len()), Some(2), "the top and the bottom");
+
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+    let sides = json!([[10.0, 0.0, 0.5], [20.0, 10.0, 0.5], [10.0, 20.0, 0.5], [0.0, 10.0, 0.5]]);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("overlap at (10.000, 10.000, 0.500)"), "{refused}");
+    let panels = names_in(&refused, "Skip one of the faces (");
+    assert_eq!(panels.len(), 2, "both panels named: {refused}");
+    for name in panels {
+        let mut t = Session::default();
+        thin_block(&mut t);
+        rule(&mut t, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+        let mut skip = sides.as_array().cloned().unwrap_or_default();
+        skip.push(json!(name));
+        run(&mut t, "sheet.convert", json!({"body": "Block", "skip": skip}));
+        assert_eq!(t.model.state().surface_sheets.first().map(|k| k.sheet.panels.len()), Some(1), "skipping `{name}`");
+    }
+}
+
 /// A block 20 x 20 x 1 on XY, its corner at the origin.
 fn thin_block(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 20, "height": 1, "body_name": "Block"}));
@@ -1175,4 +1225,45 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
             }
         }
     }
+}
+
+/// A plate stood on its edge by a turn of 90 degrees has an up of about 6e-17 on one face and
+/// -6e-17 on the other. Recognize chose the start face by which was more up, so the same plate,
+/// turned by -90 or by 270 degrees, was read from its upper face or from its lower: its reference
+/// surface at y = 2 or at y = 0. Equal to rounding, they are alike: the face most along y is the start.
+#[test]
+fn a_plate_turned_up_on_its_edge_has_the_same_reference_surface_however_it_was_turned() {
+    let surface = |angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [1, 0, 0], "angle": angle}));
+        let c = recognize(&s, "Plate", TEST, &[], &[]).unwrap_or_else(|e| panic!("{angle}: {e}"));
+        let place = c.places.first().copied().unwrap_or_else(|| panic!("{angle}: no panel"));
+        (place.shift.y, place.z.y)
+    };
+    let (up, down) = (surface("-90 deg"), surface("270 deg"));
+    assert!((up.0 - down.0).abs() < 1e-9 && (up.1 - down.1).abs() < 1e-9, "-90 deg: {up:?}, 270 deg: {down:?}");
+}
+
+/// `sheet-recognize-turned-plate-0.62.0.sc` was saved by SolidCraft 0.62.0: a 100 x 60 x 2 `Plate`
+/// turned 270 degrees about x, recognized with the default 2.5 mm rule and flanged 20 mm on a long
+/// edge. 0.62.0 read it from its face at y = 0, so its sheet is y = 0 to 2.5. Now it is read as the
+/// same plate turned -90 degrees: y = -0.5 to 2. Opened, the design says the plate came out
+/// differently and keeps it as saved; Undo shows the rebuilt one.
+#[test]
+fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turned-plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recognize-turned-plate-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    // In the sheet 0.62.0 made (y = 0 to 2.5), past the one rebuilt now (y = -0.5 to 2).
+    let at = |s: &mut Session, y: f64| {
+        let got = run(s, "inspect.classify_points", json!({"body": "Plate", "points": [[50, y, -30]]}));
+        got["results"][0]["class"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("inside".into(), "outside".into()), "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("outside".into(), "inside".into()), "rebuilt");
 }
