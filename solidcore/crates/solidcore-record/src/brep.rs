@@ -15,7 +15,8 @@ pub mod blend;
 mod curve2;
 pub mod envelope;
 mod footprint;
-pub mod history;
+/// A body's face and edge history: plain data in `cad-values`, under the record's path.
+pub use cad_values::history;
 pub mod part;
 pub mod sweep;
 mod topology;
