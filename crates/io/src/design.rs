@@ -954,12 +954,25 @@ fn encode_preview(preview: &DesignPreview, document: &[u8]) -> Result<(Vec<u8>, 
         if expanded.saturating_add(size) > MAX_PREVIEW_BYTES || triangles > MAX_PREVIEW_TRIANGLES || mesh.name.len() > 1024 {
             return Err(invalid("preview budget"));
         }
-        let bytes = match copy {
-            Some(copy) => encode_placed_copy(copy)?,
-            None => encode_mesh(mesh)?,
+        // A mesh smaller than a placement is written whole where it is placed: the stored bytes
+        // then never pass the bytes a reader gets back.
+        let placement = copy.filter(|_| shown_len.is_some_and(|len| len >= PLACED_COPY_LEN));
+        let bytes = match (placement, copy) {
+            (Some(copy), _) => encode_placed_copy(copy)?,
+            (None, Some(copy)) => {
+                let mut whole = shown.clone();
+                whole.positions = cad_geom::placed_copy::placed_points(&copy.placement, &shown.positions).into();
+                whole.corner_normals = cad_geom::placed_copy::placed_directions(&copy.placement, &shown.corner_normals).into();
+                encode_mesh(&whole)?
+            }
+            (None, None) => encode_mesh(mesh)?,
         };
+        // The reader refuses a payload past the bound, so a preview it could not read is not written.
+        if data.len().saturating_add(bytes.len()) > MAX_PREVIEW_BYTES {
+            return Err(invalid("preview payload budget"));
+        }
         expanded = expanded.saturating_add(shown_len.unwrap_or(bytes.len()));
-        full.push(copy.is_none().then_some(bytes.len()));
+        full.push(placement.is_none().then_some(bytes.len()));
         entries.push(json!({"name":mesh.name,"color":mesh.color,"offset":data.len(),"length":bytes.len()}));
         data.extend_from_slice(&bytes);
     }
@@ -6463,6 +6476,35 @@ mod tests {
         assert_eq!(crate::read_design(&bytes).unwrap(), doc);
     }
 
+    /// A mesh smaller than a placement's 144 bytes is written whole where it is placed, so what a
+    /// file stores never passes what a reader gets back from it.
+    #[test]
+    fn preview_writes_a_placed_copy_of_a_tiny_mesh_whole() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let mut copy = mesh();
+        copy.name = "Copy".into();
+        copy.positions = Vec::new().into();
+        copy.triangles = Vec::new().into();
+        let placed = Some(PreviewInstance { of: 0, placement: turned_and_moved([40.0, 0.0, 0.0]) });
+        let preview = DesignPreview { meshes: vec![mesh(), copy.clone(), copy], instances: vec![None, placed, placed] };
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        let entries = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let lengths: Vec<u64> = manifest["meshes"].as_array().unwrap().iter().map(|m| m["length"].as_u64().unwrap()).collect();
+        assert!(lengths[0] < PLACED_COPY_LEN as u64, "{lengths:?}");
+        assert_eq!(lengths, [lengths[0]; 3], "each copy as a whole mesh of the same size");
+        let loaded = read_design_preview(&bytes).unwrap();
+        assert_eq!(loaded.meshes.len(), 3);
+        // (x, y, z) turns to (-y, x, z), then moves by 40 along X.
+        for placed in &loaded.meshes[1..] {
+            assert_eq!(placed.name, "Copy");
+            assert_eq!(placed.triangles, loaded.meshes[0].triangles);
+            for (p, q) in loaded.meshes[0].positions.as_chunks::<3>().0.iter().zip(placed.positions.as_chunks::<3>().0) {
+                assert_eq!([40.0 - p[1], p[0], p[2]], *q);
+            }
+        }
+    }
+
     /// The copy entry `change` rewrites, back in its container with a matching checksum.
     fn with_changed_copy(bytes: &[u8], change: impl FnOnce(&mut [u8])) -> Vec<u8> {
         let mut entries = parts(bytes);
@@ -6531,7 +6573,8 @@ mod tests {
         let written = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();
         assert!(!parts(&written).contains_key("cache/preview.bin"));
         // Read: a file whose two entries are within the bound, the second then pointed at the first.
-        twice.meshes[0].triangles = vec![0; 3].into();
+        // The small mesh has shading normals, so its copy is kept as a placement.
+        twice.meshes[0] = preview_with_placed_copies().meshes.swap_remove(0);
         twice.meshes.push(large);
         twice.instances = vec![None, Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })];
         let within = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();

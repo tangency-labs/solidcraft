@@ -7,6 +7,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use cad_mesh::Mesh;
+use cad_values::Vec3;
 
 use crate::affine::{self, Matrix};
 
@@ -15,14 +16,21 @@ use crate::affine::{self, Matrix};
 /// a picture shows.
 pub const PLACED_COPY_TOLERANCE: f64 = 1e-6;
 
-/// Whether `copy` is `of` moved by `placement`: the same triangles over as many vertices, and
-/// every vertex of `of` under `placement` within [`PLACED_COPY_TOLERANCE`] of the copy's own, per
-/// coordinate. The tolerance follows the mesh's size, not where it lies. An empty mesh, or
-/// one with a coordinate that is not finite, is no copy.
+/// How far a turned shading normal may lie from the copy's, per coordinate: normals have length
+/// one, whatever the mesh's size.
+pub const PLACED_COPY_NORMAL_TOLERANCE: f64 = 1e-6;
+
+/// Whether `copy` is `of` moved by `placement`: the same triangles over as many vertices, every
+/// vertex of `of` under `placement` within [`PLACED_COPY_TOLERANCE`] of the copy's own, per
+/// coordinate, and every vertex normal of `of` under the placement's linear part within
+/// [`PLACED_COPY_NORMAL_TOLERANCE`] of the copy's, so the copy is shaded as its own mesh is. The
+/// vertex tolerance follows the mesh's size, not where it lies. An empty mesh, or one with a
+/// coordinate that is not finite, is no copy.
 #[must_use]
 pub fn mesh_is_placed_copy(of: &Mesh, copy: &Mesh, placement: &Matrix) -> bool {
     if of.positions.is_empty()
         || of.positions.len() != copy.positions.len()
+        || of.normals.len() != copy.normals.len()
         || of.triangles != copy.triangles
     {
         return false;
@@ -45,13 +53,30 @@ pub fn mesh_is_placed_copy(of: &Mesh, copy: &Mesh, placement: &Matrix) -> bool {
         return false;
     }
     let tolerance = PLACED_COPY_TOLERANCE * size.max(1.0);
-    of.positions.iter().zip(&copy.positions).all(|(a, b)| {
-        let moved = affine::apply_point(placement, [a.x, a.y, a.z]);
-        moved
-            .iter()
-            .zip([b.x, b.y, b.z])
-            .all(|(m, c)| (m - c).abs() <= tolerance)
-    })
+    let linear = linear_part(placement);
+    let follows = |map: &Matrix, from: &[Vec3], to: &[Vec3], tolerance: f64| {
+        from.iter().zip(to).all(|(a, b)| {
+            let moved = affine::apply_point(map, [a.x, a.y, a.z]);
+            moved
+                .iter()
+                .zip([b.x, b.y, b.z])
+                .all(|(m, c)| (m - c).abs() <= tolerance)
+        })
+    };
+    follows(placement, &of.positions, &copy.positions, tolerance)
+        && follows(
+            &linear,
+            &of.normals,
+            &copy.normals,
+            PLACED_COPY_NORMAL_TOLERANCE,
+        )
+}
+
+/// `placement` without its translation: what it does to a direction.
+fn linear_part(placement: &Matrix) -> Matrix {
+    let mut linear = *placement;
+    linear[3] = [0.0, 0.0, 0.0, 1.0];
+    linear
 }
 
 /// `points`, three coordinates a point, each under `placement`. Coordinates past the last whole
@@ -71,15 +96,11 @@ pub fn placed_points(placement: &Matrix, points: &[f64]) -> Vec<f64> {
 /// direction are left out.
 #[must_use]
 pub fn placed_directions(placement: &Matrix, directions: &[f64]) -> Vec<f64> {
-    let mut linear = *placement;
-    linear[3] = [0.0, 0.0, 0.0, 1.0];
-    placed_points(&linear, directions)
+    placed_points(&linear_part(placement), directions)
 }
 
 #[cfg(test)]
 mod tests {
-    use cad_values::Vec3;
-
     use super::*;
 
     /// A quarter turn about Z, then a move by `by`.
@@ -144,6 +165,35 @@ mod tests {
         let mut endless = of.clone();
         endless.positions[0] = Vec3::new(f64::INFINITY, 0.0, 0.0);
         assert!(!mesh_is_placed_copy(&endless, &endless, &m));
+    }
+
+    #[test]
+    fn a_copy_is_shaded_as_its_own_mesh_is() {
+        let mut of = triangle([5.0, 6.0, 7.0]);
+        of.normals = vec![
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let m = turned_and_moved([40.0, -7.0, 3.0]);
+        // (x, y, z) turns to (-y, x, z): the normals turn with the mesh and do not move.
+        let mut copy = moved(&of, &m);
+        copy.normals = vec![
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        ];
+        assert!(mesh_is_placed_copy(&of, &copy, &m));
+        // The same vertices and triangles shaded another way are another mesh.
+        let mut smooth = copy.clone();
+        smooth.normals[1] = Vec3::new(0.0, 0.6, 0.8);
+        assert!(!mesh_is_placed_copy(&of, &smooth, &m));
+        let mut unturned = copy.clone();
+        unturned.normals = of.normals.clone();
+        assert!(!mesh_is_placed_copy(&of, &unturned, &m));
+        let mut flat = copy.clone();
+        flat.normals.clear();
+        assert!(!mesh_is_placed_copy(&of, &flat, &m));
     }
 
     #[test]

@@ -92,15 +92,17 @@ use the same lossless encoding as imported meshes. Extra cache size is optional;
 it is omitted if it would put the container near the file-size cap.
 
 A part placed more than once keeps one mesh. When a body's display mesh is an earlier
-body's moved by the placement between their two frames (the further occurrences of a
-component, such as a patterned screw), its slice is not a mesh but a placed copy:
+body's moved by the placement between their two frames, vertices and shading normals
+alike (the further occurrences of a component, such as a patterned screw), its slice
+is not a mesh but a placed copy:
 `SCCOPY01`, the index of the earlier manifest entry (u64) and the placement's sixteen
 numbers, row by row (f64, a point is a row vector on the left), 144 bytes, little-endian.
 The entry it names is an earlier one stored in full, never another copy. A reader gives
 back every body's whole mesh. The bounds above count each copy as the mesh it shows, for
 writers and readers alike, so a copy never lets a cache hold, or a small file unfold into,
 more than a cache of whole meshes may; a damaged copy is a cache miss like any other.
-Bodies whose meshes differ are each stored in full.
+Bodies whose meshes differ are each stored in full, and so is a copy of a mesh smaller
+than those 144 bytes, so the stored payload never passes the bytes it unfolds to.
 
 The manifest includes SHA-256 of the exact document metadata (whose blob references
 contain content hashes), the preview payload, `solidcraft-preview/2` and the application
