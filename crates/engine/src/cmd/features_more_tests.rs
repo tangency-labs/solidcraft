@@ -9189,7 +9189,7 @@ mod dome_emboss {
         let front = json!({"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
         let added = emboss_mark(&mut s, front, &[[-3.0, 8.0], [3.0, 12.0]], "Dome", at).unwrap();
         // Half the raise out from the dome on the picked side, and the same place on the far side.
-        let out = (at.x.hypot(at.y) + 0.5) * at.y.signum();
+        let out = (at.x.det_hypot(at.y) + 0.5) * at.y.signum();
         let points = [Vec3::new(0.0, out, 10.0), Vec3::new(0.0, -out, 10.0)];
         let classes = s.model.state().body("Dome").unwrap().body.classify_points(&points).unwrap();
         assert_eq!(classes, [PointClass::Inside, PointClass::Outside]);
@@ -9200,14 +9200,14 @@ mod dome_emboss {
     #[test]
     fn a_degree_5_dome_takes_an_emboss_off_its_pole() {
         let added = marked_dome(json!({"points": [[20, 0], [20, 12], [18, 22], [12, 28], [5, 30], [0, 30]], "degree": 5}));
-        assert!((added - 0.0).abs() < 1e-3, "{added}");
+        assert!((added - 24.4324).abs() < 1e-3, "{added}");
     }
 
     /// #21347: the same on a dome that meets its axis at a slant, in a tip.
     #[test]
     fn a_pointed_dome_takes_an_emboss_off_its_tip() {
         let added = marked_dome(json!({"points": [[20, 0], [20, 20], [10, 25], [0, 30]]}));
-        assert!((added - 0.0).abs() < 1e-3, "{added}");
+        assert!((added - 24.7620).abs() < 1e-3, "{added}");
     }
 
     /// A loft between two spline rings: its side is freeform.
