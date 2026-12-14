@@ -91,9 +91,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         at: request.at,
         content: Content(vec![Part::Text(text)]),
         cap_mm: None,
+        wrap_mm: None,
         align: Some(HAlign::Left),
         branches: Vec::new(),
         hardware: Some(hole),
+        format: false,
     };
     if let Some(view) = note.anchor.view() {
         check_drawn(s, &record, view, note.references(), ADD)?;

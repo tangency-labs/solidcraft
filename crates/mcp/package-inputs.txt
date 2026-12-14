@@ -1,4 +1,5 @@
 skills/solidcraft-checking/SKILL.md
+skills/solidcraft-checking/reference/check-loop.md
 skills/solidcraft-checking/reference/porting.md
 skills/solidcraft-editing/SKILL.md
 skills/solidcraft-mechanisms/SKILL.md

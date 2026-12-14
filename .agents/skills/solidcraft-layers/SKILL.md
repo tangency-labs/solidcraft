@@ -25,7 +25,7 @@ Short form of `solidcore/docs/layers.md`. Every job lives in one layer; two impl
 - `solidcore/scripts/ci/panic-sites.tsv`: panic-prone calls in solidcore (SolidCore checks in CI).
 
 ## Working in solidcore/
-- Follow `solidcore/AGENTS.md` and the reference doc for the area (`solidcore/docs/`). A change there needs a code owner's review (`.github/CODEOWNERS`) and runs SolidCore checks (its tests, goldens, kernel rig, clippy, fmt, panic sites) in `.github/workflows/ci.yml`.
+- Follow `solidcore/AGENTS.md` and the reference doc for the area (`solidcore/docs/`). A change there needs a code owner's review (`.github/CODEOWNERS`) and runs SolidCore checks (its tests, kernel rig, clippy, fmt, panic sites) in `.github/workflows/ci.yml`; its goldens run nightly (`.github/workflows/solidcore-nightly.yml`).
 - New kernel cases go in `solidcore/crates/solidcore/tests/kernel_cases/`, never in SolidCraft (`cargo xtask lists`).
 - Kernel work goes here, feature math does not (CONTRIBUTING.md). Big multi-step work goes as stacked PRs into `main`.
 - Issues and claims for solidcore are in this repository, like any other change (`.agents/skills/solidcraft-contributing/SKILL.md`): the vendored tree is mirrored to tangency-labs/solidcore by `.github/workflows/solidcore-mirror.yml`, so pull requests are not opened there.

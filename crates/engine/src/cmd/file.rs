@@ -25,10 +25,11 @@ use solidcraft_io::{DesignContainerReader, Format};
 use super::CommandSpec;
 use super::print_face;
 use crate::params::{bad, bool_, num, str_, string_list};
+use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, SendToAppResult};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::schema::file::GpgKeyInfo;
 use crate::schema::file::{
-    ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
+    ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenReply, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
     OpenedPointCloud, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
@@ -44,6 +45,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, store_link_names};
 
 const INSERT_MESH_CONTRACT: TypedContract<InsertMeshParams> = TypedContract::new();
+const STL_TO_STEP_CONTRACT: TypedContract<crate::schema::insert_mesh::StlToStepParams> = TypedContract::new();
 const INSERT_STEP_CONTRACT: TypedContract<InsertStepParams> = TypedContract::new();
 
 struct HostSave {
@@ -70,10 +72,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+O")
         .noundo()
         .contract(&OPEN_CONTRACT)
-        .output(output_schema_for::<OpenResult>)
+        .output(output_schema_for::<OpenReply>)
         .params(concat!(
             "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
-            "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; the desktop window only); ",
+            "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); ",
             "names?: auto|solid|product|instance for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -99,7 +101,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits); ",
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
-            "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving",
+            "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
+            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise",
         )),
     CommandSpec::new("file.revert_saved", "Revert to Saved", crate::checked!("file.revert_saved", revert_saved))
         .any_part()
@@ -118,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file, or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file, or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -132,7 +135,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
-            "tolerance? (see occurrence.move; envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`)",
+            "tolerance? (see occurrence.move); envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`); ",
             "link?: bool (default true: keep a STEP source link for Update Links; false keeps an independent copy; without a disk path the web app keeps a copy); ",
         )),
     CommandSpec::new("file.insert_mesh", "Insert Mesh", crate::checked!("file.insert_mesh", insert_mesh)).begins_edit()
@@ -165,7 +168,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
-            "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed",
+            "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
+            "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none); ",
+            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise",
         )),
     CommandSpec::new("file.save_as", "Save As", crate::checked!("file.save_as", save_as)).any_part()
         .icon("save")
@@ -182,7 +187,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
-            "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save)",
+            "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -242,7 +248,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::FileExportResult>)
-        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
+        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
@@ -251,11 +257,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); for an assembly, list the placed bodies for flat export → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
         .noundo()
+        .contract(&STL_TO_STEP_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::insert_mesh::StlToStepResult>)
         .params(concat!(
             "input: STL (.stl) file path; output: STEP (.step or .stp) file path; ",
             "units?: mm|cm|m|in|ft (default mm); ",
@@ -343,11 +351,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: the model folder (made if missing; a `.sdf` ending is dropped); ",
             "name? (default: the folder's name); ",
             "static?: bool (default true; false gives the link the bodies' mass and inertia); ",
+            "gravity?: bool (default true; false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down; File > Export SDF Model asks, unticked by default); ",
             "model_uris?: bool (default false: files named relative to model.sdf; true: model://<name>/<file>); ",
             "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest; ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
-            "kinematics?: bool (default false: one link; true: every link and joint of the assembly with its limits and dynamics, an STL per link, no decals; static then defaults to false; not with bodies); ",
+            "kinematics?: bool (default false: one link; true, as File > Export SDF Model writes it: a link per placement and every joint of the assembly with its limits and dynamics, each copy of a sub-assembly with joints of its own, one STL per component and each mesh or image written once, each decal on every link of its component; static then defaults to false; not with bodies); ",
             "expand_linked?: bool (default false; true: the links, joints, joint dynamics and mass overrides of the designs linked components name are read, through the folders you may use, and put in the model, each element named behind its placement path; implies kinematics; motion links are not written, SDFormat 1.9 has none); ",
             "pose?: current|reference (with kinematics or expand_linked; default current: the links as the design has them now; reference: every joint at its zero moved into its limits; limits are written relative to the pose) → {path, format, name, files, bodies, decals, warnings, links?, joints?, report?}: a Gazebo model folder with model.config, model.sdf, meshes/ with an STL per body and an OBJ quad per shown decal, and textures/ with each decal's image, the visual's PBR albedo map;",
             "docs/sdf.md",
@@ -396,6 +405,28 @@ pub static COMMANDS: &[CommandSpec] = &[
             "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design, or the body when one is sent, with the next free -v<N>, and the reply has `version` and `copy`; ",
             "copy_overwrite?: bool (default false; with copy_to: one file named after the design or the one body, replaced each time) → saves the bodies in this user's slicer folder and opens the file in the slicer. The file name stays the same for the same design and bodies, so sending again replaces it (use the slicer's Reload from disk); with copy_to the slicer opens the file in that folder instead",
         )),
+    CommandSpec::new("file.send_to_app", "Send to App", crate::checked!("file.send_to_app", send_to_app))
+        .enabled(starts_apps)
+        .at("INSERT", "FILES")
+        .icon("mesh_export")
+        .noundo()
+        .contract(&SEND_TO_APP_CONTRACT)
+        .output(output_schema_for::<SendToAppResult>)
+        .params(concat!(
+            "target: id or name from file.apps (only an app the user added in Send to App can be started; no command adds one); ",
+            "format?: 3mf|3mf-tagged|step|stl|sc (default: the app's own default; it must take it; sc: a copy of the whole design file, never the file you have open); ",
+            "bodies?: [names] (default: the selected bodies; not read for sc); ",
+            "name?: file name without extension, validated as for file.send_to_slicer (default: the design name and a distinguishing code; sc always adds a fresh -v<N>; not used with copy_to); ",
+            "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design with the next free -v<N> and is never replaced, and the reply has `version` and `copy`; ",
+            "copy_overwrite?: bool (default false; with copy_to: one file named after the design, replaced each time); ",
+            "wait?: milliseconds to wait for the app to end, 0 to 10000 (default 0) → saves the file in this user's send folder, starts the app with its argument template ({file}, {name}, {dir}, {format}; no shell) and answers {path, bytes, format, app, pid}; with wait, an app that ended has exited, exit_code and, when it did not end with 0, app_error",
+        )),
+    CommandSpec::new("file.apps", "Send to App Targets", crate::checked!("file.apps", list_apps))
+        .icon("export")
+        .noundo()
+        .contract(&APPS_CONTRACT)
+        .output(output_schema_for::<AppsResult>)
+        .params("→ the apps the user added in Send to App: [{id, name, kind, program, args, formats, default_format, found}]; pass an id or a name as file.send_to_app's `target`"),
     CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", easyprint::open_in_easyprint)
         .icon("mesh_export")
         .noundo()
@@ -509,6 +540,8 @@ const EXPORT_STL_CONTRACT: crate::schema::TypedContract<crate::schema::file::Exp
 const EXPORT_3MF_CONTRACT: crate::schema::TypedContract<crate::schema::file::Export3mfParams> = crate::schema::TypedContract::new();
 const EXPORT_OBJ_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportMeshParams> = crate::schema::TypedContract::new();
 const SLICERS_CONTRACT: TypedContract<SlicersParams> = TypedContract::new();
+const SEND_TO_APP_CONTRACT: TypedContract<SendToAppParams> = TypedContract::new();
+const APPS_CONTRACT: TypedContract<AppsParams> = TypedContract::new();
 const EXPORT_URDF_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportUrdfParams> = crate::schema::TypedContract::new();
 const EXPORT_SDF_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportSdfParams> = crate::schema::TypedContract::new();
 const EXPORT_MJCF_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportMjcfParams> = crate::schema::TypedContract::new();
@@ -599,6 +632,9 @@ pub(super) struct StepOptions {
     /// Seed each imported component with the product metadata the file gives it (split only;
     /// ordinary import leaves the design's and components' metadata alone).
     seed_metadata: bool,
+    /// `pmi: true`: the STEP file's semantic PMI comes in as model annotations
+    /// (`annotation::add_step_pmi`). SolidCraft's own reader only.
+    pmi: bool,
 }
 
 fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
@@ -642,6 +678,14 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
     };
+    let pmi = match p.get("pmi") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(pmi)) => *pmi,
+        Some(_) => return Err(bad(cmd, crate::schema::insert_step::PMI_MESSAGE)),
+    };
+    if pmi && reader != solidcraft_io::StepReader::SolidCraft {
+        return Err(bad(cmd, "`pmi` is read by SolidCraft's own STEP reader: leave `reader` out or set it to solidcraft"));
+    }
     Ok(StepOptions {
         y_up,
         names,
@@ -655,6 +699,7 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         split_name: None,
         structure: false,
         seed_metadata: false,
+        pmi,
     })
 }
 
@@ -879,7 +924,15 @@ fn add_read_step(
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
     let surface_bodies = surfaced_bodies(&sf.import, &body_names);
-    let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree, options.seed_metadata)?;
+    // And the physical materials it states become theirs.
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
+    // With `pmi`, the STEP text its records are read from and the names the bodies are given.
+    let pmi_source = match &sf.kind {
+        solidcraft_doc::FeatureKind::Import { step, .. } if options.pmi => Some((step.clone(), body_names.clone())),
+        _ => None,
+    };
+    let (id, placed) =
+        import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &materials, &cname, tree, options.seed_metadata)?;
     let content_sha256 = unchanged
         .then(|| {
             s.model.state().bodies.iter().filter(|b| b.feature == id).find_map(|b| {
@@ -900,6 +953,10 @@ fn add_read_step(
     // assembly's parts and instances turn together.
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created = created_bodies(s, id);
+    let pmi = pmi_source.map(|(text, names)| {
+        let names = if created.len() == sf.import.bodies.len() { created.clone() } else { names };
+        super::annotation::add_step_pmi(s, &text, &sf.import, id, &names)
+    });
     let folder = if options.folder { import_folder(s, id, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let known = exporter_up(&sf.import);
@@ -941,6 +998,7 @@ fn add_read_step(
             preprocessor_version: sf.import.preprocessor.clone(),
             description: sf.import.description.clone(),
         }),
+        pmi,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -989,6 +1047,11 @@ fn import_key_options(options: &StepOptions) -> Value {
     }
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
+    }
+    // The file's PMI comes in as annotations of the opened design. Named only when asked for, so
+    // the keys of opens without it stay as they were.
+    if options.pmi {
+        key["pmi"] = json!(true);
     }
     key
 }
@@ -1082,10 +1145,12 @@ fn add_rebuilt(
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created: Vec<String> = s.model.state().bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| b.name.clone()).collect();
     let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the rebuilt history made no feature")))?;
+    // `name` is the feature's, as `feature` gives it; the component's is `component_name`.
+    let name = s.doc.feature(feature).map(|f| f.name.clone()).unwrap_or_default();
     let reply = StepInserted {
         path: path.to_string(),
         feature,
-        name: placed.name.clone(),
+        name,
         bodies: created.clone(),
         created_bodies: created,
         warnings: design.warnings.clone(),
@@ -1115,6 +1180,7 @@ fn add_rebuilt(
         split_files: None,
         surface_bodies: Vec::new(),
         step_import: None,
+        pmi: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1190,6 +1256,7 @@ fn add_sketches_alone(
         split_files: None,
         surface_bodies: Vec::new(),
         step_import: None,
+        pmi: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1265,7 +1332,7 @@ fn add_mesh(
         Some(p) if !p.places.is_empty() => import::Tree::Mesh(p),
         _ => import::Tree::Flat(prepared),
     };
-    let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &cname, tree, false)?;
+    let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &[], &cname, tree, false)?;
     let bodies = created_bodies(s, id);
     // The materials' looks, body by body (the bodies are built in the file's order).
     if looks.iter().any(Option::is_some) && bodies.len() == looks.len() {
@@ -1348,6 +1415,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         split_name: None,
         structure: false,
         seed_metadata: false,
+        pmi: false,
     };
     let mut out = add_read_step(s, path, name, &options, sf, &bytes, profiled)?;
     if origin {
@@ -1540,10 +1608,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
-        let design = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| ["sc", "solidcraft", "json"].iter().any(|d| e.eq_ignore_ascii_case(d)));
+        let design = solidcraft_io::is_design_path(path);
         let message = "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted";
         return Err(bad(
             cmd,
@@ -1651,7 +1716,48 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
     }
+    add_import_check_warnings(s, &mut out);
     Ok(out)
+}
+
+/// Warning added to a `file.insert_step` reply when the caller's stop interrupted waiting for
+/// SMLib's check of the imported parts while the check itself keeps running.
+const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+
+/// Wait for SMLib's check of the parts the import that answered `out` read, which runs on after
+/// the read (#17697), when `s` answers with it ([`Session::answers_import_checks`]), and add each
+/// part it finds needs repair to the reply's warnings. Without this, such a part came in with only
+/// the reader's notes said: the fault showed first where the design was linked.
+///
+/// The wait polls the caller's stop (the session's stop token, this thread's kernel stop token and
+/// evaluation progress watch): on a stop it returns the import without the check's warnings, with
+/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
+fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
+    if !s.answers_import_checks() {
+        return;
+    }
+    let Some(feature) = out["feature"].as_u64() else { return };
+    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+    let stop = s.stop_token();
+    match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+        solidcraft_kernel::ImportCheckWait::Finished(_) => {}
+        // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
+        solidcraft_kernel::ImportCheckWait::Cancelled => return,
+        solidcraft_kernel::ImportCheckWait::Stopped => {
+            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+                warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+            }
+            return;
+        }
+    }
+    s.settle_import_checks();
+    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+    let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) else { return };
+    for issue in report.issues.iter().filter(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
+        if !warnings.iter().any(|w| w.as_str() == Some(issue.detail.as_str())) {
+            warnings.push(Value::from(issue.detail.clone()));
+        }
+    }
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -1835,7 +1941,7 @@ fn add_kicad_with(
     let component_name = import::component_name(path, name);
     let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
     // A board hides none of its own bodies; its layers are all wanted.
-    let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &component_name, tree, false)?;
+    let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &[], &component_name, tree, false)?;
     // The board stands at the origin: its lower-left outline corner goes to X = Y = 0, not to the
     // coordinates KiCad stores, which put a board anywhere on the project sheet.
     if let Some(corner) = imported.corner {
@@ -1916,7 +2022,7 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
         let feature = imported.feature;
         let feature_name = old_name.filter(|n| !n.trim().is_empty()).unwrap_or(feature.name);
         let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
-        let (id, _) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], tree, false)?;
+        let (id, _) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], &[], tree, false)?;
         if let Some(step) = imported.board_step {
             import::add_step_in_component(s, comp, "board.step", step, &feature_name)?;
         }
@@ -2499,12 +2605,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A window (which is given a stale model to show) opens another build's model at once, and
     // is shown a signed file's.
     let windowed = s.open_stale.is_some();
-    let file = read_design(s, path, verify, windowed)?;
+    let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
     let disk = file.disk;
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2512,8 +2618,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     };
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
-    let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
+    let mut linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
+    // The file's cache from another build is used below only when this build kept no model for
+    // the design, or did not take it: it is read then (#29815).
+    if !kept_current {
+        read_stale(&mut file.stale, &mut unread);
+    }
     // Leap before you look: in a window, the model another build computed for this design (its
     // file's cache, else one an earlier build kept here) is the design's model at once, and this
     // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
@@ -2555,12 +2666,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
-    let keep = kept.and_then(|kept| kept.prepare(&opened));
+    if !kept_taken {
+        read_stale(&mut file.stale, &mut unread);
+    }
+    // Another build's model taken as it is is never kept as this build's, even when it evaluated
+    // the features whose state a thinned file left out: its rebuild beside the window decides.
+    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
+    linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
     if let Some(keep) = keep {
         keep.write(s);
@@ -2617,18 +2734,19 @@ pub(super) struct OpenedEvaluation {
 }
 
 impl OpenedEvaluation {
-    /// The kept evaluation of `doc`, the design read from `path`, before anything changes it.
-    /// `None` when the file keeps a model this build takes (`has_model`, or a signed file, whose
-    /// signature covers no cache), or no local cache is kept. One an earlier build kept is taken
-    /// only in a window (`windowed`) and as [`stale_model_taken`] says: a script's open evaluates
-    /// with this build.
-    pub(super) fn find(path: &str, doc: &Document, has_model: bool, windowed: bool) -> Option<Self> {
+    /// The kept evaluation of the design read from `path`, named by what its file holds
+    /// (`content`, [`solidcraft_io::DesignFile::content`]): the design is never written out
+    /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
+    /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
+    /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
+    /// [`stale_model_taken`] says: a script's open evaluates with this build.
+    pub(super) fn find(path: &str, content: Option<&str>, has_model: bool, windowed: bool) -> Option<Self> {
         if has_model {
             return None;
         }
         let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
         let file = super::design_link::absolute(std::path::Path::new(path));
-        let key = solidcraft_io::ImportCache::design_key(doc.to_json().as_bytes(), &file.to_string_lossy());
+        let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
             Some((model, true)) => (Some(model), true),
             Some((model, false)) if windowed && stale_model_taken() => (Some(model), false),
@@ -2637,8 +2755,8 @@ impl OpenedEvaluation {
         Some(OpenedEvaluation { cache, key, model, current })
     }
 
-    /// The model of `opened` to keep, when it was evaluated here (it took no kept model), taken
-    /// before anything changes it. Not one whose evaluation was cancelled: it may have been cut
+    /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
+    /// another build's: the caller does not ask for one), taken before anything changes it. Not one whose evaluation was cancelled: it may have been cut
     /// short.
     pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
@@ -2808,19 +2926,32 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
 
 /// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own.
 /// With `show`, for a window: a signed file's model cache is read too, to show
-/// ([`solidcraft_io::DesignFile::shown`]).
-fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<solidcraft_io::DesignFile> {
+/// ([`solidcraft_io::DesignFile::shown`]). Another build's model cache comes unread, for the open
+/// to read where it uses it ([`read_stale`]).
+fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
     let preview = s.open_preview.take();
-    let file = if show {
-        solidcraft_io::read_design_file_to_show(path, preview, verify)
-    } else {
-        solidcraft_io::read_design_file_once(path, preview, verify)
-    };
-    let mut file = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
+    let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
+    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
-    Ok(file)
+    Ok((file, unread))
+}
+
+/// Read another build's model cache the open left unread into `stale`, as reading the file at
+/// once would have given it (#29815).
+fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) {
+    if let Some(unread) = unread.take() {
+        #[cfg(test)]
+        STALE_READS.with(|n| n.set(n.get() + 1));
+        *stale = unread.read();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // How many stale model caches opens read (`read_stale`).
+    static STALE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The checks performed on the staged open worker before the design lands in the session.
@@ -2853,10 +2984,14 @@ fn opened_design(
     // A design saved with print faces (by an older version, or with them kept) opens without
     // them when they are not kept (#11512). The rest of it opens as saved, and dropping them is
     // neither an unsaved change nor a step to undo.
-    if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
+    let print_faces_left_out: Vec<String> = if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
+        let left_out = super::print_face::bodies_with_print_faces(s);
         s.doc_mut().print_faces.clear();
         s.mark_saved();
-    }
+        left_out
+    } else {
+        Vec::new()
+    };
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
     // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
@@ -2890,10 +3025,20 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).chain(kernel).collect(),
+            s.doc
+                .load_warnings
+                .iter()
+                .cloned()
+                .chain(s.doc.plugin_data.warnings())
+                .chain(linked)
+                .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
+                .chain(kept)
+                .chain(kernel)
+                .collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
+        print_faces_left_out,
         signature: s.provenance.as_ref().map(signature_report),
         drawing_file: None,
         param_warnings: Vec::new(),
@@ -2906,6 +3051,25 @@ fn opened_design(
 fn opened_warnings(link: Option<&String>, newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
     let warnings: Vec<String> = link.cloned().into_iter().chain(newer.into_iter().flatten()).chain(linked).chain(stale).collect();
     (!warnings.is_empty()).then_some(warnings)
+}
+
+/// Current import refusals for the given features, with each feature's name and the import's
+/// own body and reason. Historical read notices are not losses on this evaluation. A host open
+/// asks for its linked Imports; evaluating a linked source asks for every Import in that source,
+/// since a body lost there never reaches the host's records or import report.
+pub(super) fn lost_imported_bodies(s: &Session, features: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for feature in features {
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.as_deref()) else { continue };
+        let name = s.doc.feature(feature).map_or("", |f| f.name.as_str());
+        for issue in report.issues.iter().filter(|i| solidcraft_doc::import_defects::lost_kind(i.kind)) {
+            let said = format!("{name}: {}", issue.detail);
+            if !out.contains(&said) {
+                out.push(said);
+            }
+        }
+    }
+    out
 }
 
 /// What `doc.open` says about a stale lock file beside the design at `path` (the app that wrote it
@@ -3075,7 +3239,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
         }
     }
     // Annotate mode's entry finds its place the same way.
-    if let Some(entry) = s.annotating.as_mut() {
+    if let Some(entry) = s.mode.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);
@@ -3142,17 +3306,21 @@ fn write(
         return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
     }
     check_design_name(cmd, path)?;
+    check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
     // An exploded view shown saves as before: its placements aren't the design's.
     if s.moved_uncaptured() {
-        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| s.pending_moves.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+        // Not the parts a shown view moves beside them.
+        let own = s.uncaptured_moves();
+        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
         return Err(EngineError::Other(format!(
             "{path}: {} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then save",
             moved.join(", ")
         )));
     }
-    if s.path.as_deref() == Some(path) {
+    // The design's own file however it is spelt (`dir/./part.sc`, `PART.sc` where case is ignored).
+    if s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, path)) {
         if s.read_only {
             return Err(EngineError::Other(format!("{path}: the design was opened read-only; save it to another file with file.save_as")));
         }
@@ -3246,8 +3414,8 @@ fn missing_save_cache(
     };
     let reason = if s.active_sketch.is_some() {
         "a sketch is being edited".into()
-    } else if !s.pending_moves.is_empty() {
-        "temporary component placements are active (for example an exploded view)".into()
+    } else if s.moved_uncaptured() {
+        "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
         if let Some(reason) = first_error() {
             reason
@@ -3326,6 +3494,79 @@ fn host_saving(s: &Session) -> bool {
     HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid))
 }
 
+/// The files a save of the design to `path` writes, so that the digests cached for the other
+/// linked files can stay ([`super::component_link::forget_file_digests`]): the drawings kept in
+/// files of their own and the design, each also where a symbolic link at its path leads, and the
+/// version the design replaces (its `.bak`). Worked out before anything is written, since the
+/// `.bak` can replace a link one of them is. `None` when a link can't be followed.
+pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
+    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let mut files = Vec::new();
+    for given in drawings.chain([path]) {
+        let given = std::path::Path::new(given);
+        files.push(given.to_path_buf());
+        files.push(solidcraft_io::safe_write::atomic_write_path(given).ok()?);
+    }
+    // The design's own file came last.
+    let backup = solidcraft_io::safe_write::backup_path(files.last()?);
+    files.push(backup);
+    Some(files)
+}
+
+/// Recovery and Save As keep the readable design, but may not replace unread source data.
+/// Include symlink targets and sidecar writes: a backup or drawing can replace the source too.
+fn check_plugin_data_destination(s: &Session, path: &str, design_save: bool) -> Result<()> {
+    let Some(why) = s.doc.plugin_data.save_error() else { return Ok(()) };
+    let files = if design_save && !host_saving(s) {
+        let mut files = files_to_write(s, path).ok_or_else(|| EngineError::Other(format!("{path}: could not resolve the save paths")))?;
+        // A new file has no previous version to back up. Match the atomic writer, rather
+        // than refusing an otherwise safe first save because that unused backup is the source.
+        if let Some(backup) = files.pop()
+            && files.last().is_some_and(|target| target.is_file())
+        {
+            files.push(backup);
+        }
+        files
+    } else {
+        let given = std::path::Path::new(path);
+        vec![given.to_path_buf(), solidcraft_io::safe_write::atomic_write_path(given).map_err(|e| EngineError::Other(e.to_string()))?]
+    };
+    // Only resolve write targets. Persisted origins are untrusted metadata: looking them up
+    // could access an unrelated file or network share. The opening binder records absolute and
+    // canonical identities; compare their serialized path representation without source I/O.
+    let mut identities = std::collections::BTreeSet::new();
+    for file in files {
+        identities.insert(super::design_link::absolute(&file));
+        if let Ok(canonical) = file.canonicalize() {
+            identities.insert(std::path::PathBuf::from(canonical.to_string_lossy().as_ref()));
+        }
+    }
+    if s.doc.plugin_data.protected_sources().any(|source| identities.contains(std::path::Path::new(source))) {
+        return Err(EngineError::Other(format!("{path}: {why}; use Save As to save your work to a different file")));
+    }
+    Ok(())
+}
+
+/// Bind the source before the first edit/undo snapshot. Keep the given absolute path and its
+/// physical target, so reopening a partial copy never relies on the old symlink still existing.
+fn protect_plugin_data_source(session: &mut Session, path: Option<&str>) {
+    if let Some(path) = path.filter(|_| session.doc.plugin_data.save_error().is_some()) {
+        let given = std::path::Path::new(path);
+        let mut paths = vec![super::design_link::absolute(given).to_string_lossy().into_owned()];
+        if let Ok(physical) = given.canonicalize().or_else(|_| solidcraft_io::safe_write::atomic_write_path(given)) {
+            paths.push(super::design_link::absolute(&physical).to_string_lossy().into_owned());
+        }
+        session.doc_mut().plugin_data.protect_sources(paths);
+    }
+}
+
+/// `files` ([`files_to_write`]) with their lengths now that the save wrote them. `None` when one
+/// can't be measured, as for the first save of a new file, which has no `.bak` yet: then every
+/// digest is forgotten.
+pub(super) fn measure_written(files: Option<Vec<std::path::PathBuf>>) -> Option<Vec<(std::path::PathBuf, u64)>> {
+    files?.into_iter().map(|file| solidcraft_io::vfs::len(&file.to_string_lossy()).ok().map(|len| (file, len))).collect()
+}
+
 fn write_bytes(
     s: &mut Session,
     path: &str,
@@ -3339,6 +3580,13 @@ fn write_bytes(
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
+    // Finalize pending document normalizations (body-name pinning and dropped sketch link names)
+    // before serializing bytes and calling `mark_saved`, so the written file matches the final
+    // document and post-command execution cannot dirty the session after a successful save.
+    if !s.model.is_stale() {
+        s.pin_body_names();
+        s.pin_dropped_link_names();
+    }
     // A rebuild still pending (a live link edit holds it): the model shown is another build's,
     // which a save never keeps as this build's. The design is saved without it, and opening it
     // evaluates the design.
@@ -3405,6 +3653,8 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
+    // What a host writes later is not known here: every cached digest is forgotten.
+    let to_write = if host_save { None } else { files_to_write(s, path) };
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3422,7 +3672,7 @@ fn write_bytes(
             }
         })?
     };
-    super::component_link::forget_file_digests();
+    super::component_link::forget_file_digests(measure_written(to_write).as_deref());
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -3444,9 +3694,12 @@ fn write_bytes(
         warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
+        // The file's copy left them out (`design_at`); the session keeps them (#11512).
+        print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
         not_kept: None,
         param_warnings: Vec::new(),
         signature,
+        also_exported: None,
     };
     // A newer SolidCraft's file keeps what this version can't read, and its format number. What
     // couldn't go back, because the design was changed around it, is said.
@@ -3465,6 +3718,7 @@ fn write_bytes(
             out.not_kept = Some(lost);
         }
     }
+    notes.extend(s.doc.plugin_data.summary_warning());
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);
     }
@@ -3721,6 +3975,7 @@ impl Session {
                     if read_provenance { fallback.located(path) } else { fallback.located_with(path, None) }
                 } else {
                     session.path = path.map(str::to_owned);
+                    protect_plugin_data_source(&mut session, path);
                     // `follow_design_token` reads only `Arc::downgrade(&self.doc)` (no intermediate
                     // feature results); pinning checks already ran above or fell back.
                     session.follow_design_token();
@@ -3769,6 +4024,7 @@ impl Session {
     pub(crate) fn located_with(self, path: Option<&str>, chain: Option<solidcraft_io::ProvenanceChain>) -> Self {
         let mut session = self;
         session.path = path.map(str::to_owned);
+        protect_plugin_data_source(&mut session, path);
         session.provenance_chain = chain;
         // A design saved before body names were pinned (#6403) is pinned now, as its first
         // command would pin it: that command pinned them as part of itself, so undoing it went
@@ -3851,14 +4107,16 @@ impl Session {
         // is the one it had at the geometry the design opened with, before an edit moves it.
         whole.pin_dropped_link_names();
         let link_pins = self.dropped_link_pins(&whole);
-        let pins: Vec<(u64, Vec<String>, bool)> = whole
+        let pins: Vec<(u64, Vec<String>, Vec<String>, bool)> = whole
             .doc
             .features
             .iter()
             .filter(|f| {
-                self.doc.feature(f.id).is_some_and(|mine| mine.body_names != f.body_names || mine.pattern_names_in_order != f.pattern_names_in_order)
+                self.doc.feature(f.id).is_some_and(|mine| {
+                    mine.body_names != f.body_names || mine.kept_names != f.kept_names || mine.pattern_names_in_order != f.pattern_names_in_order
+                })
             })
-            .map(|f| (f.id, f.body_names.clone(), f.pattern_names_in_order))
+            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
             .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
         if pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
@@ -3866,12 +4124,13 @@ impl Session {
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> = pins.iter().map(|(id, _, _)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins.iter().map(|(id, ..)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
-        for (id, names, in_order) in pins {
+        for (id, names, kept, in_order) in pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.body_names = names;
+                f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
             }
         }
@@ -3954,15 +4213,34 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
             rename_design(self, &from, &to);
+        }
+        // The save's copy may differ only by what the save normalized (pinned body and link
+        // names): take that up so the design is not left unsaved (#29330). A rebuild still pending
+        // here (another build's saved model) is settled by this session itself (`settle_recheck`),
+        // which realigns imports in the undo history and commits the design token; the copy
+        // settled its own, so its document is not taken up then.
+        if adopt_name && base_unmodified && self.recheck.is_none() && *self.doc != *done.doc {
+            // The same names pinned here, on the same document and model, give the copy's
+            // document without evaluating it: a refresh could change it again (prune the browser,
+            // solve the joints), and the file would not hold that. Otherwise the copy's document
+            // is taken and evaluated.
+            self.pin_body_names();
+            self.pin_dropped_link_names();
+            if *self.doc != *done.doc {
+                self.doc = done.doc.clone();
+                self.refresh();
+            }
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
         self.read_only = done.read_only;
         self.provenance_chain.clone_from(&done.provenance_chain);
         self.provenance.clone_from(&done.provenance);
+        self.forget_dirty_answer();
         self.saved = done.saved.clone();
         self.saved_visibility = done.saved_visibility.clone();
         self.linked_bodies = done.linked_bodies;
@@ -4145,6 +4423,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
+        | FeatureKind::CableBody { .. }
         | FeatureKind::Coil { operation: Operation::NewBody, .. }
         | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
         | FeatureKind::Thicken { operation: Operation::NewBody, .. }
@@ -4155,13 +4434,15 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 
 /// The evaluated model a save keeps, so opening need not rebuild it: only the finished evaluation
 /// of `design`, the document saved (no sketch being edited, no uncaptured moves; valid features
-/// are still kept when another feature has an error, #18815). While an import's SMLib check of
+/// are still kept when another feature has an error, #18815). Placements only shown, as an
+/// exploded view shows them, are no such move: the model is evaluated from the design alone, so
+/// they leave it the design's (#30315). While an import's SMLib check of
 /// its parts or a feature's check still runs, the save does not wait for it (#20133): it keeps
 /// the model as it stands, marked unchecked, which no build takes as the design's model but a
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || s.model.state().bodies.is_empty() {
+    if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
@@ -4169,7 +4450,7 @@ fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::Save
 
 /// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
 pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || s.model.state().bodies.is_empty() {
+    if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
         return None;
     }
     s.model.saved_now(design)
@@ -4194,6 +4475,11 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
     let mut preview = solidcraft_io::DesignPreview::default();
     let mut bytes = 0usize;
     let mut triangles = 0usize;
+    // The bodies kept in full so far, by the feature that made them and their mesh's size: a part
+    // placed again is one of them, moved, and is kept as its placement (#31607). The budget above
+    // counts every body's whole mesh all the same, so the same designs keep a preview.
+    type Full<'a> = (usize, &'a solidcraft_doc::ModelBody, std::sync::Arc<solidcraft_geom::Mesh>);
+    let mut full: std::collections::HashMap<(u64, usize, usize), Vec<Full<'_>>> = std::collections::HashMap::new();
     for body in &world.bodies {
         let mesh = body.cached_mesh()?;
         bytes =
@@ -4202,9 +4488,46 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
         if bytes > 8 << 20 || triangles > 100_000 {
             return None;
         }
-        preview.meshes.push(mesh_data(&s.doc, body, &mesh));
+        let alike = full.entry((body.feature, mesh.positions.len(), mesh.triangle_count())).or_default();
+        let copy = alike.iter().find_map(|(of, shown, shown_mesh)| placed_copy(*of, shown, shown_mesh, body, &mesh));
+        match copy {
+            Some(_) => preview.meshes.push(solidcraft_doc::MeshData {
+                name: body.name.clone(),
+                positions: Default::default(),
+                triangles: Default::default(),
+                color: s.doc.body_color(body),
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }),
+            None => {
+                alike.push((preview.meshes.len(), body, mesh.clone()));
+                preview.meshes.push(mesh_data(&s.doc, body, &mesh));
+            }
+        }
+        preview.instances.push(copy);
     }
     Some(preview)
+}
+
+/// `body` as the body `shown` (kept in full as mesh `of` of a preview) placed again: the placement
+/// that takes `shown` to `body`, when `body`'s display mesh is `shown`'s moved by it. The two
+/// frames say where the placement would be; the meshes say whether it is one, so two bodies that
+/// only share a feature (a pattern's copies, a split's pieces) are each kept in full. So are two
+/// whose vertices and triangles agree but whose shading normals or fan diagonals do not: a copy
+/// is drawn as the body it shows.
+fn placed_copy(
+    of: usize,
+    shown: &solidcraft_doc::ModelBody,
+    shown_mesh: &solidcraft_geom::Mesh,
+    body: &solidcraft_doc::ModelBody,
+    mesh: &solidcraft_geom::Mesh,
+) -> Option<solidcraft_io::PreviewInstance> {
+    if shown.body.fan_diagonals() != body.body.fan_diagonals() {
+        return None;
+    }
+    let back = solidcraft_doc::mat_inverse(&shown.source_transform)?;
+    let placement = solidcraft_doc::mat_mul(&body.source_transform, &back);
+    cad_geom::placed_copy::mesh_is_placed_copy(shown_mesh, mesh, &placement).then_some(solidcraft_io::PreviewInstance { of, placement })
 }
 
 /// `body`'s mesh `mesh`, in the design's coordinates, as mesh data with the body's name and colour.
@@ -4249,7 +4572,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(x) if !x.trim().is_empty() => x.to_string(),
         _ => s.path.clone().ok_or_else(|| bad("file.save", "the design has no file yet: give a `path`"))?,
     };
-    write(
+    let also = super::also_export::formats("file.save", p, s)?;
+    let saved = write(
         s,
         "file.save",
         &path,
@@ -4262,7 +4586,22 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
-    )
+    )?;
+    Ok(also_export(s, &path, &also, saved))
+}
+
+/// The reply of a save that wrote the design, with the files `also_export` asked for written
+/// beside it ([`super::also_export::export_beside`]). Called once the design file is written: an
+/// export that fails is listed with its error in `also_exported`, and the save still succeeded.
+fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) -> Value {
+    if formats.is_empty() {
+        return reply;
+    }
+    let written = super::also_export::export_beside(s, path, formats, None);
+    if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
+        fields.insert("also_exported".into(), list);
+    }
+    reply
 }
 
 /// A save's `cache_level`: the Deflate level of the saved model, for that save. Left out, the
@@ -4286,7 +4625,8 @@ fn default_design_format(path: &str) -> &'static str {
 
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.save_as")?.to_string();
-    write(
+    let also = super::also_export::formats("file.save_as", p, s)?;
+    let saved = write(
         s,
         "file.save_as",
         &path,
@@ -4299,7 +4639,8 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
-    )
+    )?;
+    Ok(also_export(s, &path, &also, saved))
 }
 
 /// `file.package` (#23178): the design with every link broken
@@ -4316,6 +4657,8 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
     }
     let quality = mesh_quality(p, cmd)?;
+    // A package's meshes (for `as_mesh` bodies) are shaped: a compact one is refused, not ignored (#24520).
+    refuse_compact(p, cmd)?;
     // The package is a new file: never the design it is made from, nor a file that design links.
     let target = std::path::Path::new(&path);
     if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
@@ -4332,7 +4675,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         use super::package_flatten::{BodyKind, FlattenOptions, flattened};
         let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
-        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
+        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality: quality.quality, joints: None })?;
         (flat.session, flat.breps, flat.meshes, flat.left_out)
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
@@ -4422,7 +4765,7 @@ fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one
 /// chord tolerance in mm for every body when `chord` is given (#20393). Both given are refused.
-fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
+fn chord_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
     let chord = match p.get("chord") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().and_then(solidcraft_io::MeshQuality::from_chord).ok_or_else(|| {
@@ -4438,6 +4781,50 @@ fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
             .and_then(solidcraft_io::MeshQuality::from_name)
             .ok_or_else(|| bad(cmd, format!("`quality` must be standard, fine or finest, not {v}"))),
     }
+}
+
+/// A mesh export's `flat_faces`: `shaped` (the default, as every export was) or `compact`, each
+/// face on a plane meshed from its boundary alone, so a box is 12 triangles (#24520).
+fn flat_faces(p: &Value, cmd: &str) -> Result<solidcraft_kernel::PlanarFaces> {
+    match p.get("flat_faces") {
+        None | Some(Value::Null) => Ok(solidcraft_kernel::PlanarFaces::Shaped),
+        Some(v) => match v.as_str() {
+            Some("shaped") => Ok(solidcraft_kernel::PlanarFaces::Shaped),
+            Some("compact") => Ok(solidcraft_kernel::PlanarFaces::Compact),
+            _ => Err(bad(cmd, format!("`flat_faces` must be shaped or compact, not {v}"))),
+        },
+    }
+}
+
+/// A mesh export's `curved_faces`: `shaped` (the default, as every export was) or `chord`, each
+/// curved face refined to the chord alone, with no shaping to an angle (#25950).
+fn curved_faces(p: &Value, cmd: &str) -> Result<solidcraft_kernel::CurvedFaces> {
+    match p.get("curved_faces") {
+        None | Some(Value::Null) => Ok(solidcraft_kernel::CurvedFaces::Shaped),
+        Some(v) => match v.as_str() {
+            Some("shaped") => Ok(solidcraft_kernel::CurvedFaces::Shaped),
+            Some("chord") => Ok(solidcraft_kernel::CurvedFaces::Chord),
+            _ => Err(bad(cmd, format!("`curved_faces` must be shaped or chord, not {v}"))),
+        },
+    }
+}
+
+/// `flat_faces: compact` and `curved_faces: chord` refused by an export that does not write that
+/// mesh, rather than ignored (#24520, #25950): `file.export` for formats other than STL, 3MF and
+/// OBJ, and the SDF and URDF exports, which `file.export_sdf` and `file.export_urdf` also reach.
+fn refuse_compact(p: &Value, cmd: &str) -> Result<()> {
+    if flat_faces(p, cmd)? == solidcraft_kernel::PlanarFaces::Compact {
+        return Err(bad(cmd, "`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+    }
+    if curved_faces(p, cmd)? == solidcraft_kernel::CurvedFaces::Chord {
+        return Err(bad(cmd, "`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+    }
+    Ok(())
+}
+
+/// A mesh export's [`chord_quality`], [`flat_faces`] and [`curved_faces`].
+fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshOptions> {
+    Ok(solidcraft_io::MeshOptions { quality: chord_quality(p, cmd)?, planar: flat_faces(p, cmd)?, curved: curved_faces(p, cmd)? })
 }
 
 /// The 3MF parts a mesh export's `objects` asks for (#8139): none for `body` (the default, one
@@ -4485,7 +4872,7 @@ fn export_to(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
 ) -> Result<Value> {
     export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false)
@@ -4494,7 +4881,11 @@ fn export_to(
 /// The STEP text `bytes` with the design's provenance stamp in its FILE_DESCRIPTION
 /// (`solidcraft_io::export_stamp`), and the stamp as the reply reports it.
 fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option<crate::schema::export_stamp::StampReport>)> {
-    let stamp = super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?;
+    // a copy exporting for its design carries the design's stamp (`Session::stamp_as`)
+    let stamp = match &s.stamp_as {
+        Some(stamp) => stamp.clone(),
+        None => super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?,
+    };
     let text = String::from_utf8(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
     let stamped = stamp.into_step(&text).map_err(|why| bad(cmd, why))?;
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
@@ -4509,7 +4900,7 @@ fn export_to_stamped(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
     stamp: bool,
 ) -> Result<Value> {
@@ -4532,13 +4923,18 @@ fn export_to_stamped(
     let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
+        check_plugin_data_destination(s, path, false)?;
+        warnings.extend(s.doc.plugin_data.summary_warning());
         if !bodies.is_empty() {
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
         (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        if s.moved_uncaptured() {
+            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+        }
         bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
@@ -4587,10 +4983,26 @@ fn write_export_reply(
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    refuse_cancelled_export()?;
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
+            EngineError::Cancelled("export".into())
+        } else if solidcraft_io::safe_write::is_write_denied(&e) {
+            EngineError::Other(e.to_string())
+        } else {
+            EngineError::Other(format!("{path}: {e}"))
+        }
+    })
+}
+
+/// An export cancelled while its files were made writes none of them: the reply says it was
+/// cancelled, and nothing is left at the paths it was given.
+fn refuse_cancelled_export() -> Result<()> {
     if solidcraft_doc::progress::cancelled() {
         return Err(EngineError::Cancelled("export".into()));
     }
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    Ok(())
 }
 
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
@@ -4681,7 +5093,7 @@ fn write_laid(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<(usize, print_face::Laid)> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let mut state = s.doc.painted(&*s.world_state()?);
@@ -4703,7 +5115,7 @@ fn export_laid(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality)?;
     let skipped = skipped_from_warnings(&laid.warnings);
@@ -4727,7 +5139,7 @@ fn export_laid_to(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality)?;
     let reply = SaveMeshResult {
@@ -4743,9 +5155,189 @@ fn export_laid_to(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn export(s: &mut Session, p: &Value) -> Result<Value> {
+/// The cosmetic threads and tapped holes `which` names, by feature name: every one for `All`.
+/// A named feature that is not a thread or a tapped hole is refused, as is a name no feature has;
+/// one already modelled is left as it is.
+fn cosmetic_threads(s: &Session, which: &crate::schema::file::ModelThreads) -> Result<Vec<(u64, String)>> {
+    use solidcraft_doc::FeatureKind;
+    let thread = |k: &FeatureKind| match k {
+        FeatureKind::Thread { modeled, .. } => Some(*modeled),
+        FeatureKind::Hole { thread: Some(_), modeled, .. } => Some(*modeled),
+        _ => None,
+    };
+    // Features the export builds: not suppressed and before the history marker.
+    let end = s.doc.marker.unwrap_or(s.doc.features.len());
+    let features = || s.doc.features.iter().take(end).filter(|f| !f.suppressed);
+    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut add = |id: u64, name: &str| {
+        if !out.iter().any(|(seen, _)| *seen == id) {
+            out.push((id, name.to_string()));
+        }
+    };
+    match which {
+        crate::schema::file::ModelThreads::All => {
+            for f in features().filter(|f| thread(&f.kind) == Some(false)) {
+                add(f.id, &f.name);
+            }
+        }
+        crate::schema::file::ModelThreads::Named(names) => {
+            for name in names {
+                // Every feature of that name, so same-named threads in two components both count.
+                // The name is looked up in the whole timeline: a thread after the history marker
+                // or suppressed exists but is not built, so it is left out, not unknown.
+                let named: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.name == *name).collect();
+                if named.is_empty() {
+                    return Err(bad("file.export", format!("`model_threads`: no feature is named {name}")));
+                }
+                for (index, f) in named {
+                    let built = index < end && !f.suppressed;
+                    match thread(&f.kind) {
+                        Some(false) if built => add(f.id, &f.name),
+                        Some(_) => {}
+                        None => return Err(bad("file.export", format!("`model_threads`: {name} is not a thread or a tapped hole"))),
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `file.export` with the threads `which` names modelled in the file only (#24613): a scratch
+/// copy of the session takes each of them as modelled and writes the file, and the design itself
+/// is not touched. A thread the copy cannot model, or whose modelling makes a later feature fail,
+/// stays cosmetic in the file, and a warning says which and why.
+fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schema::file::ModelThreads) -> Result<Value> {
+    let cmd = "file.export";
+    let threads = cosmetic_threads(s, which)?;
+    // A STEP stamp names the design as saved, not the copy with its threads modelled: the copy
+    // has no path and modelling edits it, so its content hash would make `file.verify_export`
+    // report an unchanged design as changed. The stamp is made here and the copy's export carries
+    // it (`Session::stamp_as`): the STEP bytes are stamped in memory and the destination written
+    // once, never read back and never left unstamped, and no other file is touched.
+    let format = Format::from_name(str_(p, "format").unwrap_or(path_arg(p, cmd)?)).ok();
+    let stamped = match format {
+        Some(format) => {
+            let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
+            crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false)
+        }
+        None => false,
+    };
+    let stamp = if stamped {
+        Some(super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?)
+    } else {
+        None
+    };
+    let mut copy = s.scratch();
+    let mut warnings = Vec::new();
+    let mut modelled = 0usize;
+    for (id, name) in &threads {
+        match copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": true}})) {
+            Err(e) => warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: modelling it failed ({e})"))),
+            Ok(reply) => {
+                let broken: Vec<String> = reply
+                    .get("failing")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter().filter_map(|f| f.get("feature").map(|n| n.as_str().map_or_else(|| n.to_string(), str::to_string))).collect()
+                    })
+                    .unwrap_or_default();
+                if broken.is_empty() {
+                    // The edit can build and still warn: a tapped hole moved off the material has no
+                    // wall to thread, and a wall that cannot take the thread leaves the hole
+                    // unthreaded, but a hole that removes no material over an existing bore can
+                    // still thread it. A warned attempt is put back as a cosmetic thread, so the
+                    // file never holds a thread the reply does not count, and the warning says why
+                    // (#30145 review).
+                    match copy.model.result(*id).and_then(|r| r.warning.clone()) {
+                        Some(why) => {
+                            if let Err(e) = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}})) {
+                                return Err(bad(
+                                    cmd,
+                                    format!(
+                                        "{name} could not be put back as a cosmetic thread after modelling it warned ({why}): {e}; no file was written"
+                                    ),
+                                ));
+                            }
+                            warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: {why}")));
+                        }
+                        None => modelled += 1,
+                    }
+                } else {
+                    // Put the thread back, so the file holds the features as the design builds them.
+                    // If it cannot be put back, the copy no longer holds what the design builds: stop
+                    // before anything is written, rather than write a file the warning would misdescribe.
+                    if let Err(e) = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}})) {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "{name} could not be put back as a cosmetic thread after modelling it made {} fail ({e}); no file was written",
+                                broken.join(", ")
+                            ),
+                        ));
+                    }
+                    warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: modelling it made {} fail", broken.join(", "))));
+                }
+            }
+        }
+    }
+    let mut rest = p.clone();
+    if let Some(m) = rest.as_object_mut() {
+        m.remove("model_threads");
+    }
+    // The copy stamps its STEP bytes in memory with the design's stamp and writes the destination
+    // once, as a plain stamped export does: no other file is made, read back or removed.
+    copy.stamp_as = stamp;
+    // The file shows the poses a previewed motion shows, as a plain export does (`scratch` drops them).
+    copy.pending_poses = s.pending_poses.clone();
+    // So does the frame a previewed study shows for ordinary joints (`drag_preview`, which `scratch`
+    // drops too): its moves go over the copy's own, as `world_state` lays them. The frame itself is
+    // not copied: it stands only for the design it was worked out for, and modelling changed the copy.
+    copy.pending_moves.extend(s.drag_moves().iter().map(|(o, m)| (*o, *m)));
+    let mut out = export(&mut copy, &rest)?;
+    if let Some(m) = out.as_object_mut() {
+        m.insert("modelled_threads".into(), json!(modelled));
+        if !warnings.is_empty() {
+            match m.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(list) => list.extend(warnings),
+                None => {
+                    m.insert("warnings".into(), Value::Array(warnings));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The `bodies` an export or a send names (none: every body, or the selection where the command
+/// says so). Each must be a body as the design places it, the names `inspect.measure` lists: one
+/// that is none is refused, naming it, rather than left out of the file without a word.
+fn named_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
+    let bodies = string_list(cmd, p, "bodies")?;
+    if !bodies.is_empty() {
+        let world = s.world_state()?;
+        let known: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+        if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+            return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
+        }
+    }
+    Ok(bodies)
+}
+
+/// `file.export`; also what a save's `also_export` writes beside the design ([`super::also_export`]).
+pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export";
     let path = path_arg(p, cmd)?;
+    // Threads modelled for the file only (#24613): the export runs on a scratch copy whose chosen
+    // cosmetic threads are modelled, so the design keeps them cosmetic. Without the key nothing
+    // here runs.
+    // An installed exporter's id may end like a native format (`smp.json`): it is resolved first,
+    // and only a native design JSON is refused.
+    let plugin_named = str_(p, "format").filter(|f| f.contains('.')).is_some_and(|f| crate::plugin::exporters(s).into_iter().any(|e| e.id == f));
+    let format_named = if plugin_named { None } else { Format::from_name(str_(p, "format").unwrap_or(path)).ok() };
+    if let Some(which) = crate::schema::file::model_threads(p.get("model_threads"), format_named).map_err(|e| bad(cmd, e))? {
+        return export_with_threads_modelled(s, p, &which);
+    }
     // An installed exporter id takes precedence over native file-name formats such as `part.step`.
     // Without a named format, only extensions SolidCraft does not write go to a plugin.
     let named = str_(p, "format");
@@ -4773,6 +5365,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Checked first so URDF and SDF refuse `solids: face` too, rather than ignoring it.
     let face_solids = stl_solids(p, cmd, format)?;
+    // Checked here too, so URDF, SDF and the other formats refuse a compact mesh they would not
+    // write, rather than ignoring it (#24520).
+    if !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) {
+        refuse_compact(p, cmd)?;
+    }
     // A format asked for by name is written whatever the path's extension, as it always was
     // (`format: stl` writes STL to `part.usda`), but for one cadmpeg writes: a Rhino or OpenUSD
     // file asked for under another format's extension is refused, rather than written under
@@ -4808,7 +5405,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let lay = lay_on_print_faces(p, cmd, format)?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(s, cmd, path, &string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?, format, CadmpegChoices::default());
+        return export_cadmpeg(s, cmd, path, &named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?, format, CadmpegChoices::default());
     }
     if format == Format::Urdf {
         if !string_list(cmd, p, "bodies")?.is_empty() {
@@ -4827,7 +5424,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     if face_solids {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
@@ -4858,7 +5455,7 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 
 /// `file.export` through an exporter plugin: the whole design, with the slot's options.
 fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::plugin::FormatSlot, p: &Value) -> Result<Value> {
-    for key in ["bodies", "quality", "chord", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
+    for key in ["bodies", "quality", "chord", "flat_faces", "curved_faces", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
         }
@@ -4875,15 +5472,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
-    let names: Option<solidcraft_io::StepFaceNames> = match p.get("face_names").filter(|value| !value.is_null()) {
-        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?),
-        None => None,
+    let names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
+        None => solidcraft_io::StepFaceNames::new(),
+    };
+    let persistent = match p.get("persistent_face_names") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
     };
     if pmi {
         if bodies.is_empty() && !s.doc.occurrences.is_empty() {
@@ -4892,8 +5494,19 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        let (bytes, warnings, report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
+        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
+        let mut now = s.doc.annotations.clone();
+        let mut gone = Vec::new();
+        for plane in &mut now.planes {
+            let fresh = super::annotation::plane_now(s, plane);
+            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+            plane.sketch = fresh.sketch;
+            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+        }
+        let (bytes, warnings, mut report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
+        report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
@@ -4905,25 +5518,37 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    if let Some(names) = names
-        && !names.is_empty()
-    {
-        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
-            return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
-        }
-        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-        let proof_notes = prove_for_export(s, &bodies)?;
-        let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-        let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
+    if names.is_empty() && !persistent {
+        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default().into(), true, stamp);
     }
-    export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true, stamp)
+    // Named faces are written in a flat file. A design with components otherwise exports as an
+    // assembly, so with several bodies the caller says which placed bodies the flat file holds;
+    // a design of one body, built or imported, is the same file either way.
+    let state = s.doc.painted(&*s.world_state()?);
+    if bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
+        const LISTED: usize = 8;
+        let mut listed = state.bodies.iter().take(LISTED).map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
+        if state.bodies.len() > LISTED {
+            listed.push_str(&format!(" and {} more", state.bodies.len() - LISTED));
+        }
+        return Err(bad(
+            cmd,
+            format!(
+                "this design's components export as a STEP assembly, which keeps no face names: list the placed bodies to write as one flat file with named faces in `bodies` (it has {listed})"
+            ),
+        ));
+    }
+    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let proof_notes = prove_for_export(s, &bodies)?;
+    let (bytes, warnings) = solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?;
+    let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_stl";
     let path = path_arg(p, cmd)?;
-    let (bodies, quality) = (string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?);
+    let (bodies, quality) = (named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     let format = match p.get("ascii") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Format::StlBinary,
         Some(Value::Bool(true)) => Format::StlAscii,
@@ -4957,7 +5582,7 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// The ASCII STL export with `solids: face` (docs/formats/stl-face-solids.md): one named solid for
 /// each B-rep face, from the same mesh as the plain STL export. With `lay` each body with a print
 /// face is laid on it, as [`write_laid`] does.
-fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, lay: bool) -> Result<Value> {
+fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, lay: bool) -> Result<Value> {
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
@@ -4982,7 +5607,7 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_3mf";
     let path = path_arg(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, Format::ThreeMf)?;
-    let (bodies, quality) = (string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?);
+    let (bodies, quality) = (named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     if lay_on_print_faces(p, cmd, Format::ThreeMf)? {
         return export_laid(s, path, Format::ThreeMf, &bodies, &parts, quality);
     }
@@ -4992,7 +5617,7 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_obj";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Obj, &string_list(cmd, p, "bodies")?, &[], mesh_quality(p, cmd)?, true)
+    export_to(s, cmd, path, Format::Obj, &named_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true)
 }
 
 fn export_urdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5018,8 +5643,14 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// The OBJ export: the mesh file and the material library beside it, with the colours of the
 /// bodies. Every path is checked before anything is written; the library goes first and the
 /// mesh file last, so a mesh file never names a library that is not there.
-fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality) -> Result<Value> {
-    let mtl_path = std::path::Path::new(path).with_extension("mtl");
+fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions) -> Result<Value> {
+    // Only an `.obj` extension is replaced: the `.2` of `rev 1.2` is part of the name.
+    let mesh = std::path::Path::new(path);
+    let mtl_path = if mesh.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+        mesh.with_extension("mtl")
+    } else {
+        std::path::PathBuf::from(format!("{path}.mtl"))
+    };
     let mtl_name = mtl_path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| String::from("model.mtl"));
     let files = solidcraft_io::export_obj(&s.doc.painted(&*s.world_state()?), bodies, &mtl_name, quality)?;
     let mut targets: Vec<(String, &[u8])> = Vec::new();
@@ -5056,7 +5687,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// a render setup gives a body is written as glTF transmission (#5296). A body a render setup
 /// gives an image texture is refused: the file has no place for it, and writing the body without
 /// it would show it wrongly.
-fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, hierarchy: bool) -> Result<Value> {
+fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, hierarchy: bool) -> Result<Value> {
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
@@ -5088,7 +5719,14 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         moved = d;
         &moved
     };
-    let bytes = solidcraft_io::export_glb(doc, &s.model.state(), &world, bodies, &name, &solidcraft_io::GlbOptions { quality, hierarchy, glass })?;
+    let bytes = solidcraft_io::export_glb(
+        doc,
+        &s.model.state(),
+        &world,
+        bodies,
+        &name,
+        &solidcraft_io::GlbOptions { quality: quality.quality, hierarchy, glass },
+    )?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
 }
@@ -5110,8 +5748,7 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
     let (vals, _) = doc.param_values();
     let mut decals = Vec::new();
     for c in doc.canvases.iter().filter(|c| c.visible) {
-        let image = c.bytes().to_vec();
-        if image.is_empty() {
+        if c.bytes().is_empty() {
             warnings.push(format!("decal `{}`: its image is damaged: left out", c.name));
             continue;
         }
@@ -5130,11 +5767,33 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
         if c.opacity < 1.0 {
             warnings.push(format!("decal `{}` is partly transparent in SolidCraft: exported opaque", c.name));
         }
+        let image = exported_image(c, warnings);
         let m = doc.component_transform(owner);
         let corners = if solidcraft_doc::is_identity(&m) { local } else { local.map(|p| solidcraft_doc::apply_point(&m, p)) };
         decals.push(ShownDecal { name: c.name.clone(), component: owner, local, corners, image });
     }
     decals
+}
+
+/// `c`'s picture as an export writes it: its own bytes, or, when its orientation turns or mirrors
+/// it, the pixels as it shows them, as a PNG. A reader that ignores the EXIF tag would show the
+/// bytes on their side on a quad of the shape SolidCraft shows (#19112). The picture is read under
+/// the limits the view reads it with (`image::load_from_memory`'s defaults), so a picture the view
+/// shows is exported upright. One that can't be turned is written as stored, with a warning.
+fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
+    let bytes = c.bytes();
+    if !(2..=8).contains(&c.orientation) {
+        return bytes.to_vec();
+    }
+    let turned = super::canvas_sketch::shown_picture(bytes, c.orientation, image::Limits::default()).and_then(|shown| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        shown.write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(png.into_inner())
+    });
+    turned.unwrap_or_else(|e| {
+        warnings.push(format!("decal `{}`: its picture can't be turned upright ({e}): written as stored, on its side", c.name));
+        bytes.to_vec()
+    })
 }
 
 /// What an export through cadmpeg writes beyond the bodies: OpenUSD's physics, a render setup's
@@ -5193,6 +5852,7 @@ fn sdf_folder(path: &str) -> std::path::PathBuf {
 /// `meshes/` and `textures/` subfolders are made if missing, the meshes and images go first and
 /// `model.sdf` last.
 fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
+    refuse_compact(p, cmd)?;
     let flag = |key: &str, default: bool| match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -5205,6 +5865,8 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`pose` needs `kinematics: true` (or `expand_linked: true`): a model of one link has no joints to pose"));
     }
     let (is_static, model_uris) = (flag("static", !kinematic)?, flag("model_uris", false)?);
+    // Every link under gravity unless told otherwise, as before; File > Export SDF Model asks.
+    let gravity = flag("gravity", true)?;
     let folder = sdf_folder(path);
     let name = match p.get("name") {
         None | Some(Value::Null) => folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -5223,25 +5885,35 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !kinematic && !s.uncaptured_moves().is_empty() {
         warnings.push("components moved but not captured are exported where the design places them".to_string());
     }
-    let placements = s.doc.placements();
+    // The one link takes each decal where the design shows it, on every placement of its
+    // component; the links of a kinematic model take it in its component's frame, each link of
+    // the component drawing it.
     let mut decals = Vec::new();
-    for d in shown_decals(&s.doc, &st, &mut warnings) {
-        for (comp, _, m) in &placements {
-            if *comp != d.component {
-                continue;
+    let mut component_decals = Vec::new();
+    if kinematic {
+        component_decals = urdf_decals(&jointed, &st, &mut warnings);
+    } else {
+        let placements = s.doc.placements();
+        for d in shown_decals(&s.doc, &st, &mut warnings) {
+            for (comp, _, m) in &placements {
+                if *comp != d.component {
+                    continue;
+                }
+                let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
+                decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
             }
-            let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
-            decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
         }
     }
     let options = solidcraft_io::SdfOptions {
         name: name.clone(),
+        gravity,
         is_static,
         model_uris,
         folder: folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()),
-        quality,
+        quality: quality.quality,
         bodies,
         decals,
+        component_decals,
         description: format!("Exported by SolidCraft from the design {}", s.doc.name),
     };
     let pkg = if kinematic {
@@ -5249,7 +5921,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         solidcraft_io::sdf_robot(&jointed, &jointed.painted(&st), &options, &robot)?
     } else {
         let world = solidcraft_doc::world_state(&s.doc, &st)?;
-        solidcraft_io::sdf_model(&s.doc, &s.doc.painted(&world), &options)?
+        solidcraft_io::sdf_model(&s.doc, &st, &s.doc.painted(&world), &options)?
     };
     warnings.extend(pkg.warnings);
     let dir = folder.to_string_lossy().to_string();
@@ -5299,6 +5971,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         links: kinematic.then_some(pkg.links),
         joints: kinematic.then_some(pkg.joints),
         report: pkg.report.as_ref().map(crate::schema::file::RobotExportReport::from),
+        modelled_threads: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -5321,7 +5994,7 @@ fn robot_options(s: &Session, cmd: &str, p: &Value) -> Result<solidcraft_io::urd
         Some(_) => return Err(bad(cmd, "`expand_linked` must be true or false")),
     };
     let loader = std::sync::Arc::new(super::component_link::robot_links::RobotDesigns { validation: s.validation() });
-    Ok(RobotOptions { pose, expand: expand.then(|| LinkedExpansion { loader, file: s.path.clone() }) })
+    Ok(RobotOptions { pose, expand: expand.then(|| LinkedExpansion { loader, file: s.path.clone().or_else(|| s.source_path.clone()) }) })
 }
 
 /// The URDF or MJCF export report a reply carries: only when the call gave `expand_linked` or
@@ -5362,7 +6035,7 @@ fn export_cadmpeg(
     cmd: &str,
     path: &str,
     bodies: &[String],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
@@ -5394,7 +6067,7 @@ fn export_cadmpeg(
     let decals = if images { usd_decals(&doc, &s.model.state(), &mut warnings) } else { Vec::new() };
     let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only };
     let (bytes, written) =
-        solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality, format).map_err(EngineError::Other)?;
+        solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);
     warnings.extend(held.iter().map(|name| held_warning(name)));
     let label = match format {
@@ -5453,6 +6126,7 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
+    refuse_cancelled_export()?;
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
@@ -5527,6 +6201,7 @@ fn percent_decoded(text: &str) -> Option<String> {
 /// The assembly as a URDF and its meshes next to it (docs/urdf.md). Every path is checked before
 /// anything is written; the meshes go first and the `.urdf` last.
 fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
+    refuse_compact(p, cmd)?;
     let positive = |k: &str| match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(_) => num(p, k).filter(|x| *x > 0.0).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a positive number"))),
@@ -5543,8 +6218,10 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         velocity: positive("velocity")?,
         mimic: flag("mimic", false)?,
         decals: Vec::new(),
-        quality: mesh_quality(p, cmd)?,
+        quality: chord_quality(p, cmd)?,
         robot: robot_options(s, cmd, p)?,
+        jointed_copies: false,
+        decal_obj: false,
     };
     // The pictures shown on the model are written only when asked for, so an export made the
     // usual way writes what it always has.
@@ -5587,6 +6264,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
         return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
     }
+    refuse_cancelled_export()?;
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
         solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
@@ -5665,7 +6343,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 cmd,
                 kind: crate::slicers::TargetKind::Slicer,
                 spec,
-                bodies: string_list(cmd, p, "bodies")?,
+                bodies: named_bodies(s, cmd, p)?,
                 parts,
                 format,
                 quality,
@@ -5674,10 +6352,12 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 copy: None,
                 single_instance: bool_(p, "single_instance").unwrap_or(true),
                 wait: send::Wait::Block,
+                design: false,
+                wait_ms: 0,
             },
         );
     }
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     if lay {
         return export_laid_to(s, path, format, &bodies, &parts, quality);
     }
@@ -5709,33 +6389,15 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let spec = str_(p, "slicer").ok_or_else(|| bad(cmd, "give `slicer` (see file.slicers)"))?;
         let wait = send::Wait::parse(str_(p, "wait")).ok_or_else(|| bad(cmd, "`wait` is block, return or no"))?;
-        // Anything but text is refused, not read as "no name": the caller asked for a name.
-        let name = match p.get("name") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) => {
-                crate::slicer_files::check_name(name).map_err(|why| bad(cmd, format!("`name` can't be the file's name: {why}")))?;
-                Some(name.as_str())
-            }
-            Some(other) => return Err(bad(cmd, format!("`name` must be text, not {other}"))),
-        };
-        // A folder to keep the file in, in place of the slicer folder; an agent reaches only its own folders.
-        // The folder as given: a blank one is no folder, but a name with spaces at its end is a name.
-        let copy = match str_(p, "copy_to").filter(|d| !d.trim().is_empty()) {
-            None => None,
-            Some(dir) if dir.len() < 4096 => {
-                // It may not exist yet: its nearest folder that does is checked.
-                solidcraft_io::vfs::check_new(dir).map_err(|e| EngineError::Other(e.to_string()))?;
-                Some(send::Copy { dir: dir.into(), overwrite: bool_(p, "copy_overwrite").unwrap_or(false) })
-            }
-            Some(_) => return Err(bad(cmd, "`copy_to` is too long")),
-        };
+        let name = send_name(p, cmd)?;
+        let copy = copy_param(p, cmd)?;
         send::send(
             s,
             send::Send {
                 cmd,
                 kind: crate::slicers::TargetKind::Slicer,
                 spec,
-                bodies: string_list(cmd, p, "bodies")?,
+                bodies: named_bodies(s, cmd, p)?,
                 parts: Vec::new(),
                 format,
                 quality: Default::default(),
@@ -5744,9 +6406,125 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 copy,
                 single_instance: bool_(p, "single_instance").unwrap_or(true),
                 wait,
+                design: false,
+                wait_ms: 0,
             },
         )
     }
+}
+
+/// Validate the optional file stem for both send commands.
+#[cfg(not(target_arch = "wasm32"))]
+fn send_name<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a str>> {
+    match p.get("name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => {
+            crate::slicer_files::check_name(name).map_err(|why| bad(cmd, format!("`name` can't be the file's name: {why}")))?;
+            Ok(Some(name.as_str()))
+        }
+        Some(other) => Err(bad(cmd, format!("`name` must be text, not {other}"))),
+    }
+}
+
+/// A folder to keep the sent file in, in place of the send folder; an agent reaches only its own folders.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_param(p: &Value, cmd: &str) -> Result<Option<send::Copy>> {
+    // The folder as given: a blank one is no folder, but a name with spaces at its end is a name.
+    match str_(p, "copy_to").filter(|d| !d.trim().is_empty()) {
+        None => Ok(None),
+        Some(dir) if dir.len() < 4096 => {
+            // It may not exist yet: its nearest folder that does is checked.
+            solidcraft_io::vfs::check_new(dir).map_err(|e| EngineError::Other(e.to_string()))?;
+            Ok(Some(send::Copy { dir: dir.into(), overwrite: bool_(p, "copy_overwrite").unwrap_or(false) }))
+        }
+        Some(_) => Err(bad(cmd, "`copy_to` is too long")),
+    }
+}
+
+/// The browser build can't start a program: Send to App offers the download instead.
+fn starts_apps(_: &Session) -> std::result::Result<(), String> {
+    if cfg!(target_arch = "wasm32") { Err(crate::apps::WEB_REFUSAL.into()) } else { Ok(()) }
+}
+
+/// A copy of the design as a `.sc` file's bytes, for the folder `at` is in: the file the user has
+/// open is never written, so an app that edits the copy can't change it.
+#[cfg(not(target_arch = "wasm32"))]
+fn design_copy_bytes(s: &Session, cmd: &str, at: &str) -> Result<Vec<u8>> {
+    if s.moved_uncaptured() {
+        return Err(bad(
+            cmd,
+            "a component was moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then send",
+        ));
+    }
+    s.container_bytes(Some(at), solidcraft_io::DesignCompression::Fast, false, true, None, true).map_err(|e| EngineError::Other(format!("{at}: {e}")))
+}
+
+/// Send the design, or some bodies of it, to an app the user added, and start it with the file.
+fn send_to_app(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.send_to_app";
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, p);
+        Err(bad(cmd, crate::apps::WEB_REFUSAL))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let spec = str_(p, "target").ok_or_else(|| bad(cmd, "give `target` (see file.apps)"))?;
+        let app = crate::apps::resolve(spec).ok_or_else(|| {
+            bad(cmd, format!("no app `{spec}` (see file.apps; a program can be started only once the user has added it under Send to App)"))
+        })?;
+        let asked = str_(p, "format").map(str::to_ascii_lowercase).unwrap_or_else(|| app.target.default_format.clone());
+        let (format, design) = match asked.as_str() {
+            "3mf" => (Format::ThreeMf, false),
+            "stl" => (Format::StlBinary, false),
+            "3mf-tagged" => (Format::ThreeMfTagged, false),
+            "step" => (Format::Step, false),
+            "sc" => (Format::ThreeMf, true),
+            other => return Err(bad(cmd, format!("unknown format `{other}` (3mf, 3mf-tagged, step, stl, sc)"))),
+        };
+        let wait_ms = match p.get("wait") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().filter(|n| *n <= 10_000).ok_or_else(|| bad(cmd, "`wait` is a number of milliseconds, 0 to 10000"))?,
+        };
+        let name = send_name(p, cmd)?;
+        let copy = copy_param(p, cmd)?;
+        send::send(
+            s,
+            send::Send {
+                cmd,
+                kind: crate::slicers::TargetKind::App,
+                spec,
+                bodies: named_bodies(s, cmd, p)?,
+                parts: Vec::new(),
+                format,
+                quality: Default::default(),
+                dest: send::Dest::Folder,
+                name,
+                copy,
+                single_instance: false,
+                wait: send::Wait::No,
+                design,
+                wait_ms,
+            },
+        )
+    }
+}
+
+fn list_apps(_: &mut Session, _: &Value) -> Result<Value> {
+    let apps = crate::apps::targets()
+        .into_iter()
+        .map(|t| AppInfo {
+            found: crate::apps::resolved(&t).is_some(),
+            id: t.id,
+            name: t.name,
+            kind: "app".into(),
+            program: t.program,
+            args: t.args,
+            formats: t.formats,
+            default_format: t.default_format,
+        })
+        .collect();
+    serde_json::to_value(AppsResult { apps, param_warnings: Vec::new() }).map_err(|e| bad("file.apps", e.to_string()))
 }
 
 fn slicers(_: &mut Session, _: &Value) -> Result<Value> {
@@ -5792,7 +6570,14 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     // The copy holds the linked bodies the design had; a link not read before the copy was made
     // is read now by the same rule as when the design opens.
     let (opened, warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
-    let recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    // The file as the app that made the copy knew it, not as it is now: Save asks before it
+    // replaces work written since, and a design opened read-only stays so.
+    let saving = crate::recovery::saving(&dir, id);
+    recovered.disk = saving.disk;
+    recovered.read_only = saving.read_only;
+    // Where each drawing kept in a file of its own is, so a save writes it there again.
+    recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }
@@ -5825,10 +6610,6 @@ fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sdf_tests.rs"]
-mod sdf_tests;
-
-#[cfg(test)]
 #[path = "mjcf_tests.rs"]
 mod mjcf_tests;
 
@@ -5840,9 +6621,54 @@ mod urdf_tests;
 #[path = "robot_links_tests.rs"]
 mod robot_links_tests;
 
+/// Tests (#30315): a save of `s` as it stands, with components shown at placements of their own
+/// (an exploded view), keeps the model cache with no warning, and reopens without a rebuild, with
+/// no placements shown and the same bodies (by name and box, in the model and placed) as a copy
+/// saved with the view hidden and no cache, which rebuilds its model from the design when it opens.
+#[cfg(test)]
+pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, name: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-shown-view-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+    assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "{name}: placements shown, none to capture");
+    let mut hidden = s.scratch();
+    hidden.execute("explode.show", &json!({})).unwrap();
+    hidden.execute("file.save_as", &json!({"path": path("hidden.sc"), "cache": false})).unwrap();
+    let saved = s.execute("file.save_as", &json!({"path": path("shown.sc")})).unwrap();
+    assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
+    let bytes = std::fs::read(path("shown.sc")).unwrap();
+    assert!(DesignContainerReader::new(Cursor::new(&bytes[..])).unwrap().has_model_cache(), "{name}");
+    let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+        let r = |x: f64| (x * 1e4).round() / 1e4;
+        let mut out: Vec<_> = bodies
+            .iter()
+            .map(|b| {
+                let bb = solidcraft_geom::MeshGeom::bounds(&*b.mesh());
+                (b.name.clone(), [r(bb.min.x), r(bb.min.y), r(bb.min.z), r(bb.max.x), r(bb.max.y), r(bb.max.z)])
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let opened = |file: &str| {
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": path(file)})).unwrap();
+        reopened
+    };
+    let (shown, reference) = (opened("shown.sc"), opened("hidden.sc"));
+    assert_eq!(shown.model.recomputed, 0, "{name}: opens from the cache");
+    assert!(reference.model.recomputed > 0, "{name}: the reference is rebuilt from the design, not taken from the same model");
+    assert!(shown.pending_moves.is_empty(), "{name}: no placements shown");
+    assert!(!shown.model.state().bodies.is_empty(), "{name}");
+    assert_eq!(boxes(&shown.model.state().bodies), boxes(&reference.model.state().bodies), "{name}: the design's model");
+    assert_eq!(boxes(&shown.world_state().unwrap().bodies), boxes(&reference.world_state().unwrap().bodies), "{name}: assembled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
     #[test]
@@ -6209,6 +7035,36 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(other.doc.name, "Other");
     }
 
+    /// Stop after the writer has put bytes on disk, before it replaces the old STEP file (#30930).
+    #[test]
+    fn cancelling_a_step_export_during_the_write_preserves_the_previous_file() {
+        use solidcraft_kernel::watch::{Watch, watching};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelOnWrite(AtomicBool);
+        impl Watch for CancelOnWrite {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn progress(&self, stage: &'static str, done: usize, _total: usize) {
+                if stage == "writing" && done > 0 {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.step");
+        std::fs::write(&path, b"previous export").unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        let watch = std::sync::Arc::new(CancelOnWrite(AtomicBool::new(false)));
+        let result = watching(watch, || s.execute("file.export", &json!({"path": path})));
+        assert!(matches!(result, Err(EngineError::Cancelled(_))), "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous export");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file remains");
+    }
+
     #[test]
     fn step_exports_shared_face_labels_and_refuses_missing_references_before_writing() {
         let path = std::env::temp_dir().join(format!("solidcraft-named-faces-{}.step", std::process::id()));
@@ -6229,6 +7085,103 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
+    /// `persistent_face_names` names every face of a STEP export by its persistent name, the one
+    /// `model.faces` lists, and a name `face_names` gives a face wins on that face (#25618). A box
+    /// with one rounded edge has 6 + 1 faces, so the file holds 7 faces, each named once.
+    #[test]
+    fn step_export_names_every_face_by_its_persistent_name_and_a_given_name_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rounded.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Air"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[0, 0, 15]], "radius": 2})).unwrap();
+        let faces = s.execute("model.faces", &json!({"body": "Air"})).unwrap();
+        let names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), 7, "each face has its own name: {names:?}");
+        let named = |text: &str, name: &str| text.matches(&format!("ADVANCED_FACE('{name}',")).count();
+
+        s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        for name in &names {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+
+        let inlet = &names[0];
+        s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true, "face_names": {"Air": {(inlet.as_str()): "inlet"}}}))
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        assert_eq!(named(&text, "inlet"), 1);
+        assert_eq!(named(&text, inlet), 0);
+        for name in &names[1..] {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+
+        // `stamp` applies to the file with named faces too: the same faces, and the stamp.
+        let reply = s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true, "stamp": true})).unwrap();
+        let hash = reply["stamp"]["design_hash"].as_str().unwrap_or_else(|| panic!("{reply}"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("'solidcraft:design-hash={hash}'")), "{text}");
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        for name in &names {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+
+        // And to the file with PMI (`pmi`), which takes its own path: the same faces, named.
+        let reply = s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true, "pmi": true})).unwrap();
+        assert!(reply["pmi"].is_object(), "{reply}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        for name in &names {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+    }
+
+    /// A design whose one body came from a STEP file holds it in a component, yet exports its
+    /// named faces without `bodies`, as a built body does (#25618). With two such bodies the
+    /// export would be an assembly: the refusal says to list the placed bodies, and names them.
+    #[test]
+    fn step_export_names_the_faces_of_one_imported_body_without_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part.step");
+        let out = dir.path().join("named.step");
+        let mut maker = Session::default();
+        maker.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Part"})).unwrap();
+        maker.execute("file.export_step", &json!({"path": part})).unwrap();
+
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": part})).unwrap();
+        assert!(!s.doc.occurrences.is_empty(), "the import is a component");
+        let body = s.model.state().bodies[0].name.clone();
+        let faces = s.execute("model.faces", &json!({"body": body})).unwrap();
+        let names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+        s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true})).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 6);
+        for name in &names {
+            assert_eq!(text.matches(&format!("ADVANCED_FACE('{name}',")).count(), 1, "{name}");
+        }
+        std::fs::remove_file(&out).unwrap();
+        s.execute("file.export_step", &json!({"path": out, "face_names": {(body.as_str()): {(names[0].as_str()): "outer"}}})).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
+
+        std::fs::remove_file(&out).unwrap();
+        s.execute("file.insert_step", &json!({"path": part})).unwrap();
+        let placed: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(placed.len(), 2, "{placed:?}");
+        let error = s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true})).unwrap_err().to_string();
+        assert!(error.contains("list the placed bodies"), "{error}");
+        for name in &placed {
+            assert!(error.contains(&format!("`{name}`")), "{error}");
+        }
+        assert!(!out.exists(), "nothing is written");
+        s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true, "bodies": placed})).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap().matches("ADVANCED_FACE(").count(), 12);
+    }
+
     /// A STEP export follows the design's Certify Geometry. Off (the default), the round of a
     /// spline-sided extrusion, built by sampling and marked unchecked, is written as built: no
     /// export asks for a proof (`file.export`, `file.export_step`, and with `face_names`), and the
@@ -6243,8 +7196,13 @@ Shape { geometry Box { size 2 2 2 } }",
             ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
             ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
             ("sketch.finish", json!({})),
-            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
-            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+            // (a 0.3 degree taper: the wall is not pushed straight out of the top, so its round is
+            // traced and follows the setting; a straight wall's round is built in closed form and
+            // proved in every rigor, which leaves nothing to mark)
+            ("solid.extrude", json!({"distance": 20, "body_name": "S", "taper": 0.3})),
+            // (the picked edge alone, at the middle of the spline's second piece: the taper's top
+            // edge is split at the fit points, and the chain round the outline is a different case)
+            ("solid.fillet", json!({"edges": [[40.26, 28.78, 20]], "radius": 2, "tangent_chain": false})),
         ];
         let marked = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
         solidcraft_kernel::rigor::following_designs(|| {
@@ -6486,6 +7444,35 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A name in `bodies` that is no body is refused, naming it, as inspect.interference refuses
+    /// one, and no file is written. It was left out: the file held the other bodies alone, and a
+    /// list of only such names was answered "the design has no bodies".
+    #[test]
+    fn an_export_refuses_a_body_name_that_is_no_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-unknown-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Lid"})).unwrap();
+        for (command, file) in [
+            ("file.export", "out.stl"),
+            ("file.export", "out.3mf"),
+            ("file.export", "out.obj"),
+            ("file.export", "out.step"),
+            ("file.export", "out.glb"),
+            ("file.save_mesh", "saved.stl"),
+        ] {
+            let path = dir.join(file).to_string_lossy().to_string();
+            for bodies in [json!(["Block", "Lidd"]), json!(["Lidd"])] {
+                let e = s.execute(command, &json!({"path": path, "bodies": bodies})).unwrap_err().to_string();
+                assert!(e.contains("no body `Lidd`; did you mean `Lid`?"), "{command} {file} {bodies}: {e}");
+                assert!(!std::path::Path::new(&path).exists(), "{command} {file} {bodies}: nothing is written");
+            }
+            s.execute(command, &json!({"path": path, "bodies": ["Block", "Lid"]})).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #27495: the bodies sent to a slicer together from one placed component are one 3MF object
     /// with parts, so the slicer keeps a floating body where it is; each was an object of its own,
     /// which a slicer drops onto the bed. A print face on one of them lays the whole object. A body
@@ -6537,6 +7524,58 @@ Shape { geometry Box { size 2 2 2 } }",
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
+    }
+
+    /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
+    /// both bodies as shells of their own, not an object with components: SuperSlicer 2.7.62
+    /// splits an object with components into its parts and drops each onto the bed, so Bar came
+    /// down into Base. The mesh has as many vertices as the two bodies sent alone (none merged),
+    /// and Bar still floats 4 mm above Base. `file.export` with `objects: "component"` still
+    /// writes components.
+    #[test]
+    fn a_component_sent_to_a_slicer_is_one_mesh_with_a_shell_per_body() {
+        let model = |bytes: &[u8]| {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut x = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("3D/3dmodel.model").unwrap(), &mut x).unwrap();
+            x
+        };
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::ThreeMf).unwrap();
+        let x = model(&sent.bytes);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<object ").count(), 1, "{x}");
+        // each body's own vertices, as when it is sent alone: none merged with the other body's
+        let alone: usize = members
+            .iter()
+            .map(|b| {
+                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::ThreeMf).unwrap().bytes)
+                    .matches("<vertex ")
+                    .count()
+            })
+            .sum();
+        assert_eq!(x.matches("<vertex ").count(), alone, "{x}");
+        let mut levels: Vec<f64> = x.split("z=\"").skip(1).filter_map(|r| r.split('"').next().and_then(|z| z.parse().ok())).collect();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        // Base spans 0 to 10 and Bar 14 to 16, with nothing between: Bar still floats above Base
+        assert_eq!((levels.first(), levels.last()), (Some(&0.0), Some(&16.0)), "{levels:?}");
+        assert!(levels.contains(&10.0) && levels.contains(&14.0), "{levels:?}");
+        assert!(!levels.iter().any(|z| *z > 10.0 && *z < 14.0), "{levels:?}");
+
+        // The export's object with parts is unchanged.
+        let path = std::env::temp_dir().join(format!("sc-28199-{}.3mf", std::process::id()));
+        s.execute("file.export", &json!({"path": path.to_string_lossy(), "objects": "component"})).unwrap();
+        let exported = model(&std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(exported.contains("<components>"), "{exported}");
     }
 
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.
@@ -6602,6 +7641,201 @@ Shape { geometry Box { size 2 2 2 } }",
             out.push((node["name"].as_str().unwrap().to_string(), min, max));
         }
         out
+    }
+
+    /// #30145 review: a thread named in `model_threads` that lies after the history marker exists
+    /// but is not built: it is left out of the modelling (none is modelled for it), where before
+    /// the name was looked up among the built features only and the export failed with "no
+    /// feature is named Thread". A built thread named beside it is still modelled.
+    #[test]
+    fn model_threads_leaves_out_a_named_thread_after_the_history_marker() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [10, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 10, "thread": "M6", "thread_depth": 8, "name": "Tap"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
+        run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
+        run(&mut s, "timeline.rollback", json!({"position": 4}));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("marker.stl");
+        let mut export = |names: Value| {
+            let reply = s.execute("file.export", &json!({"path": path, "model_threads": names}));
+            let _ = std::fs::remove_file(&path);
+            reply
+        };
+        let after = export(json!(["Thread"])).expect("a thread after the marker is not an unknown name");
+        assert_eq!(after["modelled_threads"], json!(0), "{after}");
+        let both = export(json!(["Thread", "Tap"])).expect("the built tapped hole is modelled");
+        assert_eq!(both["modelled_threads"], json!(1), "{both}");
+        assert!(export(json!(["Nothing"])).is_err(), "a name no feature has is still refused");
+    }
+
+    /// #30145 review: a tapped hole moved off the material models nothing: its modelling edit
+    /// builds (the hole only warns that it removes no material), but there is no wall to thread.
+    /// It is not counted in `modelled_threads`, and a warning names it and says why; the stud's
+    /// thread beside it is still modelled and counted. Before, both were counted (2).
+    #[test]
+    fn model_threads_does_not_count_a_tapped_hole_off_the_material() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 15, 12], "direction": [0, 0, -1], "diameter": 3.3, "depth": 10, "thread": "M4", "thread_depth": 8, "name": "Tap"}),
+        );
+        // `solid.hole` refuses a point off every face, so the hole is made on the block and then
+        // moved off the material, as a user would move it.
+        run(&mut s, "timeline.edit", json!({"feature": "Tap", "set": {"position": [100, 15, 12]}}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
+        run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("off.stl");
+        let reply = s.execute("file.export", &json!({"path": path, "model_threads": "all"})).expect("the export is written");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reply["modelled_threads"], json!(1), "only the stud's thread is modelled: {reply}");
+        let warned = reply["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Tap stays a cosmetic thread in the file"))));
+        assert!(warned, "the warning names the hole: {reply}");
+    }
+
+    /// #24613: `model_threads` writes cosmetic threads modelled into the exported file only. Each
+    /// file is the same, byte for byte, as the export of a design whose threads were modelled when
+    /// they were made (an M6 stud's external thread, and an M6 tapped hole's internal one in a
+    /// block beside it), and it differs from the plain export, so the thread is really in it. The
+    /// design itself keeps both threads cosmetic and is the same design after the export. A named
+    /// list models only those named; a name that is no thread, an unknown name and design JSON are
+    /// refused. Before, the key was refused as unknown and a cosmetic thread could only be
+    /// exported by modelling it in the design.
+    #[test]
+    fn model_threads_writes_the_threads_modelled_in_the_file_only() {
+        let build = |modeled: bool| {
+            let mut s = Session::default();
+            let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position": [10, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 10, "thread": "M6", "thread_depth": 8, "modeled": modeled, "name": "Tap"}),
+            );
+            run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+            run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
+            run(
+                &mut s,
+                "solid.thread",
+                json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "modeled": modeled, "name": "Thread"}),
+            );
+            s
+        };
+        // A fresh folder for each run, removed even when an assertion fails (#30145 review).
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let export = |s: &mut Session, name: &str, extra: Value| {
+            let path = dir.join(format!("solidcraft-model-threads-{}-{name}.stl", std::process::id()));
+            let mut p = json!({"path": path});
+            if let (Some(m), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            let reply = s.execute("file.export", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            // The triangles: the 80-byte header differs between any two exports, so only what
+            // follows it is compared.
+            (bytes.get(80..).unwrap_or_default().to_vec(), reply)
+        };
+        let mut cosmetic = build(false);
+        let before = serde_json::to_value(&*cosmetic.doc).unwrap();
+        let (plain, _) = export(&mut cosmetic, "plain", json!({}));
+        let (all, reply) = export(&mut cosmetic, "all", json!({"model_threads": "all"}));
+        let (modelled, _) = export(&mut build(true), "modelled", json!({}));
+        assert_eq!(reply["modelled_threads"], json!(2), "{reply}");
+        assert!(all == modelled, "the file holds the threads as a modelled design writes them");
+        assert!(all != plain, "the modelled threads change the file");
+        assert_eq!(serde_json::to_value(&*cosmetic.doc).unwrap(), before, "the design keeps its threads cosmetic");
+        // Only the thread named: the file differs from both the plain and the fully modelled one.
+        let (named, reply) = export(&mut cosmetic, "named", json!({"model_threads": ["Thread"]}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert!(named != plain && named != all, "one of the two threads is modelled");
+        let refused = |s: &mut Session, p: Value| s.execute("file.export", &p).unwrap_err().to_string();
+        let stl = dir.join("solidcraft-model-threads-refused.stl");
+        // The box is the first feature: a feature, but not a thread.
+        let box_feature = cosmetic.doc.features.first().map(|f| f.name.clone()).unwrap();
+        let message = refused(&mut cosmetic, json!({"path": stl, "model_threads": [box_feature]}));
+        assert!(message.contains("not a thread"), "{message}");
+        let message = refused(&mut cosmetic, json!({"path": stl, "model_threads": ["Nothing"]}));
+        assert!(message.contains("no feature is named"), "{message}");
+        let design = dir.join("solidcraft-model-threads-refused.json");
+        let message = refused(&mut cosmetic, json!({"path": design, "model_threads": "all"}));
+        assert!(message.contains("design JSON"), "{message}");
+        assert!(!stl.exists() && !design.exists(), "nothing is written when the option is refused");
+    }
+
+    /// A stamped STEP export with `model_threads` names the saved design, not the scratch copy
+    /// the threads are modelled on: `file.verify_export` finds it matching the design, with the
+    /// same design hash as a plain stamped export, and the file really holds the modelled thread.
+    /// Before, the stamp hashed the copy (no path, threads modelled), so an unchanged design was
+    /// reported `changed`.
+    #[test]
+    fn a_stamped_step_with_modelled_threads_names_the_saved_design() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run("solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run("solid.thread", json!({"face": [3, 0, 8], "designation": "M6", "length": 10, "from": [3, 0, 0], "name": "Thread"}));
+        run("file.save_as", json!({"path": path("Stud.sc")}));
+        let plain = run("file.export", json!({"path": path("plain.step"), "stamp": true}));
+        let reply = run("file.export", json!({"path": path("modelled.step"), "stamp": true, "model_threads": "all"}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert_eq!(reply["stamp"]["design_hash"], plain["stamp"]["design_hash"], "{reply}");
+        let text = std::fs::read_to_string(path("modelled.step")).unwrap();
+        assert_eq!(reply["bytes"], json!(text.len()), "{reply}");
+        assert!(text.contains(&format!("'solidcraft:design-hash={}'", plain["stamp"]["design_hash"].as_str().unwrap())));
+        // #30145 review: the stamped bytes go to the destination once; the reply names the
+        // destination and no scratch file is left behind.
+        assert_eq!(reply["path"], json!(path("modelled.step")), "{reply}");
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".stamping"))
+            .collect();
+        assert!(left.is_empty(), "scratch files left: {left:?}");
+        assert!(text.len() > std::fs::read_to_string(path("plain.step")).unwrap().len(), "the modelled thread is in the file");
+        let checked = run("file.verify_export", json!({"path": path("modelled.step")}));
+        assert_eq!((checked["kind"].as_str(), checked["status"].as_str()), (Some("step"), Some("match")), "{checked}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #30145 review: a stamped STEP export with `model_threads` touches no file but its
+    /// destination. A file already named as the old scratch file beside it (`<stem>.stamping.step`)
+    /// keeps its bytes, and the destination is stamped. Before, the export overwrote that file with
+    /// the unstamped copy and then deleted it.
+    #[test]
+    fn a_stamped_step_with_modelled_threads_leaves_other_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        std::fs::write(path("part.stamping.step"), "the user's own file").unwrap();
+        let mut s = Session::default();
+        let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run("solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run("solid.thread", json!({"face": [3, 0, 8], "designation": "M6", "length": 10, "from": [3, 0, 0], "name": "Thread"}));
+        run("file.save_as", json!({"path": path("Stud.sc")}));
+        let reply = run("file.export", json!({"path": path("part.step"), "stamp": true, "model_threads": "all"}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert_eq!(std::fs::read_to_string(path("part.stamping.step")).ok().as_deref(), Some("the user's own file"));
+        let text = std::fs::read_to_string(path("part.step")).unwrap();
+        assert!(text.contains("solidcraft:design-hash="), "the destination is stamped");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #1553: a GLB export holds every body where the assembly places it, each a node named after
@@ -6767,7 +8001,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((volume["thicknessFactor"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{volume}");
         assert!((volume["attenuationDistance"].as_f64().unwrap() - 0.005).abs() < 1e-12, "{volume}");
         let color: Vec<f64> = volume["attenuationColor"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
-        for (c, want) in color.iter().zip([(-1.0f64).exp(), (-0.5f64).exp(), 1.0]) {
+        for (c, want) in color.iter().zip([(-1.0f64).det_exp(), (-0.5f64).det_exp(), 1.0]) {
             assert!((c - want).abs() < 1e-12, "{color:?}");
         }
         let used: Vec<&str> = g["extensionsUsed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -6853,7 +8087,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let p = |k: usize| cad_values::Vec3::new(t[k][0] as f64, t[k][1] as f64, t[k][2] as f64);
             let (a, b, c) = (p(0), p(1), p(2));
             let corner =
-                |a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3| (b - a).cross(c - a).len().atan2((b - a).dot(c - a)).to_degrees();
+                |a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3| (b - a).cross(c - a).len().det_atan2((b - a).dot(c - a)).to_degrees();
             let smallest = corner(a, b, c).min(corner(b, c, a)).min(corner(c, a, b));
             // f32 coordinates move a corner by well under 1e-3 degrees on sides of a millimetre.
             assert!(smallest >= solidcraft_kernel::MESH_MIN_ANGLE - 1e-3, "{smallest}°");
@@ -6866,6 +8100,30 @@ Shape { geometry Box { size 2 2 2 } }",
         let r = s.execute("file.export_urdf", &json!({"path": at("robot.urdf")})).unwrap();
         assert_eq!(r["format"], "Urdf");
         assert!(std::fs::read_to_string(at("robot.urdf")).unwrap().contains("<robot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A URDF or MJCF export cancelled while its files are made writes none of them, neither the
+    /// robot file nor its meshes, as a single-file export writes nothing; the reply says it was
+    /// cancelled.
+    #[test]
+    fn a_cancelled_robot_export_leaves_no_files() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-robot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        for (file, format) in [("robot.urdf", "urdf"), ("robot.xml", "mjcf")] {
+            let path = dir.join(file).to_string_lossy().to_string();
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let r = watch(progress, || s.execute("file.export", &json!({"path": path, "format": format})));
+            assert!(matches!(r, Err(EngineError::Cancelled(_))), "{format}: {r:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+            assert!(left.is_empty(), "{format}: {left:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6975,6 +8233,34 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
+    /// is fresh or reused from the cache, and whatever an earlier open of the file asked for.
+    #[test]
+    fn a_reused_import_has_the_files_pmi_exactly_when_asked() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-reuse-import-pmi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = solidcraft_io::ImportCache::new(dir.join("imports"));
+        // A box with datum A on its bottom face, written with its PMI.
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30})).unwrap();
+        let plane = source.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        source.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let path = dir.join("Box.step").to_string_lossy().to_string();
+        let wrote = source.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap();
+        assert_eq!(wrote["pmi"]["datums"].as_u64(), Some(1), "{wrote}");
+        let open = |pmi: bool| {
+            let (s, reply) = open_step(&path, &json!({"pmi": pmi}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
+            let datums: usize = s.doc.annotations.planes.iter().map(|plane| plane.datums.len()).sum();
+            (datums, reply.get("pmi").is_some(), reply["import_reused"].clone())
+        };
+        assert_eq!(open(false), (0, false, json!(false)), "no PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
+        assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn import_digest_is_of_original_bytes_for_open_and_insert() {
         use sha2::{Digest, Sha256};
@@ -7032,6 +8318,100 @@ Shape { geometry Box { size 2 2 2 } }",
             let e = s.execute("file.export", &json!({"path": dir.join("bad.stl").to_string_lossy(), "quality": bad})).unwrap_err().to_string();
             assert!(e.contains("`quality` must be standard, fine or finest"), "{bad}: {e}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: `flat_faces: compact` writes the issue's 20 x 10 x 5 box as 12 triangles in STL,
+    /// 3MF and OBJ (108 without it, the default unchanged); the same plate with a hole keeps the
+    /// hole's wall as it was and has fewer triangles in all; a format that does not write this
+    /// mesh, and a value that is neither mode, are refused.
+    #[test]
+    fn a_compact_flat_face_export_writes_a_box_as_twelve_triangles() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-flat-faces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let stl_triangles = |path: &str| {
+            let b = std::fs::read(path).unwrap();
+            u32::from_le_bytes([b[80], b[81], b[82], b[83]])
+        };
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path("box.stl")})).unwrap();
+        s.execute("file.export", &json!({"path": path("box-shaped.stl"), "flat_faces": "shaped"})).unwrap();
+        s.execute("file.export", &json!({"path": path("box-compact.stl"), "flat_faces": "compact"})).unwrap();
+        assert_eq!(stl_triangles(&path("box.stl")), stl_triangles(&path("box-shaped.stl")), "shaped is the default");
+        assert!(stl_triangles(&path("box.stl")) > 12);
+        assert_eq!(stl_triangles(&path("box-compact.stl")), 12);
+        s.execute("file.export", &json!({"path": path("box-compact.3mf"), "flat_faces": "compact"})).unwrap();
+        let (objects, _) = solidcraft_io::read_3mf(&std::fs::read(path("box-compact.3mf")).unwrap()).unwrap();
+        assert_eq!(objects.iter().map(|o| o.triangles.len()).sum::<usize>(), 12);
+        s.execute("file.export", &json!({"path": path("box-compact.obj"), "flat_faces": "compact"})).unwrap();
+        let obj = std::fs::read_to_string(path("box-compact.obj")).unwrap();
+        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 12);
+        s.execute("solid.cylinder", &json!({"base": [10, 5, -1], "radius": 2, "height": 7, "operation": "cut"})).unwrap();
+        s.execute("file.export", &json!({"path": path("plate.stl")})).unwrap();
+        s.execute("file.export", &json!({"path": path("plate-compact.stl"), "flat_faces": "compact"})).unwrap();
+        assert!(stl_triangles(&path("plate-compact.stl")) < stl_triangles(&path("plate.stl")));
+        let e = s.execute("file.export", &json!({"path": path("box.glb"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
+        let e = s.execute("file.export", &json!({"path": path("bad.stl"), "flat_faces": "flat"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` must be shaped or compact"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: `file.save_mesh` reads `flat_faces` as `file.export` does, so its contract declares
+    /// it: under strict checking the box saves with `flat_faces: compact` as 12 triangles (an
+    /// undeclared key was refused as unknown before the handler ran), and a value that is neither
+    /// mode is refused.
+    #[test]
+    fn save_mesh_takes_flat_faces_under_strict_checking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("box.stl").to_string_lossy().to_string();
+        s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "compact"})).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(u32::from_le_bytes([b[80], b[81], b[82], b[83]]), 12);
+        assert!(s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "flat"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: SDF and URDF do not write the compact mesh, so `flat_faces: compact` is refused
+    /// by their own commands as `file.export` refuses it for their extensions, rather than
+    /// ignored (they wrote shaped meshes without a word before); `shaped`, the default, is kept.
+    #[test]
+    fn sdf_and_urdf_refuse_a_compact_mesh_from_either_command() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-flat-faces-sdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        for (cmd, file) in
+            [("file.export_sdf", "model.sdf"), ("file.export_urdf", "robot.urdf"), ("file.export", "model.sdf"), ("file.export", "robot.urdf")]
+        {
+            let e = s.execute(cmd, &json!({"path": path(file), "flat_faces": "compact"})).unwrap_err().to_string();
+            assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{cmd} {file}: {e}");
+        }
+        s.execute("file.export_urdf", &json!({"path": path("robot.urdf"), "flat_faces": "shaped"})).unwrap();
+        assert!(std::fs::read_to_string(path("robot.urdf")).unwrap().contains("<robot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: a package writes no compact mesh (its meshes, for `as_mesh` bodies, are shaped),
+    /// so `flat_faces: compact` is refused rather than ignored; the same package without it is
+    /// written as before.
+    #[test]
+    fn a_package_refuses_a_compact_mesh() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-package-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("flat.sc").to_string_lossy().to_string();
+        let e = s.execute("file.package", &json!({"path": path, "keep_history": false, "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
+        s.execute("file.package", &json!({"path": path, "keep_history": false})).unwrap();
+        assert!(std::path::Path::new(&path).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7205,6 +8585,198 @@ Shape { geometry Box { size 2 2 2 } }",
     /// reply warns, what it can't read shows as that feature's error, work goes on around it, and
     /// saving keeps the feature and the file's number in both encodings.
     #[test]
+    fn plugin_data_open_warns_and_save_does_not_replace_the_source() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_loss_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut raw: Value = serde_json::from_str(&Document::new("Readable design").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/good.bin": "a2VwdA==", "tool/broken.bin": "not base64!"});
+        let original = raw.to_string().into_bytes();
+        let path = dir.join("original.json");
+        let target = dir.join("changed.sc");
+        std::fs::write(&path, &original).unwrap();
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(reply["name"], "Readable design");
+        assert!(reply["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().contains("tool/broken.bin")));
+        assert_eq!(opened.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        opened.execute("parameters.add", &json!({"name": "width", "expression": "10 mm"})).unwrap();
+        for command in ["edit.undo", "edit.redo"] {
+            opened.execute(command, &json!({})).unwrap();
+            assert!(opened.doc.plugin_data.save_error().is_some(), "{command} must retain omitted-data evidence");
+        }
+        assert!(opened.execute("file.save", &json!({})).is_err());
+        assert!(opened.execute("file.save_as", &json!({"path": dir.join(".").join("original.json").to_string_lossy()})).is_err());
+        let saved = opened.execute("file.save_as", &json!({"path": target.to_string_lossy()})).unwrap();
+        assert!(saved["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("tool/broken.bin")));
+        assert_eq!(solidcraft_io::read_design(&std::fs::read(&target).unwrap()).unwrap().params.len(), 1);
+        opened.execute("file.save", &json!({})).unwrap();
+        let mut copied = Session::default();
+        copied.execute("doc.open", &json!({"path": target.to_string_lossy()})).unwrap();
+        assert_eq!(copied.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        copied.execute("file.save", &json!({})).unwrap();
+        copied.doc_mut().plugin_data.clear();
+        assert!(copied.execute("file.save_as", &json!({"path": path.to_string_lossy(), "format": "json", "overwrite": true})).is_err());
+        assert!(copied.execute("file.export", &json!({"path": path.to_string_lossy(), "format": "json"})).is_err());
+        let json_copy = dir.join("copy.json");
+        copied.execute("file.save_as", &json!({"path": json_copy.to_string_lossy(), "format": "json"})).unwrap();
+        let reopened = solidcraft_io::read_design(&std::fs::read(json_copy).unwrap()).unwrap();
+        assert!(reopened.plugin_data.save_error().is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_data_open_keeps_all_omissions_but_save_reports_one_summary() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_warning_summary_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut raw: Value = serde_json::from_str(&Document::new("Many omitted files").to_json()).unwrap();
+        let files: std::collections::BTreeMap<_, _> = (0..2048).map(|i| (format!("tool/broken-{i:04}.bin"), "!")).collect();
+        raw["plugin_data"] = json!(files);
+        let path = dir.join("original.json");
+        let original = raw.to_string();
+        std::fs::write(&path, &original).unwrap();
+        let mut session = Session::default();
+        let opened = session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let warnings = opened["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2048, "doc.open retains every omitted name and reason");
+        assert!(warnings.first().unwrap().as_str().unwrap().contains("tool/broken-0000.bin"));
+        assert!(warnings.last().unwrap().as_str().unwrap().contains("tool/broken-2047.bin"));
+        let target = dir.join("copy.sc");
+        session.execute("file.save_as", &json!({"path": target.to_string_lossy()})).unwrap();
+        for command in ["file.save", "file.export"] {
+            let result = session.execute(command, &json!({"path": target.to_string_lossy(), "format": "json"})).unwrap();
+            let warnings = result["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{command} reports one omission summary");
+            let summary = warnings[0].as_str().unwrap();
+            assert!(summary.contains("2048 plugin files") && summary.contains("tool/broken-0000.bin"), "{summary}");
+            assert!(summary.contains("Use Save As") && !summary.contains("tool/broken-0001.bin"), "{summary}");
+        }
+        assert!(warnings.iter().all(|w| w.as_str().unwrap().contains("Use Save As")));
+        let error =
+            session.execute("file.save_as", &json!({"path": path.to_string_lossy(), "format": "json", "overwrite": true})).unwrap_err().to_string();
+        assert!(error.contains("use Save As") && !error.contains("file.save_as"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_data_fresh_loss_protects_the_source_even_when_a_saved_record_names_another_file() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_origins_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.json");
+        let older = dir.join("older.sc");
+        let mut raw: Value = serde_json::from_str(&Document::new("Partial").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/current.bin": "!"});
+        raw["plugin_data_omissions"] = json!({
+            "files": {"tool/older.bin": "missing from an earlier source"},
+            "source_paths": [older.to_string_lossy()]
+        });
+        let original = raw.to_string().into_bytes();
+        std::fs::write(&path, &original).unwrap();
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(session.doc.plugin_data.protected_sources().any(|p| p == older.to_string_lossy().as_ref()));
+        assert!(session.execute("file.save", &json!({})).is_err());
+        session.execute("file.save_as", &json!({"path": dir.join("copy.sc").to_string_lossy()})).unwrap();
+        assert!(session.execute("file.save_as", &json!({"path": path.to_string_lossy(), "overwrite": true})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_data_newer_partial_copy_remains_saveable_after_reopening() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_newer_copy_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("original.json");
+        let target = dir.join("copy.sc");
+        let mut raw: Value = serde_json::from_str(&Document::new("Newer partial design").to_json()).unwrap();
+        raw["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        raw["plugin_data"] = json!({"tool/good.bin": "a2VwdA==", "tool/missing.bin": "!"});
+        raw["future_section"] = json!({"keep": "unchanged"});
+        let original = raw.to_string().into_bytes();
+        std::fs::write(&source, &original).unwrap();
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": source.to_string_lossy()})).unwrap();
+        session.execute("parameters.add", &json!({"name": "width", "expression": "10 mm"})).unwrap();
+        session.execute("file.save_as", &json!({"path": target.to_string_lossy()})).unwrap();
+        let mut reopened = Session::default();
+        let reply = reopened.execute("doc.open", &json!({"path": target.to_string_lossy()})).unwrap();
+        assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("tool/missing.bin")));
+        assert_eq!(reopened.doc.params.len(), 1);
+        assert_eq!(reopened.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        reopened.execute("file.save", &json!({})).unwrap();
+        assert!(reopened.execute("file.save_as", &json!({"path": source.to_string_lossy(), "overwrite": true})).is_err());
+        let saved = solidcraft_io::read_design(&std::fs::read(&target).unwrap()).unwrap();
+        let json: Value = serde_json::from_str(&saved.to_json_checked().unwrap()).unwrap();
+        assert_eq!(json["future_section"], raw["future_section"], "unrelated future fields must stay opaque and intact");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_data_keeps_the_original_protected_after_its_parent_junction_is_retargeted() {
+        use std::os::windows::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_junction_{}", std::process::id()));
+        let before = dir.join("before");
+        let after = dir.join("after");
+        let alias = dir.join("alias");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir(&after).unwrap();
+        let junction = |target: &std::path::Path| {
+            let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+            let output = std::process::Command::new(cmd)
+                .raw_arg(r#"/D /V:OFF /C mklink /J "%SC_PLUGIN_LINK%" "%SC_PLUGIN_TARGET%""#)
+                .env("SC_PLUGIN_LINK", &alias)
+                .env("SC_PLUGIN_TARGET", target)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "junction creation: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        let mut raw: Value = serde_json::from_str(&Document::new("Aliased design").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/missing.bin": "!"});
+        let original = raw.to_string().into_bytes();
+        let source = before.join("design.json");
+        std::fs::write(&source, &original).unwrap();
+        junction(&before);
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": alias.join("design.json").to_string_lossy()})).unwrap();
+        std::fs::remove_dir(&alias).unwrap();
+        junction(&after);
+        let error = session.execute("file.save_as", &json!({"path": source.to_string_lossy(), "format": "json", "overwrite": true})).unwrap_err();
+        assert!(error.to_string().contains("plugin data"), "{error}");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        drop(session);
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_data_source_is_not_replaced_by_a_save_backup() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_backup_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("copy.sc");
+        let source = solidcraft_io::safe_write::backup_path(&target);
+        let mut raw: Value = serde_json::from_str(&Document::new("Partial").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/broken.bin": "!"});
+        let original = raw.to_string().into_bytes();
+        std::fs::write(&source, &original).unwrap();
+        std::fs::write(&target, b"existing target").unwrap();
+        let mut session = Session::opened_at(solidcraft_io::read_design(&original).unwrap(), None, Some(&source.to_string_lossy()));
+        assert!(session.execute("file.save_as", &json!({"path": target.to_string_lossy(), "overwrite": true})).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing target");
+        std::fs::remove_file(&target).unwrap();
+        session.execute("file.save_as", &json!({"path": target.to_string_lossy()})).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), original, "the first save does not write a backup");
+        assert!(session.execute("file.save", &json!({})).is_err(), "the next save would replace the original through its backup");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_newer_design_opens_and_saving_keeps_what_it_cant_read() {
         let dir = std::env::temp_dir().join(format!("sc_newer_design_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7295,6 +8867,46 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The design's own file under another spelling (`dir/./part.sc`, and `PART.sc` where the file
+    /// system ignores case) is still its own file: neither a read-only open nor a change made on
+    /// disk is passed by.
+    #[test]
+    fn another_spelling_of_the_designs_own_file_is_refused_like_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("part.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        let mut spellings = vec![dir.path().join(".").join("part.sc")];
+        let upper = dir.path().join("PART.sc");
+        if upper.exists() {
+            spellings.push(upper);
+        }
+
+        let mut ro = Session::default();
+        ro.execute("doc.open", &json!({"path": own, "read_only": true})).unwrap();
+        ro.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        let mut changed = Session::default();
+        changed.execute("doc.open", &json!({"path": own})).unwrap();
+        changed.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(changed.disk_changed());
+        let bytes = std::fs::read(&own).unwrap();
+
+        for other in &spellings {
+            for command in ["file.save", "file.save_as"] {
+                let e = ro.execute(command, &json!({"path": other})).unwrap_err().to_string();
+                assert!(e.contains("read-only"), "{command} {}: {e}", other.display());
+                let e = changed.execute(command, &json!({"path": other})).unwrap_err().to_string();
+                assert!(e.contains("changed by another program or computer"), "{command} {}: {e}", other.display());
+                assert_eq!(std::fs::read(&own).unwrap(), bytes, "{command} {}", other.display());
+            }
+        }
+        changed.execute("file.save_as", &json!({"path": spellings[0], "overwrite": true})).unwrap();
+        assert!(!changed.disk_changed());
+    }
+
     /// A sync service can change the timestamp alone. Only different bytes should need an overwrite.
     #[test]
     fn saving_a_synced_design_checks_a_same_length_edit_after_a_timestamp_change() {
@@ -7359,6 +8971,96 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #30315: an exploded view shown only places the components on screen, so Save and Save As
+    /// keep the model cache of the assembled design, the same one a save without the view keeps,
+    /// with no warning. The file opens from that cache with the components in their own places.
+    /// The file's picture is still left out while a view is shown: it is drawn from the placed
+    /// meshes.
+    #[test]
+    fn a_save_with_an_exploded_view_shown_keeps_the_model_cache() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-exploded-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "A", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "A1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "B", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("explode.create", &json!({"name": "Spread"})).unwrap();
+        let assembled = s.execute("file.save_as", &json!({"path": path("assembled.sc")})).unwrap();
+        assert!(assembled.get("cache_not_saved").is_none(), "{assembled}");
+        s.execute("explode.show", &json!({"view": "Spread"})).unwrap();
+        assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "an exploded view shown");
+        let placements = |d: &Document| d.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect::<Vec<_>>();
+        // Each body by name with its box rounded to 0.1 µm, in the model and placed in the world.
+        let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+            let r = |x: f64| (x * 1e4).round() / 1e4;
+            let mut out: Vec<_> = bodies
+                .iter()
+                .map(|b| {
+                    let bb = solidcraft_geom::MeshGeom::bounds(&*b.mesh());
+                    (b.name.clone(), [r(bb.min.x), r(bb.min.y), r(bb.min.z), r(bb.max.x), r(bb.max.y), r(bb.max.z)])
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let opened = |file: &str| {
+            let mut reopened = Session::default();
+            reopened.execute("doc.open", &json!({"path": path(file)})).unwrap();
+            reopened
+        };
+        let reference = opened("assembled.sc");
+        let model_boxes = boxes(&reference.model.state().bodies);
+        let world_boxes = boxes(&reference.world_state().unwrap().bodies);
+        assert_eq!(model_boxes.len(), 2);
+        for (cmd, file) in [("file.save_as", "exploded.sc"), ("file.save", "exploded.sc"), ("file.save_as", "exploded-as.sc")] {
+            let saved = s.execute(cmd, &json!({"path": path(file)})).unwrap();
+            assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{cmd}: {saved}");
+            let bytes = std::fs::read(path(file)).unwrap();
+            let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert!(reader.has_model_cache(), "{cmd}: the assembled model is kept");
+            assert!(reader.thumbnail().is_none(), "{cmd}: the picture would show the view");
+            let reopened = opened(file);
+            assert_eq!(reopened.model.recomputed, 0, "{cmd}: opens from the cache");
+            assert!(reopened.pending_moves.is_empty(), "{cmd}: the view is not shown");
+            assert_eq!(placements(&reopened.doc), placements(&s.doc), "{cmd}: the components in their own places");
+            assert_eq!(boxes(&reopened.model.state().bodies), model_boxes, "{cmd}: the same model as without the view");
+            assert_eq!(boxes(&reopened.world_state().unwrap().bodies), world_boxes, "{cmd}: assembled, not apart");
+        }
+        // Send to App writes its copy the same way.
+        let copy = design_copy_bytes(&s, "app.send", &path("copy.sc")).unwrap();
+        assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&copy)).unwrap().has_model_cache());
+        // A view deleted while shown leaves its placements shown: still display only.
+        s.execute("explode.delete", &json!({"view": "Spread"})).unwrap();
+        assert!(!crate::cmd::motion::shows_exploded_view(&s), "the deleted view's placements match no view");
+        assert_a_shown_view_saves_the_assembled_cache(&mut s, "deleted-view");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30315: Undo puts a shown view's placements back, with the view's own record of them
+    /// (`Session::exploded`); they are display only, so the save keeps the cache.
+    #[test]
+    fn a_view_shown_again_by_undo_saves_with_the_model_cache() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "A", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "A1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "B", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("explode.create", &json!({"name": "Spread"})).unwrap();
+        s.execute("explode.show", &json!({"view": "Spread"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 40, 0], "length": 5, "width": 5, "height": 5, "body_name": "Extra"})).unwrap();
+        s.execute("explode.show", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.exploded == s.pending_moves && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
+        assert!(s.model.state().bodies.iter().all(|b| b.name != "Extra"), "the edit is undone");
+        assert_a_shown_view_saves_the_assembled_cache(&mut s, "undo");
+    }
+
     /// #9736: a component moved and not captured yet is a change the file doesn't hold. The
     /// design reads as unsaved, and Save and Save As refuse, naming the component, until the move
     /// is captured (then the file has it) or reverted (then the design is as saved).
@@ -7400,10 +9102,8 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("explode.show", &json!({"view": "Apart"})).unwrap();
         assert!(!s.pending_moves.is_empty() && !s.is_dirty(), "an exploded view shown");
         let saved = s.execute("file.save", &json!({})).unwrap();
-        let notice = saved["cache_not_saved"].as_str().expect("temporary placements omit the model cache");
-        assert!(notice.contains("temporary component placements"), "{notice}");
-        assert!(!notice.contains("design file budget"), "do not misdiagnose an eligible-model encoding failure: {notice}");
-        assert_eq!(saved["warnings"][0], notice);
+        // The view is display only: the model the save keeps is the design's (#30315).
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
         s.execute("occurrence.move", &json!({"occurrence": arm, "translate": [5, 0, 0], "capture": false})).unwrap();
         assert!(s.is_dirty());
         assert!(s.execute("file.save", &json!({})).is_err());
@@ -7711,6 +9411,17 @@ Shape { geometry Box { size 2 2 2 } }",
         let reread = solidcraft_io::read_design_file_once(&again.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         assert!(reread.model.is_some(), "this build's model, saved as this build's");
 
+        // The window takes the save up without the copy's document: it settles its own rebuild,
+        // which realigns its history and commits the design token (#29330 review).
+        saving.adopt_save(&copy);
+        assert!(saving.rechecking(), "the window's own rebuild is still pending");
+        assert!(!std::sync::Arc::ptr_eq(&saving.doc, &copy.doc), "the copy's document is not taken up");
+        assert_eq!(saving.doc.features.len(), 2, "only the save's name is taken up before the window settles");
+        assert_eq!(saving.doc.name, copy.doc.name);
+        let _ = saving.settle_recheck(true);
+        assert!(!saving.rechecking());
+        assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
+
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();
         // As a failing feature is saved: its error, and the state it left (the one before it).
@@ -7768,6 +9479,165 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(stepped.doc.features.len(), 4, "the body is kept as saved");
     }
 
+    /// A design saved by another build while a 3D sketch's wire solve failed (`report.wires.ok`
+    /// not `true`) re-solves that 3D sketch and rebuilds downstream features on open (both in a
+    /// window's background rebuild and in a scripted open): 0.62.0 saved its sketches with an
+    /// empty tag (`results: {}`), which names no sketch solve, so they are solved again.
+    #[test]
+    fn a_design_saved_with_a_failing_3d_wire_report_resolves_on_open() {
+        use solidcraft_geom::Vec3Geom as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute(
+            "solid.box",
+            &json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}),
+        )
+        .unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}))
+            .unwrap();
+        s.execute("component.create", &json!({"name": "Base", "grounded": true, "activate": false})).unwrap();
+        s.execute("component.move_bodies", &json!({"bodies": ["BaseBox"], "component": "Base"})).unwrap();
+        s.execute("component.create", &json!({"name": "Arm", "activate": false})).unwrap();
+        s.execute("component.move_bodies", &json!({"bodies": ["ArmBox"], "component": "Arm"})).unwrap();
+        s.execute(
+            "joint.create",
+            &json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "flip": true,
+                "limits": [[-10, 100]],
+                "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+                "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+            }),
+        )
+        .unwrap();
+        s.execute("component.activate", &json!({"component": "Arm"})).unwrap();
+        s.execute("sketch.create3d", &json!({"name": "Mk_arm"})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [0, 0, -10]})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [0, 0, -20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "Base"})).unwrap();
+        s.execute("sketch.create3d", &json!({"name": "Mk_base"})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [20, 0, -10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 50, "name": "B_plane"})).unwrap();
+        let route = s.execute("sketch.create", &json!({"plane": "B_plane", "name": "B_route"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.options", &json!({"sketch_3d": true})).unwrap();
+        let included = s
+            .execute(
+                "sketch.include_3d",
+                &json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
+            )
+            .unwrap();
+        let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
+        let q_wires: Vec<String> = {
+            let st = s.model.state();
+            let k = &st.sketch(route).unwrap().sketch;
+            links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
+        };
+        let lines: Vec<String> = s.execute("sketch.line3d", &json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})).unwrap()["curves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]})).unwrap();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]})).unwrap();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]})).unwrap();
+        let arc =
+            s.execute("sketch.fillet", &json!({"a": &lines[0], "b": &lines[1], "radius": 3})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        s.execute("construct.plane.along_path", &json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "B_start", "name": "B_section"})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 1})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute(
+            "solid.sweep",
+            &json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
+        )
+        .unwrap();
+
+        s.execute("joint.drive", &json!({"joint": "Hinge", "value": 40})).unwrap();
+        let expected_fit = s.model.state().sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit.clone();
+        let expected_vol = solidcraft_kernel::measure(&s.model.state().body("B_pipe").unwrap().body).unwrap().volume;
+
+        // Simulate a 0.62.0 save where B_route's 3D wire solve failed at 40° (warning + wires.ok ==
+        // false + stale arc fit points, with an empty `results` tag).
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        for sk_rec in saved.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(route) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+                sk_rec["report"]["wires"]["failing"] = json!(["k5"]);
+                for w in sk_rec["sketch"]["wires"].as_array_mut().unwrap() {
+                    if w["id"].as_str() == Some(arc.as_str()) {
+                        for pt in w["fit"].as_array_mut().unwrap() {
+                            for coord in pt.as_array_mut().unwrap() {
+                                *coord = json!(coord.as_f64().unwrap() + 5.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 0.62.0 saved every sketch with an empty tag: its sketches named no sketch solve.
+        let sketches: Vec<u64> =
+            s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+        for feat in saved.records["features"].as_array_mut().unwrap() {
+            if feat["id"].as_u64() == Some(route) {
+                feat["warning"] = json!("the 3D sketch constraints conflict (k5)");
+            }
+            if feat["id"].as_u64().is_some_and(|id| sketches.contains(&id)) {
+                feat["results"] = json!({});
+            }
+        }
+        let path = with_stale_model(dir.path(), "failed-3d-wires.sc", &s.doc, &saved);
+
+        // Windowed open: shows the saved model immediately, then re-solves B_route in the
+        // background rebuild while keeping features before it.
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        assert!(opened.rechecking());
+        assert!(!opened.model.state().sketch(route).unwrap().report.wires_ok());
+        assert!(opened.model.result(route).unwrap().warning.is_some());
+
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!opened.rechecking());
+        assert!(opened.model.recomputed > 0 && opened.model.recomputed < opened.doc.features.len());
+        let st = opened.model.state();
+        let rep = st.sketch(route).unwrap().report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        let route_res = opened.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "{route_res:?}");
+        let actual_fit = &st.sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit;
+        assert_eq!(actual_fit.len(), expected_fit.len());
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.distance(*e) < 1e-6, "arc fit point mismatch: {a:?} vs {e:?}");
+        }
+        let body = &st.body("B_pipe").expect("B_pipe built").body;
+        assert_eq!(body.topology().face_count(), 5);
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - expected_vol).abs() < 1e-4, "volume {} vs {expected_vol}", measured.volume);
+
+        // Scripted (non-windowed) open: re-solves immediately on open.
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert!(!scripted.rechecking());
+        let st = scripted.model.state();
+        let rep = st.sketch(route).unwrap().report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        let route_res = scripted.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "{route_res:?}");
+        let actual_fit = &st.sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit;
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.distance(*e) < 1e-6, "scripted arc fit point mismatch: {a:?} vs {e:?}");
+        }
+    }
+
     /// A window opening a design with an imported STEP file that another build saved takes that
     /// build's model at once, like any other design (#13382 no longer makes it rebuild first).
     #[test]
@@ -7788,6 +9658,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.settle_recheck(true).is_empty());
         assert!(!opened.rechecking() && !opened.is_dirty());
         assert_eq!(volumes(&opened), volumes(&s));
+
+        // That build read the file otherwise (its exchange number differs), after a feature this
+        // build makes the same: the import is not evaluated again without the realign, the design
+        // is rebuilt whole.
+        let mut after = Session::default();
+        after.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Base"})).unwrap();
+        after.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut read_otherwise = after.model.saved(&after.doc).unwrap();
+        let exchange = &mut read_otherwise.records["features"][1]["results"]["exchange"];
+        *exchange = json!(exchange.as_u64().unwrap() + 1);
+        let path = with_stale_model(dir.path(), "read-otherwise.sc", &after.doc, &read_otherwise);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        let _ = opened.settle_recheck(true);
+        assert_eq!(opened.model.recomputed, after.doc.features.len(), "rebuilt whole");
+        assert_eq!(volumes(&opened), volumes(&after));
     }
 
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
@@ -8120,6 +10007,159 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
+    /// Opening a design saved by another build with `read_only: true` keeps any differing saved
+    /// body as saved without marking the read-only session dirty, in both synchronous open and
+    /// windowed `settle_recheck`, so `document.close` succeeds; deliberate edits on a read-only
+    /// session still stay dirty (#30071).
+    #[test]
+    fn read_only_open_keeping_saved_model_stays_clean_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let as_saved = volumes(&other);
+        let mut differs = s.model.saved(&s.doc).unwrap();
+        differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        bump_result_numbers(&mut differs);
+        let path = with_stale_model(dir.path(), "differs_ro.sc", &s.doc, &differs);
+
+        // Synchronous open (`keep_saved_model`): kept as saved, clean, closable.
+        let mut sync_ro = Session::default();
+        let reply = sync_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert_eq!(reply["read_only"], json!(true));
+        assert!(sync_ro.read_only);
+        assert!(sync_ro.doc.find_feature("Block Saved Model").is_some(), "{reply}");
+        assert!((volumes(&sync_ro)[0].1 - as_saved[0].1).abs() < 1e-6);
+        assert!(!sync_ro.is_dirty(), "read-only open keeping saved model must stay clean");
+        sync_ro.execute("document.close", &json!({})).unwrap();
+
+        // Windowed open (`settle_recheck`): kept as saved after rebuild settles, clean, closable.
+        let mut win_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert!(win_ro.read_only && win_ro.rechecking() && !win_ro.is_dirty());
+        let said = win_ro.settle_recheck(true).join(" ");
+        assert!(said.contains("Block Saved Model"), "{said}");
+        assert!(!win_ro.is_dirty(), "read-only settle_recheck keeping saved model must stay clean");
+        win_ro.execute("document.close", &json!({})).unwrap();
+
+        // Deliberate edits on a read-only session stay dirty and refuse document.close with save_as guidance.
+        let mut edited_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        edited_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        edited_ro.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0]})).unwrap();
+        let _ = edited_ro.settle_recheck(true);
+        assert!(edited_ro.is_dirty(), "deliberate edit on read-only design must remain dirty");
+        let err = edited_ro.execute("document.close", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("file.save_as"), "{err}");
+    }
+
+    /// A body a link made that differs from another build's saved model is never frozen behind
+    /// `Remove` + `Saved Model` on open or in `settle_recheck`, so `component.update_links` keeps
+    /// updating it; a body this design made that differs, at the root or inside the linked
+    /// component, is still kept as saved.
+    #[test]
+    fn linked_component_is_not_frozen_behind_saved_model_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("bracket.scprt");
+        let write_part = |height: f64| {
+            let mut p = Session::default();
+            p.execute("solid.box", &json!({"body_name": "Bracket", "length": 10, "width": 20, "height": height})).unwrap();
+            p.execute("file.save_as", &json!({"path": part_path})).unwrap();
+        };
+        let vol = |s: &Session, name: &str| -> f64 {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("missing body {name}"));
+            solidcraft_kernel::measure(&body.body).unwrap().volume
+        };
+
+        // 1. Saved model built when the linked part was 40 mm tall and the local box was 20 mm tall.
+        write_part(40.0);
+        let mut other = Session::default();
+        other.execute("file.save_as", &json!({"path": dir.path().join("other.scasm")})).unwrap();
+        other.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        other.execute("component.activate", &json!({"component": 0})).unwrap();
+        other.execute("solid.box", &json!({"body_name": "Local", "length": 10, "width": 10, "height": 20, "corner": [50, 0, 0]})).unwrap();
+        let mut saved_mixed = other.model.saved(&other.doc).unwrap();
+        bump_result_numbers(&mut saved_mixed);
+
+        // 2. Current assembly: linked part rebuilt at 30 mm tall, local box rebuilt at 10 mm tall.
+        write_part(30.0);
+        let mut asm = Session::default();
+        asm.execute("file.save_as", &json!({"path": dir.path().join("frame.scasm")})).unwrap();
+        asm.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        asm.execute("component.activate", &json!({"component": 0})).unwrap();
+        asm.execute("solid.box", &json!({"body_name": "Local", "length": 10, "width": 10, "height": 10, "corner": [50, 0, 0]})).unwrap();
+        let mixed_path = with_stale_model(dir.path(), "frame.scasm", &asm.doc, &saved_mixed);
+
+        let mut sync = Session::default();
+        let reply = sync.execute("doc.open", &json!({"path": mixed_path, "reuse_import": false})).unwrap();
+        assert!(sync.doc.find_feature("Local Saved Model").is_some(), "local body still kept as saved: {reply}");
+        assert!(sync.doc.find_feature("Remove Bracket").is_none(), "linked body must not be removed: {reply}");
+        assert!(sync.doc.find_feature("Bracket Saved Model").is_none(), "linked body must not be frozen: {reply}");
+        assert!((vol(&sync, "Local") - 2000.0).abs() < 1e-6);
+        assert!((vol(&sync, "Bracket") - 6000.0).abs() < 1e-6);
+        let warning = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warning.contains("Bracket") && warning.contains("linked component"), "{warning}");
+
+        write_part(50.0);
+        sync.execute("component.update_links", &json!({})).unwrap();
+        assert!((vol(&sync, "Bracket") - 10_000.0).abs() < 1e-6, "linked component must still follow its file");
+
+        // 3. Windowed `settle_recheck` when only the linked component differs keeps the document clean.
+        write_part(40.0);
+        let mut other_link = Session::default();
+        other_link.execute("file.save_as", &json!({"path": dir.path().join("other_link.scasm")})).unwrap();
+        other_link.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        let mut saved_link = other_link.model.saved(&other_link.doc).unwrap();
+        bump_result_numbers(&mut saved_link);
+
+        write_part(30.0);
+        let mut asm_link = Session::default();
+        asm_link.execute("file.save_as", &json!({"path": dir.path().join("link_only.scasm")})).unwrap();
+        asm_link.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        let link_path = with_stale_model(dir.path(), "link_only.scasm", &asm_link.doc, &saved_link);
+
+        let mut win = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win.execute("doc.open", &json!({"path": link_path, "reuse_import": false})).unwrap();
+        assert!((vol(&win, "Bracket") - 8000.0).abs() < 1e-6, "shown as saved before recheck settles");
+        let said = win.settle_recheck(true).join(" ");
+        assert!(said.contains("Bracket") && said.contains("linked component"), "{said}");
+        assert!(win.doc.find_feature("Remove Bracket").is_none());
+        assert!(win.doc.find_feature("Bracket Saved Model").is_none());
+        assert!(!win.is_dirty(), "skipping a linked body must leave the design clean");
+        assert!(win.undo.is_empty(), "no undo step when nothing was frozen");
+        assert!((vol(&win, "Bracket") - 6000.0).abs() < 1e-6);
+
+        write_part(50.0);
+        win.execute("component.update_links", &json!({})).unwrap();
+        assert!((vol(&win, "Bracket") - 10_000.0).abs() < 1e-6, "linked component must update after settle_recheck");
+
+        // 4. A body this design made inside the linked component is not the link's: one that
+        // differs is still kept as saved, while the link's own body, which matches, is left alone.
+        let inside = |file: &str, height: f64| {
+            let mut a = Session::default();
+            a.execute("file.save_as", &json!({"path": dir.path().join(file)})).unwrap();
+            let comp = a.execute("component.insert_design", &json!({"path": part_path})).unwrap()["component"].as_u64().unwrap();
+            a.execute("component.activate", &json!({"component": comp})).unwrap();
+            let made = json!({"body_name": "Inside", "length": 10, "width": 10, "height": height, "corner": [50, 0, 0], "operation": "new"});
+            a.execute("solid.box", &made).unwrap();
+            a
+        };
+        let other_inside = inside("other_inside.scasm", 20.0);
+        let mut saved_inside = other_inside.model.saved(&other_inside.doc).unwrap();
+        bump_result_numbers(&mut saved_inside);
+        let asm_inside = inside("inside.scasm", 10.0);
+        let inside_path = with_stale_model(dir.path(), "inside.scasm", &asm_inside.doc, &saved_inside);
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": inside_path, "reuse_import": false})).unwrap();
+        assert!(opened.doc.find_feature("Inside Saved Model").is_some(), "a local body in a linked component is still kept: {reply}");
+        assert!(opened.doc.find_feature("Bracket Saved Model").is_none(), "{reply}");
+        assert!((vol(&opened, "Inside") - 2000.0).abs() < 1e-6);
+        assert!((vol(&opened, "Bracket") - 10_000.0).abs() < 1e-6);
+    }
+
     #[test]
     fn save_uses_only_warm_meshes_and_open_preview_does_not_replace_evaluation() {
         let mut s = Session::default();
@@ -8202,6 +10242,98 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(editing.active_sketch.is_some());
         assert!(saved_preview(&editing).is_none());
         assert!(saved_geometry(&editing, &editing.doc).is_none());
+    }
+
+    /// The preview a window's save of `s` writes and what a reader gets back from the file, with
+    /// every placed body's display mesh warm, as a window that has drawn them has it.
+    fn written_and_read_preview(s: &mut Session, file: &str) -> (solidcraft_io::DesignPreview, solidcraft_io::DesignPreview) {
+        let world = s.world_state().unwrap();
+        for body in &world.bodies {
+            body.mesh();
+        }
+        let written = saved_preview(s).unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-{file}-{}.sc", std::process::id()));
+        s.execute("file.save", &json!({"path": path, "preview": true})).unwrap();
+        let read = solidcraft_io::read_design_preview(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+        // Whatever the file keeps, a reader gets each placed body's own mesh, where it is.
+        assert_eq!(read.meshes.len(), world.bodies.len());
+        for (body, mesh) in world.bodies.iter().zip(&read.meshes) {
+            let own = mesh_data(&s.doc, body, &body.cached_mesh().unwrap());
+            assert_eq!((&mesh.name, mesh.color, &mesh.triangles), (&own.name, own.color, &own.triangles));
+            assert_eq!(mesh.positions.len(), own.positions.len(), "{}", body.name);
+            assert!(mesh.positions.iter().zip(own.positions.iter()).all(|(a, b)| (a - b).abs() < 1e-9), "{} is not where it is placed", body.name);
+            assert_eq!(mesh.corner_normals.len(), own.corner_normals.len(), "{}", body.name);
+            assert!(mesh.corner_normals.iter().zip(own.corner_normals.iter()).all(|(a, b)| (a - b).abs() < 1e-9), "{}: shading", body.name);
+        }
+        (written, read)
+    }
+
+    /// #31607: a part placed twenty times (a screw from the parts library, patterned) kept twenty
+    /// whole display meshes in the file. It keeps one, and each further placement as a placement.
+    #[test]
+    fn preview_keeps_one_mesh_for_a_part_placed_many_times() {
+        let mut s = Session::default();
+        let root = s.active_component;
+        let peg = s.execute("component.create", &json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "corner": [3, 4, 5]})).unwrap();
+        s.execute("component.activate", &json!({"component": root})).unwrap();
+        let rows = json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 40, "dir2": [0, 1, 0], "count2": 4, "spacing2": 40});
+        s.execute("solid.pattern.rectangular", &rows).unwrap();
+        // One more placement, turned as well as moved and far from the others: a copy is more
+        // than a shift, wherever it lies.
+        let turned = s.execute("occurrence.copy", &json!({"component": peg})).unwrap()["occurrence"].as_u64().unwrap();
+        let far =
+            solidcraft_doc::rigid(cad_values::Vec3::new(2.0e5, -3.0e5, 70.0), cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0), 0.7);
+        s.doc_mut().occurrences.iter_mut().find(|o| o.id == turned).unwrap().transform = far;
+        s.refresh();
+        let (written, read) = written_and_read_preview(&mut s, "preview-placed");
+        assert_eq!(read.meshes.len(), 21);
+        let kept_whole = written.meshes.iter().filter(|m| !m.positions.is_empty()).count();
+        assert_eq!(kept_whole, 1, "one mesh for the part");
+        assert_eq!(written.instances.iter().flatten().count(), 20, "and a placement for each further copy");
+        assert!(written.instances.iter().flatten().all(|copy| copy.of == 0));
+    }
+
+    /// Two bodies whose vertices and triangles agree but whose shading normals differ are not one
+    /// placed again: the second would be shaded as the first. Each is kept in full.
+    #[test]
+    fn preview_keeps_each_mesh_of_bodies_that_are_shaded_differently() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let mesh = body.mesh();
+        assert!(!mesh.normals.is_empty());
+        assert!(placed_copy(0, body, &mesh, body, &mesh).is_some(), "the same mesh is its own copy in place");
+        let mut shaded = (*mesh).clone();
+        let n = shaded.normals[0];
+        shaded.normals[0] = cad_values::Vec3::new(n.y, n.z, n.x);
+        assert_ne!(shaded.normals[0], n, "a box's normal lies along one axis");
+        assert!(placed_copy(0, body, &mesh, body, &shaded).is_none(), "other normals: kept in full");
+    }
+
+    /// Bodies that only come from one feature are not each other placed again: a body pattern's
+    /// copies and two different bodies of one component each keep their own mesh.
+    #[test]
+    fn preview_keeps_each_mesh_of_bodies_that_are_not_one_part_placed_again() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let block = s.model.state().bodies[0].name.clone();
+        s.execute("solid.pattern.rectangular", &json!({"bodies": [block], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40})).unwrap();
+        // A second part, of two bodies of different sizes, placed twice: each of its bodies is
+        // kept once and placed once.
+        let root = s.active_component;
+        s.execute("component.create", &json!({"name": "Pair"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0]})).unwrap();
+        s.execute("solid.box", &json!({"length": 7, "width": 5, "height": 5, "corner": [20, 100, 0], "operation": "new"})).unwrap();
+        s.execute("component.activate", &json!({"component": root})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"components": ["Pair"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50})).unwrap();
+        let (written, read) = written_and_read_preview(&mut s, "preview-apart");
+        assert_eq!(read.meshes.len(), 7);
+        assert_eq!(written.meshes.iter().filter(|m| !m.positions.is_empty()).count(), 5, "three pattern copies and the pair, in full");
+        assert_eq!(written.instances.iter().flatten().count(), 2, "the pair's second placement");
     }
 
     /// A save with a failing downstream feature keeps the model cache, the failing feature with
@@ -8837,6 +10969,32 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A sheet with a perforation field keeps its saved model. The field's `from_right` is left
+    /// out of the file while the grid runs from the left, as it does in every field a mirror did
+    /// not make, and the reader then took the field for an incomplete one: the whole saved model
+    /// was refused, and the design was evaluated again every time it opened.
+    #[test]
+    fn a_perforated_sheet_keeps_its_saved_model() {
+        let mut s = Session::new(Document::new("Perforated"));
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","gap":"0.5 mm","active":true}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+        run(&mut s, "sheet.perforate", json!({"diameter":"1","pitch":"1.5","margin":"1"}));
+        let sheets = s.model.state().surface_sheets.clone();
+        assert_eq!(sheets.iter().map(|sheet| sheet.perforations.len()).sum::<usize>(), 1, "one perforation field");
+        let path = std::env::temp_dir().join(format!("solidcraft-perforated-cache-{}.solidcraft", std::process::id()));
+        std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reopened.model.results.len(), s.model.results.len());
+        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
+    }
+
     /// A design's saved model keeps each set of sketch keys once, not again with every state:
     /// every state wrote the key of each sketch before it, so a design of many sketches and many
     /// features after them (5,484 features) passed the cache's size limit and kept only some of
@@ -9108,6 +11266,21 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A part or assembly file given to Insert STEP is refused as `.sc` is: it is a design, and
+    /// no importer plugin is needed to read it.
+    #[test]
+    fn insert_step_does_not_ask_for_an_importer_plugin_for_a_design_file() {
+        let dir = name_dir("insert-design-kinds");
+        let mut s = Session::default();
+        for name in ["block.sc", "block.scprt", "block.scasm", "BLOCK.SCPRT"] {
+            let message = match s.execute("file.insert_step", &json!({"path": dir.join(name)})) {
+                Ok(reply) => panic!("{name}: {reply}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(message.contains("only STEP, IGES") && !message.contains("plugin"), "{name}: {message}");
+        }
+    }
+
     /// `.scprt` and `.scasm` are the `.sc` design file under another name (a Linked design's
     /// parts and assemblies): each saves as a container, reopens as the same design, saves again
     /// under its own name, and renamed to `.sc` opens as the same design, byte for byte.
@@ -9366,6 +11539,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "solidcore")]
     /// #10198: a design opened a feature at a time ([`OpenSteps`]) is the design `doc.open`
     /// opens: the same features, results, bodies and history marker, with its file and name. Its
     /// import is offered before the step that evaluates it, and other files are left to `doc.open`.
@@ -9519,6 +11693,7 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A design holding a STEP file that kept no model cache (a report's copy, one saved while the
     /// import's check still ran) opens from the import this build kept when it opened the file
     /// before, instead of reading, healing and converting it again: the same bodies, number for
@@ -9606,6 +11781,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Issue #22667: a STEP file's decoded bodies, exact bounds, mass properties and warnings are
     /// cached by STEP text SHA-256 on disk and reused across fresh sessions, second designs,
     /// different file paths/names, and linked STEP components; corrupt entries safely fall back
@@ -9760,6 +11936,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A+B benchmark for Issue #22667: cold vs warm open + exact_bounds + measure_mass on the
     /// multi-face `plate_100_holes.step` fixture.
     #[test]
@@ -9842,5 +12019,153 @@ Shape { geometry Box { size 2 2 2 } }",
         let speedup = cold_ms / warm_ms.max(0.001);
         println!("STEP cache bench (plate_100_holes, {faces} faces): cold_ms={cold_ms:.2}, warm_ms={warm_ms:.2}, speedup={speedup:.2}x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving after a state with unpinned body names finalizes pinning before serializing bytes
+    /// and calling `mark_saved`, leaving the session clean and `document.close` unblocked (#29330).
+    #[test]
+    fn file_save_pins_before_writing_and_leaves_document_clean() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-file-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+        assert!(s.doc.features[0].body_names.is_empty());
+
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        assert!(!s.is_dirty(), "session must be clean right after file.save_as");
+        assert!(!s.doc.features[0].body_names.is_empty(), "body_names must be pinned during save");
+
+        let first_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(first_disk.features[0].body_names, s.doc.features[0].body_names);
+
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!s.is_dirty(), "session must stay clean after second save");
+        let second_disk = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(second_disk, first_disk, "second save must write the same document");
+
+        s.execute("document.close", &json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Adopting a background save keeps the live session clean when no concurrent edit occurred
+    /// (adopting save-time normalizations), while still keeping concurrent edits dirty (#29330).
+    #[test]
+    fn adopt_save_keeps_session_clean_after_save_time_pinning_and_preserves_concurrent_edits() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-adopt-save-pins-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("adopted.sc").to_string_lossy().to_string();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        {
+            let doc = s.doc_mut();
+            doc.features[0].body_names.clear();
+            doc.reserved_body_names.clear();
+        }
+
+        let mut copy = s.scratch();
+        copy.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.adopt_save(&copy);
+        assert!(!s.is_dirty(), "adopt_save must leave session clean after save-time normalization");
+        assert_eq!(s.doc.features[0].body_names, copy.doc.features[0].body_names);
+
+        let mut copy2 = s.scratch();
+        copy2.path.clone_from(&s.path);
+        copy2.execute("file.save", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
+        s.adopt_save(&copy2);
+        assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design another build saved, opened again once this build kept its model (#29815): the
+    /// open takes the kept model and leaves the file's stale cache unread, since it would use it
+    /// for nothing, in a script, a window and the stepped open alike; the design opens as the
+    /// first open left it. An open that does not take the kept model (another check mode) reads
+    /// the stale cache and compares its rebuild with it, as before.
+    #[test]
+    fn a_reopen_taking_the_kept_model_leaves_the_stale_cache_unread() {
+        use solidcraft_kernel::Validation;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 50, "operation": "join"})).unwrap();
+        let path = with_stale_model(dir.path(), "another-build.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+        let open = |mut opened: Session, validation| {
+            opened.set_validation(validation);
+            STALE_READS.with(|n| n.set(0));
+            let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+            (opened, reply, STALE_READS.with(|n| n.get()))
+        };
+        let (first, first_reply, read) = open(Session::default(), Validation::default());
+        assert_eq!((first.model.recomputed > 0, read), (true, 1), "the first open rebuilds and compares with the stale cache");
+        let (again, reply, read) = open(Session::default(), Validation::default());
+        assert_eq!((again.model.recomputed, read), (0, 0), "the kept model is taken, the stale cache left unread");
+        assert_eq!((reply, volumes(&again)), (first_reply.clone(), volumes(&first)));
+        let window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let (window, reply, read) = open(window, Validation::default());
+        assert_eq!((window.model.recomputed, read, window.rechecking()), (0, 0, false));
+        assert_eq!((reply, volumes(&window)), (first_reply, volumes(&first)));
+        STALE_READS.with(|n| n.set(0));
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), Validation::default()).unwrap().unwrap();
+        assert!(steps.take_provisional().is_none());
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        assert_eq!((stepped.model.recomputed, STALE_READS.with(|n| n.get())), (0, 0));
+        assert_eq!(volumes(&stepped), volumes(&first));
+        let (other, _, read) = open(Session::default(), Validation::Off);
+        assert_eq!((other.model.recomputed > 0, read), (true, 1), "a kept model not taken: the stale cache is read and compared");
+        assert_eq!(volumes(&other), volumes(&first));
+    }
+
+    /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
+    /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
+    /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
+    /// axis meets the cut face. Opening it beside a window says the body came out differently and
+    /// keeps the saved one, instead of showing the 0.62.0 hole until an edit rebuilds it with
+    /// nothing said. Holes with a To Object rebuild once (a salt in their fingerprint), so a
+    /// file from a build whose kernel result numbers are this one's says so too.
+    #[test]
+    fn a_hole_to_a_split_cut_face_saved_by_0_62_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-to-split-cut-face-0.62.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    }
+
+    /// #31414: `pattern-named-body-fillet-0.62.0.sc`, saved by the 0.62.0 release with its model:
+    /// `Other` and `Block` touch at `x = 20`, `Blend1` fillets that shared edge with
+    /// `body: "Block"`, and `Pattern1` copies `Other`, `Block`, and `Blend1`. 0.62.0 rounded the
+    /// copied `Other` (`Body1`) and left the copied `Block` (`Body2`) sharp; this version rounds
+    /// `Body2` (`Block`'s copy) and leaves `Body1` sharp. Opening it beside a window shows the
+    /// saved bodies at once, says they came out differently and keeps the saved ones, and Undo
+    /// shows the rebuilt bodies. The `"pattern-named-body-copies-31414"` salt in `chain_fingerprint`
+    /// ensures patterns/mirrors of named-body edits also rebuild when kernel result numbers match.
+    #[test]
+    fn a_pattern_of_named_body_fillet_saved_by_0_62_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-named-body-fillet-0.62.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+
+        let round = 40.0 * (4.0 - std::f64::consts::PI);
+        let vol = |s: &Session, name: &str| volumes(s).into_iter().find(|(n, _)| n == name).unwrap().1;
+        assert!((vol(&opened, "Body1") - (16000.0 - round)).abs() < 1e-3, "kept 0.62.0 Body1");
+        assert!((vol(&opened, "Body2") - 8000.0).abs() < 1e-3, "kept 0.62.0 Body2");
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((vol(&opened, "Body1") - 16000.0).abs() < 1e-3, "rebuilt Body1");
+        assert!((vol(&opened, "Body2") - (8000.0 - round)).abs() < 1e-3, "rebuilt Body2");
     }
 }

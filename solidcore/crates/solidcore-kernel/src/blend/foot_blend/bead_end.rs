@@ -7,13 +7,13 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::EFF_ZERO_RAD;
+use crate::math::{EFF_ZERO, EFF_ZERO_RAD};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId};
 
 /// The operation a weld bead's failures name.
 pub const OP: &str = "blend::weld_bead";
@@ -58,6 +58,161 @@ pub fn dropped(
 ///
 /// Those of the classification and of the copy.
 pub fn face_holds(k: &Kernel, target: &mut Brep, face: FaceId, uv: Point2) -> Result<bool> {
+    holds_against(k, target, face, uv, None)
+}
+
+/// [`face_holds`] with the face's holes ignored ([`hole_loops`]): a toe over a hole is on the
+/// face (#24180 W19 item 2), a toe past the face's outer loop or inside a boss is not.
+///
+/// # Errors
+///
+/// Those of [`hole_loops`] and [`face_holds`].
+pub fn face_holds_over_holes(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+) -> Result<bool> {
+    let holes = hole_loops(k, target, face)?;
+    face_holds_except(k, target, face, uv, &holes)
+}
+
+/// [`face_holds`] with the loops `holes` of `face` left out of the classification (the face's
+/// [`hole_loops`], found once by a caller that classifies many points); with none, exactly
+/// [`face_holds`].
+///
+/// # Errors
+///
+/// Those of the topology and of [`face_holds`].
+pub fn face_holds_except(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+    holes: &[LoopId],
+) -> Result<bool> {
+    if holes.is_empty() {
+        return holds_against(k, target, face, uv, None);
+    }
+    let kept: Vec<LoopId> = crate::topology::face::p2::loops(target, face, false, None)?
+        .into_iter()
+        .filter(|l| !holes.contains(l))
+        .collect();
+    holds_against(k, target, face, uv, Some(&kept))
+}
+
+/// The loops of `face` that are holes (#24180 W19 item 2): not its outer loop, measured the
+/// way a hole is (clockwise in the face, `compute_loop_orientation` opposite: inside the outer
+/// loop and not round the surface's period, which reads as unknown), and every rim edge proved
+/// convex all along, the material falling away from the face ([`rim_falls_away`]): a hole
+/// through the part, a blind hole or a pocket. A loop with a rim edge that rises anywhere (a
+/// boss or stud standing on the face) is not one, nor is a loop whose orientation is not read
+/// or one rim edge of which is not proved either way (neither of its faces planar, a piece left
+/// undecided, or a reading refused or not ported): it stays in the face's normal check, as
+/// before holes were told. The orientation and convexity are read on an exact copy of `b`, which
+/// is left as it came in.
+///
+/// # Errors
+///
+/// Those of the topology and of the copy; a cancelled reading.
+pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>> {
+    use crate::topology::face::p3::compute_loop_orientation;
+    use crate::topology::loopuse::{is_outer_loop, loop_edgeuses};
+    let mut inner = Vec::new();
+    for l in crate::topology::face::p2::loops(b, face, false, None)? {
+        if !is_outer_loop(b, l)? {
+            let rim = loop_edgeuses(b, l)?;
+            if !rim.is_empty() {
+                inner.push((l, rim));
+            }
+        }
+    }
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    b.with_rollback_untouched(
+        |copy| {
+            let mut holes = Vec::new();
+            'loops: for (l, rim) in inner {
+                match compute_loop_orientation(k, copy, face, l, None, false) {
+                    Ok(OrientType::Opposite) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    // another orientation, or one not read: not a hole
+                    Ok(_) | Err(_) => continue,
+                }
+                for eu in rim {
+                    match rim_falls_away(k, copy, eu) {
+                        Ok(Some(true)) => {}
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // a rim edge rising somewhere (a boss), one not proved either way, or
+                        // one not read: not a hole
+                        Ok(_) | Err(_) => continue 'loops,
+                    }
+                }
+                holes.push(l);
+            }
+            Ok(holes)
+        },
+        |_| false,
+    )
+}
+
+/// Whether rim edge use `eu` of a face is convex all along its interval, the material of its
+/// radial partner's face (the wall) falling away from the face: proved, not sampled, where one
+/// of the two faces is planar. Then [`side_along`](crate::query::tangent_edge::side_along) bounds
+/// the other face's binormal over the whole edge against the planar face's outward normal (a
+/// convex edge's binormal into either face points away from the other face's outer side):
+/// `Some(true)` where its part along that normal stays under [`RIM_FALLS`] all along,
+/// `Some(false)` where it is proved to rise past it somewhere (a boss), `None` where neither face
+/// is planar or a piece is left undecided.
+///
+/// # Errors
+///
+/// Those of the topology, the evaluations and `side_along`; a cancelled reading.
+fn rim_falls_away(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Option<bool>> {
+    use crate::query::tangent_edge::{side_along, SideAlong};
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    let (Some(wall), Some(e)) = (eu1::radial(b, eu)?, eu1::edge(b, eu)?) else {
+        return Ok(None);
+    };
+    let middle = b.edge(e)?.interval.evaluate(0.5);
+    for (flat, other) in [(eu, wall), (wall, eu)] {
+        let Some(face) = eu1::face(b, flat)? else {
+            continue;
+        };
+        let planar = match crate::topology::face::p2::surface(b, face)? {
+            Some(surface) => surface.is_planar(k, EFF_ZERO)?.is_planar,
+            None => false,
+        };
+        if !planar {
+            continue;
+        }
+        let normal =
+            evaluate_binormal_step_off(k, b, flat, middle, 0.0, &StepOffOptions::default())?
+                .face_normal;
+        return Ok(match side_along(k, b, other, normal, RIM_FALLS)? {
+            SideAlong::Within => Some(true),
+            SideAlong::RunsOn { .. } => Some(false),
+            SideAlong::Undecided { .. } => None,
+        });
+    }
+    Ok(None)
+}
+
+/// The part along the planar face's outward normal that a rim edge's other face's binormal must
+/// stay under all along for [`rim_falls_away`] to prove it convex: the faces meet at least a
+/// thousandth of a degree past flat. The bound's margin, not a tolerance on the geometry.
+const RIM_FALLS: f64 = -2e-5;
+
+/// [`face_holds`]' classification of `uv` on `face`, against `loops` of the face only when
+/// given (the others ignored), else against all of them.
+fn holds_against(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    uv: Point2,
+    loops: Option<&[LoopId]>,
+) -> Result<bool> {
     use crate::intersect::point_class::{PointClassType as C, PointClassification};
     use crate::query::face::p2::{point_classify, point_classify_prepared, PointClassifyOptions};
     let tolerance = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT);
@@ -65,6 +220,8 @@ pub fn face_holds(k: &Kernel, target: &mut Brep, face: FaceId, uv: Point2) -> Re
     let options = || PointClassifyOptions {
         src_zone_tol_3d: zone,
         use_uv_classification: true,
+        tgt_loops_only: loops.is_some(),
+        tgt_loops: loops,
         ..PointClassifyOptions::default()
     };
     let mut classification = PointClassification::new(tolerance);
@@ -205,15 +362,39 @@ pub fn reach_box(points: &[Point3], grow: f64) -> crate::geom::extent3d::Extent3
     )
 }
 
+/// Faces, each with its holes ([`with_holes`]), as [`held_on_any`] reads them.
+pub type FacesWithHoles = Vec<(FaceId, Vec<LoopId>)>;
+
+/// `faces` of `target`, each with its holes ([`hole_loops`]): read once, for [`held_on_any`] to
+/// ask at every point.
+///
+/// # Errors
+///
+/// Those of the holes' reading.
+pub fn with_holes(k: &Kernel, target: &mut Brep, faces: &[FaceId]) -> Result<FacesWithHoles> {
+    faces
+        .iter()
+        .map(|&f| Ok((f, hole_loops(k, target, f)?)))
+        .collect()
+}
+
 /// Whether the point `p` lies on one of `faces` of `target`, boundary included: dropped onto
-/// each face's surface, within that face's tolerance of it, and classified on the face
-/// ([`face_holds`]). `target` is left as it came in.
+/// each face's surface, within that face's tolerance of it, and classified on the face with its
+/// holes (read beside it, [`with_holes`]) left out ([`face_holds_except`]), as the face a toe
+/// starts on is read: a toe over a hole of a face it runs on onto past a split is on that face
+/// (#24180 W19 item 2). `target` is left as it came in.
 ///
 /// # Errors
 ///
 /// Those of the drop, the evaluation and the classification.
-pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -> Result<bool> {
-    for &g in faces {
+pub fn held_on_any(
+    k: &Kernel,
+    target: &mut Brep,
+    faces: &[(FaceId, Vec<LoopId>)],
+    p: Point3,
+) -> Result<bool> {
+    for (g, holes) in faces {
+        let g = *g;
         let Some(surface) = crate::topology::face::p2::surface(target, g)?.cloned() else {
             continue;
         };
@@ -224,7 +405,7 @@ pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -
         if surface.evaluate_point(k, uv)?.distance(p) > target.face(g)?.tolerance {
             continue;
         }
-        if face_holds(k, target, g, uv)? {
+        if face_holds_except(k, target, g, uv, holes)? {
             return Ok(true);
         }
     }

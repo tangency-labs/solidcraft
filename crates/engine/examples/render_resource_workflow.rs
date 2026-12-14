@@ -12,6 +12,7 @@ fn require(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {
     if condition { Ok(()) } else { Err(message.into()) }
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).map(PathBuf::from).ok_or("usage: render_resource_workflow NEW_OUTPUT_DIRECTORY")?;
     fs::create_dir(&output)?;
     let mut session = Session::default();

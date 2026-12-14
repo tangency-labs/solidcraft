@@ -7,7 +7,9 @@
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
+use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+};
 use solidcore_record::projection::PlanarSpline;
 
 use crate::Backend;
@@ -17,6 +19,16 @@ use crate::Backend;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct CurveRefused(pub String);
+
+/// One chain of [`Curves::join_bezier_chains`]: its pieces in order, each the index of a given
+/// piece and whether it runs backwards, and the one spline they join into or why they do not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierChain {
+    /// The pieces in the order they run, each with whether it runs backwards.
+    pub pieces: Vec<(usize, bool)>,
+    /// The pieces joined as [`Curves::join_bezier_pieces`] joins them.
+    pub curve: Result<Curve, CurveRefused>,
+}
 
 /// A rational B-spline borrowed for a continuous gap query.
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +154,16 @@ pub trait Curves: Backend {
     fn plane_section(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<PlaneSection, CurveRefused>;
     /// The point of `curve` nearest `p`, within `tolerance`; `None` where the solve finds none.
     fn closest_point(&self, curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>, CurveRefused>;
+    /// The closest points of `ellipse` (an ellipse or circle record) over `range` of its
+    /// parameter and `target`, with whether they are proved closest and how much lower the true
+    /// distance could be. The search asks `cancelled` as it goes.
+    fn ellipse_closest(
+        &self,
+        ellipse: &Curve,
+        range: [f64; 2],
+        target: &EllipseTarget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EllipseClosest, CurveRefused>;
     /// The isolated points where `curve` over `interval` crosses `plane`.
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `a` and `b` cross within `tolerance`, in space or as seen `along` a direction.
@@ -160,6 +182,9 @@ pub trait Curves: Backend {
     /// circle's angles, a line's fraction). `None` where the two forms cannot be matched.
     fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]>;
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused>;
+    /// Exact length of the whole ellipse about `center` in the plane of unit `normal`, its major
+    /// axis running to `major_end` and its minor radius `minor_radius`.
+    fn ellipse_length_in_plane(&self, center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused>;
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
@@ -202,6 +227,14 @@ pub trait Curves: Backend {
     /// homogeneous ones) add up to at most `tolerance`. On its own knots, so only
     /// joints the curve crosses with one derivative in its own parameter lose copies.
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused>;
+    /// Loose planar Bézier `pieces` of one degree (each its control points, in any order, any
+    /// of them backwards) sorted into the chains that run on smoothly, and each chain joined as
+    /// [`Curves::join_bezier_pieces`] joins it. A piece follows another where one of its ends
+    /// lies within `tolerance` of the other's end and leaves it the way the other arrives (within
+    /// about a microradian), so a chain never turns a corner. The pieces one curve was cut into
+    /// (a profile split into faces, a sketch spline kept as its spans) come back as that curve,
+    /// with as few control points as its smoothness allows; every piece is in one chain.
+    fn join_bezier_chains(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain>;
     /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
     /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
     /// along `end`, where given), with the certified bound of how far it is from `curve`.

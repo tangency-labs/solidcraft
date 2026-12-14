@@ -288,6 +288,19 @@ pub trait DisplayPlan: Send + Sync + std::fmt::Debug {
     fn vertex_count(&self) -> usize {
         self.faces().iter().map(|f| f.uv.len()).sum()
     }
+    /// Which of the body's `faces` faces have triangles in the plan's mesh, without
+    /// evaluating it.
+    fn faces_with_triangles(&self, faces: usize) -> Vec<bool> {
+        let mut has = vec![false; faces];
+        for f in self.faces() {
+            if f.triangles.iter().any(|t| f.has_nodes(t))
+                && let Some(h) = has.get_mut(f.face as usize)
+            {
+                *h = true;
+            }
+        }
+        has
+    }
 }
 
 #[cfg(test)]

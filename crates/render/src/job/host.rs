@@ -580,6 +580,11 @@ pub struct JobStatus {
     pub preview: Option<PreviewInfo>,
     pub textures: Option<super::textures::TextureSummary>,
     pub options: JobOptions,
+    /// Whether [`JobStatus::options`] are the job's own. A job the host renders itself (a CPU
+    /// ray-traced or raster image) takes no job options, so `options` holds only the defaults
+    /// of a registered executor's options (the GPU path tracer's), which the job never uses.
+    #[serde(skip)]
+    pub options_apply: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<JobEnvironmentInfo>,
     pub job: JobId,
@@ -609,6 +614,8 @@ struct Record {
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
+    /// [`JobStatus::options_apply`].
+    options_apply: bool,
     environment: Option<JobEnvironmentInfo>,
     id: JobId,
     scene_generation: u64,
@@ -681,6 +688,7 @@ impl JobHandle {
             preview: data.preview.as_ref().map(|preview| preview.info.clone()),
             textures: self.0.textures.clone(),
             options: self.0.options()?,
+            options_apply: self.0.options_apply,
             environment: self.0.environment.clone(),
             job: self.0.id,
             scene_generation: self.0.scene_generation,
@@ -1171,7 +1179,51 @@ fn validate_denoise_mask(bytes: &Vec<u8>, request: &ImageRequest, scale: u32, re
     Ok(())
 }
 
+// Keep the same bounded checkpoint accounting for sparse or dense producer
+// schedules. No skipping is accepted unless an executor declared exact passes.
+fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
+    match sparse {
+        None => Ok(target.saturating_sub(1).min(2)),
+        Some([a, b]) if a > 0 && a < target && (b == 0 || (b > a && b < target)) => Ok(1 + u32::from(b != 0)),
+        Some(_) => Err(JobError::new(ErrorCode::InvalidRequest, "invalid sparse checkpoint schedule")),
+    }
+}
+
+fn checkpoint_encoded_limit(max_pixels: Option<u64>, final_limit: u64) -> u64 {
+    max_pixels.map_or(final_limit, |pixels| final_limit.min(pixels.saturating_mul(8).saturating_add(65_536)))
+}
+
+fn checkpoint_dimensions(png: &[u8], final_size: [u32; 2], max_pixels: u64) -> Result<[u32; 2]> {
+    let Some([137, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', w0, w1, w2, w3, h0, h1, h2, h3]) = png.first_chunk::<24>()
+    else {
+        return Err(JobError::new(ErrorCode::Internal, "invalid registered checkpoint PNG header"));
+    };
+    let dimensions = [u32::from_be_bytes([*w0, *w1, *w2, *w3]), u32::from_be_bytes([*h0, *h1, *h2, *h3])];
+    if dimensions.contains(&0)
+        || dimensions[0] > final_size[0]
+        || dimensions[1] > final_size[1]
+        || u64::from(dimensions[0]) * u64::from(dimensions[1]) > max_pixels
+    {
+        return Err(JobError::new(ErrorCode::LimitExceeded, "registered checkpoint exceeds its admitted raster"));
+    }
+    Ok(dimensions)
+}
+
+#[cfg(test)]
+#[test]
+fn registered_checkpoint_declares_actual_bounded_dimensions() {
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..]);
+    png.extend_from_slice(&240_u32.to_be_bytes());
+    png.extend_from_slice(&135_u32.to_be_bytes());
+    assert_eq!(checkpoint_dimensions(&png, [3840, 2160], 32_768).unwrap(), [240, 135]);
+    assert!(checkpoint_dimensions(&png, [239, 2160], 32_768).is_err());
+    assert!(checkpoint_dimensions(&png, [3840, 2160], 32_399).is_err());
+    assert!(checkpoint_dimensions(b"not a PNG", [3840, 2160], 32_768).is_err());
+    assert_eq!(checkpoint_encoded_limit(Some(32_768), 33_243_136), 327_680);
+}
+
 struct Running {
+    preview_max_pixels: Option<u64>,
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
     pending_png: Option<PendingPng>,
@@ -1180,6 +1232,7 @@ struct Running {
     next_preview_sequence: u32,
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
+    sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
@@ -1385,13 +1438,15 @@ impl Running {
         } else {
             0
         };
+        let sparse_checkpoint_passes =
+            if work.regrade.is_none() { work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options)) } else { None };
+        let preview_max_pixels = work.executor.as_ref().and_then(|executor| executor.preview_max_pixels());
         let checkpoints = (|| {
-            let slots = checkpoint_target.saturating_sub(1).min(2);
+            let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
-            let slot_bytes = work
-                .encoded_limit
+            let slot_bytes = checkpoint_encoded_limit(preview_max_pixels, work.encoded_limit)
                 .checked_add(FRAME_METADATA_BYTES)
                 .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint slot overflow"))?;
             CheckpointCredits::new(&mut work.reservation, slot_bytes, slots).map(Some)
@@ -1445,6 +1500,8 @@ impl Running {
                 next_preview_sequence: 1,
                 next_checkpoint_pass: 1,
                 checkpoint_target,
+                sparse_checkpoint_passes,
+                preview_max_pixels,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1548,13 +1605,18 @@ impl Running {
         }
         let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
+        let final_size = [self.handle.0.request.width, self.handle.0.request.height];
+        let [width, height] = match (preview_samples, self.preview_max_pixels) {
+            (Some(_), Some(max_pixels)) => checkpoint_dimensions(&png, final_size, max_pixels)?,
+            _ => final_size,
+        };
         let info = FrameInfo {
             job: self.handle.0.id,
             scene_generation: self.handle.0.scene_generation,
             backend: self.handle.0.resolved.backend.clone(),
             executor: self.handle.0.resolved.executor.clone(),
-            width: self.handle.0.request.width,
-            height: self.handle.0.request.height,
+            width,
+            height,
             encoding: ColourEncoding::Srgb,
             alpha: AlphaConvention::Straight,
             png_bytes: png.len() as u64,
@@ -1585,7 +1647,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
+                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            } else {
+                Some(self.next_checkpoint_pass)
+            };
             if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
@@ -2166,10 +2232,9 @@ impl ImageHost {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
                 }
-                let slots = samples.saturating_sub(1).min(2);
+                let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
-                    let previews = admission
-                        .encoded_limit
+                    let previews = checkpoint_encoded_limit(executor.preview_max_pixels(), admission.encoded_limit)
                         .checked_add(FRAME_METADATA_BYTES)
                         .and_then(|bytes| bytes.checked_mul(u64::from(slots)))
                         .and_then(|bytes| bytes.checked_add(FRAME_METADATA_BYTES))
@@ -2664,6 +2729,9 @@ impl ImageHost {
             presentation: None,
             textures,
             options: retained_options,
+            // A registered executor runs the job with these options; the host's own CPU path
+            // refuses any but the defaults.
+            options_apply: self.0.executor.is_some(),
             environment: environment_info,
             _request_reservation: request_reservation,
             id,
@@ -2804,6 +2872,8 @@ impl ImageHost {
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
+            // The presentation it regrades with.
+            options_apply: true,
             environment: None,
             _request_reservation: option_reservation,
             id,
