@@ -127,7 +127,7 @@ pub fn same_natural_side(su: [f64; 3], sv: [f64; 3], tu: [f64; 3], tv: [f64; 3])
 /// A pcurve of `curve` (a spline or line record, over `interval` of its parameter) on `surface` (a
 /// spline record, over `domain`, in its own parameters) whose every point is proved within
 /// `tol` of the curve's point at the same parameter
-/// ([`solidcore::nurbs::certificate::proved_pcurve`]): a degree-1 spline from the interval's
+/// ([`solidcore::query::proved_pcurve::proved_pcurve`]): a degree-1 spline from the interval's
 /// start to its end. `None` where that is not proved, for a surface that is no spline, or for
 /// a curve that is neither a spline nor a line.
 ///
@@ -143,7 +143,7 @@ pub fn proved_pcurve(
     let s = solidcore_convert::surface(surface).map_err(|e| Error::Record(e.to_string()))?;
     let c = solidcore_convert::curve(curve).map_err(|e| Error::Record(e.to_string()))?;
     let made = run_on("proved_pcurve", &[], |k| {
-        solidcore::nurbs::certificate::proved_pcurve(k, &s, domain, &c, interval, tol)
+        solidcore::query::proved_pcurve::proved_pcurve(k, &s, domain, &c, interval, tol)
     })?;
     Ok(made.map(|(knots, points)| Curve2::Spline { knots, points }))
 }
