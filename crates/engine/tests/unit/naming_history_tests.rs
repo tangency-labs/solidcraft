@@ -2772,6 +2772,52 @@ fn an_extrude_that_does_not_start_on_its_face_or_makes_a_new_body_pushes_no_face
     }
 }
 
+/// #32693: a round on a pocket's four upright corner edges, picked at their middles. The plate
+/// made 2 mm thicker lifts the pocket, so each pick then lies at the lower end of its edge, where
+/// the pocket's floor edges meet it; the boss made 2 mm shorter after that puts the body's box
+/// back where it was when the picks were made. With the box unchanged the picks were taken as
+/// they stood, and two of the four rounds went to floor edges, with no warning. The named edges
+/// are rounded, as in a part built at those sizes from the start:
+/// 120 · 80 · 10 + π · 15² · 13 − 4 · (20 · 30 − (4 − π) · 3²) = 93744 + 2889π mm³.
+#[test]
+fn a_round_stays_on_its_named_edges_when_two_edits_leave_the_bodys_box_as_it_was() {
+    let build = |t: f64, h: f64, pick_z: f64| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": format!("{t} mm")}));
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": format!("{h} mm")}));
+        run(&mut s, "solid.box", json!({"corner": [-60, -40, 0], "length": 120, "width": 80, "height": "T", "body_name": "Mount", "name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 15, "height": "H", "base": [0, 0, "T"], "axis": "Z", "operation": "join", "name": "Boss"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-50, -15, "T - 4 mm"], "length": 20, "width": 30, "height": 4, "operation": "cut", "name": "Pocket"}),
+        );
+        let edges: Vec<[f64; 3]> = [(-50.0, -15.0), (-50.0, 15.0), (-30.0, -15.0), (-30.0, 15.0)].iter().map(|(x, y)| [*x, *y, pick_z]).collect();
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3, "name": "PocketCorners"}));
+        s
+    };
+    let volume = |s: &Session| {
+        let state = s.world_state().unwrap();
+        solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
+    };
+    let want = 93744.0 + 2889.0 * std::f64::consts::PI;
+    let fresh = build(10.0, 13.0, 8.0);
+    assert!((volume(&fresh) - want).abs() < 1e-6 * want, "built at these sizes: {}", volume(&fresh));
+    for order in [["T", "H"], ["H", "T"]] {
+        let mut s = build(8.0, 15.0, 6.0);
+        for name in order {
+            change(&mut s, name, if name == "T" { "10 mm" } else { "13 mm" });
+        }
+        assert_eq!(error(&s, "PocketCorners"), None, "{order:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{order:?}: {got}, want {want}");
+        // No round on a floor edge: the floor still meets each wall along a sharp edge.
+        let rounds: Vec<String> = names(&s, "Mount").into_iter().map(|(name, _)| name).filter(|name| name.contains("blend(")).collect();
+        assert_eq!(rounds.len(), 4, "{order:?}: {rounds:?}");
+        assert!(rounds.iter().all(|name| !name.contains("bottom")), "{order:?}: {rounds:?}");
+    }
+}
+
 /// One piece of a split face pushed: the name its sketch found it by finds the other piece too,
 /// so no one face of the body before is the pushed one, and the other piece still has the face's
 /// name afterwards. The face the push left answers only to its own name, as on main: by the
