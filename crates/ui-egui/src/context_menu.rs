@@ -3904,7 +3904,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
-        Target::ExplodedViews => !doc.assembly.exploded.is_empty(),
+        Target::ExplodedViews => !doc.assembly.exploded.is_empty() || !app.session.exploded.is_empty(),
         Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),

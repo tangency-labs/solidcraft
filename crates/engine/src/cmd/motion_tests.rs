@@ -1189,10 +1189,6 @@ fn exploded_views_show_without_changing_the_design() {
     run(&mut s, "explode.show", json!({"view": "Hand"}));
     run(&mut s, "explode.delete", json!({"view": "Hand"}));
     assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "a deleted view is not shown");
-    // ... and its parts are back where the design places them.
-    let z = run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
-    assert!(z.abs() < 1e-6, "{z}");
-    assert!(s.pending_moves.is_empty() && s.exploded.is_empty());
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves

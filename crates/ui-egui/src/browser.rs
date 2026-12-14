@@ -3193,10 +3193,10 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
 /// The Exploded Views folder (#26898): an Assembled row and a row per exploded view of the
 /// design, the one shown marked. A click on a row's mark, or a double-click on the row, shows that
 /// view (Assembled shows the design's own placements). A shown view stays until another row is
-/// picked. Drawn only while the design has an exploded view, so designs without any look as they
-/// did.
+/// picked. Drawn only while the design has an exploded view, or a deleted view's placements are
+/// still shown (so Assembled can put the parts back), so designs without any look as they did.
 fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    if app.session.doc.assembly.exploded.is_empty() {
+    if app.session.doc.assembly.exploded.is_empty() && app.session.exploded.is_empty() {
         return;
     }
     let key = "explodedviews";
@@ -3216,6 +3216,9 @@ fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
         return;
     }
     let shown = solidcraft_engine::shown_exploded_view(&app.session);
+    // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
+    // once the parts are back where the design places them.
+    let apart = !app.session.exploded.is_empty();
     let hint = solidcraft_ui_text::tr("ui.exploded_views_show");
     let r = node_row(
         rows,
@@ -3224,13 +3227,13 @@ fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
             depth: depth + 1,
             icon: "component",
             label: solidcraft_ui_text::tr("ui.exploded_views_assembled"),
-            radio: Some(shown.is_none()),
+            radio: Some(!apart),
             radio_hint: hint,
             ..Default::default()
         },
     );
     publish_radio(&r, "explodedview:assembled");
-    if (r.radio || r.double) && shown.is_some() {
+    if (r.radio || r.double) && apart {
         show_exploded_view(app, None);
     }
     if let Some(p) = r.secondary {
@@ -3279,10 +3282,10 @@ pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
 /// The menu of the Exploded Views folder (and its Assembled row): a new view, and back to the
 /// design's own placements while a view is shown.
 pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
-    let shown = solidcraft_engine::shown_exploded_view(&app.session).is_some();
+    let apart = !app.session.exploded.is_empty();
     vec![
         crate::context_menu::cmd(app, "explode.create", "Exploded View"),
-        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(shown),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart),
     ]
 }
 

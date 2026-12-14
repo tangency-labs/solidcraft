@@ -3445,8 +3445,9 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
 
 /// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A
 /// click on a row's mark shows that view and marks it; Assembled, or Collapse on the folder's
-/// menu, puts the parts back. Deleting the view shown puts them back too. A design without an
-/// exploded view has no folder.
+/// menu, puts the parts back. A view deleted while shown leaves its placements shown (#30315):
+/// then no row is marked and Assembled still puts the parts back. A design without an exploded
+/// view has no folder.
 #[test]
 fn exploded_views_folder_shows_switches_and_collapses_views() {
     use crate::context_menu::{self, Target};
@@ -3499,7 +3500,19 @@ fn exploded_views_folder_shows_switches_and_collapses_views() {
     let delete = item(&h, &Target::ExplodedView { id: up }, "explode.delete").expect("Delete");
     context_menu::run_item(&mut h.app, &delete, egui::Pos2::ZERO);
     h.settle();
-    assert_eq!(shown(&h), None, "deleting the view shown puts the parts back");
-    assert!(h.app.session.pending_moves.is_empty());
+    assert_eq!(shown(&h), None, "a deleted view is not shown");
     assert!(handle_at("row:Up").is_none() && handle_at("row:Apart").is_some());
+    assert!(!h.app.session.exploded.is_empty(), "its placements stay shown");
+    assert!(collapse(&h).is_some(), "Collapse is offered while they are");
+    pick(&mut h, "assembled");
+    assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "Assembled puts the parts back");
+    // With the last view deleted while shown, the folder stays until the parts are back.
+    pick(&mut h, &apart.to_string());
+    let delete = item(&h, &Target::ExplodedView { id: apart }, "explode.delete").expect("Delete");
+    context_menu::run_item(&mut h.app, &delete, egui::Pos2::ZERO);
+    h.settle();
+    assert!(handle_at("row:Exploded Views").is_some() && handle_at("row:Apart").is_none());
+    pick(&mut h, "assembled");
+    assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty());
+    assert!(handle_at("row:Exploded Views").is_none(), "no view and nothing apart: no folder");
 }

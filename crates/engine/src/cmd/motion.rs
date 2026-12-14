@@ -2521,15 +2521,7 @@ pub fn shown_exploded_view(s: &Session) -> Option<u64> {
 
 fn explode_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = view_index(s, p, "explode.delete")?;
-    let was_shown = s.doc.assembly.exploded.get(i).is_some_and(|v| shown_exploded_view(s) == Some(v.id));
     let v = s.doc_mut().assembly.exploded.remove(i);
-    // Deleting the view shown puts the parts back where the design places them (#26898): no view
-    // is left to say why they are apart.
-    if was_shown {
-        s.clear_pending_moves();
-        s.exploded.clear();
-        s.revision += 1;
-    }
     typed_reply("explode.delete", ExplodeDeleted { deleted: v.name, param_warnings: Vec::new() })
 }
 
