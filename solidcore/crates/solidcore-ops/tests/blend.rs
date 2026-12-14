@@ -23910,7 +23910,36 @@ fn a_short_picked_edge_with_a_pocket_round_never_rounds_its_neighbours() {
     let pocket = make_cylinder([0.18, 0.0, 9.8], 0.04, 1.0).unwrap();
     let expected = boolean(hand, pocket, BooleanOp::Subtract).unwrap().unwrap();
     let (v, e) = (volume(&one), volume(&expected));
-    assert!((v - e).abs() < 2e-4, "{v} vs {e}");
+    // One far span contains the 30°..75° sector, away from the pocket and the x=0 end.
+    // A radius-0.04 quarter-round fills area r²(1 - π/4); its radial coordinate is at
+    // least 0.2 - r. Thus even this sector alone adds at least
+    // (π/4)(0.2 - r)r²(1 - π/4) = 4.31e-5 mm³. Half that bound permits about five
+    // 3.81e-6 mm³ ULPs at the 50,000² * 10 mm³ plate volume, yet rejects a sharp far span.
+    let r = 0.04;
+    let far_span_min = (PI / 4.0) * (0.2 - r) * r * r * (1.0 - PI / 4.0);
+    let allowance = far_span_min / 2.0;
+    assert!((v - e).abs() < allowance, "{v} vs {e}");
+
+    // Reversing the picked edge's parameterisation must not change which spans run on.
+    let reversed = plate_with_pocket_and_short_chamfer_foot(true);
+    let pick = nearest_edge(&reversed, near_at);
+    solidcore_ops::session::with_body("reverse picked pocket edge", &reversed, |k, b| {
+        let edge_id = b.edge_list()[pick];
+        edge::reverse_orientation(k, b, edge_id)
+    })
+    .unwrap();
+    let reversed_pick = nearest_edge(&reversed, near_at);
+    blend(
+        &reversed,
+        Blend::Round,
+        &[reversed_pick],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    reversed.check_solid().unwrap();
+    assert!((volume(&reversed) - e).abs() < allowance);
 }
 
 /// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut
