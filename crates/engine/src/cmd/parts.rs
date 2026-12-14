@@ -3001,18 +3001,17 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
             .into_iter()
             .filter_map(|edge| query.edge_points(edge, 1e-3))
             .flatten()
-            .map(|(_, p)| (p - origin).dot(axis))
+            .map(|(_, p)| cad_geom::cylinder::station(p.into(), origin.into(), axis.into()))
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| (low.min(s), high.max(s)));
         if end <= start {
             return None;
         }
-        let u = axis.cross(if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y });
-        let u = u * (radius / u.len());
-        let v = axis.cross(u);
+        let radials = cad_geom::cylinder::quarter_radials(axis.into(), radius).map(Vec3::from);
+        let [u, ..] = radials;
         let middle = origin + axis * ((start + end) / 2.0);
         // A slot's end or a rounded corner goes only part of the way round, and a hole has air
         // inside its wall and material behind it (a boss the other way about).
-        if [u, v, u * -1.0, v * -1.0].into_iter().any(|r| body.body.point_lies_on_face(face, middle + r, tol).ok().flatten().is_none()) {
+        if radials.into_iter().any(|r| body.body.point_lies_on_face(face, middle + r, tol).ok().flatten().is_none()) {
             return None;
         }
         let at = |scale: f64| body.body.classify_point(middle + u * scale);
@@ -3022,7 +3021,7 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
         {
             return None;
         }
-        let along = (pick.point.0 - origin).dot(axis);
+        let along = cad_geom::cylinder::station(pick.point.0.into(), origin.into(), axis.into());
         let (end_at, outward) = [(start, axis * -1.0), (end, axis)]
             .into_iter()
             .filter(|(end_at, _)| matches!(body.body.classify_point(origin + axis * *end_at), Ok(solidcraft_kernel::PointClass::Outside)))
