@@ -2453,7 +2453,7 @@ fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
 
     click_paper(&mut h, 142.5, 183.0);
     assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark))], "the mark's arm, over the hole");
-    click_paper(&mut h, 136.0, 180.0);
+    click_paper(&mut h, 140.0, 180.0);
     assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark)), Some(CentreObject::Line(line))]);
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 150.0, 190.0);
@@ -2464,12 +2464,43 @@ fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
 
     click_paper(&mut h, 150.0, 185.0);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the plate's top edge");
-    click_paper(&mut h, 136.0, 180.0);
+    click_paper(&mut h, 140.0, 180.0);
     assert_eq!(picked_centres(&h.app), vec![None, Some(CentreObject::Line(line))], "the edge, then the centre line");
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 170.0, 182.0);
     let added = added_dimension(&mut h, &before);
     assert_eq!(added["text"], "10.00", "between the parallel edge and line: {added}");
+}
+/// On a centre line's own end, its point at a hole's centre and not where its overshoot ends, the
+/// Dimension tool picks that end, and the distance from it to a centre mark is placed from the line's
+/// end (#32487).
+#[test]
+fn dimension_tool_picks_a_centre_lines_own_end() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    // A centre line from the right hole's centre (143, 180), its end `a`, to the left one's (137, 180), `b`.
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    click_paper(&mut h, 137.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1))], "the line's end `b`, over the hole");
+    click_paper(&mut h, 142.5, 183.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1)), Some(CentreObject::Mark(mark))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 150.0, 190.0);
+    let added = added_dimension(&mut h, &before);
+    let ends = &added["record"]["kind"]["centres"];
+    assert_eq!(ends["a"]["line_end"], json!({"line": solidcraft_engine::doc::ids::encode(line), "end": 1}), "{added}");
+    assert_eq!(added["status"], "ok", "{added}");
 }
 
 /// The Dimension tool picks a pitch circle's radial line through a hole as that hole's radius, over

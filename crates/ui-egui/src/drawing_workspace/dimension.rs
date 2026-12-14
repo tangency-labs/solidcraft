@@ -88,6 +88,10 @@ impl CentrePicked {
                 CentreObject::Mark(id) => Some(json!({"mark": ids::encode(id)})),
                 CentreObject::Line(id) => Some(json!({"line": ids::encode(id)})),
                 CentreObject::Circle(id) => Some(json!({"circle": ids::encode(id)})),
+                CentreObject::LineEnd(id, end) => {
+                    let end = solidcraft_engine::doc::drawing::centre_line::ENDS.get(usize::from(end))?;
+                    Some(json!({"line_end": {"line": ids::encode(id), "end": end}}))
+                }
                 // A radius measures only an angle.
                 CentreObject::Radius(..) => None,
             },
@@ -107,7 +111,7 @@ impl CentrePicked {
             CentrePicked::Centre(hit) => match hit.object {
                 CentreObject::Line(id) => Some(json!({"line": ids::encode(id)})),
                 CentreObject::Radius(circle, hole) => Some(json!({"radius": {"circle": ids::encode(circle), "hole": hole}})),
-                CentreObject::Mark(_) | CentreObject::Circle(_) => None,
+                CentreObject::Mark(_) | CentreObject::Circle(_) | CentreObject::LineEnd(..) => None,
             },
             CentrePicked::Model(picked) if picked.is_outline() => None,
             CentrePicked::Model(picked) => matches!(picked.on_view(), Shape::Straight(_)).then(|| json!({"edge": picked.edge()})),

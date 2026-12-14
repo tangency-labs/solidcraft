@@ -685,6 +685,9 @@ pub enum CentreObject {
     /// A pitch circle's radial line through one of its holes: the circle, and the hole's number in
     /// the circle's list.
     Radius(u64, usize),
+    /// One of a centre line's own ends, its point and not where its overshoot ends: the line, and
+    /// the end's index in [`ENDS`](solidcraft_doc::drawing::centre_line::ENDS).
+    LineEnd(u64, u8),
 }
 
 /// A manual centre annotation of a view on a sheet ([`centre_at`]).
@@ -697,8 +700,8 @@ pub struct CentreHit {
     /// Its strokes as the sheet draws them, in paper millimetres from the sheet's lower-left corner:
     /// what a tool shades. A pitch circle's round ones, or a radius's own.
     pub path: Vec<Seg2>,
-    /// Its centre as the sheet draws it, on paper: a mark's, where its arms' lines cross, or a pitch
-    /// circle's. None for a line or a radius.
+    /// Its centre as the sheet draws it, on paper: a mark's, where its arms' lines cross, a pitch
+    /// circle's, or a line end's point. None for a line or a radius.
     pub centre: Option<Vec2>,
     /// How far its view is turned on its sheet, as `path` and `centre` are drawn ([`LineHit::turn`]).
     pub turn: crate::drawing_dimension_paper::Turn,
@@ -708,7 +711,8 @@ pub struct CentreHit {
 /// `band_mm`: of the strokes the sheet draws for its centre marks, centre lines and pitch circles,
 /// the nearest ([`nearest_stroke`]), as the sheet shows them now, drawing nothing
 /// ([`line_shown_at`]). A pitch circle's radial line through a hole is that hole's radius, not the
-/// circle, and an automatic mark has no record to name. What the Dimension tool weighs against the
+/// circle; within the band of a centre line's own end (its point, its overshoot taken off) the line
+/// is that end; and an automatic mark has no record to name. What the Dimension tool weighs against the
 /// model line there to dimension to one.
 pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
     // Asked as the pointer moves: a drawing with no manual centre annotation isn't looked at.
@@ -752,10 +756,25 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     if let (CentreObject::Circle(circle), Some(hole)) = (object, ray) {
         object = CentreObject::Radius(circle, hole);
     }
+    // A centre line's ends as drawn, each brought back by its own overshoot to its point: the nearer
+    // within the band is the end picked.
+    let mut end_point = None;
+    if let CentreObject::Line(line) = object
+        && let (Some(state), Some(record)) = (answer.centres.iter().find(|c| c.object == line), d.centre_line(line))
+    {
+        let point_of = |(end, past): (&CentreEnd, f64)| Some(end.end_mm + (end.from_mm - end.end_mm).normalized()? * past);
+        let near = state.ends.iter().zip(record.ends()).map(point_of).enumerate().filter_map(|(i, p)| Some((i, p?)));
+        if let Some((i, point)) = near.filter(|(_, p)| p.dist(point_mm) <= band_mm).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
+            && let Ok(end) = u8::try_from(i)
+        {
+            object = CentreObject::LineEnd(line, end);
+            end_point = Some(point);
+        }
+    }
     let shaded = |i: usize, item: &Item| match object {
         CentreObject::Circle(_) => round(item),
         CentreObject::Radius(..) => rays.get(i).copied().flatten() == ray,
-        CentreObject::Mark(_) | CentreObject::Line(_) => true,
+        CentreObject::Mark(_) | CentreObject::Line(_) | CentreObject::LineEnd(..) => true,
     };
     let path: Vec<Seg2> = group
         .items
@@ -781,6 +800,7 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
             let first = arms.first().copied();
             first.and_then(|first| arms.iter().find_map(|arm| cad_geom::line_pair::crossing(first, *arm, solidcraft_geom::LINEAR_TOL).ok()))
         }
+        CentreObject::LineEnd(..) => end_point,
         CentreObject::Line(_) | CentreObject::Radius(..) => None,
     };
     let turn = crate::drawing_dimension_paper::Turn::of(s.drawing_scenes.views.get(&view).map_or(0.0, |entry| entry.view.rotation));
