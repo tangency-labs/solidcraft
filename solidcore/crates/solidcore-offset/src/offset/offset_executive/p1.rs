@@ -3759,7 +3759,7 @@ impl OffsetExecutive {
                     };
                     let (from, to) = (end(0.0)?, end(1.0)?);
                     let tol = original.tolerance();
-                    if face::uv_line_collapses(
+                    if face::uv_line_at_pole(
                         kernel.kernel(),
                         original,
                         original_face_id,
