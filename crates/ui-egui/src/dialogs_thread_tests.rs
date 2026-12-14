@@ -1975,11 +1975,11 @@ fn tapped_hole_dialog() -> Harness {
 /// with the hole and shown again when it is edited; a hole made without it saves no such field.
 #[test]
 fn a_modelled_tapped_holes_dialog_takes_a_thread_clearance() {
-    let row = "dialog:row:thread_clearance";
+    let row = "dialog:row:ui.hole_thread_clearance";
     let mut h = tapped_hole_dialog();
     assert!(scenario::rect_of(row).is_none(), "a cosmetic thread cuts nothing a clearance could move");
     click(&mut h, &["dialog:Modeled"]);
-    assert!(shown("thread_clearance"), "a modelled tapped hole takes a clearance");
+    assert!(shown("ui.hole_thread_clearance"), "a modelled tapped hole takes a clearance");
     assert!(params(&h).get("thread_clearance").is_none(), "an empty row is left out");
     choose(&mut h, "Hole Tap Type", "Simple");
     assert!(scenario::rect_of(row).is_none(), "a simple hole has no thread");
