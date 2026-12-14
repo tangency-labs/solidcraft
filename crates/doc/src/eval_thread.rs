@@ -334,7 +334,7 @@ pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk)
 /// point, and without this the second part's thread went on the first part's body.
 pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     // The component's own bodies are searched first; the others only when none of its own has
-    // a face there (each body searched is tessellated).
+    // a face there (each body searched uses exact trimmed-face distances).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
     let search = |want_own: bool| -> Vec<(usize, kernel::CylinderFace)> {
         st.bodies
@@ -809,15 +809,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
             continue;
         }
         // Only faces on the same side of the cylinder (bore vs shaft) belong to the same thread.
-        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
+        let (_, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
         if material_inward != !cyl.internal {
             continue;
         }
-        // The piece's extent along its own axis, from its outline in its own chart.
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
-        }
+        // The kernel reads the B-rep boundary, including analytic extrema between vertices.
+        let extent = q.cylinder_axial_extent(f, body.tolerance())?;
+        let [a, b] = extent.range;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
         let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
         if x1 > x0 {

@@ -122,3 +122,15 @@ fn material_past_the_ends_of_a_shaft_face() {
     // Along the face itself the ring is the shaft's own material.
     assert!(crate::material_in_ring(&part, &c, 4.19, 4.99, (lo + 5.0, lo + 6.0)).unwrap());
 }
+
+/// Picking and measuring a thread face must not request any display tessellation.
+#[test]
+fn thread_face_query_does_not_tessellate() {
+    let body = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 4.0, 12.0).unwrap().keeping_meshes();
+    let before = body.cached_mesh_count();
+    let face = crate::cylinder_face_at(&body, Vec3::new(4.0, 0.0, 2.0)).unwrap();
+    assert_eq!(body.cached_mesh_count(), before);
+    // The circular rims of this cylinder are the planes z=0 and z=12.
+    assert_eq!(face.start, 0.0);
+    assert_eq!(face.end, 12.0);
+}

@@ -2462,10 +2462,12 @@ fn a_thread_runs_up_to_a_plane_or_a_point() {
     };
     let th = run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "up_to": {"origin": [0, 0, 12], "normal": [0, 0, 1]}, "from": [0, 0, 0]}));
     let (z0, z1) = z(&th);
-    assert!(z0.abs() < 1e-6 && (z1 - 12.0).abs() < 1e-6, "{th}");
+    // Axis z intersects the plane z=12 at 12; the cylinder starts at z=0.
+    assert_eq!((z0, z1), (0.0, 12.0), "{th}");
     let th = run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "extent": "up_to", "up_to": [4, 0, 5], "from": [0, 0, 20]}));
     let (z0, z1) = z(&th);
-    assert!((z0 - 5.0).abs() < 1e-6 && (z1 - 20.0).abs() < 1e-6, "{th}");
+    // Projecting (4,0,5) onto the z axis gives 5; the top rim is z=20.
+    assert_eq!((z0, z1), (5.0, 20.0), "{th}");
     // An extent that contradicts the values given is refused.
     let e = s.execute("solid.thread", &json!({"face": [4, 0, 10], "extent": "full", "length": 5})).err().map(|e| e.to_string());
     assert!(e.unwrap_or_default().contains("extent: full"));
@@ -5199,12 +5201,13 @@ fn placed_thread_up_to_xyz_object_maps_like_an_array() {
     let mut array_session = placed_shaft();
     let array = run(&mut array_session, "solid.thread", json!({"face": [4, 0, 102], "up_to": [4, 0, 108]}));
     let array_end = array["thread"]["end"].as_f64().unwrap();
-    assert!((array_end - 8.0).abs() < 1e-6, "array up_to end {array_end}, reply {array}");
+    // Translation puts local z=0 at world z=100: 108 - 100 = 8 exactly.
+    assert_eq!(array_end, 8.0, "{array}");
 
     let mut s = placed_shaft();
     let reply = run(&mut s, "solid.thread", json!({"face": [4, 0, 102], "up_to": {"x": 4, "y": 0, "z": 108}}));
     let end = reply["thread"]["end"].as_f64().unwrap();
-    assert!((end - 8.0).abs() < 1e-6, "xyz up_to end {end}, same as array {array_end}, reply {reply}");
+    assert_eq!(end, 8.0, "same as array {array_end}, reply {reply}");
 }
 
 /// `face: {point: [x, y, z]}` on a placed component finds the cylinder, as `face: [x, y, z]` does.
@@ -5276,7 +5279,8 @@ fn thread_end_with(place: Place, limit: impl Fn(&Session) -> Value, what: &str) 
     let reply = s.execute("solid.thread", &json!({"face": face, "up_to": up_to}));
     let reply = reply.unwrap_or_else(|e| panic!("{place:?} {what}: {e} (up_to {up_to})"));
     let end = reply["thread"]["end"].as_f64().expect("a thread end");
-    assert!((end - 8.0).abs() < 1e-6, "{place:?} {what}: thread end {end}, want 8 (up_to {up_to})");
+    // Rigid placement preserves projection: every supplied local point has axial coordinate 8.
+    assert_eq!(end, 8.0, "{place:?} {what} (up_to {up_to})");
 }
 
 /// an `up_to` point on the axis or off the surface of a placed shaft, in every form.
