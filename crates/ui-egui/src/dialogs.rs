@@ -8774,8 +8774,10 @@ pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
         ExtrudeStart::LastUsed => Some(p.extrude_last_distance.trim()),
         ExtrudeStart::Custom => Some(p.extrude_custom_distance.trim()),
     };
+    // A typed 0 is asked for: the distance is then dragged or typed in the window (#32393).
+    let zero = |text| p.extrude_start == ExtrudeStart::Custom && app.session.doc.eval(text, ValueKind::Length).is_ok_and(|v| v == 0.0);
     match wanted {
-        Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
+        Some(text) if usable_extrude_distance(app, text).is_some() || zero(text) => text.to_string(),
         _ => crate::length_input::default(&app.session.doc, "10"),
     }
 }

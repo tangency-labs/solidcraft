@@ -765,6 +765,8 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
     assert_eq!(opened(&h), "25 mm");
     h.call("ui.prefs", json!({"extrude_custom_distance": "nonsense"}));
     assert_eq!(opened(&h), "0.5 in", "a custom value that isn't a length gives the fixed 10 mm");
+    h.call("ui.prefs", json!({"extrude_custom_distance": "0 mm"}));
+    assert_eq!(opened(&h), "0 mm", "a typed zero opens the window at zero");
     h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": ""}));
     assert_eq!(opened(&h), "0.5 in", "no extrude applied yet");
     h.call("ui.prefs", json!({"extrude_last_distance": "7 mm"}));
@@ -777,6 +779,27 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
         crate::prefs::ExtrudeStart::Fixed
     );
     assert!(crate::prefs::set(&mut h.app, &json!({"extrude_start": "later"})).is_err(), "asked for by name, an unknown choice is refused");
+}
+
+/// A window opened at zero (#32393) makes no extrude of no thickness on OK.
+#[test]
+fn an_extrude_left_at_a_custom_zero_distance_is_not_made() {
+    let mut h = design("mm");
+    h.call("ui.prefs", json!({"extrude_start": "custom", "extrude_custom_distance": "0"}));
+    h.app.run("sketch.create", json!({"plane":"XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let features = h.app.session.doc.features.len();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.frames(3);
+    // The window stays open, as it does for a zero typed by hand.
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(h.app.session.doc.features.len(), features);
 }
 
 /// "Last used" remembers the distance of a new extrude applied from its dialog, not an edited
