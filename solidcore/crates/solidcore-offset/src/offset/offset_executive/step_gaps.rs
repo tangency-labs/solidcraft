@@ -3683,6 +3683,7 @@ impl OffsetExecutive {
         // between the flat chamfers, and an arc closes to a point on the cone and the floor
         let mut arcs: Vec<(EdgeId, [VertexId; 2])> = Vec::new();
         for f in bp1::faces(original, None)? {
+            kernel.check_cancelled(OP)?;
             let Some(mitre) = cone_mitre(kernel, original, b, f, &sheet_of, tol)? else {
                 continue;
             };
@@ -3885,6 +3886,7 @@ impl OffsetExecutive {
         }
         for f in bp1::faces(b, None)? {
             for e in face4::edges(b, f, None, false, None)? {
+                kernel.check_cancelled(OP)?;
                 let uses = edge::edgeuses(b, e, None, None)?;
                 let Some(&u) = uses.first() else {
                     continue;

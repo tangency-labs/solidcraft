@@ -4451,6 +4451,23 @@ pub(crate) fn moved_cone_past_its_apex(
     Ok(holds.then_some(moved))
 }
 
+/// Whether the point `h / w` is proved within `tolerance` of `at`, its rounding counted:
+/// `h - w at` (homogeneous, nothing divided) is off by at most `rounding.0` in each
+/// coordinate and `w` by at most `rounding.1`, so the distance is at most
+/// `(|h - w at| + 2 rounding.0) / (w - rounding.1)` (`√3 < 2`), grown by the roundings of
+/// this function.
+fn certified_within(h: Vec3, w: f64, at: Point3, rounding: (f64, f64), tolerance: f64) -> bool {
+    use crate::nurbs::math::gamma;
+
+    // (the products and differences of `h - w at`, two roundings each)
+    let term = |h: f64, at: f64| (h - w * at).abs() + gamma(2) * (h.abs() + (w * at).abs());
+    let off = Vec3::new(term(h.x, at.x), term(h.y, at.y), term(h.z, at.z)).length();
+    let far = (off + 2.0 * rounding.0) * (1.0 + gamma(16));
+    let room = tolerance * (w - rounding.1);
+    // (not a number refuses)
+    room.is_finite() && room > 0.0 && far <= room
+}
+
 /// The half of `domain` away from the end at which the cone net `form`, its generator one
 /// linear span with each sweep row's two weights equal ([`Cone::moved_parameter_gap`] holds
 /// only there), comes to `apex`: the end whose control points all lie within `tolerance` of
@@ -4476,12 +4493,26 @@ fn domain_past_apex(
 ) -> Result<Option<crate::geom::extent2d::Extent2d>> {
     use crate::boolean::topology_intersector::curved_strip::net_cut;
     use crate::geom::extent2d::Extent2d;
+    use crate::nurbs::math::gamma;
 
     let Some(cut) = net_cut(form, domain) else {
         return Ok(None);
     };
     let (n, m, _, _) = cut.array_sizes();
     let (sweep, last) = if swap_uv { (m, n) } else { (n, m) };
+    // how far the cut's points may lie from the exact cut's (as `implicit::off_surface_bound`)
+    let Some(net) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    let (Some(from), Some(to)) = (
+        implicit::net_size(net, apex),
+        implicit::net_size(&cut, apex),
+    ) else {
+        return Ok(None);
+    };
+    let (p, q) = cut.degrees();
+    let g = gamma(implicit::rounding_index(p, q));
+    let rounding = (g * from.0.max(to.0), g * from.1.max(to.1));
     let comes_to_apex = |end: usize| -> Result<bool> {
         for i in 0..=sweep {
             let c = if swap_uv {
@@ -4490,9 +4521,7 @@ fn domain_past_apex(
                 cut.cpt(i, end)?
             };
             let w = if cut.is_rational() { c.w } else { 1.0 };
-            let p = Vec3::new(c.x, c.y, c.z) * (1.0 / w);
-            let off = (p - apex).length();
-            if off.is_nan() || off > tolerance {
+            if !certified_within(Vec3::new(c.x, c.y, c.z), w, apex, rounding, tolerance) {
                 return Ok(false);
             }
         }
@@ -7370,6 +7399,37 @@ mod tests {
                 .is_none(),
             "the turned cone is taken as the moved one, {off} off it a quarter turn on"
         );
+    }
+
+    /// #32420 (review): the endpoint test at the apex counts its rounding. The point
+    /// `(1e-8, 7e-9, 3e-9) / 0.7071067811865476` lies farther from the origin than the
+    /// tolerance by less than its rounding, where the rounded distance equals the tolerance.
+    #[test]
+    fn a_point_past_the_tolerance_by_less_than_its_rounding_is_not_within_it() {
+        let (h, w) = (
+            Vec3::new(1e-8, 7e-9, 3e-9),
+            core::f64::consts::FRAC_1_SQRT_2,
+        );
+        let tolerance = 1.777_638_883_463_117_5e-8;
+        assert!(
+            (h * (1.0 / w)).length() <= tolerance,
+            "the rounded distance"
+        );
+        let within =
+            |rounding, tolerance| certified_within(h, w, Point3::ZERO, rounding, tolerance);
+        assert!(!within((0.0, 0.0), tolerance));
+        assert!(within((0.0, 0.0), tolerance * (1.0 + 1e-12)));
+        // the net's own rounding, in the coordinates and in the weight
+        assert!(!within((1e-12, 0.0), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1e-6), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1.0), 1.0), "a weight that may be negative");
+        assert!(!certified_within(
+            h,
+            f64::NAN,
+            Point3::ZERO,
+            (0.0, 0.0),
+            1.0
+        ));
     }
 
     /// solidcore#3472 (review): the moved cone is taken only where each of the face's
