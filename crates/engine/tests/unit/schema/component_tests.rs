@@ -78,6 +78,7 @@ fn schemas_and_the_key_check_agree() {
             "to_matrix",
             "tolerance",
             "translate",
+            "until_contact",
         ],
     );
     assert_keys(input_schema_for::<DragParams>(), &["at", "continuous", "occurrence", "path", "point", "rotate"]);

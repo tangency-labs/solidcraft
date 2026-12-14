@@ -4637,3 +4637,118 @@ fn opening_a_part_mirrored_at_the_millimetre_reading_says_it_moved() {
     let z = mirrored_middle(&opened, mirrored);
     assert!((z - 35.64).abs() < 1e-9, "mirrored to z {z}");
 }
+
+/// A part of its own: a box from `corner`, `size` long in x, y and z, named `name` (its body
+/// `<name>Body`).
+fn boxed(s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]) -> u64 {
+    let (_, occurrence) = created(s, name);
+    run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": format!("{name}Body")}));
+    run(s, "component.activate", json!({"component": 0}));
+    occurrence
+}
+
+/// The lowest z of a body, as placed.
+fn bottom(s: &mut Session, body: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap()
+}
+
+/// #32341: `until_contact` moves a part along `translate` only until it touches another, on the
+/// exact bodies: a plug 20 mm above a base, pushed down 50 mm, sits on it (ending on the clear
+/// side, within the default 0.01 mm), in one undo step; with a clearance it stops that far short.
+#[test]
+fn move_until_contact_seats_a_part_on_the_one_below() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    let plug = boxed(&mut s, "Plug", [15.0, 15.0, 30.0], [10.0, 10.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [0, 0, -50], "until_contact": {}}));
+    let u = &r["until_contact"];
+    let travel = u["travel_mm"].as_f64().unwrap();
+    assert!((19.99..=20.0).contains(&travel), "{r}");
+    near(&u["requested_mm"], 50.0);
+    assert_eq!(u["stopped_by"], json!({"a": "PlugBody", "b": "BaseBody"}), "{r}");
+    let z = bottom(&mut s, "PlugBody");
+    assert!((10.0..=10.01).contains(&z), "the plug sits on the base, on the clear side: {z}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((bottom(&mut s, "PlugBody") - 30.0).abs() < 1e-9, "one undo step puts it back");
+
+    let r =
+        run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [0, 0, -50], "until_contact": {"clearance": 2, "tolerance": 0.001}}));
+    let travel = r["until_contact"]["travel_mm"].as_f64().unwrap();
+    assert!((17.999..=18.0).contains(&travel), "{r}");
+}
+
+/// A slide steps by the gap it measures, so a thin plate in the way stops it however far the
+/// move asks for; a part with nothing in its way moves the whole `translate`, and `against`
+/// leaves out what it does not name.
+#[test]
+fn move_until_contact_stops_at_a_thin_plate_and_moves_freely_past_nothing() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    boxed(&mut s, "Shelf", [0.0, 0.0, 20.0], [40.0, 40.0, 0.2]);
+    let plug = boxed(&mut s, "Plug", [15.0, 15.0, 30.0], [10.0, 10.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [0, 0, -500], "until_contact": {}}));
+    assert_eq!(r["until_contact"]["stopped_by"]["b"], "ShelfBody", "{r}");
+    let z = bottom(&mut s, "PlugBody");
+    assert!((20.2..=20.21).contains(&z), "{z}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Only the base counts: the shelf is passed through.
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [0, 0, -500], "until_contact": {"against": ["Base"]}}));
+    assert_eq!(r["until_contact"]["stopped_by"]["b"], "BaseBody", "{r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Sideways, above everything: nothing in the way.
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [50, 0, 0], "until_contact": {}}));
+    near(&r["until_contact"]["travel_mm"], 50.0);
+    assert!(r["until_contact"]["stopped_by"].is_null(), "{r}");
+}
+
+/// A part resting on another may slide along it but not be pushed into it; a part already
+/// overlapping another (a plug partly in its socket) is pushed on, the overlap set aside.
+#[test]
+fn move_until_contact_reads_what_touches_or_overlaps_where_it_starts() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    let plug = boxed(&mut s, "Plug", [15.0, 15.0, 10.0], [10.0, 10.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {}}));
+    let u = &r["until_contact"];
+    assert!(u["travel_mm"].as_f64().unwrap() <= 0.01, "{r}");
+    assert_eq!(u["stopped_by"]["b"], "BaseBody", "{r}");
+    assert_eq!(u["touching_at_start"], json!([{"a": "PlugBody", "b": "BaseBody"}]), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plug, "translate": [10, 0, 0], "until_contact": {}}));
+    near(&r["until_contact"]["travel_mm"], 10.0);
+    assert!(r["until_contact"]["stopped_by"].is_null(), "sliding along the base's top: {r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let socketed = boxed(&mut s, "Pin", [2.0, 2.0, 5.0], [4.0, 4.0, 10.0]);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": socketed, "translate": [0, 0, -3], "until_contact": {}}));
+    near(&r["until_contact"]["travel_mm"], 3.0);
+    assert_eq!(r["until_contact"]["overlapping_at_start"], json!([{"a": "PinBody", "b": "BaseBody"}]), "{r}");
+}
+
+/// `until_contact` is a captured translation: other kinds of move, a missing or zero
+/// `translate`, `capture: false`, unknown keys and bad numbers are refused, and nothing moves.
+#[test]
+fn move_until_contact_refuses_what_it_cannot_do() {
+    let mut s = Session::default();
+    boxed(&mut s, "Base", [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+    let plug = boxed(&mut s, "Plug", [15.0, 15.0, 30.0], [10.0, 10.0, 10.0]);
+    let before = s.doc.clone();
+    for (params, says) in [
+        (json!({"occurrence": plug, "until_contact": {}}), "needs `translate`"),
+        (json!({"occurrence": plug, "translate": [0, 0, 0], "until_contact": {}}), "must not be zero"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "angle": "10 deg", "until_contact": {}}), "not with `angle`"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "capture": false, "until_contact": {}}), "capture: false"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {"gap": 1}}), "gap"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {"tolerance": 0}}), "tolerance"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {"clearance": -1}}), "clearance"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": {"against": ["Nope"]}}), "Nope"),
+        (json!({"occurrence": plug, "translate": [0, 0, -5], "until_contact": 3}), "until_contact"),
+    ] {
+        let e = s.execute("occurrence.move", &params).expect_err(&params.to_string()).to_string();
+        assert!(e.contains(says), "{params}: {e}");
+        assert_eq!(s.doc, before, "{params}");
+    }
+}
