@@ -2953,7 +2953,7 @@ fn links_at_limits(s: &Session) -> Vec<String> {
 
 /// What a motion link is, as the replies say it after "motion link": " (gears)", " (screw)"...,
 /// or nothing for a plain link.
-fn coupling_words(l: &MotionLink) -> &'static str {
+pub(super) fn coupling_words(l: &MotionLink) -> &'static str {
     match &l.coupling {
         Some(joints::Coupling::Gear { .. }) => " (gears)",
         Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
