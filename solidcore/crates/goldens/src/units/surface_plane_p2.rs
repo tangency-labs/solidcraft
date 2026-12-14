@@ -1475,7 +1475,7 @@ mod wr455 {
         let s = plane.uv_scale();
         let ivl = c.natural_interval();
         let ends = [ivl.min(), ivl.max()]
-            .map(|t| c.evaluate_point(k, t).map_or(f64::INFINITY, |p| p.max_dimension()));
+            .map(|t| c.evaluate_point(k, t).map_or(f64::INFINITY, Vec3::max_dimension));
         let reach = pos.origin().max_dimension()
             + dom[0].abs().max(dom[2].abs()) * s.x.abs() * pos.x_axis().max_dimension()
             + dom[1].abs().max(dom[3].abs()) * s.y.abs() * pos.y_axis().max_dimension()
