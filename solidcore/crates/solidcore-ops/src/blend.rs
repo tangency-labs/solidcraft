@@ -104,10 +104,13 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod carry_on;
 mod exact_round;
+mod past_opening;
 mod rim_cone;
 mod room;
+mod wall_carried_down;
 pub use carry_on::{
-    carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
+    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
+    StepFailure,
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
@@ -144,7 +147,15 @@ pub fn delete_fillet_chain(
     let (copy, input) = body.copy_with_order(order)?;
     let selected = each_once(&input.faces, faces)?;
     let mut brep = copy.into_inner();
+    // the faces beside the selected ones: a cap across a round's end that the removal leaves
+    // with no area goes with the round
+    let mut beside = HashSet::new();
     let made = crate::session::run_on("delete_fillet_chain", &[("brep", body)], |k| {
+        for &f in &selected {
+            for e in face4::edges(&brep, f, None, false, None)? {
+                beside.extend(edge::faces(&brep, e, None)?);
+            }
+        }
         let expect = Expect::under(k, &mut brep, Proof::default(), Contract::Closed)?;
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
@@ -163,7 +174,8 @@ pub fn delete_fillet_chain(
     let Some(made) = made else { return Ok(None) };
     let (record, output) = Body::new(made).to_record()?;
     // Both orders describe the very same copy, before and after the edit. Only the selected
-    // faces may have gone; every remaining face must be one that was there before.
+    // faces, and faces beside them, may have gone; every remaining face must be one that was
+    // there before.
     let mut originals = input.record_faces();
     for face in selected {
         originals.remove(&face);
@@ -174,7 +186,7 @@ pub fn delete_fillet_chain(
         .map(|f| originals.remove(f).map(|i| i as usize))
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
-    if !originals.is_empty() {
+    if originals.keys().any(|f| !beside.contains(f)) {
         return Err(Error::Exception);
     }
     // More than one record edge can represent one kernel edge where solids touch. Its
@@ -385,6 +397,22 @@ pub struct BlendOptions {
     /// in place of the level-2 check of the result (which still decides where the judge does
     /// not pass it). `None` (the default): the level-2 check alone.
     pub judge: Option<FinishJudge>,
+    /// What a round bigger than a face beside its edge does at that face's far edge
+    /// ([`EdgeOverflow::KeepEdges`] unless asked).
+    pub edge_overflow: EdgeOverflow,
+}
+
+/// What a lone constant round bigger than a face beside its edge does at that face's far
+/// edge (#30466, `docs/generic-blend.md` section 3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EdgeOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge, so the edge and the face beyond it stay where they are.
+    #[default]
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed at its crease
+    /// with the face beyond, swallowing the edge (how designs saved before #30466 were built).
+    RollPast,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -554,6 +582,7 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         NoRoomReason::CornersTakeWholeEdge => R::CornersTakeWholeEdge,
         NoRoomReason::OverflowKeepsNothing => R::OverflowKeepsNothing,
         NoRoomReason::EndPassesOverEndFace => R::EndPassesOverEndFace,
+        NoRoomReason::EndOverflowsSideEdge => R::EndOverflowsSideEdge,
         NoRoomReason::RoundIntoMaterial | NoRoomReason::RailRunsPastFaceIntoMaterial => {
             R::RunsIntoMaterial
         }
@@ -1279,6 +1308,8 @@ struct ConcaveTrim {
     /// A session of the blend built a Turn corner whose choice was Auto other than as the
     /// Mitre (T-5606).
     auto_turn_asked: std::cell::Cell<bool>,
+    /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
+    keep_edges: bool,
 }
 
 impl ConcaveTrim {
@@ -1293,7 +1324,14 @@ impl ConcaveTrim {
             on,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
+            keep_edges: true,
         }
+    }
+
+    /// This trim, its rounds keeping edges as `overflow` says.
+    fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
+        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self
     }
 }
 
@@ -1517,6 +1555,8 @@ fn pass_on(
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
+        // read as the corners are made: a lone round's rims (#30466)
+        s.set_keep_edges(p.trim.keep_edges);
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -3196,6 +3236,17 @@ fn blend_impl_in(
         if let Some(made) = touching_faces_first(body, asked, options)? {
             return Ok(made);
         }
+        // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
+        // a taller wall, the contact line still under the wall past the edge that touches it,
+        // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
+        // kernel's plan). The executives refuse every such round, where the next edge's contact
+        // line runs into the wall's material, so there the round is kept at its radius and
+        // trimmed by the wall carried down, the touch points built with their tangent ends on
+        // local models, and nothing else is tried; on any other edges the plan does not apply
+        // and the blend goes on as before
+        if let Some(made) = wall_carried_down::round_ending_under_a_wall(body, asked, options)? {
+            return Ok(made);
+        }
     }
     // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
     // that turns into a curved one: the executives would cap it with a wall in that face's
@@ -3433,7 +3484,7 @@ fn blend_impl_in(
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // and (#19967) chamfers for bands that meet near them, built in turns; where they
-            // do not build, the refusal stands
+            // do not build, the refusal goes on to the attempts below
             let in_turns = in_turn == InTurn::No
                 && matches!(kind, Blend::Round | Blend::Chamfer)
                 && corners == Corners::Filled
@@ -3449,6 +3500,41 @@ fn blend_impl_in(
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
+                }
+            }
+            // (#20515) a concave round whose end on an opening's wall overflows the edge where
+            // one of its faces meets that wall: the round on the part before the opening was
+            // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
+            // after the rounds in turns above, main's only answer to this refusal, so a round
+            // that built in turns there keeps that result
+            let past_opening = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    }
+                );
+            if past_opening {
+                // the kernel error noted so far (the refusal's, or what the rounds in turns
+                // above left, as on main), put back where the attempt is given up: the refusal
+                // stands, with that note
+                let note = crate::session::note();
+                match past_opening::round_past_opening(body, order, edges, &each, options) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             let full_round = in_turn == InTurn::No
@@ -4678,7 +4764,15 @@ fn blend_session(
         }
         ran?
     };
-    let trim = ConcaveTrim::on();
+    // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
+    // overflowing beside others is built first on its own (overflow first), and keeping its
+    // edges there can leave the others no corner to meet it in: those roll past, as before.
+    let overflow = if edges.len() == 1 {
+        options.edge_overflow
+    } else {
+        EdgeOverflow::RollPast
+    };
+    let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
@@ -4686,7 +4780,7 @@ fn blend_session(
         // named size, not a bare failure).
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
-            run(crossing, &ConcaveTrim::with(false))
+            run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
         }
         other => other,
     }
@@ -6110,6 +6204,78 @@ fn carried_face_indices(
         });
     }
     Ok(Ok(out))
+}
+
+/// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
+/// that face on (the kernel's [`solidcore::blend::carried_face::CarriedLoop`], its faces by
+/// index): the slab is `outline` in the frame (`origin`, `x`, `y`) extruded from `depth[0]` to
+/// `depth[1]` along `x` × `y`, the face's outward normal; the material a round adds is kept
+/// over `faces`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedLoop {
+    /// The body's planar faces in the loop's plane, facing the way the loop's face does.
+    pub faces: Vec<usize>,
+    /// A point of the plane: the origin of the slab's frame.
+    pub origin: [f64; 3],
+    /// The frame's first unit direction, in the plane.
+    pub x: [f64; 3],
+    /// The frame's second unit direction, in the plane.
+    pub y: [f64; 3],
+    /// The slab's outline in (`x`, `y`) from `origin`.
+    pub outline: [[f64; 2]; 4],
+    /// The slab's extent along the outward normal.
+    pub depth: [f64; 2],
+}
+
+/// Where a round of `body`'s edges at indices `edges` (through `order`), a closed loop round a
+/// boss's foot, reaching `reach` from them, can be built with the flat face it rolls on
+/// carried on (the kernel's [`solidcore::blend::carried_face::carried_loop`]). `None` where that
+/// does not apply.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a reach not finite, positive and at most
+/// [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn carried_loop_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    reach: f64,
+) -> Result<Option<CarriedLoop>> {
+    if !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("carried_loop", &copy, |k, b| {
+        let mut ids = Vec::new();
+        for &edge in edges {
+            let Some(&e) = mapped.edges.get(edge) else {
+                return Ok(Err(Error::Argument));
+            };
+            if !b.edge_list().contains(&e) {
+                return Ok(Err(Error::Argument));
+            }
+            ids.push(e);
+        }
+        let Some(found) = solidcore::blend::carried_face::carried_loop(k, b, &ids, reach)? else {
+            return Ok(Ok(None));
+        };
+        let mut faces = Vec::new();
+        for f in found.faces {
+            let Some(face) = mapped.faces.iter().position(|&g| g == f) else {
+                return Ok(Err(Error::Exception));
+            };
+            faces.push(face);
+        }
+        let (o, x, y) = (found.origin, found.x, found.y);
+        Ok(Ok(Some(CarriedLoop {
+            faces,
+            origin: [o.x, o.y, o.z],
+            x: [x.x, x.y, x.z],
+            y: [y.x, y.y, y.z],
+            outline: found.outline,
+            depth: found.depth,
+        })))
+    })?
 }
 
 /// The solid inside the outside surface a concave chamfer fills up to, within a box (the

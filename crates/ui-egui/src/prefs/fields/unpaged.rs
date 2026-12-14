@@ -10,6 +10,11 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Read with 24 no longer the default agent chat limit. Missing (false) only in preferences
+            /// saved before this was recorded, where 24 may be the old default: [`migrate`] reads it as
+            /// no limit once and sets this, so 24 chosen from then on stays.
+            #[serde(default)]
+            agent_chat_turn_limit_migrated: bool = true;
             /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
             agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
@@ -38,8 +43,18 @@ macro_rules! unpaged_preferences {
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
             #[serde(deserialize_with = "themes_that_read")]
             custom_themes: Vec<crate::theme_files::ThemeFile> = Vec::new();
+            /// Command dialogs docked beside the navigation bar: per dialog title, "left" or "right" of
+            /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
+            /// away; no Preferences page shows or resets it, like a panel's place.
+            dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
+            /// preferences saved before that, which all carry `escape_twice_finishes_sketch: true`
+            /// whether it was chosen or not: [`migrate`] turns it off once and sets this, so turning it
+            /// back on in Preferences stays.
+            #[serde(default)]
+            escape_twice_migrated: bool = true;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -65,6 +80,14 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The user's library places, in the order their libraries are used, after the built-in library
+            /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "places_that_read")]
+            library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// My Library: the folder new libraries are saved to, listed right after the built-in library.
+            /// Empty where there is no data folder (the browser): then there is no My Library.
+            my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
@@ -127,6 +150,11 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// A new sketch starts with its Sketch Grid off (#28838): the choice made last in an open sketch,
+            /// in the Sketch Palette or with the Display menu's Grid. Each sketch saves its own option, so one
+            /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
+            /// new sketch shows its grid.
+            sketch_grid_hidden: bool = false;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
@@ -200,6 +228,11 @@ macro_rules! unpaged_preferences {
             /// the environment or the organization turns them off. A build without the `usage-stats`
             /// feature keeps the value and does nothing with it.
             usage_statistics: bool = true;
+            /// The side of the navigation bar a command's value box is docked to (#25568): "left",
+            /// "right" or "inward" (above a bar at the bottom, below one at the top); empty: not docked,
+            /// the box opens by its handle. Set by dropping the box near the bar or away from it; no
+            /// Preferences page shows or resets it, like a panel's place.
+            value_box_dock: String = String::new();
             /// A small dot at every vertex wherever edges are drawn (#7834). Off by default: the viewport
             /// draws edges only, as it always has.
             vertex_markers: bool = false;

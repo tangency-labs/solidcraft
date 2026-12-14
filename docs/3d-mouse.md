@@ -18,6 +18,11 @@ versions. Two preferences opt into holding the model:
 - With **Classic** (the default), the cap turns around what **Orbit around** names, as a drag does:
   the view's centre, the world origin, or the model point under the pointer when the turn begins
   (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
+  The view's centre also has a depth, which pans and zooms in a parallel view don't change. When
+  earlier turns left it far in front of the model or behind it, the next turn first brings it back to
+  the model in view, which moves nothing on screen (#20257). That happens only as the cap leaves
+  rest: during a turn the centre stays where it was, so a part swinging across the middle of the
+  view goes on round instead of stopping there (#32316).
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target

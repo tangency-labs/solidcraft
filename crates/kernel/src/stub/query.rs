@@ -8,7 +8,7 @@
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Brep;
 
-pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
+pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
 
 use super::{NO_KERNEL, Never, unanswered};
 
@@ -137,6 +137,18 @@ impl<'a> Query<'a> {
     pub fn ray_known(&self, _o: Vec3, _d: Vec3, _accept: f64, _reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         unanswered("query::ray_known", (Vec::new(), None))
     }
+
+    /// Whether cylinder face `f` puts the angle in `v`: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, _f: usize) -> Option<bool> {
+        None
+    }
+
+    /// Cylinder face `f`'s axial extent from its boundary: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, _f: usize, _tolerance: f64) -> Option<AxialExtent> {
+        None
+    }
 }
 
 /// One face's surface ready for evaluation. The stub evaluates none ([`FaceSurface::of`]
@@ -168,6 +180,15 @@ impl FaceSurface {
     pub fn closest_point(&self, _p: [f64; 3], _guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
         match self.form {}
     }
+}
+
+/// The points of face `face` of `body`'s surface nearest each of `points`, as the kernel holding
+/// the body answers ([`crate::Body::face_surface_points`]).
+///
+/// # Errors
+/// Where that kernel gives no answer: the stub reads no record.
+pub fn face_surface_points(body: &crate::Body, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>, QueryRefused> {
+    body.face_surface_points(face, points).map_err(|e| QueryRefused(e.to_string()))
 }
 
 /// Whether face `face`'s form turns: none, in the stub build.

@@ -136,7 +136,7 @@
 
 //! - 19: editable associative offset-distance dimensions. Older offsets retain their saved
 //!   fixed distances; migration does not invent dimensions or change geometry.
-//!   Under the same version, a fillet's style can be `curvature` (a G2 quintic blend; `radius`
+//!   Under the same version, a fillet's style can be `curvature` (a G2 blend; `radius`
 //!   is the equivalent circular setback). Fillets of the other styles save as before; 0.9.0
 //!   would refuse the unknown style.
 //! - 20: an Extrude can be thin (`thin`: `curves`, `thickness`, optional `side` and
@@ -268,6 +268,7 @@ impl From<solidcraft_format::FormatError> for DocError {
         match e {
             solidcraft_format::FormatError::Invalid(why) => DocError::Invalid(why),
             solidcraft_format::FormatError::Cancelled => DocError::Invalid("cancelled".into()),
+            too_large @ solidcraft_format::FormatError::TooLarge { .. } => DocError::Invalid(too_large.to_string()),
         }
     }
 }
@@ -2355,6 +2356,8 @@ mod tests {
             end_setback: None,
             start_extension: None,
             end_extension: None,
+            k_factor: None,
+            bend_allowance: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.

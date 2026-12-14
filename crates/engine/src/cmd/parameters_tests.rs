@@ -313,6 +313,32 @@ fn a_parameter_read_by_a_sketch_point_lists_the_sketch_as_its_user() {
     assert_eq!(row(&list, "a")["used_by"], json!(["Feature:S"]), "{list}");
 }
 
+/// A parameter that only a feature's placement reads (a hole's position, a box's corner) lists
+/// that feature in the parameter list's `used_by` and in `parameters.graph`, as
+/// `parameters.users` already names it: such a parameter looked unused.
+#[test]
+fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
+    let mut s = Session::default();
+    for (name, expression) in [("x_pivot", "12 mm"), ("z_top", "8 mm"), ("x0", "5 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 8, "corner": ["x0", 0, 0], "name": "Lever"}));
+    run(&mut s, "solid.hole", json!({"position": ["x_pivot", 10, 8], "diameter": 4, "name": "Pivot"}));
+    run(&mut s, "solid.hole", json!({"position": [35, 10, "z_top"], "diameter": 3, "name": "Cable"}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    assert_eq!(row(&list, "x_pivot")["used_by"], json!(["Feature:Pivot"]), "{list}");
+    assert_eq!(row(&list, "z_top")["used_by"], json!(["Feature:Cable"]), "{list}");
+    assert_eq!(row(&list, "x0")["used_by"], json!(["Feature:Lever"]), "{list}");
+    let g = run(&mut s, "parameters.graph", json!({}));
+    let edges = g["edges"].as_array().unwrap();
+    for (feature, name) in [("Feature:Pivot", "x_pivot"), ("Feature:Cable", "z_top"), ("Feature:Lever", "x0")] {
+        assert!(edges.iter().any(|e| e[0] == feature && e[1] == name), "{feature} reads {name}: {g}");
+    }
+    // `parameters.users` named the hole already; the list now agrees with it.
+    let users = run(&mut s, "parameters.users", json!({"name": "x_pivot"}));
+    assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]
@@ -1784,6 +1810,37 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     assert!(rel(volume(&mut s), 40.0 * 20.0 * 5.0 + 500.0) < 1e-9);
 }
 
+/// A value a sketch cannot take is refused naming the dimensions it changes and the constraints
+/// they conflict with, not every constraint the solve gave up on. Line `c` makes 30° with `a`
+/// and with `b`, which are parallel: 40° to `a` alone was refused naming the join of `a` to the
+/// origin as well, which has nothing to do with it.
+#[test]
+fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Angles"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 11]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 15]], "ids": ["c"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "a"], "type": "angle", "value": "A = 30 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "b"], "type": "angle", "value": "B = 30 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let ids = |f: &dyn Fn(&solidcraft_sketch::ConstraintKind) -> bool| -> Vec<String> {
+        sk.constraints.iter().filter(|c| f(&c.kind)).map(|c| c.id.clone()).collect()
+    };
+    let origin_join = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Coincident { .. }));
+    let mut want = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Angle { .. } | solidcraft_sketch::ConstraintKind::Parallel { .. }));
+    assert_eq!((origin_join.len(), want.len()), (1, 3));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": "A", "expression": "40 deg"}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let mut named: Vec<String> =
+        e.split("would conflict (").nth(1).unwrap_or_default().split(')').next().unwrap_or_default().split(", ").map(str::to_string).collect();
+    named.sort();
+    want.sort();
+    assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
+}
+
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.
 fn line_dimensioned_by_a_parameter() -> (Session, u64) {
     let mut s = Session::default();
@@ -1820,15 +1877,20 @@ fn far_x(s: &Session, feature: u64) -> f64 {
     stored_points(s, feature).iter().map(|p| p.x).fold(f64::MIN, f64::max)
 }
 
-/// The same through a configuration row: activating a row whose value collapses the line is
-/// refused, and the Default row can still be activated afterwards.
+/// The same through a configuration row: the strict switch (`refuse_failures`) refuses a row
+/// whose value collapses the line; the plain switch opens it, keeps the line's stored shape and
+/// lists the sketch; the Default row can still be activated afterwards.
 #[test]
 fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     let (mut s, feature) = line_dimensioned_by_a_parameter();
     run(&mut s, "config.configure", json!({"params": ["L"]}));
     run(&mut s, "config.row", json!({"name": "Zero", "values": {"param:L": "0"}}));
-    let e = err(&mut s, "config.activate", json!({"row": "Zero"}));
+    let e = err(&mut s, "config.activate", json!({"row": "Zero", "refuse_failures": true}));
     assert!(e.contains("shrink l1 to a point"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Zero"}));
+    assert_eq!(opened["active"], "Zero", "{opened}");
+    assert!(opened.to_string().contains("shrink l1 to a point"), "{opened}");
+    assert!((far_x(&s, feature) - 30.0).abs() < 1e-6, "the line keeps its stored shape");
     // The Default row still activates and the line is untouched.
     run(&mut s, "config.activate", json!({"row": "Default"}));
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
@@ -2255,5 +2317,81 @@ mod param_lookup {
                 }
             }
         }
+    }
+}
+
+/// A length that adds a bare number to a parameter (`w + 1`) keeps its size through a change of
+/// the design's units, as a plain `w` and `10/2` do: the bare number is 1 mm in a millimetre
+/// design and was 1 in once the design read inches, so the part grew.
+#[test]
+fn a_length_that_adds_a_bare_number_keeps_its_size_through_a_unit_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 2", "width": "w * 2 - 1", "height": "(w + 1) / 2"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 10.0 * 15.0 * 4.5) < 1e-9, "{before}");
+    for unit in ["in", "cm", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+        let reopened = &mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(reopened), before) < 1e-9, "{unit} reopened");
+    }
+    // A number that scales is not given a unit: it would make an area.
+    let lengths: Vec<String> = s.doc.features.iter().flat_map(|f| f.kind.inputs().into_iter().map(|(_, e, _)| e.to_string())).collect();
+    assert!(lengths.iter().any(|e| e.contains("w * 2")), "{lengths:?}");
+}
+
+/// The rewrite holds in every unit a design can be in, not only mm and in: a bare number left in
+/// a call (`max(30 mm, 1)`) reads 1 m in a metre design, so such a length is left as typed. A
+/// signed multiplier (`w * -2`) is a multiplier, so the number added beside it gets its unit.
+#[test]
+fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
+    let w = |name: &str| match name {
+        "w" => Ok(solidcraft_doc::expr::Value::length(8.0)),
+        _ => Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))),
+    };
+    let rewritten = |e: &str| solidcraft_doc::expr::with_unit_on_added_numbers(e, "mm", 1.0, &w);
+    assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
+    assert_eq!(rewritten("max(w, 1) + 2"), None);
+    assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w * -2 + 20", "width": "w + 2", "height": "w + max(30 mm, w * 2) + 1"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 4.0 * 10.0 * 39.0) < 1e-9, "{before}");
+    for unit in ["m", "ft", "cm", "in", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+    }
+}
+
+/// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
+/// at 0.2 in, `1 - w` is 0.8 in, not 1 mm less 5.08 mm.
+#[test]
+fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "parameters.add", json!({"name": "v", "expression": "1 mm"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+        s
+    };
+    for (command, params) in [
+        // A 0.1965 in (4.99 mm) drill for an M6 thread.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "w - 0.0035"})),
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 - w"})),
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "thread_depth": "1 - w"})),
+        // A formula naming no parameter reads its bare numbers in inches too: 0.1965 in again.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "0.1965 + 0"})),
+        // The size is checked as the rebuild reads it: 1 in less 1 mm, not 1 mm less 1 mm (division by zero).
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 mm + 1 mm * 1 mm / (1 - v)"})),
+    ] {
+        let mut s = boxed();
+        run(&mut s, command, params.clone());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
     }
 }

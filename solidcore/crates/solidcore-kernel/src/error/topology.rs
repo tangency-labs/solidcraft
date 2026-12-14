@@ -35,6 +35,7 @@
 //! | [`TopologyFailure::CurvesNotAdjacent`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotInOneLoop`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotJoined`] | `SM_ERR` |
+//! | [`TopologyFailure::CurvesNotOneCurve`] | `SM_ERR` |
 //! | [`TopologyFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`TopologyFailure::DefinitionWithoutSourceTopology`] | `SM_ERR_NULL_POINTER` |
 //! | [`TopologyFailure::DegenerateEdgeInterval`] | `SM_ERR` |
@@ -164,7 +165,6 @@
 //! | [`TopologyFailure::RadialSweepNeedsCones`] | `SM_ERR` |
 //! | [`TopologyFailure::RadialSweepNotOutward`] | `SM_ERR` |
 //! | [`TopologyFailure::RayFoundNoRegion`] | `SM_ERR` |
-//! | [`TopologyFailure::RayHitsAtStart`] | `SM_ERR` |
 //! | [`TopologyFailure::RecipientIsVertexShell`] | `SM_ERR` |
 //! | [`TopologyFailure::RecordTypeUnknown`] | `SM_ERR` |
 //! | [`TopologyFailure::SeamSplitFailed`] | `SM_ERR` |
@@ -336,6 +336,11 @@ pub enum TopologyFailure {
     /// failure is the cause. Class `failed`; whether it is a defect or a refusal is its
     /// cause's ([`crate::SolidError::is_defect`] follows the chain).
     CurvesNotJoined,
+    /// Not upstream (#30988): two edges meeting at different parameters of their curves are
+    /// not one curve running on through the vertex (their curvatures there differ by more than
+    /// the joined edge's tolerance allows over the deleted edge), so they are not joined.
+    /// [`ErrorKind::Unsupported`].
+    CurvesNotOneCurve,
     /// A failure that is the kernel's fault, reviewed at its site, with the written reason:
     /// `why` names the step that failed and why that is the kernel's fault, not the
     /// geometry's. A defect ([`ErrorKind::StageFailed`]); status `SM_ERR` unless its site
@@ -471,8 +476,9 @@ pub enum TopologyFailure {
     /// orientable, or it is an open sheet the closed-solid orientation does not take. Class
     /// `failed`.
     GatheredBothSides,
-    /// The nearest hit of the ray is `distance` along it, below `tolerance`: at the ray's
-    /// start or behind it. Class `failed`.
+    /// The nearest hit of a ray fired to classify a point (against a B-rep or a shell) is
+    /// `distance` along it, below `tolerance`: at the ray's start or behind it, so the hit
+    /// does not say which side the start is on. Class `failed`.
     HitAtRayStart {
         /// The ray parameter of the nearest hit.
         distance: f64,
@@ -790,9 +796,6 @@ pub enum TopologyFailure {
     RadialSweepNotOutward,
     /// No ray toward the B-rep's edges found the region it starts in. Class `failed`.
     RayFoundNoRegion,
-    /// The ray fired at the shell hits it at the ray's own start, so the hit does not say which
-    /// side the start is on.
-    RayHitsAtStart,
     /// The shell the caller asked to move members into is a vertex shell, which holds only its
     /// vertex, and the source has members to move. Its argument, so of kind
     /// [`ErrorKind::InvalidInput`].
@@ -1149,6 +1152,7 @@ impl TopologyFailure {
             | Self::CurvesNotAdjacent
             | Self::CurvesNotInOneLoop
             | Self::CurvesNotJoined
+            | Self::CurvesNotOneCurve
             | Self::Defect { .. }
             | Self::DegenerateEdgeInterval
             | Self::DegenerateUvDomain
@@ -1239,7 +1243,6 @@ impl TopologyFailure {
             | Self::RadialSweepNeedsCones
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::RecipientIsVertexShell
             | Self::RecordTypeUnknown { .. }
             | Self::SeamSplitFailed
@@ -1403,7 +1406,6 @@ impl TopologyFailure {
             | Self::RadialRimsOffEndPlane
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::SeamSplitFailed
             | Self::SectionPlaneNotMade
             | Self::SheetReoriented
@@ -1528,6 +1530,7 @@ impl TopologyFailure {
             Self::CurveEndWithoutTangent
             | Self::CurveNotBSpline { .. }
             | Self::CurveStoreFull
+            | Self::CurvesNotOneCurve
             | Self::EdgeCurveNotJoinable { .. }
             | Self::EdgeNotDeletable
             | Self::EdgeNotManifold
@@ -1627,6 +1630,9 @@ impl core::fmt::Display for TopologyFailure {
             Self::CurvesNotAdjacent => f.write_str("the two curves are not adjacent in their loop"),
             Self::CurvesNotInOneLoop => f.write_str("the curves are not in one loop"),
             Self::CurvesNotJoined => f.write_str("the edges' curves could not be joined"),
+            Self::CurvesNotOneCurve => {
+                f.write_str("the edges' curves do not run on as one curve through the vertex")
+            }
             Self::Defect { why } => write!(f, "{}: {why}", ErrorKind::StageFailed),
             Self::DefinitionWithoutSourceTopology => {
                 f.write_str("the definition has no source topology")
@@ -1903,7 +1909,6 @@ impl core::fmt::Display for TopologyFailure {
             }
             Self::RadialSweepNotOutward => f.write_str("the radial sweep is not an outward solid"),
             Self::RayFoundNoRegion => f.write_str("no ray toward the edges found the region"),
-            Self::RayHitsAtStart => f.write_str("the ray hits the shell at its start"),
             Self::RecipientIsVertexShell => {
                 f.write_str("the recipient is a vertex shell and the source is not empty")
             }
@@ -2130,7 +2135,6 @@ mod tests {
             (TopologyFailure::RadialRimsOffEndPlane, ErrorKind::Failed),
             (TopologyFailure::RadialSweepNotOutward, ErrorKind::Failed),
             (TopologyFailure::RayFoundNoRegion, ErrorKind::Failed),
-            (TopologyFailure::RayHitsAtStart, ErrorKind::Failed),
             (TopologyFailure::SeamSplitFailed, ErrorKind::Failed),
             (TopologyFailure::SectionPlaneNotMade, ErrorKind::Failed),
             (TopologyFailure::SheetReoriented, ErrorKind::Failed),
@@ -2638,6 +2642,7 @@ mod tests {
                 K::Unsupported,
             ),
             (TopologyFailure::CurvesNotJoined, SM_ERR, K::Failed),
+            (TopologyFailure::CurvesNotOneCurve, SM_ERR, K::Unsupported),
             (
                 TopologyFailure::EdgeWithoutCurve,
                 SM_ERR_NULL_POINTER,
@@ -2961,7 +2966,6 @@ mod tests {
                 SM_ERR,
                 ErrorKind::Failed,
             ),
-            (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
                 SM_ERR,
