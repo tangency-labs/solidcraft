@@ -1705,6 +1705,35 @@ mod tests {
         assert!(a.is_surface() && a.face_count() == 5 && a.shell_count() == 1, "{} faces", a.face_count());
     }
 
+    /// A two-sided Surface Chamfer of a closed seam between one face of each surface builds as it
+    /// did before surfaces of several faces were taken (#32028): a tube (radius 5, round the x
+    /// axis, x -8..8) and a disc of radius 5 at x = 0 drawn as two half circles (one face, its
+    /// edge in two), so the seam is two edges, whose normals lean up on the tube at one and down
+    /// at the other. The chamfer keeps one reference along the smooth seam: the tube, so 1 along
+    /// it and 2 along the disc: the tube kept at x 1..8 (70 pi), the disc of radius 3 (9 pi) and a
+    /// cone between radius 5 at x = 1 and 3 at x = 0, sqrt 5 slant (8 pi sqrt 5); with `flip` the
+    /// disc: 60 pi + 16 pi + 9 pi sqrt 5. As 0.64.0 builds them (304.3843 and 301.9844).
+    #[test]
+    fn surface_chamfer_of_a_closed_seam_between_one_face_each_keeps_its_result() {
+        let pi = std::f64::consts::PI;
+        let sqrt5 = 5f64.sqrt();
+        for (flip, want) in [(false, 79.0 * pi + 8.0 * pi * sqrt5), (true, 76.0 * pi + 9.0 * pi * sqrt5)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Tube sketch"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Tube sketch", "distance": 16, "direction": "symmetric", "body_name": "Tube"}));
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Disc sketch"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "end": [-5, 0], "through": [0, 5]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [-5, 0], "end": [5, 0], "through": [0, -5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Disc sketch", "body_name": "P"}));
+            let p = json!({"a": {"body": "Tube", "point": [5, 0, 5]}, "b": {"body": "P", "point": [0, 0, 0]}, "distance": 1, "distance2": 2, "flip": flip});
+            run(&mut s, "surface.chamfer", p);
+            one_surface(&s, "Tube", 4, want, &format!("flip {flip}"));
+        }
+    }
+
     /// The L of `l_on_a_floor` standing on a solid's top face instead (#32028): a box x 0..30,
     /// y -5..20, z -10..0, the L from z = -5 up to 10, its legs ending on the face's edges.
     /// Rounded (radius 2) inside, the L keeps its walls above z = 2 and is sewn to the rounds

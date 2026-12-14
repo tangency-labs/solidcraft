@@ -1351,7 +1351,9 @@ fn flipped_first_faces(
 /// sewn from two (by [`crate::stitch`], whose history it carries), all chamfered together with
 /// `flip` as [`chamfer_sides`] builds them: the first seam whose first distance would run along
 /// one body at some of its edges and along the other at the rest, by its index in `seams`;
-/// `None` when each seam keeps one. The face each edge takes its first distance along is the one
+/// `None` when each seam keeps one. A seam between one face of each body is never this one: it
+/// keeps the side each of its edges takes, as before surfaces of several faces were taken. The
+/// face each edge takes its first distance along is the one
 /// the chamfer takes ([`solidcore_ops::chamfer_first_faces_ordered`], [`flipped_first_faces`]),
 /// and its body the stitch operand the history gives it. Refused where the kernel cannot tell the
 /// faces, a point does not take its own edge, or the history does not say which body a face was
@@ -1384,9 +1386,17 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: b
         })
     };
     let side = |e: &usize| once.iter().position(|g| g == e).and_then(|i| chosen.get(i)).and_then(|&(face, _)| operand(face));
+    let record = sewn.record();
+    let faces_of = |e: usize| record.edges.get(e).map(|edge| edge.uses.iter().map(|u| u.face).collect::<BTreeSet<u32>>()).unwrap_or_default();
     let mut edges = picked.iter();
     for (k, seam) in seams.iter().enumerate() {
-        let sides = edges.by_ref().take(seam.len()).map(|e| side(e).ok_or_else(untold)).collect::<Result<Vec<usize>>>()?;
+        let these: Vec<usize> = edges.by_ref().take(seam.len()).copied().collect();
+        // Between one face of each body, the seam keeps the old result: each edge its own side.
+        let faces: BTreeSet<u32> = these.iter().flat_map(|&e| faces_of(e)).collect();
+        if faces.len() <= 2 {
+            continue;
+        }
+        let sides = these.iter().map(|e| side(e).ok_or_else(untold)).collect::<Result<Vec<usize>>>()?;
         if sides.iter().any(|s| Some(s) != sides.first()) {
             return Ok(Some(k));
         }
