@@ -5,6 +5,8 @@
 //! as a `batch` step runs (same `engine.execute`, same parameter check), and a script that fails
 //! puts the design back where it started from an engine checkpoint.
 
+pub(crate) mod code;
+mod codemap;
 mod runtime;
 mod strip;
 
@@ -192,6 +194,10 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
 /// `model_as_code {}`: the timeline as TypeScript in run_script's verbs.
 pub(crate) fn model_as_code(b: &mut dyn Backend, _a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let b = if let Some(active) = b.batch_backend() { active } else { b };
+    // A code-backed design reads as its own source, helpers and loops included.
+    if let Some(src) = code::read_code(b, ctx) {
+        return text_result(&Value::String(src), false, opts);
+    }
     let (result, _ran) = on_worker(b, ctx, true, |run, _stop| runtime::as_code(run));
     match result {
         Ok(code) => text_result(&Value::String(code), false, opts),
@@ -229,7 +235,29 @@ profiles?: [{point: [x,y]}] (pick the region; a ring needs a point inside it), b
 `inspect.holes({})` -> {holes: [{center, diameter, through, counterbore, source_feature}]}; `model.faces({body})`; \
 `document.inspect({timeline: \"summary\"})`. Anything else: `find_commands {query}`; one option of a long command: `find_commands {query: \"solid.hole\", params: [\"clearance\", \"head\"]}`.";
 
-pub(crate) const MODEL_AS_CODE_DESCRIPTION: &str = "The current design's timeline as compact TypeScript in run_script's verbs \
+pub(crate) const MODEL_AS_CODE_DESCRIPTION: &str = "A code-backed design (set_design_code): its own TypeScript source, exactly, \
+helpers and loops included, with any change made outside it written in first. Otherwise: the current design's timeline as compact TypeScript in run_script's verbs \
 (parameters, named features, references), usually far smaller than inspect_design or timeline.export_script. Feeding it to \
 run_script on an empty design rebuilds the same model. Features the verbs don't cover yet appear as `feature({...})`, \
 the timeline's own record. Read-only.";
+
+/// `set_design_code`: see [`code::SET_DESIGN_CODE_DESCRIPTION`].
+pub(crate) fn set_design_code(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
+    let b = if let Some(active) = b.batch_backend() { active } else { b };
+    let (v, err) = code::set_design_code(b, a, ctx);
+    text_result(&v, err, opts)
+}
+
+/// After a tool that may change the design: a code-backed design's code takes the change (or
+/// says why it can't). The reply gets one more text block, `code: {...}`.
+pub(crate) fn with_code(b: &mut dyn Backend, ctx: &CallContext, mut reply: Value) -> Value {
+    let b = if let Some(active) = b.batch_backend() { active } else { b };
+    let c = code::reconcile(b, ctx);
+    if c["status"] == "none" {
+        return reply;
+    }
+    if let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": format!("code: {}", c)}));
+    }
+    reply
+}
