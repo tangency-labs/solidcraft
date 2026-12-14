@@ -222,6 +222,9 @@ pub use joints::drive_preview;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use motion::drives_solved;
 pub use parameters::parameter_completions;
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
