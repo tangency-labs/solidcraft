@@ -15,6 +15,10 @@ pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "ar
 /// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
 /// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n", "o"];
+
+/// The most spots a row along an edge lays (W48): a larger count, or a pitch that would give more,
+/// is refused.
+pub const MAX_ROW_SPOTS: f64 = 10_000.0;
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
@@ -534,20 +538,21 @@ impl WeldSettings {
             return Err("partial penetration requires s; full penetration omits s".into());
         }
         if self.weld_type == "spot" {
-            let row = self.picks.get("line").is_some_and(|l| !l.is_empty());
-            let valid = if row {
-                self.size.contains_key("o")
+            // a row along an edge (W48) is a spot weld with its inset o; one saved before rows with
+            // a `line` pick and no o builds its clicked spots, as it did
+            let valid = if self.size.contains_key("o") {
+                self.picks.get("line").is_some_and(|l| !l.is_empty())
                     && match (self.size.get("e"), self.size.get("n")) {
                         (Some(_), None) => true,
-                        (None, Some(n)) => n.fract() == 0. && *n >= 1.,
+                        (None, Some(n)) => n.fract() == 0. && (1.0..=MAX_ROW_SPOTS).contains(n),
                         _ => false,
                     }
             } else {
-                !["n", "o"].iter().any(|k| self.size.contains_key(*k))
+                !self.size.contains_key("n")
             };
             if !valid {
                 return Err(
-                    "a row of spots along an edge in `line` needs o and one of e or n (a whole number); spots without a row take neither n nor o"
+                    "a row of spots needs its inset o, its edge in `line` and one of e or n (a whole number from 1 to 10000); spots without a row take no n"
                         .into(),
                 );
             }

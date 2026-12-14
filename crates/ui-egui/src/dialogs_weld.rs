@@ -212,6 +212,22 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
+                    let (message, text) = match code {
+                        "row_end_gap" => {
+                            ("ui.weld.notice.row_end_gap", tr!(app, "ui.weld.notice.row_end_gap", value = &value, passes = &passes, source = source))
+                        }
+                        "row_inset" => {
+                            ("ui.weld.notice.row_inset", tr!(app, "ui.weld.notice.row_inset", value = &value, passes = &passes, source = source))
+                        }
+                        _ => {
+                            ("ui.weld.notice.row_spacing", tr!(app, "ui.weld.notice.row_spacing", value = &value, passes = &passes, source = source))
+                        }
+                    };
+                    Some(WeldNotice { kind: NoticeKind::Warn, message, text: Some(text), action: None })
+                }
                 "concavity_past_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
