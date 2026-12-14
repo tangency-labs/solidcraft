@@ -12558,6 +12558,45 @@ fn dedicated_activate_from_its_shown_assembly_moves_its_turn_to_the_part() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Dedicated assistant working on linked part B that closes another linked part C it opened keeps
+/// working on B, and the reply names B; closing the part it works on sends it back to its assembly.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_closing_another_tab_keeps_its_working_tab() {
+    for close_working in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.preferences.ai_permissions = agents::Mode::All;
+        let owner_tab = app.docs.active_tab();
+        let owner_id = app.session.document_id.clone();
+        let (dir, parts) = linked_parts(&mut app, &format!("dedicated-close-keeps-{close_working}"), 2, true);
+        let (working, working_id, _) = parts[0].clone();
+        let (other, other_id, _) = parts[1].clone();
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        let (ded_tx, ded_rx) = channel();
+        app.agent_chat.tools_rx = Some(ded_rx);
+        send(&mut app, &ctx, "work on the parts".into());
+        let turn = app.agent_chat.active_turn().expect("Dedicated turn");
+        record_dedicated_opened_tab(&mut app, &turn, working);
+        record_dedicated_opened_tab(&mut app, &turn, other);
+        set_dedicated_working_tab(&mut app, owner_tab, working);
+
+        let (closing, closing_id) = if close_working { (working, &working_id) } else { (other, &other_id) };
+        let close =
+            ask(&ded_tx, "engine.execute", json!({"command": "document.close", "params": {"document_id": closing_id}, "allow_paths": [&dir]}));
+        let closed = pump_and_drain_reply(&mut app, &ctx, &close);
+        assert_eq!(closed["ok"], true, "{closed}");
+        assert!(!app.docs.tab_open(closing));
+        let (now_working, now_working_id) = if close_working { (owner_tab, &owner_id) } else { (working, &working_id) };
+        assert_eq!(dedicated_working_tab(&app, owner_tab), Some(now_working), "closing the working tab: {close_working}");
+        assert_eq!(closed["result"]["document_id"], json!(now_working_id), "closing the working tab: {close_working}: {closed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]

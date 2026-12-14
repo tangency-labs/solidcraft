@@ -2935,30 +2935,23 @@ pub(crate) fn forget_opened_tab(app: &mut SolveApp, closing_tab: u64) {
     }
 }
 
+/// A Dedicated assistant working on `closing_tab` goes back to its owner tab before that tab
+/// goes: its steps there are grouped first (`set_dedicated_working_tab`). One working on another
+/// tab keeps it.
 pub(crate) fn retarget_dedicated_on_close(app: &mut SolveApp, closing_tab: u64) {
     if closing_tab == 0 {
         return;
     }
     let active_tab = app.docs.current_tab();
-    if app.agent_chat.dedicated
-        && app.agent_chat.target_tab() == Some(closing_tab)
-        && let Some(turn) = app.agent_chat.turn.as_mut()
-    {
-        turn.target_tab = Some(active_tab);
+    let mut owners = Vec::new();
+    if app.docs.active_dedicated_chat && dedicated_working_tab(app, active_tab) == Some(closing_tab) {
+        owners.push(active_tab);
     }
-    if let Some(chat) = app.docs.active_tab_dedicated_chat.as_deref_mut()
-        && chat.target_tab() == Some(closing_tab)
-        && let Some(turn) = chat.turn.as_mut()
-    {
-        turn.target_tab = Some(active_tab);
-    }
-    for slot in app.docs.background_mut() {
-        if slot.dedicated_chat && slot.agent_chat.target_tab() == Some(closing_tab) {
-            let owner = slot.tab;
-            if let Some(turn) = slot.agent_chat.turn.as_mut() {
-                turn.target_tab = Some(owner);
-            }
-        }
+    owners.extend(
+        app.docs.background_slots().filter(|slot| slot.dedicated_chat && slot.agent_chat.target_tab() == Some(closing_tab)).map(|slot| slot.tab),
+    );
+    for owner in owners {
+        set_dedicated_working_tab(app, owner, owner);
     }
 }
 

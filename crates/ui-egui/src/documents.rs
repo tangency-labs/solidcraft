@@ -3718,14 +3718,12 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         {
             switch(app, owner_idx);
         }
-        crate::agent_chat::set_dedicated_working_tab(app, owner_tab, owner_tab);
-        let current_doc_id = if was_active {
-            app.session.document_id.clone()
-        } else {
-            tab_index_for_tab_id(app, owner_tab)
-                .and_then(|idx| open_sessions(app).get(idx).map(|s| s.document_id.clone()))
-                .unwrap_or_else(|| app.session.document_id.clone())
-        };
+        // `close` sent the turn back to the owner tab only if it worked on the closed tab; one
+        // working on another tab keeps it, and the reply names the tab it works on.
+        let working_tab = crate::agent_chat::dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
+        let current_doc_id = tab_index_for_tab_id(app, working_tab)
+            .and_then(|idx| open_sessions(app).get(idx).map(|s| s.document_id.clone()))
+            .unwrap_or_else(|| app.session.document_id.clone());
         return serde_json::to_value(DocumentCloseResult {
             closed_document_id: closed,
             document_id: current_doc_id,
