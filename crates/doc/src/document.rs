@@ -7439,8 +7439,35 @@ impl Document {
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
     pub fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_item_id()?;
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let floor = self.next_item_id()?;
+        Self::take_id(&mut self.next_id, floor)
+    }
+
+    /// A new design object's id: the one function that makes one. Today it is the numbered id
+    /// [`Self::allocate_id`] reserves, so files and replies stay as they were; stage 4 of #1017
+    /// makes it random.
+    pub fn new_object_id(&mut self) -> Result<crate::ids::ObjectId> {
+        Ok(crate::ids::ObjectId::numbered(self.allocate_id()?))
+    }
+
+    /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
+    pub fn next_model_id(&self) -> u64 {
+        self.next_id.max(1)
+    }
+
+    /// Reserve an identity for a feature, a component or an occurrence. These kinds take the
+    /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
+    /// ids, which gives the same id in a healthy design, where the counter is past every id.
+    pub fn allocate_model_id(&mut self) -> Result<u64> {
+        Self::take_id(&mut self.next_id, 1)
+    }
+
+    /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
+    /// and the counter moves past it. Used directly only where the counter is borrowed apart
+    /// from the rest of the design.
+    pub(crate) fn take_id(counter: &mut u64, floor: u64) -> Result<u64> {
+        let id = (*counter).max(floor);
+        *counter = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(id)
     }
 
@@ -8426,8 +8453,7 @@ impl Document {
         self.normalise_component_color_indices()?;
         let color_index = self.next_component_color_index;
         let next_color_index = color_index.checked_add(1).ok_or_else(|| DocError::Invalid("component colour sequence exhausted".into()))?;
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let name = match name.map(str::trim) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
@@ -8788,8 +8814,7 @@ impl Document {
         if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let f = Feature {
             id,
             name,
@@ -8839,7 +8864,8 @@ impl Document {
         self.check_form_pattern_order(&f.kind)?;
         crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
-            f.id = self.next_id.max(1);
+            // Reserved below, with a kept id, once nothing refuses the feature.
+            f.id = self.next_model_id();
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() {
@@ -9928,6 +9954,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 

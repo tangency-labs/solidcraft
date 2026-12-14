@@ -85,7 +85,7 @@ fn failed(reason: OffsetFailure) -> SolidError {
 }
 
 /// Builds model-scaled datum tolerances from the kernel's size estimate and `tol`.
-fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
+pub(super) fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
     let base = datum::Tolerances::of_model(k);
     datum::Tolerances {
         linear: tol.max(EFF_ZERO),
@@ -2117,10 +2117,70 @@ pub fn build_step_wall_surface(
     }
 }
 
+/// Evaluates a displaced point at normalized parameter fraction `frac_along_a` along `eu_a`
+/// (respecting edgeuse orientation; `AcrossSpine` edges evaluate `eu_b` in the opposite
+/// direction along its edge) and returns the offset midpoint or preferred regular sheet side.
+///
+/// # Errors
+///
+/// Propagates missing edge/interval or binormal evaluation errors.
+#[allow(clippy::too_many_arguments)]
+pub fn expected_edge_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    d_a: f64,
+    eu_b: EdgeuseId,
+    d_b: f64,
+    frac_along_a: f64,
+    prefer_a_only: bool,
+    prefer_b_only: bool,
+) -> Result<Point3> {
+    let ea_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let eb_id = eu1::edge(brep, eu_b)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_b }))?;
+    let fa = if eu1::orientation(brep, eu_a)? == OrientType::Opposite {
+        1.0 - frac_along_a
+    } else {
+        frac_along_a
+    };
+    let fb = if ea_id == eb_id {
+        fa
+    } else {
+        let frac_b_dir = 1.0 - frac_along_a;
+        if eu1::orientation(brep, eu_b)? == OrientType::Opposite {
+            1.0 - frac_b_dir
+        } else {
+            frac_b_dir
+        }
+    };
+    let param_a = edge::interval(brep, ea_id)?.evaluate(fa);
+    let param_b = edge::interval(brep, eb_id)?.evaluate(fb);
+    let binorm_opts = eu3::BinormalOptions::default();
+    let ea = eu3::evaluate_binormal(k, brep, eu_a, param_a, false, &binorm_opts)?;
+    let eb = eu3::evaluate_binormal(k, brep, eu_b, param_b, false, &binorm_opts)?;
+    let na = ea.face_normal.unitize()?;
+    let nb = eb.face_normal.unitize()?;
+    let pa = ea.point + na * d_a;
+    let pb = eb.point + nb * d_b;
+    if prefer_a_only {
+        return Ok(pa);
+    }
+    if prefer_b_only {
+        return Ok(pb);
+    }
+    Ok(Point3::new(
+        0.5 * (pa.x + pb.x),
+        0.5 * (pa.y + pb.y),
+        0.5 * (pa.z + pb.z),
+    ))
+}
+
 /// Evaluates the midpoint of a shared edge displaced by the mean of `d_a` and `d_b` along
 /// its two face normals (used as the anchor to select the right SSI branch and periodic arc).
 ///
-/// Evaluates both edgeuses at the same mapped edge midpoint parameter
+/// Evaluates each edgeuse at its own edge's midpoint parameter
 /// `edge::interval(brep, edge).evaluate(0.5)`.
 ///
 /// # Errors
@@ -2134,21 +2194,7 @@ pub fn expected_edge_midpoint(
     eu_b: EdgeuseId,
     d_b: f64,
 ) -> Result<Point3> {
-    let e_id = eu1::edge(brep, eu_a)?
-        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let mid_param = edge::interval(brep, e_id)?.evaluate(0.5);
-    let binorm_opts = eu3::BinormalOptions::default();
-    let ea = eu3::evaluate_binormal(k, brep, eu_a, mid_param, false, &binorm_opts)?;
-    let eb = eu3::evaluate_binormal(k, brep, eu_b, mid_param, false, &binorm_opts)?;
-    let na = ea.face_normal.unitize()?;
-    let nb = eb.face_normal.unitize()?;
-    let pa = ea.point + na * d_a;
-    let pb = eb.point + nb * d_b;
-    Ok(Point3::new(
-        0.5 * (pa.x + pb.x),
-        0.5 * (pa.y + pb.y),
-        0.5 * (pa.z + pb.z),
-    ))
+    expected_edge_point(k, brep, eu_a, d_a, eu_b, d_b, 0.5, false, false)
 }
 
 /// Returns `true` when `eu` is a lamina (free boundary) edgeuse with no distinct radial face.
