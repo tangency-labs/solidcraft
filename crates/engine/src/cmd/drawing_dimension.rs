@@ -583,10 +583,15 @@ const ALONG_MM: f64 = 0.05;
 /// point. A line that only crosses another's, or another's text, is left to whoever placed them.
 fn clash(a: &Layout, b: &Layout) -> bool {
     let dimension_lines = |l: &Layout| -> Vec<[Vec2; 2]> {
-        l.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).flat_map(|(_, line)| line.windows(2).filter_map(|w| match w {
-                [p, q] => Some([*p, *q]),
-                _ => None,
-            }))
+        l.lines
+            .iter()
+            .filter(|(role, _)| *role == LineRole::Dimension)
+            .flat_map(|(_, line)| {
+                line.windows(2).filter_map(|w| match w {
+                    [p, q] => Some([*p, *q]),
+                    _ => None,
+                })
+            })
             .collect()
     };
     let (a_lines, b_lines) = (dimension_lines(a), dimension_lines(b));
