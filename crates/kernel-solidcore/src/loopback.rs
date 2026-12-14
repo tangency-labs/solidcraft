@@ -618,6 +618,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held_each(crate::split_body_by_faces(Self::own(body)?, Self::own(sheet)?, face, &faces))
     }
 
+    fn split_sheet_where_it_cuts(&self, body: &dyn HeldBody, sheet: &dyn HeldBody) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        let made = crate::split_sheet_where_it_cuts(Self::own(body)?, Self::own(sheet)?);
+        Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
+    }
+
+    fn offset_tool(
+        &self,
+        body: &dyn HeldBody,
+        faces: Option<&[solidcore_record::Vec3]>,
+        distance: f64,
+        round: Option<f64>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::offset_tool(Self::own(body)?, faces, distance, round))
+    }
+
     fn split_body_by_sheet_where_it_cuts(
         &self,
         body: &dyn HeldBody,
@@ -1127,6 +1142,10 @@ impl HeldBody for Loopback {
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
     }
 
+    fn planar_edges_tolerance(&self) -> Option<Result<f64, BackendError>> {
+        Some(Ok(self.body.planar_edges_tolerance()))
+    }
+
     fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         // solidcore's own placed copy: its record moved when first read, and only when solidcore
         // moves it exactly ([`Body::moved_lazily`]); else the router moves the record.
@@ -1314,6 +1333,11 @@ impl HeldBody for Loopback {
         Some(self.body.material_sides_at(v(point), v(normal)).map_err(BackendError::from))
     }
 
+    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
+        // solidcore's contacts of its own body's lumps.
+        Some(self.body.region_contacts().map_err(BackendError::from))
+    }
+
     fn parts(&self, groups: &[Vec<usize>]) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         // solidcore's parts of its own body, each held by the loopback (history over it).
         Some(self.body.parts(groups).map(|parts| parts.into_iter().map(LoopbackKernel::hold_made).collect()).map_err(BackendError::from))
@@ -1446,6 +1470,8 @@ mod tests {
         );
         assert_eq!((held.face_count(), held.edge_count()), (6, 12));
         assert_eq!(held.size().to_bits(), solid.size().to_bits(), "the same size, so the same tolerances");
+        let planar = held.held_body().and_then(|h| h.planar_edges_tolerance()).unwrap().unwrap();
+        assert_eq!(planar.to_bits(), solid.planar_edges_tolerance().to_bits(), "the adapter answers its own tolerance");
         assert_eq!(
             held.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
             solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
@@ -1999,6 +2025,7 @@ mod tests {
         let held = hold(body.clone());
         let groups = [vec![2, 0], vec![1]];
         let (got_lumps, got_parts) = (held.lumps().unwrap(), held.parts(&groups).unwrap());
+        assert_eq!(held.region_contacts().unwrap(), body.region_contacts().unwrap(), "solidcore's contacts of the lumps");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
         let refused = held.parts(&[vec![3]]).expect_err("no lump 3");
         assert_eq!(refused.to_string(), body.parts(&[vec![3]]).expect_err("no lump 3").to_string());
