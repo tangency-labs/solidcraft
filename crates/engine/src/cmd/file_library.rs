@@ -159,7 +159,10 @@ fn rewritten(doc: &solidcraft_doc::Document, original: &[u8]) -> Result<Vec<u8>>
     let Ok(mut reader) = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(original)) else {
         return Ok(solidcraft_io::write_design_container(doc)?);
     };
-    let (preview, geometry, thumbnail) = (reader.stored_preview(), reader.geometry(), reader.thumbnail());
+    // A signature does not cover the saved model, so opening a signed design never takes it
+    // (the rewritten file carries no signature, and would).
+    let geometry = if reader.has_provenance() { None } else { reader.geometry() };
+    let (preview, thumbnail) = (reader.stored_preview(), reader.thumbnail());
     Ok(solidcraft_io::write_design_container_reusing(doc, compression, preview.as_ref(), geometry.as_ref(), thumbnail.as_deref(), original)?)
 }
 
@@ -381,6 +384,61 @@ mod tests {
         assert!(after == before, "model cache {} preview {} thumbnail {}", after.0, after.1, after.2.is_some());
         assert_eq!(doc.links.values().next().unwrap().path, "../Part.sc");
         assert_eq!(Session::opened(doc, saved.as_ref()).model.last_recomputed, 0, "the saved model is adopted");
+    }
+
+    /// A signed assembly's saved model is not covered by its signature, so the unsigned file a
+    /// copy rewrites holds none of it and opens from its timeline.
+    #[test]
+    fn library_rebased_copy_of_a_signed_design_drops_its_unsigned_saved_model() {
+        use std::io::{Read as _, Write as _};
+        let f = Fixture::new();
+        let volumes =
+            |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+        // An assembly of a part `height` tall.
+        let built = |name: &str, height: u32| {
+            let part = f.0.join(format!("{name}.sc"));
+            let mut s = session();
+            s.execute("solid.box", &json!({"length": 10, "width": 12, "height": height})).unwrap();
+            s.execute("file.save_as", &json!({"path": part})).unwrap();
+            let mut top = session();
+            top.execute("component.insert_design", &json!({"path": part})).unwrap();
+            top.execute("file.save_as", &json!({"path": f.0.join(format!("{name}Assembly.sc"))})).unwrap();
+            top
+        };
+        let s = built("Part", 14);
+        // The cache shows a part 40 tall, the timeline one 14 tall.
+        let other = built("Other", 40);
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        saved.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        // The file as a signed save writes it, as far as opening goes: a provenance entry.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.start_file("provenance/log.cbor", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"unverified").unwrap();
+        zip.finish().unwrap();
+        let signed = f.0.join("Signed.sc");
+        std::fs::write(&signed, out.into_inner()).unwrap();
+        let folder = f.0.join("Project");
+        std::fs::create_dir(&folder).unwrap();
+        let copy = folder.join("Signed.sc");
+        session().execute("file.copy", &json!({"path": signed, "destination": copy})).unwrap();
+        let bytes = std::fs::read(&copy).unwrap();
+        let reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(bytes)).unwrap();
+        assert!(!reader.has_model_cache(), "the unsigned copy holds the cache the signature did not cover");
+        let mut opened = session();
+        opened.execute("doc.open", &json!({"path": copy})).unwrap();
+        assert!(opened.model.recomputed > 0);
+        assert_eq!(volumes(&opened), volumes(&s), "the timeline's result, not the cache's");
     }
 
     #[test]
