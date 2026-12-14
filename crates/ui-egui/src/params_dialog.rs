@@ -74,6 +74,8 @@ pub struct ParamsDialog {
     pub rename_table: String,
     pub new_name: String,
     pub adding: bool,
+    /// Destination group for the open add-row draft (`None` = User Parameters).
+    new_group: Option<u64>,
     pub focus_new: bool,
     pub new_unit: usize,
     pub new_expr: String,
@@ -126,6 +128,16 @@ impl ParamsDialog {
         static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let opening = OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ParamsDialog { reset_scroll: true, opening, ..Default::default() }
+    }
+
+    fn clear_add(&mut self) {
+        self.adding = false;
+        self.focus_new = false;
+        self.new_group = None;
+        self.new_name.clear();
+        self.new_expr.clear();
+        self.new_comment.clear();
+        self.new_refused = None;
     }
 
     /// Forget the grids' cursors and open edits, as the window closes.
@@ -925,7 +937,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
     }
 
     fn add_row(&self) -> Option<std::borrow::Cow<'_, str>> {
-        (self.salt == "user").then_some(std::borrow::Cow::Borrowed("Add parameter"))
+        (self.d.redesign.view == redesign::View::Named && (self.salt == "user" || group_id(self.salt).is_some()))
+            .then_some(std::borrow::Cow::Borrowed("Add parameter"))
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, row: usize, col: usize) -> Option<egui::Response> {
@@ -1199,7 +1212,8 @@ fn band_at(
     crate::scenario::publish_target(&format!("dialog:section:{section}"), response.rect);
     crate::scenario::publish_count(&format!("dialog:table:parameters:group:{salt}:count"), rows.len() as f64);
     let show_rows = *open;
-    if let Some(id) = salt.strip_prefix("user-group:").and_then(|id| id.parse::<u64>().ok()) {
+    let group = group_id(salt);
+    if let Some(id) = group {
         crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
         redesign::group_menu(d, &response, id, label);
     }
@@ -1236,13 +1250,22 @@ fn band_at(
     }
     let mut grid = ParamGrid { app, d, rows, salt, columns, right, live, cols };
     let out = ui_kit::Grid::new(salt).state(state).show_in(ui, table, &mut grid, |ui, table, grid| {
-        if grid.salt == "user" && grid.d.adding {
+        if grid.d.adding && grid.d.new_group == group && ui_kit::GridSource::add_row(grid).is_some() {
             let right = grid.right;
-            ui.push_id("parameter_draft", |ui| add_row(grid.app, ui, table, grid.d, right));
+            ui.push_id(("parameter_draft", group), |ui| add_row(grid.app, ui, table, grid.d, right));
         }
     });
     if out.add_row {
-        d.adding = true;
+        // A partially entered draft must never silently change its destination.
+        if d.adding && d.new_group != group && has_draft(d) {
+            let key = d.new_group.map_or_else(|| "user".to_owned(), |id| format!("user-group:{id}"));
+            d.bands.insert(key, true);
+            d.filter.clear();
+            refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
+        } else {
+            d.new_group = group;
+            d.adding = true;
+        }
         d.focus_new = true;
     }
     let out = redesign::project_output(out, cols);
@@ -1398,7 +1421,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         }
         let unit = if unit_text.trim().is_empty() { Ok(unit) } else { unit_from(&unit_text) };
         let unit = unit.unwrap_or("mm");
-        all.push(("parameters.add", json!({"name": name.trim(), "expression": expression, "unit": unit, "comment": comment})));
+        add_steps(&mut all, group_id(salt), name.trim(), &expression, unit, &comment);
     }
     if all.is_empty() {
         // Held edits only: the message is the check's.
@@ -1605,7 +1628,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
         }
         d.renaming = None;
     }
-    if d.adding && (!d.new_name.trim().is_empty() || !d.new_expr.trim().is_empty() || !d.new_comment.trim().is_empty()) {
+    if d.adding && has_draft(d) {
         if d.new_name.trim().is_empty() || d.new_expr.trim().is_empty() {
             refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
             return false;
@@ -1615,8 +1638,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
             refuse_add(app, d, error);
             return false;
         }
-        let params = json!({"name": d.new_name.trim(), "expression": d.new_expr, "unit": unit, "comment": d.new_comment});
-        match app.run("parameters.add", params) {
+        match add_parameter(app, d, unit) {
             Ok(_) => {
                 d.new_name.clear();
                 d.new_comment.clear();
@@ -1721,6 +1743,28 @@ fn forget_refused_add(app: &SolveApp, d: &mut ParamsDialog) {
     {
         d.new_refused = None;
     }
+}
+
+fn group_id(salt: &str) -> Option<u64> {
+    salt.strip_prefix("user-group:")?.parse().ok()
+}
+
+fn has_draft(d: &ParamsDialog) -> bool {
+    [&d.new_name, &d.new_expr, &d.new_comment].iter().any(|field| !field.trim().is_empty())
+}
+
+/// Both pasted rows and the regular draft use the same all-or-nothing command batch.
+fn add_steps(steps: &mut Vec<(&'static str, Value)>, group: Option<u64>, name: &str, expression: &str, unit: &str, comment: &str) {
+    steps.push(("parameters.add", json!({"name": name, "expression": expression, "unit": unit, "comment": comment})));
+    if let Some(id) = group {
+        steps.push(("parameters.group.assign", json!({"name": name, "group": id})));
+    }
+}
+
+fn add_parameter(app: &mut SolveApp, d: &ParamsDialog, unit: &str) -> Result<(), String> {
+    let mut steps = Vec::new();
+    add_steps(&mut steps, d.new_group, d.new_name.trim(), &d.new_expr, unit, &d.new_comment);
+    app.run_as_one(&steps)
 }
 
 /// The add row, one cell per column of the user table it ends.
@@ -1832,10 +1876,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         && (clicked_outside || (left && !ui.memory(|m| row_ids.iter().any(|id| m.has_focus(*id))) && !clicked.is_some_and(inside_row)));
     let abandoned = d.new_name.trim().is_empty() && clicked_outside;
     if discard || abandoned {
-        d.adding = false;
-        d.new_name.clear();
-        d.new_comment.clear();
-        d.new_expr.clear();
+        d.clear_add();
     } else if submit || (left_row && valid) {
         if blank {
             // Enter after a name, before an expression is typed: on to the expression box. On an
@@ -1853,13 +1894,13 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
             }
             return;
         }
-        let params = json!({"name":d.new_name.trim(),"expression":d.new_expr,"unit":unit,"comment":d.new_comment});
-        match app.run("parameters.add", params) {
+        match add_parameter(app, d, unit) {
             Ok(_) => {
                 d.new_name.clear();
                 d.new_comment.clear();
                 d.new_expr.clear();
                 d.error = None;
+                d.new_refused = None;
                 d.adding = true;
                 d.focus_new = submit;
             }
@@ -5307,5 +5348,22 @@ mod tests {
             assert!(!d.editing.contains_key("width"), "live={live}: switching views drops empty draft");
             h.app.params = Some(d);
         }
+    }
+
+    #[test]
+    fn pasting_rows_into_a_custom_group_assigns_them_in_one_undo_step() {
+        let mut h = crate::scenario::Harness::new();
+        let id = h.app.run("parameters.group.create", json!({"name": "Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+        let mut d = ParamsDialog::new();
+        let edits = [(NAME, "pitch"), (UNIT, "mm"), (EXPRESSION, "8 mm")]
+            .into_iter()
+            .map(|(col, text)| ui_kit::Edit::Set { row: ui_kit::RowRef::New(0), col, text: text.into() })
+            .collect();
+        apply_grid(&mut h.app, &h.ctx, &mut d, &[], &format!("user-group:{id}"), ui_kit::GridOutput { edits, ..Default::default() });
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("pitch"), Some(id));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("pitch").is_none());
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("pitch"), None);
     }
 }

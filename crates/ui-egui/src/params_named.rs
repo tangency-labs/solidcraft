@@ -78,9 +78,13 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
             d.bands.retain(|key, _| !key.starts_with("user-group:"));
             d.group_name = None;
             d.group_action = None;
+            d.clear_add();
         }
         let (mut rows, groups) = read_rows(app, true);
         d.user_groups = groups;
+        if d.new_group.is_some_and(|id| !d.user_groups.iter().any(|group| group.id == id)) {
+            d.clear_add();
+        }
         let graph = app.session.execute("parameters.graph", &json!({})).unwrap_or_default();
         let mut readers = readers(&graph);
         let owners: BTreeMap<_, _> = rows.iter().filter(|r| !r.group.is_empty()).map(|r| (r.name.clone(), r.group.clone())).collect();

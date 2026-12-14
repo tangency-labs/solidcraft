@@ -85,3 +85,36 @@ fn grouped_parameters_keep_favorites_and_collapse_through_a_rename() {
     assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(0.0));
     assert_eq!(count_of(&members), Some(2.0));
 }
+
+#[test]
+fn adding_a_parameter_inside_a_group_assigns_it_in_one_undo_step() {
+    use solidcraft_ui_egui::scenario::{count_of, rect_of};
+
+    let mut h = Harness::new();
+    let group = h.app.run("parameters.group.create", json!({"name": "Servo"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.call("ui.start", json!({"command": "parameters.change"}));
+    h.frames(6);
+
+    let add_handle = format!("dialog:table:user-group:{group}:add");
+    h.step(&json!({"click": {"handle": add_handle}})).unwrap();
+    h.frames(3);
+    h.run(&json!([
+        {"text": "servo_width"},
+        {"key": "Enter"},
+        {"text": "25 mm"},
+        {"key": "Enter"}
+    ]))
+    .unwrap();
+    h.frames(4);
+
+    assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo_width"), Some(group));
+    assert_eq!(count_of(&format!("dialog:table:parameters:group:user-group:{group}:count")), Some(1.0));
+
+    let body = rect_of("dialog:body:viewport").expect("body viewport");
+    let header = rect_of(&format!("dialog:table:parameters:group:user-group:{group}")).expect("group header");
+    assert!(body.expand(1.0).contains_rect(header), "group header clipped: {header:?} in {body:?}");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.param("servo_width").is_none());
+    assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo_width"), None);
+}

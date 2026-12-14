@@ -26,9 +26,11 @@ Add and edit user parameters through the existing **Change Parameters** command.
 
 ## Organize user parameters with groups
 
-In **Named**, choose **New Parameter Group** and enter a group name. Use a
-numeric or text user parameter's row menu to assign it to a group or remove
-its assignment. A favorite appears in **Favorites** and keeps its assignment.
+In **Named**, choose **New Parameter Group** and enter a group name. Use
+**Add parameter** inside a group to create and assign a parameter in one undo
+step, or use a numeric or text user parameter's row menu to assign it to a
+group or remove its assignment. A favorite appears in **Favorites** and keeps
+its assignment.
 
 Click a group heading to collapse or expand it. Right-click the heading to
 rename or delete the group. Deleting a group keeps its parameters and returns
