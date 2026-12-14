@@ -760,10 +760,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         })
     };
     let ((curves, texts, n_fixed, made), report) = match place(s, &geom) {
-        // Too much for the sketch's size limit once its long splines are kept whole (#10875): nothing
-        // the drawing imported before is refused. The same drawing with each SPLINE past the point cap
-        // thinned to the cap, as it came in before, is tried instead.
-        Err(e) if !svg && e.to_string().contains("points or curves") => {
+        // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
+        // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
+        // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
+        // thinned to the cap, and added instead; what that gives, an import or its error, is the answer.
+        Err(e) if !svg => {
             let thin = solidcraft_io::read_dxf_thinned(&text)
                 .ok()
                 .map(|g| if simplify > 0.0 { simplify_lines(&g, simplify.min(drawing_span * 0.01), tol / k).0 } else { g });
@@ -1853,10 +1854,15 @@ EOF
         spline_dxf(8, 3, &ctrl, &knots, &[])
     }
 
-    fn insert_text(entity: &str) -> crate::Result<(serde_json::Value, Vec<usize>)> {
+    fn insert_text(entity: &str, group: bool) -> crate::Result<(serde_json::Value, Vec<usize>)> {
+        insert_counting(entity, group).map(|(r, sizes, _)| (r, sizes))
+    }
+
+    /// As [`insert_text`], also giving how many points the sketch holds afterwards.
+    fn insert_counting(entity: &str, group: bool) -> crate::Result<(serde_json::Value, Vec<usize>, usize)> {
         let mut s = Session::default();
         let dxf = format!("0\nSECTION\n2\nENTITIES\n{entity}0\nENDSEC\n0\nEOF\n");
-        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf}))?;
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "group": group}))?;
         let sk = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
         let sizes = sk
             .sketch
@@ -1867,7 +1873,7 @@ EOF
                 _ => None,
             })
             .collect();
-        Ok((r, sizes))
+        Ok((r, sizes, sk.sketch.points.len()))
     }
 
     /// #10875: a drawing whose split splines would pass the sketch's size limit is not refused (main
@@ -1876,7 +1882,7 @@ EOF
     fn splines_that_kept_whole_pass_the_sketch_limit_come_in_thinned_as_before() {
         let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // 6,667 pieces: 20,002 control points, two past the default limit of 20,000.
-        let (reply, sizes) = insert_text(&bezier_chain(6667)).unwrap();
+        let (reply, sizes) = insert_text(&bezier_chain(6667), false).unwrap();
         assert_eq!(sizes, vec![solidcraft_sketch::MAX_SPLINE_POINTS], "{reply}");
         let warnings = reply["warnings"].to_string();
         assert!(warnings.contains("thinned to 500"), "{warnings}");
@@ -1887,10 +1893,37 @@ EOF
     fn splines_that_fit_the_sketch_limit_keep_their_full_shape() {
         let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // 6,333 pieces: 19,000 control points, comfortably inside 20,000.
-        let (reply, sizes) = insert_text(&bezier_chain(6333)).unwrap();
+        let (reply, sizes) = insert_text(&bezier_chain(6333), false).unwrap();
         assert!(sizes.len() >= 38 && sizes.iter().all(|n| *n <= solidcraft_sketch::MAX_SPLINE_POINTS), "{} splines", sizes.len());
         assert!(sizes.iter().sum::<usize>() >= 19_000, "{} points", sizes.iter().sum::<usize>());
         assert!(reply.get("warnings").is_none(), "{reply}");
+    }
+
+    /// #10875: whatever main imports, the head imports, with or without Insert as group. A chain of 19,990
+    /// control points plus `m` loose points is 19,990 + `m` sketch points kept whole; main's thinned
+    /// import of it is about 500 + `m`, which always fits. Around the limit (20,000 points) the
+    /// drawing must therefore always come in: whole when the sketch has room for it (and for a group's two
+    /// axis points), otherwise thinned with a warning.
+    #[test]
+    fn the_drawing_comes_in_around_the_sketch_limit_whatever_main_imports() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = solidcraft_sketch::limits::max_points();
+        let loose = |m: usize| -> String { (0..m).map(|i| format!("0\nPOINT\n10\n{}\n20\n-50\n", 1000 + i * 10)).collect() };
+        // The points the sketch holds with no loose point: its own and the chain's.
+        let (_, _, held) = insert_counting(&format!("{}{}", bezier_chain(6663), loose(6)), false).unwrap();
+        let base = held - 6;
+        assert!((19_990..limit).contains(&base), "{base} points");
+        for group in [false, true] {
+            for m in 6..=11usize {
+                let (reply, sizes, _) = insert_counting(&format!("{}{}", bezier_chain(6663), loose(m)), group)
+                    .unwrap_or_else(|e| panic!("group {group}, {m} points: refused: {e}"));
+                let whole_fits = base + m + if group { 2 } else { 0 } <= limit;
+                let warned = reply.get("warnings").is_some_and(|w| w.to_string().contains("thinned to 500"));
+                assert_eq!(!warned, whole_fits, "group {group}, {m} points: {reply}");
+                assert_eq!(sizes.len() == 1, !whole_fits, "group {group}, {m} points: {} splines", sizes.len());
+                assert_eq!(reply["group"].is_object(), group, "group {group}, {m} points");
+            }
+        }
     }
 
     /// #10875: valid knots with weights that are wrong (the wrong count, a zero, a negative one) are no
