@@ -1801,6 +1801,28 @@ impl Host {
         });
     }
 
+    /// Runs a view window's pass with no Search commands slot but the one its own ribbon draws
+    /// in that pass (#26848), then gives the main window back its slot. The slot is egui
+    /// temporary data, which all windows share: with the main window's slot, a view window drew
+    /// a second Search commands box at the main window's place, and its own slot then replaced
+    /// the main window's.
+    fn with_own_search_slot<R>(ctx: &Context, pass: impl FnOnce() -> R) -> R {
+        let key = egui::Id::unique("sc_ribbon_search");
+        let main = ctx.data_mut(|data| {
+            let slot = data.get_temp::<egui::Rect>(key);
+            data.remove::<egui::Rect>(key);
+            slot
+        });
+        let out = pass();
+        ctx.data_mut(|data| {
+            data.remove::<egui::Rect>(key);
+            if let Some(slot) = main {
+                data.insert_temp(key, slot);
+            }
+        });
+        out
+    }
+
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
@@ -2012,14 +2034,17 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());
-            window_content(
-                app,
-                ui,
-                id,
-                chrome,
-                had_dialog,
-                PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
-            );
+            let ctx = ui.ctx().clone();
+            Host::with_own_search_slot(&ctx, || {
+                window_content(
+                    app,
+                    ui,
+                    id,
+                    chrome,
+                    had_dialog,
+                    PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
+                )
+            });
             if app.docs.current_tab() == tab {
                 host.panels.save(app, &mut window.panel_layout);
             }

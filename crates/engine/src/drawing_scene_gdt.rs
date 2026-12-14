@@ -7,6 +7,8 @@
 //!   ending in a filled arrowhead. A frame on a size dimension sits by it with no leader.
 //! - A datum feature has a leader from the middle of its box's lower side to a filled triangle on
 //!   what it is, its base across the leader.
+//! - A datum feature on a size dimension has its triangle on the dimension line, at the point of it
+//!   nearest its box (#31806).
 //! - A lost reference loses only the leader: the frame or box stays where it is, and the drawing
 //!   check says why.
 
@@ -15,7 +17,7 @@ use std::collections::BTreeMap;
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::gdt::Controls;
-use solidcraft_feature_drawing::gdt_leader::{datum_triangle, foot_on_line};
+use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension, foot_on_line};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
@@ -63,10 +65,15 @@ fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
     super::moved(&Group { object: 0, kind: ObjectKind::FeatureFrame, items }, by).items
 }
 
+/// The dimension lines of each dimension drawn, by its id, in its view's paper millimetres as the
+/// marks are: where a datum feature on a dimension puts its triangle.
+pub(super) type DimensionLines = BTreeMap<u64, Vec<Vec<Vec2>>>;
+
 /// Where the leader of `controls` ends on view `view`'s paper, view-local: on a straight edge the
 /// point of it nearest `toward` (the box's centre), so the leader drops square to it; on a curved
-/// edge its middle; an outline's saved place; none for a dimension or a lost reference.
-fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2) -> Option<Vec2> {
+/// edge its middle; an outline's saved place; on a dimension with `dimension` lines the point of
+/// them nearest `toward`; none for a dimension without them or a lost reference.
+fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2, dimension: Option<&[Vec<Vec2>]>) -> Option<Vec2> {
     let point = |c: &Controls| s.doc.resolve_controls(&s.model, drawing, c).1.map(|p| frame.to_paper(p));
     match controls {
         Controls::Face { end, .. } => Some(Vec2::new(end[0], end[1])),
@@ -76,6 +83,7 @@ fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Cont
             // Kept off the edge's very ends, where it would read as pointing at the next face.
             Some(at(0.0).zip(at(1.0)).and_then(|(a, b)| foot_on_line(a, b, middle, toward, 0.05)).unwrap_or(middle))
         }
+        Controls::Dimension(_) => foot_on_dimension(dimension?, toward),
         _ => point(controls),
     }
 }
@@ -95,7 +103,7 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
 }
 
 /// Every frame and datum feature in the views of `frames`, by kind then id.
-pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<Mark> {
+pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
     let standard = drawing.gdt_standard_in_use();
     let units = s.doc.drawing_units(drawing);
     let mut out = Vec::new();
@@ -105,7 +113,7 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
             let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
             let corner = Vec2::new(f.at[0], f.at[1]) + *at;
             let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
+            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
                 let start = nearest_side(corner, corner + layout.size_mm, end);
                 let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
                 // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
@@ -126,8 +134,9 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
             let foot = Vec2::new(d.at[0], d.at[1]) + *at;
             let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
             let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
-                let start = nearest_side(corner, corner + layout.size_mm, end);
+            let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
+            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {
+                let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
                 items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
             }
             Ok(items)

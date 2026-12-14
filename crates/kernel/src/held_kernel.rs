@@ -191,6 +191,18 @@ pub(crate) fn ask<T>(
     asked(what, ask, true)
 }
 
+/// [`ask`] for an operation whose fallback is the designed path rather than a stand-in for the
+/// kernel's own work (a feature built from solidcore's form of the body, as the bodies assembled
+/// face by face are): a kernel that does not take it, fails or panics is counted and logged as
+/// for [`ask`], but the run's fallback policy never refuses the fallback.
+#[cfg(feature = "solidcore")]
+pub(crate) fn offer<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    asked(what, ask, false)
+}
+
 /// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
 /// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
 /// the run's fallback policy: a miss is a cache miss, and the design replays.

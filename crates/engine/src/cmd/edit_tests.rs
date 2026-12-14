@@ -1483,6 +1483,63 @@ fn edit_refuses_unknown_fields() {
     assert_eq!(def["combine"], json!(true), "{def}");
 }
 
+/// `timeline.inspect` gives the names a feature follows its picks by in `pick_names`, as the
+/// design file stores them and the exported script writes them (#32268). `definition` keeps only
+/// what `timeline.edit` changes, and a fillet's and a chamfer's always give `tangent_chain`.
+#[test]
+fn inspect_gives_the_stored_pick_names_beside_the_definition() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Feature 2. The rectangle's lines run l1 (y = 0), l2 (x = 40), l3 (y = 30), l4 (x = 0), so
+    // its walls are F2:side:l1 to l4, its far end F2:top, and an edge names its two faces.
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 2, "name": "Round"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 15, 10]], "distance": 1, "name": "Bevel"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 4, "name": "Bore"}));
+    let inspect = |s: &mut Session, f: &str| run(s, "timeline.inspect", json!({"feature": f}));
+    let steps = run(&mut s, "timeline.export_script", json!({}))["script"]["commands"].clone();
+    let step = |name: &str| {
+        steps
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| &c["params"]["feature"])
+            .find(|f| f["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+
+    for (feature, edge) in [("Round", "F2:side:l2|F2:top"), ("Bevel", "F2:side:l4|F2:top")] {
+        let r = inspect(&mut s, feature);
+        let picks = &r["pick_names"];
+        assert_eq!(picks["edge_names"], json!([edge]), "{r}");
+        assert_eq!(picks["edge_names"], step(feature)["edge_names"], "as the script writes them: {r}");
+        assert_eq!(picks["edge_refs"], step(feature)["edge_refs"], "{r}");
+        assert_eq!(picks["edge_refs"].as_array().map(Vec::len), Some(1), "{r}");
+        assert!(picks.get("face_names").is_none(), "an edge pick stores no face name: {r}");
+        assert_eq!(r["definition"]["tangent_chain"], json!(true), "the default is given: {r}");
+        for k in ["edge_names", "edge_refs", "face_names"] {
+            assert!(r["definition"].get(k).is_none(), "{k} is not in the definition: {r}");
+        }
+    }
+
+    let bore = inspect(&mut s, "Bore");
+    assert_eq!(bore["pick_names"], json!({"face_names": ["F2:top"]}), "{bore}");
+    assert_eq!(bore["pick_names"]["face_names"], step("Bore")["face_names"], "{bore}");
+    let block = inspect(&mut s, "Block");
+    assert!(block.get("pick_names").is_none(), "an extrude from a sketch follows no picked edge or face: {block}");
+
+    // A rolled-back feature gives what it stores, as the script does.
+    let round = inspect(&mut s, "Round")["pick_names"].clone();
+    run(&mut s, "timeline.roll_to", json!({"feature": "Round"}));
+    let rolled = inspect(&mut s, "Bevel");
+    assert_eq!(rolled["rolled_back"], json!(true), "{rolled}");
+    assert_eq!(rolled["pick_names"]["edge_names"], json!(["F2:side:l4|F2:top"]), "{rolled}");
+    assert_eq!(inspect(&mut s, "Round")["pick_names"], round);
+}
+
 /// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
 /// that holds it are changed by `timeline.rename`, `timeline.suppress` and
 /// `component.move_features`, which check what they change; a change to one given in `set` is
@@ -5549,4 +5606,42 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
     // The design keeps them.
     assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body named while the history is rolled back skips the names the features after the marker give
+/// their bodies: it is numbered as a second body of that name is. Rolled forward, the later body
+/// keeps its name and the later features that name it, the Fillet and the Join, still act on it.
+#[test]
+fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "A", "name": "BoxA"}));
+    let corner = [30, 0, 0];
+    let later = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 20, "height": 10, "corner": corner, "operation": "new_body", "body_name": "B", "name": "BoxB"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[50, 10, 10]], "radius": 2, "name": "RoundB"}));
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let before = volume(&s, "B");
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let added = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 7, "width": 7, "height": 7, "corner": [0, 60, 0], "operation": "new_body", "body_name": "B", "name": "BoxX"}),
+    );
+    assert_eq!(added["created_bodies"], json!(["B (2)"]), "{added}");
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    let state = s.model.state();
+    assert_eq!(state.body("B").map(|b| b.feature), Some(later), "the body BoxB makes keeps its name");
+    assert!(state.body("B (2)").is_some_and(|b| b.feature != later));
+    drop(state);
+    assert!((volume(&s, "B") - before).abs() < 1e-6, "RoundB still rounds it");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    assert!((volume(&reopened, "B") - before).abs() < 1e-6);
 }
