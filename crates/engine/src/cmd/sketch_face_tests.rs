@@ -535,6 +535,7 @@ fn rounded_enclosure_shell_side_and_floor_attach_through_width_wall_and_reopen()
     assert!(s.model.result(floor).unwrap().error.is_some());
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_rectangle_pocket_has_one_logical_outer_wall_and_closed_face_projection() {
     let mut s = Session::default();

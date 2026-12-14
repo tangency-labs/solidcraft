@@ -261,6 +261,32 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
     }
 }
 
+/// Commands with no row in [`table`] that keep the picks of a body or surface in the feature:
+/// Edit Feature gives them back as they are shown (in the world), and the constructor takes them
+/// into the feature's component, as it does for a new one (`component::to_active_frame`). Marking
+/// the redefine as mapped would keep them in the world, where the rebuild looks for the face or
+/// edge at the wrong point.
+pub(crate) fn picks_stay_world(id: &str) -> bool {
+    matches!(
+        id,
+        "surface.offset"
+            | "surface.sweep"
+            | "surface.ruled"
+            | "surface.match"
+            | "surface.fair"
+            | "surface.morph"
+            | "surface.extend"
+            | "surface.untrim"
+            | "surface.blend"
+            | "surface.patch"
+            | "surface.fillet"
+            | "surface.chamfer"
+            | "surface.unstitch"
+            | "surface.reverse_normal"
+            | "solid.pipe"
+    )
+}
+
 /// The world placement of bodies (name → frame), with moves not captured yet.
 struct Frames {
     /// Worked out on first use: most commands pick no body, and a large assembly's frames cost
