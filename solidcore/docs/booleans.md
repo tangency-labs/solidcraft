@@ -999,7 +999,19 @@ What the port does today:
   line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
-  cones, and of one cylinder inside another, are not merged.
+  cones, and of one cylinder inside another, are not merged, except the bands all round of a
+  ball centred on a cone's or a cylinder's axis.
+  Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
+  distance from the wall crosses the wall in two circles about the axis, and the two bands
+  between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
+  were not a closed solid, or the merge put a face in the wrong sector. Where a face of each
+  operand has just the same two whole circles and at most a seam for edges, each is all of its
+  surface between them, and in a plane through the axis the one is a chord c and the other the
+  arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
+  on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
+  tolerance each band takes the class of the point a hundred intersection tolerances off its
+  middle, away from the other band. There is no lower bound: the circles are imprinted below the
+  contact tolerance too.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
@@ -1183,7 +1195,11 @@ an edge is still on S, so a trimmed face keeps its definition.
 
 **What keeps it.** A face split by an imprinted edge gets a copy of its surface from
 `Surface::copy_and_add_analytics` (`topology/brep/p9.rs`, `make_edge_in_face_with_vu_with_curve_identity`), and a face
-copied from B into A does too (`merge/p2.rs`, `make_faceuse`). That copy carries the definition
+copied from B into A does too (`merge/p2.rs`, `make_faceuse`). For a B-spline without a procedural
+definition, a vertex surrounded by that face's seams (`vertex::inside_face`) marks a pole. Its
+trim ends can have different parameters at one point. If an analytic fit opens a singular side
+into a ring, or a sphere's analytic generator fails the surface check, the copy keeps the
+original B-spline. The surface copy carries the definition
 (`surface/surface/p2.rs`, `carry_definition`): a `ProceduralBlend` is copied whole, and a
 `KeptDefinition` (an exact round, a corner, a draft) rides on the copy. A sweep's definition is kept
 only on a B-spline piece, since it is read point for point on its net. The test

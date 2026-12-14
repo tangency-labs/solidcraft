@@ -26,6 +26,7 @@ cad-geom = { version = "0.1.0", path = "../cad-geom" }
 solidcore-nurbs = { version = "0.1.0", path = "../solidcore-nurbs" }
 # The typed refusals applications name without a kernel (a dome's), defined once.
 cad-refusals = { version = "0.1.0", path = "../cad-refusals" }
+solidcore-weld-values = { version = "0.1.0", path = "../solidcore-weld-values" }
 serde = { version = "1", features = ["derive"] }
 spade = { version = "2.15", default-features = false, features = ["std"] }
 thiserror.workspace = true

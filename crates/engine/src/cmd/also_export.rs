@@ -7,7 +7,8 @@
 //! Each file is written by `file.export` with nothing selected and its default options, the
 //! same export File › Export writes. It goes to a private folder beside the design first and
 //! then replaces the file at its name in one atomic write, so a failed or half-written export
-//! never takes the place of a good one. A failed export is reported, never the save's failure:
+//! never takes the place of a good one, and a file the design links is never replaced. A failed
+//! export is reported, never the save's failure:
 //! the design is already safely written when the exports start.
 
 use serde_json::{Value, json};
@@ -42,10 +43,15 @@ pub(crate) fn formats(cmd: &str, p: &Value, s: &Session) -> Result<Vec<&'static 
 }
 
 /// The file `format` goes to beside the design file `design`: the same folder and base name,
-/// with the format's extension (`part.sc` → `part.stl`).
+/// with the format's extension (`part.sc` → `part.stl`). Only a design's own extension is
+/// replaced: the `.2` of a design saved as `rev 1.2` is part of its name (`rev 1.2.stl`).
 pub fn sibling_path(design: &str, format: &str) -> String {
     let extension = FORMATS.iter().find(|(f, _)| *f == format).map_or(format, |(_, e)| *e);
-    std::path::Path::new(design).with_extension(extension).to_string_lossy().into_owned()
+    if solidcraft_io::is_design_path(design) {
+        std::path::Path::new(design).with_extension(extension).to_string_lossy().into_owned()
+    } else {
+        format!("{design}.{extension}")
+    }
 }
 
 /// Export the design in `s` beside its saved file `design`, once for each of `formats` (as
@@ -83,6 +89,15 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     if target.is_dir() {
         return Err("a folder has that name".into());
     }
+    if solidcraft_io::safe_write::name_too_long(target) {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!("the file name {name} is longer than a file system allows"));
+    }
+    // A file the design links is a source of the design: an export never takes its place.
+    let linked = |link: &str| solidcraft_io::vfs::same_file(&super::design_link::resolve(Some(design), link).to_string_lossy(), path);
+    if s.doc.links.values().any(|link| linked(&link.path)) {
+        return Err("the design links the file of that name, so it was not replaced".into());
+    }
     let staging = Staging::new(target).map_err(|e| e.to_string())?;
     let staged = staging.dir.join(target.file_name().unwrap_or_default());
     let staged = staged.to_string_lossy().into_owned();
@@ -105,9 +120,9 @@ struct Staging {
 
 impl Staging {
     fn new(target: &std::path::Path) -> std::io::Result<Self> {
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let dir = target.with_file_name(format!(".{name}.{}.{nanos}.export", std::process::id()));
+        // The design's name may fill a file name: the folder's then repeats only its start.
+        let dir = solidcraft_io::safe_write::name_beside(target, ".", &format!(".{}.{nanos}.export", std::process::id()));
         // A new folder only, never one already there.
         std::fs::create_dir(&dir)?;
         Ok(Self { dir })
