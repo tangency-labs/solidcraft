@@ -670,8 +670,9 @@ impl PoleSide {
 /// Detects a single collapsed boundary side (pole) of `patch` whose boundary control points
 /// `P_k / w_k` coincide at one point `pole` to floating-point rounding (`gamma(8)` of the
 /// coordinate magnitude, matching `eval::collapse`). Returns `None` if no side collapses or
-/// more than one side collapses, or where the side is only very short: its own normal is not
-/// negligible there ([`negligible_on_side`], #28777 review).
+/// more than one side collapses, or where the side is only very short: its control points differ
+/// by more than storing one point leaves ([`STORED`]) and its own normal is not negligible there
+/// ([`negligible_on_side`], #28777 review).
 fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
     let [px, py, pz] = &patch.p;
     let (du, dv) = px.degrees();
@@ -696,7 +697,8 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
         Some((Vec3::new(x, y, z), w))
     };
 
-    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<Vec3> {
+    // the side's one point, and whether its control points are that point as stored
+    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<(Vec3, bool)> {
         // Prefer an unweighted (w == 1) control point as the reference apex to avoid division rounding.
         let (p_ref, w_ref) = coords
             .iter()
@@ -707,18 +709,21 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
         if !(pole.x.is_finite() && pole.y.is_finite() && pole.z.is_finite()) {
             return None;
         }
+        let mut stored = true;
         for &(p, w) in &coords {
             for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
-                let tol = gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE;
-                if (-cc).mul_add(w, pc).abs() > tol {
+                let size = pc.abs() + cc.abs() * w;
+                let off = (-cc).mul_add(w, pc).abs();
+                if off > gamma(32) * size + f64::MIN_POSITIVE {
                     return None;
                 }
+                stored &= off <= gamma(STORED) * size + f64::MIN_POSITIVE;
             }
         }
-        Some(pole)
+        Some((pole, stored))
     };
 
-    let mut found: Option<(PoleSide, Vec3)> = None;
+    let mut found: Option<(PoleSide, Vec3, bool)> = None;
     let sides = [
         (
             PoleSide::V1,
@@ -738,33 +743,42 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
         ),
     ];
     for (side, pts) in sides {
-        if let Some(pole) = pts.and_then(check_line) {
+        if let Some((pole, stored)) = pts.and_then(check_line) {
             if found.is_some() {
                 return None;
             }
-            found = Some((side, pole));
+            found = Some((side, pole, stored));
         }
     }
-    found.filter(|&(side, pole)| negligible_on_side(patch, side, pole))
+    let (side, pole, stored) = found?;
+    (stored || negligible_on_side(patch, side, pole)).then_some((side, pole))
 }
+
+/// The roundings within which a side's control points are one point as it is stored: the point
+/// times each weight, and the few knot insertions that cut the patch from its net, each of them
+/// averaging equal points. [`detect_pole`] does not ask such a side for its normal
+/// (#28777 review): what normal it has is that rounding's, and on a patch narrow along the side
+/// the pole's own limit is as small (the sliver a shell extends a round's corner patch by, its
+/// apex stored as 20 and 20 + 2^-48 and its normal's ratio 1.8e-10).
+const STORED: usize = 8;
 
 /// Whether the normal the patch has on its side `side`, whose control points coincide with
 /// `pole` to rounding, is negligible beside the pole's limit: `|N0| <= 10 EFF_ZERO |N1|`, the
 /// condition the evaluator takes the limit under (`OffsetSurface`, over the patch's own span
 /// across the side here). `N0` is the reduced normal ([`reduced_normal`]) on the side and `N1`
 /// its derivative across it, each by its largest coefficient, about the pole so that their
-/// rounding follows the patch's size. A side that is one point exactly has `N0 = 0`; one that is
-/// merely very short keeps its own normal, which may point the other way from `N1`, and is no
-/// pole to factor out (#28777 review).
+/// rounding follows the patch's size. A side that is merely very short keeps its own normal,
+/// which may point the other way from `N1`, and is no pole to factor out (#28777 review). Asked
+/// only of a side between the two roundings of [`detect_pole`], so the binomials are made here.
 fn negligible_on_side(patch: &Patch, side: PoleSide, pole: Vec3) -> bool {
-    static BINOMIALS: std::sync::LazyLock<Binomials> = std::sync::LazyLock::new(Binomials::new);
+    let binomials = Binomials::new();
     let normal = || -> Result<Bernstein3> {
         let (p, _) = moved_by(patch, pole)?;
         let moved = Patch {
             p: unbounded3(p),
             ..patch.clone()
         };
-        Ok(side.to_v1_vec(&reduced_normal(&moved, &BINOMIALS)?))
+        Ok(side.to_v1_vec(&reduced_normal(&moved, &binomials)?))
     };
     let Ok(n) = normal() else {
         return false;
@@ -2523,7 +2537,7 @@ fn error_forms(
 }
 
 /// Not upstream (#22809): the certified bound of `|G(u, v) - (S + d n)(u, v)|` over `G`'s
-/// domain for a given polynomial B-spline `G` in `S`'s parametrisation, by the forms
+/// domain for a given B-spline `G`, rational or not, in `S`'s parametrisation, by the forms
 /// [`certified_offset`] certifies its own `G` with (Elber and Cohen's bound on every
 /// Bezier patch of `G`); infinite where a patch is not certified (its side or a
 /// denominator not proved). Every breakpoint of `S` inside `G`'s domain must be one of
@@ -2531,14 +2545,11 @@ fn error_forms(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a zero distance, a rational `G`, a `G` whose breakpoints do not
-/// refine `S`'s or whose domain leaves it; those of the decompositions.
+/// `InvalidInput` for a zero distance, a `G` whose breakpoints do not refine `S`'s or whose
+/// domain leaves it; those of the decompositions.
 pub fn offset_bound(k: &Kernel, s: &Nurb, g: &Nurb, d: f64) -> Result<f64> {
     if !positive(d.abs()) {
         return Err(invalid("a zero offset distance"));
-    }
-    if g.is_rational() {
-        return Err(invalid("a rational offset net"));
     }
     let b = Binomials::new();
     let (ub, vb, ps) = patches(s)?;
@@ -6318,6 +6329,43 @@ mod tests {
         }
     }
 
+    /// #28777 (review): a pole stored a unit in the last place apart is one on a patch however
+    /// narrow along it. A quarter turn of the meridian `(0, 0), (2, 4), (3, 9)` about the axis
+    /// through `(35, 15, 20)`, its pole row as 20 and `20 + 2^-48` in z, restricted to a `2^-17`
+    /// of the turn: the pole's limit normal shrinks with the turn and the stored row's does not.
+    #[test]
+    fn a_pole_stored_to_rounding_is_one_on_a_patch_narrow_along_it() {
+        let up = 20.0_f64.next_up();
+        assert_eq!(up - 20.0, det::powi(2.0, -48));
+        for width in [1.0, det::powi(2.0, -10), det::powi(2.0, -17)] {
+            // a parabola's arc from angle 0 over `width`, polynomial: (1, width t)
+            let row = |r: f64, z: f64| {
+                [0.0, 0.5, 1.0].map(|t| CPoint::new(35.0 - r, 15.0 - r * width * t, z, NOW))
+            };
+            let mut pole = row(0.0, 20.0);
+            pole[1].z = up;
+            pole[2].z = up;
+            let s = Nurb::new(
+                vec![
+                    pole.to_vec(),
+                    row(4.0, 18.0).to_vec(),
+                    row(9.0, 17.0).to_vec(),
+                ],
+                2,
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let (_, _, ps) = patches(&s).unwrap();
+            let found = detect_pole(&ps[0][0]);
+            assert!(
+                matches!(found, Some((PoleSide::U0, _))),
+                "width {width}: {found:?}"
+            );
+        }
+    }
+
     /// #28777 (review): a side that is merely very short is not factored out as a pole, though its
     /// control points coincide to rounding. On `S(u, v) = (1 + u f(v), v, 0)`, `f(v) = 2^-48 -
     /// 2^-23 v + 4 v^2 > 0`, the normal is `+Z` everywhere and the side `v = 0` is `2^-48` long,
@@ -7376,6 +7424,38 @@ mod tests {
         );
         // the same cylinder in 4 spans is far under every count: certified
         let made = revolution::revolution_offset(&k, &cylinder(4), 0.5, 1e-6);
+        assert!(
+            matches!(made, Ok(Some(_))),
+            "{:?}",
+            made.map(|m| m.map(|m| m.bound))
+        );
+    }
+
+    /// #28777 (review): a base with a pole is counted as early. The cone `r = x / 2` over a
+    /// meridian of 6,000 spans is offset here (its meridian is regular at the apex), which the
+    /// strip beside the apex shows, so it is refused as the cylinder above is; a cancel stops it
+    /// there.
+    #[test]
+    fn a_base_past_the_budget_with_a_pole_is_refused_from_the_strip_beside_it() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let cone = |spans: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let at = |i: usize| i as f64 / spans as f64;
+            let profile: Vec<(f64, f64)> =
+                (0..=spans).map(|i| (20.0 * at(i), 10.0 * at(i))).collect();
+            let mut vk = vec![0.0; 2];
+            vk.extend((1..spans).map(at));
+            vk.extend([1.0; 2]);
+            turned_on(&profile, &vk, 2.0 * PI, 4)
+        };
+        let refused = revolution::revolution_offset(&k, &cone(6000), 0.5, 1e-6);
+        assert!(
+            matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
+            "{:?}",
+            refused.map(|m| m.map(|m| m.bound))
+        );
+        let made = revolution::revolution_offset(&k, &cone(4), 0.5, 1e-6);
         assert!(
             matches!(made, Ok(Some(_))),
             "{:?}",

@@ -30,8 +30,9 @@ pub(super) use joint::MAX_ORDER;
 use super::{
     breakpoints, greville_of, interpolate_1d_held, invalid, joint_meets, judge_patches,
     offset_patches, patch_evals, patches, point_and_normal_in, positive, prove_patches,
-    record_bound, sampled_patch_bound, smooth_pole_boundary, span_of, Binomials, CertifiedOffset,
-    PatchProof, PoleSide, ProofJob, DEGREE, MAX_REGULARITY_PATCHES, MAX_ROUNDS, MAX_SPANS, OP,
+    record_bound, sampled_patch_bound, smooth_pole_boundary, span_of, strip_of, Binomials,
+    CertifiedOffset, PatchEval, PatchProof, PoleSide, ProofJob, DEGREE, MAX_REGULARITY_PATCHES,
+    MAX_ROUNDS, MAX_SPANS, OP,
 };
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -325,16 +326,20 @@ pub(super) fn revolution_offset_within(
     let b = Binomials::new();
     // (#28777 review) the net's spans and patches are at least the base's own (it keeps every
     // breakpoint of the base's and the circles' knots, refinement and holds only add), so a base
-    // that is over the budget alone is refused here, before its patches are decomposed. One with a
-    // pole is not yet: whether the pole has an offset here or the general net is built instead is
-    // read from its patches below, and the holds' count after it refuses before any net is built
+    // that is over the budget alone is refused here, before its patches are decomposed. Where it
+    // has a pole, the strip beside the pole says first whether the pole has an offset here or the
+    // general net is built instead, in work linear in the pole's circle spans
     let (p, q) = s.degrees();
     let base_spans = |knots: &[f64], deg: usize| -> Result<usize> {
         Ok(breakpoints(knots, deg)?.0.len().saturating_sub(1))
     };
     let (base_u, base_v) = (base_spans(s.u_knots(), p)?, base_spans(s.v_knots(), q)?);
-    if rev.poles == [false, false] && over_budget(base_u, base_v, budget) {
-        return Err(not_converged(0));
+    if over_budget(base_u, base_v, budget) {
+        return if poles_have_offsets(k, s, &rev, d, tol)? {
+            Err(not_converged(0))
+        } else {
+            Ok(None)
+        };
     }
     let (ub, vb, ps) = patches(s)?;
     let evals = patch_evals(&ps);
@@ -647,6 +652,51 @@ pub(super) fn revolution_offset_within(
     // a recognised surface of revolution is offset as one: where its construction is not
     // certified, that is the answer, with its reason, not another construction's attempt
     Err(not_converged(proved_rounds))
+}
+
+/// Whether every pole of `rev` has an offset in this construction: a common tangent plane
+/// ([`smooth_pole_boundary`]) or a meridian regular at the circles' start, read from the strip of
+/// `s` beside the pole alone ([`strip_of`], which polls the cancel token), as
+/// [`revolution_offset_within`] reads it from the patches of a base within its budget.
+///
+/// # Errors
+///
+/// A cancel; those of the strip's decomposition and arithmetic.
+fn poles_have_offsets(k: &Kernel, s: &Nurb, rev: &Revolution, d: f64, tol: f64) -> Result<bool> {
+    let sides = if rev.swapped {
+        [PoleSide::U0, PoleSide::U1]
+    } else {
+        [PoleSide::V0, PoleSide::V1]
+    };
+    let end = |knots: &[f64]| match (knots.first(), knots.last()) {
+        (Some(&lo), Some(&hi)) => Ok([lo, hi]),
+        _ => Err(invalid("no knots")),
+    };
+    let ([u0, u1], [v0, v1]) = (end(s.u_knots())?, end(s.v_knots())?);
+    for (on, side) in rev.poles.iter().zip(sides) {
+        if !*on {
+            continue;
+        }
+        let Some(strip) = strip_of(k, s, [u0, u1, v0, v1], side)? else {
+            return Ok(false);
+        };
+        if smooth_pole_boundary(k, &strip, side, d, tol)?.is_some() {
+            continue;
+        }
+        let (u, v) = match side {
+            PoleSide::U0 | PoleSide::V0 => (u0, v0),
+            PoleSide::U1 => (u1, v0),
+            PoleSide::V1 => (u0, v1),
+        };
+        let regular = strip
+            .first()
+            .and_then(|row| row.first())
+            .is_some_and(|patch| PatchEval::of(patch).point_and_normal(u, v).is_ok());
+        if !regular {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether a net of `u_spans` by `v_spans` spans is over `budget`: either count is past its
