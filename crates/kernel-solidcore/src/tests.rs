@@ -1481,6 +1481,31 @@ fn body_contact_uses_the_distance_across_a_diagonal_gap() {
 }
 
 #[test]
+fn body_contact_distinguishes_a_clear_bore_from_touching_and_overlap() {
+    let hole = cylinder(Vec3::new(30.0, 20.0, -1.0), Vec3::Z, 3.3, 7.0).unwrap();
+    let slab = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 5.0)).unwrap();
+    let plate = boolean(&slab, &hole, BoolOp::Cut).unwrap().unwrap();
+    let pin = cylinder(Vec3::new(30.0, 20.0, -4.0), Vec3::Z, 3.0, 13.0).unwrap();
+    let touching = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 15.0)).unwrap();
+    let above = box_solid(Vec3::new(12.0, 0.0, 5.02), Vec3::new(22.0, 10.0, 15.02)).unwrap();
+    let sunk = box_solid(Vec3::new(50.0, 30.0, -2.0), Vec3::new(60.0, 40.0, 8.0)).unwrap();
+    let far = box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(210.0, 10.0, 10.0)).unwrap();
+
+    // The pin has 0.3 mm radial clearance and the lifted cube clears the plate by
+    // 0.02 mm. Both gaps exceed the plate's 0.0145 mm contact reach.
+    for (a, b, meets) in [
+        (&plate, &pin, false),
+        (&plate, &touching, true),
+        (&plate, &above, false),
+        (&plate, &sunk, true),
+        (&plate, &far, false),
+        (&touching, &above, false),
+    ] {
+        assert_eq!(a.meets(b).unwrap(), meets);
+    }
+}
+
+#[test]
 fn chamfer_top_loop_mitres() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
     let edges = [Vec3::new(0.0, 15.0, 20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(40.0, 15.0, 20.0), Vec3::new(20.0, 30.0, 20.0)];

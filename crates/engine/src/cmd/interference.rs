@@ -279,20 +279,16 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
-    // A body in several pairs is meshed for them once, not once per pair.
-    let contact = solidcraft_kernel::ContactMeshes::new(bodies.iter().map(|b| &b.body).collect(), &unknown);
     let mut need_exact = solidcraft_kernel::map_with_local_pools(&unknown, usize::MAX, |&(i, j)| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
             return Ok(true);
         };
         if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            contact.skip(i, j);
             return Ok(false);
         }
-        contact.meets(i, j)
+        a.body.meets(&b.body)
     })
     .into_iter();
-    drop(contact);
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
@@ -324,8 +320,8 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
             (None, None) => continue,
         };
         if a.is_surface() || b.is_surface() {
-            // Only a pair the exact contact test says does not meet (no triangle contact, no
-            // containment either way) is clear.
+            // A pair is clear only if the contact test proves its boundaries apart and
+            // rules out containment.
             match exact {
                 Ok(false) => {
                     cleared += 1;
