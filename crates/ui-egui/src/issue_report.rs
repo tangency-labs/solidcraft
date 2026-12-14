@@ -3500,6 +3500,79 @@ mod tests {
         }
     }
 
+    /// A report with one picture, sent from form `owner` to a server that cannot be reached.
+    fn keep_report_of(app: &mut SolveApp, ctx: &egui::Context, owner: u64, picture: &[u8]) {
+        let form = payload::Form { app: "solidcraft".into(), title: "Fillet fails".into(), description: "It refused".into(), ..Default::default() };
+        let mut report = payload::build(&form, payload::Ticks::default(), &evidence_with_design(), "t");
+        report.files = vec![payload::File {
+            name: "picture.png".into(),
+            content_type: "image/png".into(),
+            kind: "screenshot".into(),
+            bytes: picture.to_vec(),
+            upload: None,
+            done: false,
+        }];
+        tickets::send_for(app, report, owner);
+        frames_until(app, ctx, |a| a.tickets.sending.is_none());
+        assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Queued(_))), "{:?}", app.tickets.outcome);
+    }
+
+    #[test]
+    fn ticket_report_back_to_the_form_keeps_another_windows_report_with_the_same_text() {
+        // #26540: two windows sent the same words with different pictures. Back in one drops its
+        // own copy only, also after Retry took a turn; the other keeps its report and picture.
+        for folder in [false, true] {
+            let dir = temp_dir("back-same-text");
+            let (mut app, _, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            let ctx = crate::fonts::test_context();
+            let (first, second) = (tickets::new_owner(&mut app), tickets::new_owner(&mut app));
+            keep_report_of(&mut app, &ctx, first, b"first");
+            keep_report_of(&mut app, &ctx, second, b"second");
+            tickets::retry(&mut app, second);
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(tickets::queued(&app), 2);
+
+            tickets::back_to_form(&mut app, second);
+            assert_eq!(tickets::queued(&app), 1, "only this window's copy went");
+            tickets::retry(&mut app, first);
+            let left = app.tickets.sending.as_ref().expect("the other report is still there to send");
+            assert_eq!(left.report.files[0].bytes, b"first");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_report_back_to_the_form_never_sends_a_copy_it_could_not_delete() {
+        // #26540: the kept copy's folder cannot be changed, so it stays on the disk. Retry must not
+        // send the text the person went back to change, and the log says what was left.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("back-undeletable");
+        let (mut app, _, _, _) = ticket_app(false, None);
+        app.tickets.queue_dir = Some(dir.clone());
+        let ctx = crate::fonts::test_context();
+        let owner = tickets::new_owner(&mut app);
+        keep_report_of(&mut app, &ctx, owner, b"old");
+        let kept = tickets::queue::list(&dir)[0].clone();
+        let allow = |mode| std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        let root = std::fs::write(kept.join("probe"), b"").is_ok();
+        tickets::back_to_form(&mut app, owner);
+        // Root may delete anything: nothing is left to check there.
+        if !root {
+            assert_eq!(tickets::queue::list(&dir).len(), 1, "the copy is still on the disk");
+            assert_eq!(app.tickets.outcome, None, "the form shows again");
+            assert_eq!(tickets::queued(&app), 0, "it no longer waits");
+            tickets::retry(&mut app, owner);
+            assert!(app.tickets.sending.is_none(), "the old text is never sent");
+            allow(0o755);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ticket_report_sends_a_step_again_once_when_it_went_unanswered() {
         // The first part of an upload gets no answer (a connection that hung, #17932): it goes

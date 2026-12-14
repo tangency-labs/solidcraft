@@ -63,7 +63,7 @@ pub fn put(dir: &Path, report: &Outgoing) -> Result<PathBuf, String> {
         Ok(()) => Ok(folder),
         Err(e) => {
             // Half a report is no report: its files go.
-            remove(&folder);
+            let _ = remove(&folder);
             Err(e)
         }
     }
@@ -97,7 +97,13 @@ pub fn load(folder: &Path) -> Result<Outgoing, String> {
     Ok(report)
 }
 
-/// Sent: forget it.
-pub fn remove(folder: &Path) {
-    let _ = std::fs::remove_dir_all(folder);
+/// Sent, or given up: forget it. `report.json` goes first, so a folder that can only be emptied in
+/// part no longer counts as a waiting report. An error: some of it is still on the disk.
+pub fn remove(folder: &Path) -> Result<(), String> {
+    let gone = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    };
+    gone(std::fs::remove_file(folder.join("report.json")))?;
+    gone(std::fs::remove_dir_all(folder))
 }
