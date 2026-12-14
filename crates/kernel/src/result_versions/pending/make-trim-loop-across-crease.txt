@@ -1,1 +1,0 @@
-make: curve loops honour each curve's orientation, and a cut between two loops joins them, so faces built from such loops can change (#29698)

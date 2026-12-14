@@ -29,7 +29,14 @@
 //! stretch, that face's edge split where the side now ends ([`sewn_along`]); an extension that
 //! would run on past the end of that edge, or off it, is refused, and so is one up to a target
 //! (not supported yet). The lengthened sides must meet again: faces whose extensions part are
-//! refused. Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
+//! refused.
+//! Trimmed faces whose moved edges would meet the side they share at different heights (two
+//! walls' slanted tops at the edge between the walls) are moved apart only as far as needed
+//! (solidcore's `trim_extend::corner`): the side is carried on to the farther of the two points,
+//! and the face that falls short moves its edge on, parallel across its surface, to meet it
+//! there, so both end on the one shared edge; faces that would part even so are refused with the
+//! reason. A face grown farther than the distance by that is grown alone like any other.
+//! Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
 //! past it and trimmed back where the target meets it ([`crate::trim_keep`]: SMLib's exact
 //! intersection). Up to a whole body, it is cut where it first runs into the body's faces as they
 //! are, bounded where they end ([`crate::surface_trim::stop_extension`]); where the body is
@@ -278,7 +285,12 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// with their faces), as `mode` says, and the faces that grew. One face is extended by SMLib
 /// ([`one_face`]); a body of several grows face by face ([`grown`] says which past which edges),
 /// each face extended alone and the faces that shared edges sewn back together, each the face it
-/// was. Faces whose lengthened sides part (no longer one edge) are refused.
+/// was. Where grown faces meet at a corner (a side two of them share at the ends of their grown
+/// edges), each moves as far as solidcore's corner solve says ([`corner_distances`]: farther
+/// than `distance` for a trimmed face whose edge would meet the side short of its neighbour's),
+/// so both end on one point of it; a corner of faces that grow their surfaces past their boxes'
+/// sides keeps `distance`, as before. Faces whose lengthened sides part (no longer one edge) are
+/// refused.
 ///
 /// A side lengthened across a crease onto a face that does not grow ([`Along`]) runs on along
 /// that face's edge: the face's side and the edge running on from it are joined into one first
@@ -312,13 +324,18 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
             "not supported yet: extending up to a target along part of an edge of the face next to it (extend it by a distance)".into(),
         ));
     }
+    let distances = if has_corner(r, &grow)? { corner_distances(body, r, &grow, distance, mode)? } else { BTreeMap::new() };
     let mut shells = Vec::new();
+    // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
+    // it); every edge the body had stays one edge, each side two faces shared shared again.
+    let mut added = 0usize;
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
         for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
             let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
             let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
-            let longer = one_face(&alone, &points, distance, mode)?;
+            let longer = one_face(&alone, &points, distances.get(&f).copied().unwrap_or(distance), mode)?;
+            added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
         }
         pieces.extend(kept);
@@ -340,7 +357,7 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
             }
             crate::surfaces::sheet_of(joined, false, &[body])?
         };
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count()) {
+        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
             return Err(parted());
         }
         return Ok((out, grow.into_keys().collect()));
@@ -362,6 +379,73 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
     };
     sewn_along(body, &out, &along, &grow, &splits)?;
     Ok((out, grow.into_keys().collect()))
+}
+
+/// Whether two faces `grow` names meet at a corner: a side one grows along at the end of its
+/// grown edge that the other shares, the other's edge there grown too.
+fn has_corner(r: &brep::Brep, grow: &BTreeMap<usize, BTreeSet<usize>>) -> Result<bool> {
+    for (&f, edges) in grow {
+        for &e in edges {
+            for (side, at) in next_to(r, f, e)? {
+                let other = match record_edge(r, side)?.uses.as_slice() {
+                    [a, b] => [a.face, b.face].into_iter().map(|g| g as usize).find(|g| *g != f),
+                    _ => None,
+                };
+                let Some(g) = other else { continue };
+                let Some(theirs) = grow.get(&g) else { continue };
+                if theirs.contains(&continuing(r, g, side, at)?) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// How far each face `grow` names moves past its grown edges so that faces meeting at a corner
+/// end on one point of the side they share: solidcore's corner solve (solidcraft-smlib's
+/// `extend_distances_at_corners`, solidcore's `trim_extend::corner`), the distance or farther
+/// for a trimmed face that moves on to meet its neighbour. By face; a face missing moves
+/// `distance`.
+fn corner_distances(
+    body: &Body,
+    r: &brep::Brep,
+    grow: &BTreeMap<usize, BTreeSet<usize>>,
+    distance: f64,
+    mode: ExtendMode,
+) -> Result<BTreeMap<usize, f64>> {
+    let how = match mode {
+        ExtendMode::Natural => Continuation::Natural,
+        ExtendMode::Tangent => Continuation::Tangent,
+        ExtendMode::Curvature => Continuation::Curvature,
+        ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
+    };
+    let mut faces = Vec::new();
+    let mut points = Vec::new();
+    for (&f, edges) in grow {
+        for &e in edges {
+            let p = edge_middle(r, e)?;
+            faces.push(f);
+            points.push([p.x, p.y, p.z]);
+        }
+    }
+    let reach = body.size() * 0.05 + 1e-6;
+    let (sb, _) = smlib_body_ordered(body)?;
+    let moved = sb.extend_distances_at_corners(&points, reach, distance, how).map_err(|e| match e {
+        solidcraft_smlib::Error::Unported(why) => {
+            KernelError::Invalid(format!("the extended faces can't meet at their corner: {why} (not supported yet)"))
+        }
+        solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
+            "the extended faces can't be made to meet exactly at their corner {distance} mm out: a face's moved edge or its corner can't be found to the kernel's tolerance"
+        )),
+        e => failed("extend", e),
+    })?;
+    let mut out: BTreeMap<usize, f64> = BTreeMap::new();
+    for (f, d) in faces.into_iter().zip(moved) {
+        let at = out.entry(f).or_insert(d);
+        *at = at.max(d);
+    }
+    Ok(out)
 }
 
 /// The refusal of faces whose lengthened sides part.
@@ -1906,6 +1990,134 @@ mod tests {
         let both = extend_surface(&s, &[Vec3::new(5.0, 0.0, 20.0), Vec3::new(10.0, 5.0, 20.0)], &natural(5.0)).unwrap();
         assert!(rel(area(&both), 500.0) < 1e-9, "{}", area(&both));
         assert_eq!((both.face_count(), edges(&both)), (2, edges(&s)));
+    }
+
+    /// The issue's corner (#31079): a floor (the 20 square on XY), wall A on x = 0 and a spline
+    /// wall B (the cubic from the origin through y < 0 to (20, 0), its first leg along (5, −4)),
+    /// 10 high, sewn into one sheet of three faces meeting at the origin and trimmed by the plane
+    /// z = 8 − 0.2x − 0.3y, so both wall tops are trimmed edges. Both tops extended 5 together.
+    /// Grown alone, A (its top falling 0.3 a unit of y) carries the edge it shares with B up to
+    /// z = 8 + 5√1.09 = 13.22, and B (its top all but level where it leaves the corner: its
+    /// tangent (5, −4)/√41 against the plane's slope (0.2, 0.3) falls 0.2·5/√41 − 0.3·4/√41 < 0.04
+    /// a unit) to below 13.01: the two part. Grown together A sets the corner and is what it is
+    /// alone, its area from 160 − 60 = 100 to 100 + 20 · 5√1.09; B moves on, parallel across its
+    /// surface, to meet it there. The floor stays 400 − ½ · 10 · 20/3. One sheet of three faces;
+    /// the walls share one edge, the corner line from the origin to (0, 0, 8 + 5√1.09), on A's
+    /// plane and on B's surface; every edge of B lies on B's spline surface (the cubic extruded
+    /// from z = −10 to 40, which every continuity continues as itself along its straight rulings).
+    /// Natural, Tangent and Curvature alike. Untrimmed, the same corner still grows face by face
+    /// as before (grown alone, the faces meet), with as many edges.
+    #[test]
+    fn a_trimmed_corner_of_three_faces_grows_together() {
+        let v = Vec2::new;
+        let cubic = || vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(5.0, -4.0), p2: v(14.0, -3.0), p3: v(20.0, 0.0) }];
+        let floor =
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(20.0, 0.0), v(20.0, 20.0), v(0.0, 20.0)]), holes: vec![] })
+                .unwrap();
+        let wall_a = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: v(0.0, 0.0), b: v(0.0, 20.0) }]], 0.0, 10.0).unwrap();
+        let wall_b = crate::extrude_sheet(&Plane::XY, &[cubic()], 0.0, 10.0).unwrap();
+        let corner = crate::stitch(&[&floor, &wall_a, &wall_b], 0.0).unwrap();
+        assert_eq!(corner.face_count(), 3);
+        let reference = crate::extrude_sheet(&Plane::XY, &[cubic()], -10.0, 40.0).unwrap();
+        let on_b = |p: Vec3| crate::point_closest(p, &reference, crate::Members::Faces(&[0])).unwrap().unwrap().distance;
+        // B's top at the cubic's middle, (9.625, −2.625), where the plane is at 6.8625
+        let tops = [Vec3::new(0.0, 10.0, 5.0), Vec3::new(9.625, -2.625, 6.8625)];
+
+        // Untrimmed: grown alone, the faces meet (as before #31079).
+        let up = extend_surface(&corner, &[Vec3::new(0.0, 10.0, 10.0), Vec3::new(9.625, -2.625, 10.0)], &natural(5.0)).unwrap();
+        assert_eq!((up.face_count(), edges(&up)), (3, edges(&corner)));
+
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.2, 0.3, 1.0)).unwrap());
+        let cut = crate::trim(&corner, &tool, Vec3::new(10.0, 10.0, 0.0)).unwrap();
+        assert_eq!(cut.face_count(), 3);
+        let rise = 5.0 * 1.09f64.sqrt();
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let out = extend_surface(&cut, &tops, &with(mode, ExtendLimit::Distance(5.0), true)).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(out.face_count(), 3, "{mode:?}");
+            let (mut floor_f, mut a_f, mut b_f) = (None, None, None);
+            for f in 0..3 {
+                let p = crate::surface_untrim::face_point(&out, f).unwrap();
+                if p.z.abs() < 1e-9 {
+                    floor_f = Some(f);
+                } else if p.x.abs() < 1e-9 {
+                    a_f = Some(f);
+                } else {
+                    b_f = Some(f);
+                }
+            }
+            let (floor_f, a_f, b_f) = (floor_f.unwrap(), a_f.unwrap(), b_f.unwrap());
+            let a_area = out.face_area(a_f).unwrap().unwrap();
+            let want = 100.0 + 20.0 * rise;
+            assert!(rel(a_area, want) < 1e-6, "{mode:?}: A {a_area} vs {want}");
+            let floor_area = out.face_area(floor_f).unwrap().unwrap();
+            let want = 400.0 - 100.0 / 3.0;
+            assert!(rel(floor_area, want) < 1e-6, "{mode:?}: floor {floor_area} vs {want}");
+            let r = out.record();
+            let at = [0.0, 0.0, 8.0 + rise];
+            assert!(r.vertices.iter().any(|x| x.point.iter().zip(at).all(|(p, q)| (p - q).abs() < 1e-6)), "{mode:?}: no corner at {at:?}");
+            let samples = |e: &brep::Edge| -> Vec<Vec3> {
+                let c = ExactCurve::read(e.parameters()).unwrap();
+                let [t0, t1] = e.interval;
+                (0..=8).map(|i| c.point(t0 + (t1 - t0) * i as f64 / 8.0).unwrap()).collect()
+            };
+            let uses = |e: &brep::Edge, f: usize| e.uses.iter().any(|u| u.face as usize == f);
+            let mut shared = 0;
+            for e in &r.edges {
+                if uses(e, b_f) {
+                    for p in samples(e) {
+                        assert!(on_b(p) < 1e-6, "{mode:?}: {p} off B's surface by {}", on_b(p));
+                    }
+                }
+                if uses(e, a_f) && uses(e, b_f) {
+                    shared += 1;
+                    for p in samples(e) {
+                        assert!(p.x.abs() < 1e-6 && p.y.abs() < 1e-6, "{mode:?}: {p} off the corner line");
+                    }
+                }
+            }
+            assert_eq!(shared, 1, "{mode:?}: the walls share one edge");
+        }
+        // Only one top picked: refused, as for any crease (its neighbour's edge is not picked).
+        let e = extend_surface(&cut, &tops[..1], &natural(5.0)).unwrap_err();
+        assert!(e.to_string().contains("crease"), "{e}");
+    }
+
+    /// A trimmed corner with a closed form on both faces (#31079): a quarter cylinder wall
+    /// (radius 10 about Z, from (10, 0) to (0, 10)) cut level at z = 15, and a flat wall on y = 0
+    /// from x = 10 to 30 cut by the plane through (10, 0, 15) with normal (0.5, 0, 1), its top
+    /// falling from 15 to 5, sewn along the ruling at (10, 0). Both tops extended 5. Alone the
+    /// flat wall carries the ruling up 5√1.25 = 2.5√5, the cylinder (its level top moved straight
+    /// up its rulings) 5: the flat wall sets the corner, and the cylinder moves on 2.5√5 to meet
+    /// it, to 5π (15 + 2.5√5) (a quarter of 2π r h); the flat wall grows from 200 by 20 · 2.5√5.
+    /// Two faces, one shared edge up to (10, 0, 15 + 2.5√5). Every continuity alike.
+    #[test]
+    fn a_trimmed_cylinder_wall_moves_on_to_meet_a_slanted_flat_one() {
+        let v = Vec2::new;
+        let arc = vec![Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let round = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
+        let level = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap());
+        let mid = Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 1.0);
+        let round = crate::trim(&round, &level, mid).unwrap();
+        let flat = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: v(10.0, 0.0), b: v(30.0, 0.0) }]], 0.0, 20.0).unwrap();
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(10.0, 0.0, 15.0), Vec3::new(0.5, 0.0, 1.0)).unwrap());
+        let flat = crate::trim(&flat, &slant, Vec3::new(20.0, 0.0, 1.0)).unwrap();
+        let corner = crate::stitch(&[&flat, &round], 0.0).unwrap();
+        assert_eq!(corner.face_count(), 2);
+        let rise = 2.5 * 5f64.sqrt();
+        let tops = [Vec3::new(20.0, 0.0, 10.0), Vec3::new(mid.x, mid.y, 15.0)];
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let out = extend_surface(&corner, &tops, &with(mode, ExtendLimit::Distance(5.0), true)).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(out.face_count(), 2, "{mode:?}");
+            let mut areas: Vec<f64> = (0..2).map(|f| out.face_area(f).unwrap().unwrap()).collect();
+            areas.sort_by(f64::total_cmp);
+            let (flat_want, round_want) = (200.0 + 20.0 * rise, 5.0 * PI * (15.0 + rise));
+            assert!(rel(areas[0], flat_want) < 1e-6, "{mode:?}: {areas:?} vs {flat_want}");
+            assert!(rel(areas[1], round_want) < 1e-6, "{mode:?}: {areas:?} vs {round_want}");
+            let r = out.record();
+            let at = [10.0, 0.0, 15.0 + rise];
+            assert!(r.vertices.iter().any(|x| x.point.iter().zip(at).all(|(p, q)| (p - q).abs() < 1e-6)), "{mode:?}: no corner at {at:?}");
+            assert_eq!(r.edges.iter().filter(|e| e.uses.len() == 2).count(), 1, "{mode:?}: the walls share one edge");
+        }
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.

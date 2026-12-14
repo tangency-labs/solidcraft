@@ -1656,6 +1656,34 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     assert_eq!(bend, end, "the shared corner moves with the end");
 }
 
+// Refs #5152: Extend must continue past its previous stop and from a joined L corner.
+#[test]
+fn extend_continues_past_a_previous_stop_and_from_a_joined_corner() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [30, 30]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [40, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+    // The intersections with the two vertical supports are (40,30) and (60,30).
+    for (at, expected) in [(30, 40), (40, 60)] {
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [at, 30]}));
+        let sk = sketch(&s);
+        let end = sk.resolve_point(&format!("{line}.end")).and_then(|i| sk.point(i)).unwrap();
+        assert!(end.dist(Vec2::new(f64::from(expected), 30.0)) < 1e-7, "{end:?}");
+    }
+
+    let mut s = new_sketch();
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[50, -10], [50, 10]]}));
+    run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [30, 0]}));
+    let sk = sketch(&s);
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).and_then(|i| sk.point(i)).unwrap();
+    let bend = sk.resolve_point(&format!("{}.start", lines[1])).expect("the joined line start");
+    let extended_end = sk.resolve_point(&format!("{}.end", lines[0])).expect("the extended end");
+    assert_eq!(bend, extended_end, "the corner stays shared after extending");
+    // The horizontal support y=0 meets the wall x=50 at (50,0).
+    assert!(end.dist(Vec2::new(50.0, 0.0)) < 1e-7, "{end:?}");
+}
+
 #[test]
 fn line_extend_joins_a_stop_that_is_another_curves_end() {
     // The end being extended is shared with a horizontal stub. The first stop on the way is
@@ -6888,6 +6916,29 @@ fn extend_two_collinear_lines_are_refused_as_collinear() {
     let c = ids(&run(&mut s, "sketch.line", json!({"points":[[12,0],[16,0]],"connect":false,"infer":false}))["curves"])[0].clone();
     let e = s.execute("sketch.extend", &json!({"curves": [a, c]})).unwrap_err().to_string();
     assert!(e.contains("collinear"), "{e}");
+}
+
+/// Refs #6604: a closed sketch can mirror about the origin Y axis.
+#[test]
+fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.line", json!({"points": [[5, 0], [10, 0], [10, 10], [5, 10]], "closed": true}));
+    let curves = ids(&rectangle["curves"]);
+    let mirrored = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": {"axis": "Y"}}));
+    assert_eq!(ids(&mirrored["curves"]).len(), 4);
+    // Reflection preserves each 5 mm by 10 mm rectangle's area. The two
+    // profiles must remain separate on opposite sides of the origin axis.
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(areas.iter().all(|area| close(*area, 50.0)), "{areas:?}");
+    let sk = sketch(&s);
+    for id in ids(&mirrored["curves"]) {
+        for end in ["start", "end"] {
+            let point = sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
+            assert!(close(point.x, -5.0) || close(point.x, -10.0), "{point:?}");
+            assert!(close(point.y, 0.0) || close(point.y, 10.0), "{point:?}");
+        }
+    }
 }
 
 #[test]

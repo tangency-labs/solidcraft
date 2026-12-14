@@ -64,7 +64,7 @@ use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::NoRoomReason;
 pub use crate::blend::foot_blend::bead_end::BeadEnd;
 use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, read_edge_use, OP};
-use crate::blend::foot_blend::bead_end::{continuing_faces, held_on_any, reach_box};
+use crate::blend::foot_blend::bead_end::{continuing_faces, held_on_any, reach_box, with_holes};
 use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -96,7 +96,7 @@ use crate::surface::surface::Surface;
 use crate::sweep::api_brep::create_linear_sweep;
 use crate::sweep::blended_revolve::blended_revolve;
 use crate::topology::edge;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{Brep, EdgeId, FaceId, LoopId, VertexId};
 
 /// The refusal of a bead the kernel does not build yet, for `gap`, at `site`.
 #[track_caller]
@@ -146,17 +146,18 @@ fn toes_on_faces(
 ) -> Result<()> {
     for (face, surface, u, d) in sides {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
-        let holds = |target: &mut Brep, onward: &[FaceId], leg: f64| -> Result<bool> {
-            for j in 0..=TOE_PIECES {
-                let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
-                if !toe_on_face(k, target, face, surface, &domain, p)?
-                    && !held_on_any(k, target, onward, p)?
-                {
-                    return Ok(false);
+        let holds =
+            |target: &mut Brep, onward: &[(FaceId, Vec<LoopId>)], leg: f64| -> Result<bool> {
+                for j in 0..=TOE_PIECES {
+                    let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
+                    if !toe_on_face(k, target, face, surface, &domain, p)?
+                        && !held_on_any(k, target, onward, p)?
+                    {
+                        return Ok(false);
+                    }
                 }
-            }
-            Ok(true)
-        };
+                Ok(true)
+            };
         if holds(target, &[], d)? {
             continue;
         }
@@ -168,6 +169,8 @@ fn toes_on_faces(
             tol,
         );
         let onward = continuing_faces(target, face, tol, &reach)?;
+        // their holes read once, for every toe point of the halving
+        let onward = with_holes(k, target, &onward)?;
         let holds = |target: &mut Brep, leg: f64| holds(target, &onward, leg);
         if !onward.is_empty() && holds(target, d)? {
             continue;
@@ -1141,6 +1144,55 @@ pub fn bead_body_with_notices(
         )?,
         notices,
     ))
+}
+
+/// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
+/// 2), each bead at its sizes `sizes` (`ChamferSize::Distances`, as [`beads_among`] takes them)
+/// over the spans `spans`, merged as the build merges them ([`BeadSpan::along`];
+/// [`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
+/// in `joints` and the part whose hole lies under its toe. A bead of another size tells nothing.
+/// The parts are only read.
+///
+/// # Errors
+///
+/// Those of each bead's foot blend and of [`FootBlend::strips_over_holes`].
+///
+/// [`FootBlend::strips_over_holes`]: crate::blend::foot_blend::FootBlend::strips_over_holes
+pub fn holes_under(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    spans: &[BeadSpan],
+) -> Result<Vec<(usize, usize)>> {
+    // the spans merged as the build merges them: two that meet are one, with no end between them
+    let spans = if spans.is_empty() {
+        Vec::new()
+    } else {
+        BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?
+    };
+    let mut found = Vec::new();
+    for (i, joint) in joints.iter().enumerate() {
+        let Some(ChamferSize::Distances(legs)) = sizes.get(i) else {
+            continue;
+        };
+        let blend = joint.blend(k, parts)?;
+        let within = span_parameters(k, &blend, &spans)?;
+        let over = match joint {
+            BeadJoint::Edge { body, .. } => {
+                blend.strips_over_holes_on(k, part(parts, *body)?, *legs, &within)?
+            }
+            BeadJoint::Faces { bodies: [a, b], .. } => {
+                blend.strips_over_holes(k, [part(parts, *a)?, part(parts, *b)?], *legs, &within)?
+            }
+        };
+        for (side, body) in joint.bodies().into_iter().enumerate() {
+            if over.get(side).copied().unwrap_or(false) && !found.contains(&(i, body)) {
+                found.push((i, body));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Where one bead of [`beads_among`] lies.

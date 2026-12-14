@@ -4253,6 +4253,137 @@ fn corner_refusal(
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
 }
 
+/// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards
+/// its new plane `new` before the two kept cones `a` and `c` (a cylinder is one with
+/// `tan_angle = 0`), which cross in `old`, no longer meet in it, where `new` is at or past
+/// that: a notch in a cone's top rim ends in the cone's side at some height, and a top raised
+/// past it has no corner there.
+///
+/// With both axes square to the plane, each is a circle in it, about a fixed centre, whose
+/// radius changes linearly with the plane's height `s`: `r + m s`. The circles cross while
+/// `|r_a - r_c| < d < r_a + r_c`, `d` the distance between the axes, so they part at the
+/// nearest root of `r_a + r_c = d` or `r_a - r_c = ±d` on the side the plane moves to.
+/// Neither radius reaches zero before it, as circles one of which is a point do not cross.
+/// `None` for other surfaces, a plane that turns, an axis tilted by more than what moves a
+/// point by `tolerance` over the sizes in play, circles that do not cross in `old`, or a
+/// plane that stops short of where they part by more than `tolerance`.
+fn sections_part(
+    old: Tangent,
+    new: Tangent,
+    a: &Implicit,
+    c: &Implicit,
+    tolerance: f64,
+) -> Option<f64> {
+    let n = new.normal;
+    if old.normal.cross(n).length() > EFF_ZERO {
+        return None;
+    }
+    // the circle in the old plane: its centre, its radius, the radius's change per unit of height
+    let section = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => {
+            let along = (old.point - origin).dot(n) / axis.dot(n);
+            let centre = origin + axis * along;
+            let scale = [origin, centre, old.point]
+                .iter()
+                .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+                .fold(radius.abs(), f64::max);
+            let square = n.cross(axis).length() * scale <= tolerance;
+            let slope = tan_angle / axis.dot(n);
+            square.then_some((centre, radius + tan_angle * along, slope))
+        }
+        _ => None,
+    };
+    let (centre_a, ra, ma) = section(a)?;
+    let (centre_c, rc, mc) = section(c)?;
+    let between = centre_c - centre_a;
+    let d = (between - n * between.dot(n)).length();
+    let crossing = (ra - rc).abs() < d && d < ra + rc;
+    if !crossing {
+        return None;
+    }
+    let moved = n.dot(new.point) - n.dot(old.point);
+    let largest = [
+        (d - ra - rc) / (ma + mc),
+        (d - ra + rc) / (ma - mc),
+        (-d - ra + rc) / (ma - mc),
+    ]
+    .into_iter()
+    .filter(|s| s.is_finite() && s * moved > 0.0)
+    .map(f64::abs)
+    .min_by(f64::total_cmp)?;
+    // within the tolerance of where they part they touch: no corner to resolve there either
+    (moved.abs() >= largest - tolerance).then_some(largest)
+}
+
+/// (not in the fork, solidcraft#29693) The reason a corner of a plane and two quadrics, the
+/// `three` surfaces of `faces`, has no proved meeting, where the plane's face moves and the
+/// quadrics' stay, and the two no longer meet in the moved plane ([`sections_part`]):
+/// [`OffsetFailure::PastSide`], naming the quadric of the smaller section (the notch) and how
+/// far the plane could move. `None` otherwise.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the old plane's exact class.
+fn corner_sections_part(
+    k: &Kernel,
+    b: &Brep,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tolerance: f64,
+) -> Result<Option<SolidError>> {
+    let mut plane = None;
+    let mut walls = Vec::new();
+    for (&f, c) in faces.iter().zip(three) {
+        let Some(f) = f else {
+            return Ok(None);
+        };
+        match c {
+            Exact::Plane(t) if is_moved(Some(f)) => plane = Some((f, *t)),
+            Exact::Quadric(q) if !is_moved(Some(f)) => walls.push((f, q)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((face, new)), &[(first, a), (second, c)]) = (plane, walls.as_slice()) else {
+        return Ok(None);
+    };
+    let old = match crate::topology::face::p2::surface(b, face)? {
+        Some(s) => exact_class(k, s, tolerance)?,
+        None => None,
+    };
+    let Some(Exact::Plane(old)) = old else {
+        return Ok(None);
+    };
+    let Some(largest) = sections_part(old, new, a, c, tolerance) else {
+        return Ok(None);
+    };
+    let radius = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => radius + tan_angle * (old.point - origin).dot(axis),
+        _ => f64::INFINITY,
+    };
+    let side = if radius(a) <= radius(c) {
+        first
+    } else {
+        second
+    };
+    let why = OffsetFailure::PastSide {
+        face,
+        side,
+        largest,
+    };
+    Ok(Some(Failure::new(LOCAL_OP, why).into_error()))
+}
+
 /// (not in the fork, solidcraft#18252) The reason a corner of two planes and a cone or
 /// cylinder, the `three` surfaces of `faces` at `vertex` (`p`), whose planes' line is proved
 /// apart from the quadric ([`CornerMeeting::Nowhere`] on a line `line` says exists), has
@@ -4641,6 +4772,19 @@ fn corner(
                                     let Some(meeting) = meeting else {
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
+                                        // (solidcraft#29693) or the moved plane past where
+                                        // the two kept walls cross
+                                        let named = match named {
+                                            Some(named) => Some(named),
+                                            None => corner_sections_part(
+                                                k,
+                                                b,
+                                                faces,
+                                                three,
+                                                is_moved,
+                                                at.tolerance,
+                                            )?,
+                                        };
                                         return Err(named.unwrap_or_else(refuse));
                                     };
                                     Some(meeting.distance.hi)
