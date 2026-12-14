@@ -1180,7 +1180,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     // the pick whose row is under the pointer is lit in the view, as other tools' lists light theirs
     let hovered = match (&d.kind, d.inputs.first()) {
-        (Kind::Weld(state), Some(input)) => state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned(),
+        (Kind::Weld(state), Some(input)) => {
+            state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned()
+        }
         _ => None,
     };
     let hovered = hovered.map(|sel| (0, sel));

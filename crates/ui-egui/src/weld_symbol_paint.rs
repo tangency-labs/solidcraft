@@ -90,7 +90,15 @@ pub fn paint_in(
 
 /// A glow under [`paint_in`]'s ink (a selected 3D symbol, W17): the drawing's lines `wider` screen
 /// points wider in `ink`, its lettering left out.
-pub fn paint_glow(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, wider: f32, family: &FontFamily, painter: &Painter) {
+pub fn paint_glow(
+    drawing: &weld::Drawing,
+    map: impl Fn([f64; 2]) -> Pos2,
+    pixels_per_mm: f32,
+    ink: Color32,
+    wider: f32,
+    family: &FontFamily,
+    painter: &Painter,
+) {
     let Some(mut shapes) = placed(drawing, map, pixels_per_mm, ink, 1.0, family, painter) else { return };
     shapes.retain_mut(|shape| match shape {
         Shape::LineSegment { stroke, .. } => {
@@ -107,7 +115,15 @@ pub fn paint_glow(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixel
 }
 
 /// The drawing's shapes placed on the screen; None where a place or a scale is not finite.
-fn placed(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, opacity: f32, family: &FontFamily, painter: &Painter) -> Option<Vec<Shape>> {
+fn placed(
+    drawing: &weld::Drawing,
+    map: impl Fn([f64; 2]) -> Pos2,
+    pixels_per_mm: f32,
+    ink: Color32,
+    opacity: f32,
+    family: &FontFamily,
+    painter: &Painter,
+) -> Option<Vec<Shape>> {
     if !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 || !opacity.is_finite() {
         return None;
     }

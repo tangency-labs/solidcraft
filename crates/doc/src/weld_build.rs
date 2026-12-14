@@ -4529,7 +4529,7 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
         let high_root = cut && !root.is_empty() && level_span(read, &root, up) > level_span(read, &all, up) / 3.0;
         (!top.is_empty(), !bottom.is_empty(), curved, high_root)
     };
-    let mut shapes = reads.iter().map(|(read, body)| shown(read, *body));
+    let mut shapes = reads.iter().map(|(read, body)| shown(read, body));
     let pa = shapes.next()?;
     let pb = shapes.next().unwrap_or((false, false, false, false));
     let prepared = |p: (bool, bool, bool, bool)| p.0 || p.1;

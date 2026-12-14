@@ -92,7 +92,8 @@ struct Drawn {
     arrow: Pos2,
     stand: Stand,
     offset: Option<[f64; 3]>,
-    /// Whether it was drawn with its glow.
+    /// Whether it was drawn with its glow (read only by the tests, through `drawn_glow`).
+    #[cfg_attr(not(test), allow(dead_code))]
     glow: bool,
 }
 
