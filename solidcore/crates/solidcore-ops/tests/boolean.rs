@@ -3543,13 +3543,15 @@ fn ball_on_wall_inside(r: f64, h: f64, big: f64, z: f64) -> f64 {
 /// The cases of the r `r` post of height `h` about the z axis, extruded from a whole circle that
 /// starts 0.6131 rad past +x (as SolidCraft makes a cylinder), with the r `big` ball about
 /// (0, `y`, `big` + 1), for each of `ops` (with `true`, the ball first), that do not give a
-/// valid solid of their volume within 1e-9 relative.
+/// valid solid of their volume within 1e-9 relative, or, where `counts` are given, not of that
+/// many faces, edges and vertices.
 fn ball_on_wall_failures(
     r: f64,
     h: f64,
     big: f64,
     y: f64,
     ops: &[(BooleanOp, bool)],
+    counts: Option<[usize; 3]>,
 ) -> Vec<String> {
     let z = big + 1.0;
     let post = || {
@@ -3586,8 +3588,14 @@ fn ball_on_wall_failures(
                     let report = body.check(CheckLevel::All).unwrap();
                     let v = body.volume(1e-11).unwrap();
                     let off = (v - want).abs() / want;
-                    (!report.is_valid() || off.is_nan() || off > 1e-9)
-                        .then(|| format!("{what}: {v} mm³ ({off:e} off {want}), {}", report.text))
+                    let got = body.counts().unwrap();
+                    let other = counts.is_some_and(|counts| counts != got);
+                    (!report.is_valid() || off.is_nan() || off > 1e-9 || other).then(|| {
+                        format!(
+                            "{what}: {v} mm³ ({off:e} off {want}), {got:?} of {counts:?}, {}",
+                            report.text
+                        )
+                    })
                 }
                 other => Some(format!("{what}: {other:?}")),
             }
@@ -3607,12 +3615,36 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
     all_fixes();
     let join = [(BooleanOp::Union, false)];
     let mut failed = Vec::new();
-    for big in [3.0, 4.0, 5.0, 6.0, 8.0] {
-        for r in [1.0, 1.5, 2.0, 2.5, 3.0] {
-            if r < big {
-                failed.extend(ball_on_wall_failures(r, 5.0, big, r, &join));
-            }
-        }
+    // the post's floor and wall and the ball, and the post's top where the ball leaves some of it
+    // bare (the r 1.5 post's wall, touched by the r 3 ball on its far side, is in two faces); the
+    // edges and vertices go by where the ball's own seam lies
+    for (big, r, counts) in [
+        (3.0, 1.0, [3, 5, 4]),
+        (3.0, 1.5, [5, 10, 7]),
+        (3.0, 2.0, [4, 9, 7]),
+        (3.0, 2.5, [4, 8, 6]),
+        (4.0, 1.0, [3, 5, 4]),
+        (4.0, 1.5, [3, 5, 4]),
+        (4.0, 2.0, [3, 6, 5]),
+        (4.0, 2.5, [4, 9, 7]),
+        (4.0, 3.0, [4, 9, 7]),
+        (5.0, 1.0, [3, 6, 5]),
+        (5.0, 1.5, [3, 6, 5]),
+        (5.0, 2.0, [3, 6, 5]),
+        (5.0, 2.5, [4, 8, 6]),
+        (5.0, 3.0, [4, 8, 6]),
+        (6.0, 1.0, [3, 6, 5]),
+        (6.0, 1.5, [3, 5, 4]),
+        (6.0, 2.0, [3, 6, 5]),
+        (6.0, 2.5, [3, 5, 4]),
+        (6.0, 3.0, [4, 9, 7]),
+        (8.0, 1.0, [3, 5, 4]),
+        (8.0, 1.5, [3, 6, 5]),
+        (8.0, 2.0, [3, 6, 5]),
+        (8.0, 2.5, [3, 5, 4]),
+        (8.0, 3.0, [3, 5, 4]),
+    ] {
+        failed.extend(ball_on_wall_failures(r, 5.0, big, r, &join, Some(counts)));
     }
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
@@ -3634,7 +3666,7 @@ fn a_ball_with_one_or_both_poles_on_a_posts_wall_is_joined_cut_and_intersected()
     for (r, big) in [(2.0, 5.0), (2.5, 4.0), (1.5, 8.0)] {
         for h in [big, 2.0 * big + 2.0] {
             for y in [r, -r] {
-                failed.extend(ball_on_wall_failures(r, h, big, y, &ops));
+                failed.extend(ball_on_wall_failures(r, h, big, y, &ops, None));
             }
         }
     }
