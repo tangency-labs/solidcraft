@@ -51,7 +51,8 @@ impl DashPhase {
         let previous = *self;
         self.reset();
         if !ends.iter().all(|p| p.is_finite())
-            || !(join_tolerance.is_finite() && join_tolerance >= 0.0)
+            || !join_tolerance.is_finite()
+            || join_tolerance < 0.0
             || !pattern
                 .iter()
                 .all(|length| length.is_finite() && *length >= 0.0)
