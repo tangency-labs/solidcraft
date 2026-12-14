@@ -4467,7 +4467,9 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
 /// `body` as the body `shown` (kept in full as mesh `of` of a preview) placed again: the placement
 /// that takes `shown` to `body`, when `body`'s display mesh is `shown`'s moved by it. The two
 /// frames say where the placement would be; the meshes say whether it is one, so two bodies that
-/// only share a feature (a pattern's copies, a split's pieces) are each kept in full.
+/// only share a feature (a pattern's copies, a split's pieces) are each kept in full. So are two
+/// whose vertices and triangles agree but whose shading normals or fan diagonals do not: a copy
+/// is drawn as the body it shows.
 fn placed_copy(
     of: usize,
     shown: &solidcraft_doc::ModelBody,
@@ -4475,6 +4477,9 @@ fn placed_copy(
     body: &solidcraft_doc::ModelBody,
     mesh: &solidcraft_geom::Mesh,
 ) -> Option<solidcraft_io::PreviewInstance> {
+    if shown.body.fan_diagonals() != body.body.fan_diagonals() {
+        return None;
+    }
     let back = solidcraft_doc::mat_inverse(&shown.source_transform)?;
     let placement = solidcraft_doc::mat_mul(&body.source_transform, &back);
     cad_geom::placed_copy::mesh_is_placed_copy(shown_mesh, mesh, &placement).then_some(solidcraft_io::PreviewInstance { of, placement })
@@ -10198,6 +10203,24 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(kept_whole, 1, "one mesh for the part");
         assert_eq!(written.instances.iter().flatten().count(), 20, "and a placement for each further copy");
         assert!(written.instances.iter().flatten().all(|copy| copy.of == 0));
+    }
+
+    /// Two bodies whose vertices and triangles agree but whose shading normals differ are not one
+    /// placed again: the second would be shaded as the first. Each is kept in full.
+    #[test]
+    fn preview_keeps_each_mesh_of_bodies_that_are_shaded_differently() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let mesh = body.mesh();
+        assert!(!mesh.normals.is_empty());
+        assert!(placed_copy(0, body, &mesh, body, &mesh).is_some(), "the same mesh is its own copy in place");
+        let mut shaded = (*mesh).clone();
+        let n = shaded.normals[0];
+        shaded.normals[0] = cad_values::Vec3::new(n.y, n.z, n.x);
+        assert_ne!(shaded.normals[0], n, "a box's normal lies along one axis");
+        assert!(placed_copy(0, body, &mesh, body, &shaded).is_none(), "other normals: kept in full");
     }
 
     /// Bodies that only come from one feature are not each other placed again: a body pattern's
