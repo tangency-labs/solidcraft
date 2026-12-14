@@ -1288,6 +1288,17 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     /// `SmEdgeuse::IsTangentSector(tolDeg)` with upstream's other defaults
     /// (`topology::edgeuse::p2::is_tangent_sector`).
     fn edgeuse_is_tangent_sector(&mut self, k: &Kernel, eu: O, tol_deg: f64) -> Result<bool>;
+
+    /// Whether the two faces across `eu` are tangent with binormals pointing to the same side
+    /// (a zero-thickness knife-edge tangency, `is_tangent_sector(..., coincidence_test = true)`).
+    fn edgeuse_is_coincident_tangent_sector(
+        &mut self,
+        _k: &Kernel,
+        _eu: O,
+        _tol_deg: f64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// `SmEdgeuse::IsConvexRadialSector(samples)` with upstream's other defaults
     /// (`topology::edgeuse::p2::is_convex_radial_sector`).
     fn edgeuse_is_convex_radial_sector(
@@ -8360,11 +8371,14 @@ impl OffsetGeometryCreation {
         // refresh sExtIvl to trimmed Ivl
         ext_ivl = uv_curve_extended.natural_interval();
 
-        // Set pLiftedCurve = pUVCurveExtended projected through pExtSurf
+        // Set pLiftedCurve = pUVCurveExtended projected through pExtSurf.
+        // Match `uv_curve_extended`'s parameterisation so the lifted 3D curve and the UV trim
+        // curve stay paired within tolerance at equal parameters (needed both when trimming at
+        // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
         let lifted = ext_surface
-            .lift_curve(
+            .lift_curve_matching_parameterization(
                 k,
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
@@ -8820,8 +8834,17 @@ impl OffsetGeometryCreation {
         // face it was tangent to, the edge is the cut on the open face's own side of the
         // old edge, certified to exist there (`reach::opening_crossing`); a cut on the
         // other side lies on the open face's continuation, inside the wall's own offset.
+        // Also applies where a plane meets a curved face at a zero-thickness knife-edge
+        // tangency (`edgeuse_is_coincident_tangent_sector`, solidcraft#32413): moving the
+        // plane into the curved face again produces two symmetric cuts on opposite sides of
+        // the old edge, and only the cut on the curved face's binormal side lies on the face.
         let crossing_tangent = executive.crosses_at(edgeuse)
-            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?;
+            && (brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?
+                || brep.edgeuse_is_coincident_tangent_sector(
+                    k,
+                    edgeuse,
+                    self.tangency_tol_degrees(),
+                )?);
         let open_use = if crossing_tangent {
             let shell_faces = executive.shell_faces();
             let mut open_use = None;
@@ -9142,9 +9165,26 @@ impl OffsetGeometryCreation {
             };
             let my_trim = match (my_trim, curved_side) {
                 (Some(my_trim), Some((orig_mid, into_curved))) => {
-                    let mid_pnt =
-                        curve_of(brep, c3)?.evaluate_point(k, my_trim.interval.evaluate(0.5))?;
-                    ((mid_pnt - orig_mid).dot(into_curved) > 0.0).then_some(my_trim)
+                    let curve = curve_of(brep, c3)?;
+                    let sample_pnt = if curve.is_closed(k, &my_trim.interval, ssi_tol)? {
+                        let dropped = curve.drop_point(
+                            k,
+                            &my_trim.interval,
+                            orig_mid,
+                            None,
+                            ssi_tol,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                        if dropped.success {
+                            curve.evaluate_point(k, dropped.parameter)?
+                        } else {
+                            curve.evaluate_point(k, my_trim.interval.evaluate(0.5))?
+                        }
+                    } else {
+                        curve.evaluate_point(k, my_trim.interval.evaluate(0.5))?
+                    };
+                    ((sample_pnt - orig_mid).dot(into_curved) > 0.0).then_some(my_trim)
                 }
                 (my_trim, _) => my_trim,
             };

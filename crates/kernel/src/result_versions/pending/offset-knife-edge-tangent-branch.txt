@@ -1,0 +1,1 @@
+offset: pick the curved face's side at a knife-edge tangent crossing on closed intersection curves and match UV curve parameterisation when lifting extended edges (#32413)
