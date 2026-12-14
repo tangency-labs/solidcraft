@@ -989,7 +989,7 @@ impl Document {
     /// `component` from, when the first of those patterns that places it names one in its
     /// `seeds`: the lineage its copies' origin is read through. `None` when that pattern copies
     /// the component from its first placement, or none places it.
-    fn chained_pattern_seed(&self, features: &[crate::FeatureId], component: u64) -> Option<u64> {
+    fn chained_pattern_seed(&self, features: &[crate::FeatureId], component: u64, by_id: &std::collections::HashMap<u64, u64>) -> Option<u64> {
         let mut stack: Vec<crate::FeatureId> = features.iter().rev().copied().collect();
         let mut visited = std::collections::HashSet::new();
         while let Some(id) = stack.pop() {
@@ -1000,7 +1000,7 @@ impl Document {
             match &f.kind {
                 crate::FeatureKind::Pattern { components, seeds, .. } if !components.is_empty() => {
                     if components.contains(&component) {
-                        return self.occurrences.iter().find(|o| o.component == component && seeds.contains(&o.id)).map(|o| o.id);
+                        return seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&component));
                     }
                 }
                 crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
@@ -1039,11 +1039,19 @@ impl Document {
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
+            // A chained pattern's lineage is walked once per component, not once per copy.
+            let mut chained = std::collections::HashMap::new();
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
                 let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
                 // A chained pattern's copies follow the placement its source pattern copies.
-                let named = named.or_else(|| if components.is_empty() { self.chained_pattern_seed(features, comp) } else { None });
+                let named = named.or_else(|| {
+                    if components.is_empty() {
+                        *chained.entry(comp).or_insert_with(|| self.chained_pattern_seed(features, comp, &by_id))
+                    } else {
+                        None
+                    }
+                });
                 let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
                 if seed_id != copy_id {
                     out.entry(copy_id).or_insert(seed_id);
