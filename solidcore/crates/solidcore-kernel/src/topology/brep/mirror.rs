@@ -42,7 +42,8 @@
 //! where a reflected plane, cylinder, cone or sphere keeps its kind. For a face whose surface
 //! is a torus the mirrored torus is built from the source's numbers (the mirror images of the
 //! origin and of the x and y axes, the same radii) on the reflected NURB
-//! ([`AnalyticSupport::build`], which proves the two agree); where it does not prove, the
+//! ([`AnalyticSupport::build_unless_found_stands`], which proves the two agree, turning the
+//! frame's x axis onto the NURB's first meridian where it must); where it does not prove, the
 //! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
 //!
 //! [`transform_matrix`] runs upstream's steps and branches in order: the low-work
@@ -269,11 +270,11 @@ fn mirror_in(
 /// reflected: the torus at the mirrored origin, in the frame of the mirrored x and y axes (its
 /// axis is then against the image of the old one, so the sweep still runs positively about
 /// it), with the source's radii. `None` where `source` is no torus, or the torus does not prove on the
-/// reflected NURB ([`AnalyticSupport::build`]).
+/// reflected NURB ([`AnalyticSupport::build_unless_found_stands`]).
 ///
 /// # Errors
 ///
-/// An unported or cancelled error of [`AnalyticSupport::build`].
+/// An unported or cancelled error of [`AnalyticSupport::build_unless_found_stands`].
 fn mirrored_torus(
     k: &Kernel,
     source: &Surface,
@@ -302,11 +303,8 @@ fn mirrored_torus(
         major_radius,
         minor_radius,
     };
-    match support.build(k, form.copy()) {
-        Ok(torus) => Ok(Some(torus)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
+    // (with no surface found beforehand: `None` unless the torus proves)
+    support.build_unless_found_stands(k, form, None)
 }
 
 /// Replace mapped vertices, edge curves, and face surfaces on `b`, rebuild UV trim curves
