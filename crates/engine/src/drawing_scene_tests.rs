@@ -101,6 +101,7 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -1536,6 +1537,40 @@ fn a_dimension_writes_its_length_in_a_format_of_its_own() {
     assert_eq!(text(&mut s, fraction).as_deref(), Some("3 15/16"));
 }
 
+/// A length written as a fraction is checked against its tolerance from the fraction it shows, not
+/// from a decimal it doesn't (#27833). 100 mm is 3.937 in: at sixteenths it reads 3 15/16 (3.9375,
+/// 0.0005 off), so ±0.001 in holds it, though 3.94 at 2 decimals would not; at halves it reads 4
+/// (0.063 off), so ±0.01 in doesn't, though 3.94 would. A decimal dimension warns as before.
+#[test]
+fn a_fractions_tolerance_is_checked_from_the_fraction_it_shows() {
+    const OUTSIDE: &str = "rounding the dimension value puts the unrounded measurement outside its tolerance";
+    let (mut s, _, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+    let add = |s: &mut Session, offset: f64, extra: Value| {
+        let mut p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}, "offset_mm": offset});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "drawing.dimension.add", p)["dimension"].as_str().and_then(ids::decode).unwrap()
+    };
+    let read = |s: &mut Session, id: u64| {
+        let r = run(s, "drawing.dimension.inspect", json!({"dimension": ids::encode(id)}));
+        let warned = r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == Some(OUTSIDE)));
+        (r["text"].as_str().map(str::to_owned), warned)
+    };
+    let tight = json!({"plus": 0.001, "minus": 0.001});
+    let sixteenths = add(&mut s, 10.0, json!({"tolerance": tight}));
+    assert_eq!(read(&mut s, sixteenths), (Some("3 15/16 ±0.001".into()), false), "3.9375 is within 0.001 of 3.937");
+    let halves =
+        add(&mut s, 20.0, json!({"fraction_denominator": 2, "length_format": "fractional_inch", "tolerance": {"plus": 0.01, "minus": 0.01}}));
+    assert_eq!(read(&mut s, halves), (Some("4 ±0.01".into()), true), "4 is 0.063 from 3.937");
+    let decimal = add(&mut s, 30.0, json!({"length_format": "decimal", "decimals": 2, "tolerance": tight}));
+    assert_eq!(read(&mut s, decimal), (Some("3.94 ±0.001".into()), true), "the decimal check as before");
+    // The drawing's own fractions are checked the same way.
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 2}));
+    assert!(read(&mut s, sixteenths).1, "at halves the drawing's dimension reads 4");
+}
+
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.
@@ -1768,6 +1803,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -2522,6 +2558,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
     }
     d.validate().unwrap();
@@ -2648,6 +2685,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -3992,6 +4030,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+                reach: [None, None],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,
@@ -6682,7 +6721,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)));
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -9271,6 +9310,7 @@ fn an_uncut_section_view_draws_no_picture() {
         centre_marks: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
