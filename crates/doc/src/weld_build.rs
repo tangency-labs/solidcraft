@@ -4712,6 +4712,77 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
     })
 }
 
+/// Why a pick of a mixed selection makes no weld ([`welds_for`]).
+pub const NAMES_NO_WELD: &str = "no joint with another part is found at this pick.";
+
+/// The welds a view selection of joints of different types makes, all at one OK (#24180 W7, his
+/// choice A, 14 Dec): each a type and the indices of the picks it takes, in the order first
+/// picked, and the picks left out with why. `picks` as for [`weld_type_for`]; one with no part
+/// name ("") is a sketch point, a fixed point, and the points together make one spot weld. A
+/// pick that names a type by itself keeps it; one that names none goes with another such pick
+/// where the two name one together (the two faces of a corner stay one joint). Picks of one type
+/// make one weld, as a selection of that type alone does.
+pub fn welds_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> (Vec<(&'static str, Vec<usize>)>, Vec<(usize, &'static str)>) {
+    fn add(welds: &mut Vec<(&'static str, Vec<usize>)>, kind: &'static str, taken: &[usize]) {
+        match welds.iter_mut().find(|w| w.0 == kind) {
+            Some(w) => w.1.extend_from_slice(taken),
+            None => welds.push((kind, taken.to_vec())),
+        }
+    }
+    let _span = solidcraft_profile::span("weld", "welds_for");
+    let mut welds: Vec<(&'static str, Vec<usize>)> = Vec::new();
+    let mut lone = Vec::new();
+    for (i, p) in picks.iter().enumerate() {
+        if p.0.is_empty() {
+            add(&mut welds, "spot", &[i]);
+        } else if let Some(kind) = weld_type_for(parts, std::slice::from_ref(p)) {
+            add(&mut welds, kind, &[i]);
+        } else {
+            lone.push(i);
+        }
+    }
+    // pick `j`'s part lies within reach of pick `i` (a face far off names no joint with it, even
+    // where the two would read as plates side by side)
+    let near = |i: usize, j: usize| {
+        let part = parts.iter().position(|(n, _)| *n == picks[j].0);
+        part.is_some_and(|o| distance_within(parts[o].1, picks[i].3, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH)
+    };
+    let mut paired = vec![false; lone.len()];
+    let mut left = Vec::new();
+    for a in 0..lone.len() {
+        if paired[a] {
+            continue;
+        }
+        let i = lone[a];
+        // the other face of a joint whose first face names it: that weld takes it, if it keeps
+        // its type
+        let joins = welds.iter().position(|(kind, taken)| {
+            taken.iter().any(|&j| near(i, j)) && {
+                let with: Vec<_> = taken.iter().chain([&i]).map(|&j| picks[j]).collect();
+                weld_type_for(parts, &with) == Some(*kind)
+            }
+        });
+        if let Some(w) = joins {
+            welds[w].1.push(i);
+            continue;
+        }
+        let together = |b: usize| Some((b, weld_type_for(parts, &[picks[i], picks[lone[b]]])?));
+        let mate = (a + 1..lone.len()).filter(|&b| !paired[b] && near(i, lone[b])).find_map(together);
+        match mate {
+            Some((b, kind)) => {
+                paired[b] = true;
+                add(&mut welds, kind, &[i, lone[b]]);
+            }
+            None => left.push((i, NAMES_NO_WELD)),
+        }
+    }
+    for w in &mut welds {
+        w.1.sort_unstable();
+    }
+    welds.sort_by_key(|w| w.1.first().copied());
+    (welds, left)
+}
+
 /// Whether face `face` of part `part` (clicked at `at`) is a wall of a hole that opens over a
 /// part near it ([`crate::weld_plug::plug_holes`]): where a plug or slot weld goes.
 fn hole_wall(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3]) -> bool {

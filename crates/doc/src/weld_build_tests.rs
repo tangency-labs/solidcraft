@@ -2445,6 +2445,42 @@ fn a_groove_between_two_chamfered_pipes_builds_from_one_bevel() {
     assert_eq!(super::weld_type_for(&[("top", &top), ("below", &below)], &[("top", wall.face, false, wall.point)]), Some("plug"));
 }
 
+/// A mixed selection in the view (#24180 W7): a T's two foot edges, a pipe's bevel, two sketch
+/// points and a plate's top far from every other part split into a fillet, a butt weld and a
+/// spot weld, in the order first picked; the lone face is left out with why.
+#[test]
+fn a_mixed_selection_splits_into_one_weld_per_type() {
+    let pipe = |x0: f64, end: f64| -> Body {
+        let outer = solidcraft_kernel::cylinder([x0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 21.2, 50.0).unwrap();
+        let bore = solidcraft_kernel::cylinder([x0 - 1.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 17.2, 52.0).unwrap();
+        let tube = solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+        solidcraft_kernel::chamfer(&tube, &[[end, 0.0, 21.2].into()], 3.0).unwrap()
+    };
+    let (a, b) = (pipe(20.0, 70.0), pipe(72.0, 72.0));
+    let (web, base) = (block([-4.0, 180.0, 8.0], [4.0, 220.0, 40.0]), block([-30.0, 180.0, 0.0], [30.0, 220.0, 8.0]));
+    let plate = block([-40.0, -300.0, -8.0], [-1.0, -260.0, 0.0]);
+    let parts = [("a", &a), ("b", &b), ("web", &web), ("base", &base), ("plate", &plate)];
+    let foot = |x: f64| {
+        web.edge_faces_and_points()
+            .iter()
+            .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 8.0).abs() < 1e-9 && (q.x - x).abs() < 1e-9))
+            .unwrap()
+    };
+    let bevel = a.face_hits_by_ray([69.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let top = face_at(&plate, UP, [-20.0, -280.0, 0.0]);
+    let picks = [
+        ("web", foot(4.0), true, [4.0, 200.0, 8.0]),
+        ("web", foot(-4.0), true, [-4.0, 200.0, 8.0]),
+        ("a", bevel.face, false, bevel.point),
+        ("", 0, false, [0.0, 100.0, 0.0]),
+        ("", 0, false, [10.0, 100.0, 0.0]),
+        ("plate", top, false, [-20.0, -280.0, 0.0]),
+    ];
+    let (welds, left) = super::welds_for(&parts, &picks);
+    assert_eq!(welds, vec![("fillet", vec![0, 1]), ("butt", vec![2]), ("spot", vec![3, 4])]);
+    assert_eq!(left, vec![(5, super::NAMES_NO_WELD)]);
+}
+
 #[test]
 fn a_spot_from_one_click_on_the_top_sheet_builds_from_its_record() {
     let build = |there: bool| {

@@ -839,10 +839,34 @@ fn made(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelE
     });
 }
 
+/// Picks of several types (#24180 W7): every weld one OK makes, the one whose settings the panel
+/// shows marked, each shown there by its Edit button; then the picks left out with why. English
+/// for now (weld playground).
+fn will_create(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
+    if state.will_create.is_empty() {
+        return;
+    }
+    group_titled(host, "will_create", "Will create", |sink| {
+        for (k, (row, current)) in state.will_create.iter().enumerate() {
+            let mut clicked = false;
+            let key = format!("will_create_{k}");
+            render(sink, [Field::labeled_action(&key, row, if *current { "Editing" } else { "Edit" }, !*current, &mut clicked)]);
+            if clicked {
+                *event = WeldPanelEvent::EditRow(k);
+            }
+        }
+        for (k, why) in state.left_out.iter().enumerate() {
+            let key = format!("left_out_{k}");
+            render(sink, [Field::warning(&key, &format!("Left out: {why}"))]);
+        }
+    });
+}
+
 /// The whole panel, top to bottom: what the weld is, where it goes, how big it is, how it is
 /// finished and made, how it looks, then the rare things, its symbol, and what is wrong with it.
 pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
+    will_create(host, state, &mut event);
     made(host, state, &mut event);
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);

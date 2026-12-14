@@ -351,6 +351,62 @@ fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     assert_eq!(state.panel.weld_type, WeldType::Stud);
 }
 
+/// #24180 W7: a T's two faces, a sketch point and a plate's top far from every other part, picked
+/// together: the panel lists a fillet and a spot weld to create, and the plate's face left out
+/// with why; each row keeps its own settings (the fillet's side) while the other is shown, the
+/// preview builds the shown row's picks only, and one OK makes both, taken back by one undo.
+#[test]
+fn weld_picks_of_several_types_make_every_weld_listed_at_one_ok() {
+    use crate::weld_panel::WeldType;
+    crate::i18n::install();
+    let mut app = app();
+    app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":[200,-20,-8],"operation":"new","body_name":"Far"})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
+    };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = vec![
+        face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]),
+        face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0]),
+        Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(-20.0, 10.0, 0.0) },
+        face("Far", [0.0, 0.0, 1.0], [220.0, 0.0, 0.0]),
+    ];
+    follow_picks(&mut app, &mut d);
+    let items = d.inputs[0].items.clone();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!(state.mixed.rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), [vec![0, 1], vec![2]], "{:?}", d.error);
+    assert_eq!(state.mixed.left, [(3, solidcraft_engine::doc::weld_build::NAMES_NO_WELD)]);
+    assert_eq!(state.panel.weld_type, WeldType::Fillet);
+    list_rows(&app, state, &items);
+    let rows: Vec<(&str, bool)> = state.panel.will_create.iter().map(|row| (row.0.split(' ').next().unwrap_or(""), row.1)).collect();
+    assert_eq!(rows, [("W1", true), ("W2", false)]);
+    assert_eq!(state.panel.left_out.len(), 1);
+    // the preview builds the fillet's two faces only
+    let p = request(&d).unwrap();
+    assert_eq!((p["picks"]["line"].as_array().map(Vec::len), p["picks"].get("point")), (Some(2), None), "{p}");
+    // the fillet's side is kept while the spot weld is shown
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.side = 1;
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditRow(1)));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.weld_type, WeldType::Spot);
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditRow(0)));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.panel.weld_type, state.panel.side), (WeldType::Fillet, 1));
+    // one OK: both welds, each its own type, and the panel closes
+    assert!(!event(&mut app, &mut d, WeldPanelEvent::Done), "{:?}", d.error);
+    let types: Vec<&str> = app.session.doc.welds.iter().map(|w| w.settings.weld_type.as_str()).collect();
+    assert_eq!(types, ["fillet", "spot"]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.welds.is_empty(), "one undo takes back every weld the OK made");
+}
+
 #[test]
 fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     let mut app = app();

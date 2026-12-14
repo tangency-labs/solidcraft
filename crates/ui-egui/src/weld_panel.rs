@@ -345,6 +345,11 @@ pub struct WeldPanelState {
     /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
     /// and whether it is the one edited now. The dialog fills it.
     pub made: Vec<(u64, String, bool)>,
+    /// Picks of several types (#24180 W7): the welds one OK makes, each row's text ("W5 Fillet ·
+    /// …") and whether it is the one shown; empty for picks of one type. The dialog fills it.
+    pub will_create: Vec<(String, bool)>,
+    /// The picks of those that no weld takes, each with why.
+    pub left_out: Vec<String>,
 }
 
 impl Default for WeldPanelState {
@@ -431,6 +436,8 @@ impl Default for WeldPanelState {
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),
+            will_create: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -779,6 +786,8 @@ pub enum WeldPanelEvent {
     AllSketchPoints,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
+    /// A row of the "Will create" list (its place) shown in the panel to be edited (#24180 W7).
+    EditRow(usize),
 }
 
 pub(super) fn tr(id: &str) -> &str {
