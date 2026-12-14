@@ -341,6 +341,7 @@ fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, body: impl FnOnce
 
 fn body(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], hub_sync: SyncMode, browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
+    let top = ui.cursor().top();
     ui_kit::heading(ui, tr!("hub.settings_sync"));
     ui_kit::text(ui, tr!("hub.settings_sync_hint"), ui_kit::Text::Hint("hub:settings:sync_hint"));
     let mut mode = mode_index(hub_sync);
@@ -366,10 +367,38 @@ fn body(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], hub_sync: SyncMo
 
     ui.add_space(t.space_8);
     ui_kit::heading(ui, tr!("hub.settings_projects"));
-    projects_table(ui, draft, kept, hub_sync, acts);
+    // Many projects scroll in the table, which takes the height the window has left once the
+    // editor below has its own (measured last frame): the window itself never scrolls.
+    let below_key = Id::unique("sc_hub_settings_below");
+    let below = ui.ctx().data(|d| d.get_temp::<f32>(below_key)).unwrap_or(0.0);
+    let room = (body_room(ui.ctx()) - (ui.cursor().top() - top) - below).max(0.0);
+    let rows = TABLE_ROWS as f32 + 1.0;
+    let least = 3.0 * ui_kit::table_row_height();
+    let table_h = (rows * ui_kit::table_row_height() + t.space_12).min(room).max(least);
+    egui::ScrollArea::vertical()
+        .id_salt("sc_hub_settings_projects")
+        .max_height(table_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| projects_table(ui, draft, kept, hub_sync, acts));
+    let after_table = ui.cursor().top();
+    ui.add_space(t.space_4);
+    let new = ui_kit::button(ui, tr!("hub.settings_new"), ui_kit::Button::Normal).backing_on_hover_text(tr!("hub.settings_new_tip"));
+    solidcraft_ui_registry::publish_target("hub:settings:new", new.rect);
+    acts.new |= new.clicked();
     ui.add_space(t.space_8);
     editor(ui, draft, kept, browse, acts);
+    let measured = ui.cursor().top() - after_table + t.space_8;
+    ui.ctx().data_mut(|d| d.insert_temp(below_key, measured));
 }
+
+/// The height a kit window's body may take on this screen, as the window gives it.
+fn body_room(ctx: &egui::Context) -> f32 {
+    let t = Tokens::get();
+    (ctx.content_rect().height() - t.form_header_height - t.form_footer_height - t.space_24 * 2.0 - t.space_12 * 2.0).max(0.0)
+}
+
+/// How many projects the table shows before it scrolls.
+const TABLE_ROWS: usize = 5;
 
 /// How project `p` synchronises, as its row says it.
 fn sync_text(p: &ProjectConfig, hub: SyncMode) -> String {
@@ -420,45 +449,53 @@ fn projects_table(ui: &mut Ui, draft: &Draft, kept: &[ProjectConfig], hub_sync: 
     });
 }
 
-/// Under the table: the project being edited, then New, Save edit and Delete.
+/// Under the table, always there: the project being edited in two columns (what it reads on the
+/// left, how it synchronises on the right), Save edit and Delete at the right. With no project
+/// being edited, the same fields stand empty and disabled.
 fn editor(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
-    if draft.editing.is_some() {
-        ui_kit::heading(ui, &draft.display_name());
-        project_form(ui, draft, browse, acts);
-    } else {
-        ui_kit::text(ui, tr!("hub.settings_pick"), ui_kit::Text::Hint("hub:settings:pick"));
-    }
-    if let Some(field) = draft.missing() {
-        let msg = tr!("hub.settings_required", project = &draft.display_name(), field = (field.label)());
-        ui.add_space(t.space_4);
-        ui_kit::text(ui, &msg, ui_kit::Text::Error("hub:settings:error"));
-    }
-    if let Some(why) = draft.error.clone() {
-        ui_kit::text(ui, &why, ui_kit::Text::Error("hub:settings:save_error"));
-    }
-    ui.add_space(t.space_8);
     let editing = draft.editing.is_some();
+    let heading = if editing { draft.display_name() } else { tr!("hub.settings_pick").to_string() };
+    ui_kit::heading(ui, &heading);
+    let mut blank = Draft { editing: Some(Editing { project: ProjectConfig { source: "folder".into(), ..Default::default() }, ..Default::default() }), ..Default::default() };
+    let mut ignored = Acts::default();
+    let (form, form_acts) = if editing { (&mut *draft, &mut *acts) } else { (&mut blank, &mut ignored) };
+    ui.add_enabled_ui(editing, |ui| {
+        ui.columns(2, |cols| {
+            if let [left, right] = cols {
+                left.set_min_height(3.0 * (t.control_height + t.form_gap_y));
+                source_fields(left, form, browse, form_acts);
+                sync_fields(right, form);
+            }
+        });
+    });
+    let problem = draft
+        .missing()
+        .map(|field| tr!("hub.settings_required", project = &draft.display_name(), field = (field.label)()).to_string())
+        .or_else(|| draft.error.clone());
     let can_save = draft.dirty(kept) && draft.missing().is_none();
+    ui.add_space(t.space_6);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = t.space_6;
-        let new = ui_kit::button(ui, tr!("hub.settings_new"), ui_kit::Button::Normal).backing_on_hover_text(tr!("hub.settings_new_tip"));
-        solidcraft_ui_registry::publish_target("hub:settings:new", new.rect);
-        acts.new |= new.clicked();
-        let save = ui_kit::button(ui, tr!("hub.settings_save"), if can_save { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
-            .backing_on_hover_text(tr!("hub.settings_save_tip"));
-        solidcraft_ui_registry::publish_target("hub:settings:save", save.rect);
-        acts.save |= save.clicked() && can_save;
-        let delete =
-            ui_kit::button(ui, tr!("hub.settings_delete"), if editing { ui_kit::Button::DangerOutlined } else { ui_kit::Button::Enabled(false) })
-                .backing_on_hover_text(tr!("hub.settings_remove_tip"));
-        solidcraft_ui_registry::publish_target("hub:settings:delete", delete.rect);
-        acts.delete |= delete.clicked() && editing;
+        if let Some(problem) = &problem {
+            ui_kit::text(ui, problem, ui_kit::Text::Error("hub:settings:error"));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let delete =
+                ui_kit::button(ui, tr!("hub.settings_delete"), if editing { ui_kit::Button::DangerOutlined } else { ui_kit::Button::Enabled(false) })
+                    .backing_on_hover_text(tr!("hub.settings_remove_tip"));
+            solidcraft_ui_registry::publish_target("hub:settings:delete", delete.rect);
+            acts.delete |= delete.clicked() && editing;
+            let save = ui_kit::button(ui, tr!("hub.settings_save"), if can_save { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
+                .backing_on_hover_text(tr!("hub.settings_save_tip"));
+            solidcraft_ui_registry::publish_target("hub:settings:save", save.rect);
+            acts.save |= save.clicked() && can_save;
+        });
     });
 }
 
-/// The fields of the project being edited.
-fn project_form(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
+/// The left column: name, kind of source, and that source's settings.
+fn source_fields(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
     let t = Tokens::get();
     let Some(project) = draft.editing.as_ref().map(|e| e.project.clone()) else { return };
     let ty = source_type(&project.source);
@@ -481,8 +518,8 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
     let r = ui_kit::choice_row(ui, tr!("hub.settings_column_source"), "sc_hub_settings_source", &mut at, &labels);
     solidcraft_ui_registry::publish_target("hub:settings:source", r.rect);
     if let Some(kind) = kinds.get(at).filter(|k| k.id() != project.source) {
+        // The new kind's fields are drawn from the next frame on.
         draft.set_source(kind.id());
-        return;
     }
 
     for field in ty.map_or(&[][..], |ty| ty.fields()) {
@@ -539,9 +576,12 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
             }
         }
     }
+}
 
-    // This project's own synchronisation.
-    let mut choice = match project.sync {
+/// The right column: the project's own synchronisation, and its frequency when automatic.
+fn sync_fields(ui: &mut Ui, draft: &mut Draft) {
+    let Some(sync) = draft.editing.as_ref().map(|e| e.project.sync) else { return };
+    let mut choice = match sync {
         None => 0,
         Some(SyncMode::Manual) => 1,
         Some(SyncMode::Auto(_)) => 2,
@@ -558,19 +598,27 @@ fn project_form(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
         )
     });
     if changed && let Some(e) = draft.editing.as_mut() {
-        e.project.sync = match choice {
-            0 => None,
-            1 => Some(SyncMode::Manual),
-            _ => Some(mode_from_index(project.sync.unwrap_or_default(), 1)),
-        };
+        e.project.sync = sync_choice(sync, choice);
+        return;
     }
-    if let Some(mut at) = project.sync.and_then(every_of) {
+    if let Some(mut at) = sync.and_then(every_of) {
         let labels: Vec<&str> = Every::ALL.iter().map(|e| e.label()).collect();
         let r = ui_kit::choice_row(ui, tr!("hub.settings_every"), "sc_hub_settings_project_every", &mut at, &labels);
         solidcraft_ui_registry::publish_target("hub:settings:project_sync:every", r.rect);
-        if let (Some(every), Some(e)) = (Every::ALL.get(at), draft.editing.as_mut()) {
+        // Only a frequency picked changes it: Manual or the hub's setting chosen above stay.
+        if let (Some(every), Some(e)) = (Every::ALL.get(at).filter(|e| Some(SyncMode::Auto(**e)) != sync), draft.editing.as_mut()) {
             e.project.sync = Some(SyncMode::Auto(*every));
         }
+    }
+}
+
+/// A project's synchronisation once `choice` (the hub's, Manual, Automatic) is picked; an
+/// automatic one keeps its frequency.
+fn sync_choice(current: Option<SyncMode>, choice: usize) -> Option<SyncMode> {
+    match choice {
+        0 => None,
+        1 => Some(SyncMode::Manual),
+        _ => Some(mode_from_index(current.unwrap_or_default(), 1)),
     }
 }
 
@@ -634,6 +682,15 @@ mod tests {
         assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop" && e.project.settings.is_empty()));
         d.set_source("nonsense");
         assert!(d.editing.as_ref().is_some_and(|e| e.project.source == "workshop"));
+    }
+
+    #[test]
+    fn a_project_set_to_automatic_goes_back_to_manual_or_the_hubs_setting() {
+        let auto = Some(SyncMode::Auto(Every::Minutes5));
+        assert_eq!(sync_choice(auto, 1), Some(SyncMode::Manual));
+        assert_eq!(sync_choice(auto, 0), None);
+        assert_eq!(sync_choice(auto, 2), auto, "Automatic again keeps its frequency");
+        assert_eq!(sync_choice(None, 2), Some(SyncMode::Auto(Every::default())));
     }
 
     #[test]
@@ -711,6 +768,15 @@ mod tests {
         assert_eq!(h.app.preferences.hub_projects.len(), 1, "Save edit keeps the project at once");
         assert_eq!(h.app.preferences.hub_projects[0].name, "rover");
         assert!(h.app.hub.reload);
+
+        // An automatic project shows its frequency, and the frequency row leaves the mode alone.
+        let sync = |h: &Harness| h.app.hub.settings.as_ref().and_then(|d| d.editing.as_ref()).and_then(|e| e.project.sync);
+        if let Some(e) = h.app.hub.settings.as_mut().and_then(|d| d.editing.as_mut()) {
+            e.project.sync = Some(SyncMode::Auto(Every::Minutes5));
+        }
+        settle(&mut h, &mut t);
+        assert!(rect_of("hub:settings:project_sync:every").is_some());
+        assert_eq!(sync(&h), Some(SyncMode::Auto(Every::Minutes5)));
 
         // Delete asks, then forgets it.
         click(&mut h, &mut t, "hub:settings:delete");
