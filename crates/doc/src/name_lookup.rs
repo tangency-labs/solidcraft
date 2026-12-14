@@ -348,6 +348,7 @@ pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Re
 pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     locate_edge(b, name, near).or_else(|miss| {
         recover_numbered_projected_edge(b, name, near)
+            .or_else(|| recover_numbered_blend_edge(b, name, near))
             .or_else(|| recover_blend_numbered_edge(b, name, near))
             .or_else(|| recover_old_copied_blend_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
@@ -678,6 +679,65 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     // Each face it separates is whole: no other piece of it is left to be the one picked. The
     // edge is verified by that name, so the faces it separates are the `whole` stems.
     whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+}
+
+/// Pre-format-14 round walls were split into numbered halves, including in the
+/// edge a chamfer names. Read the nesting before removing those obsolete numbers:
+/// splitting on `|` cannot distinguish the chamfer's edge from the projected edge.
+fn recover_numbered_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Rounds, Suffix};
+    fn whole(b: &ModelBody, face: &mut FaceName, changed: &mut bool) -> Option<()> {
+        if let Base::Blend { rounds: Rounds::Edge(edge), .. } = &mut face.base {
+            for nested in &mut edge.faces {
+                whole(b, nested, changed)?;
+            }
+        }
+        if face.suffixes.iter().any(|s| matches!(s, Suffix::Numbered(_))) {
+            // Only numbered halves, never neighbour-qualified pieces or copies.
+            if !face.suffixes.iter().all(|s| matches!(s, Suffix::Numbered(_))) {
+                return None;
+            }
+            face.suffixes.clear();
+            let candidates = faces_with_stem(b, &face.to_string());
+            let &[index] = candidates.as_slice() else { return None };
+            if !naming::face_name_exact(b, index)
+                || !matches!(
+                    b.body.face_exact(index)?.surface,
+                    solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+                )
+            {
+                return None;
+            }
+            *changed = true;
+        }
+        Some(())
+    }
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let mut edge = EdgeName::parse(name).ok()?;
+    if !edge.faces.iter().any(|face| matches!(face.base, Base::Blend { .. })) {
+        return None;
+    }
+    let mut changed = false;
+    for face in &mut edge.faces {
+        whole(b, face, &mut changed)?;
+    }
+    if !changed {
+        return None;
+    }
+    // The exact name must identify the rebuilt edge, and the saved spatial pick
+    // must lie on it. No nearest edge or ordinal substitution is permitted.
+    let mut hit = locate_edge(b, &edge.to_string(), near).ok().filter(|hit| hit.verified)?;
+    // `on_point` uses the interactive picking reach and display polyline. A saved
+    // reference must instead lie on the exact curve within rounding tolerance.
+    let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok()??;
+    if distance > saved_point_tolerance(b) {
+        return None;
+    }
+    hit.point = near;
+    hit.on_point = true;
+    Some(hit)
 }
 
 pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
@@ -2314,6 +2374,32 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
     }
     let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
     search(&solids)
+}
+
+/// A tangent plane reads a surface, not the material bounded by a face. A boolean may
+/// merge its picked face into another face on that same surface (#4361). Accept only an
+/// exact history alias on a verified analytic face containing the saved pick, uniquely
+/// across all bodies. Material-changing features must continue to refuse these aliases.
+pub fn merged_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut found = None;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in 0..names.faces.len() {
+            if !names.verified(face) || !matches!(crate::history_names::matches(&names, face, name), Some(crate::history_names::Match::Alias)) {
+                continue;
+            }
+            solidcraft_kernel::face_surface(&b.body, face)?;
+            let Some((_, point)) = on_face(b, face, p) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body, face, point, verified: true, on_point: true });
+        }
+    }
+    found
 }
 
 /// For a reference that reads only a face's surface (a tangent plane), saved under a piece name

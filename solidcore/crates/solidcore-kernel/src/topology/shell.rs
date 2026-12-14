@@ -1659,8 +1659,15 @@ where
                 .classification
                 .set_class_object(PointClassType::Unknown, None);
         }
-        if parameter < EFF_ZERO * (1.0 + input.start.max_dimension()) {
-            return Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart));
+        let tolerance = EFF_ZERO * (1.0 + input.start.max_dimension());
+        if parameter < tolerance {
+            return Err(SolidError::topology(
+                OP,
+                TopologyFailure::HitAtRayStart {
+                    distance: parameter,
+                    tolerance,
+                },
+            ));
         }
         let object = chosen.objects.first().copied().flatten().ok_or_else(|| {
             Failure::new(
@@ -2973,6 +2980,58 @@ mod tests {
                 (21.0, "face")
             ]
         );
+    }
+
+    #[test]
+    fn shell_ray_at_start_reports_distance_and_tolerance() {
+        use crate::intersect::point_class::PointClassification;
+        use crate::math::{Point3, Vec3, EFF_ZERO};
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::brep::BrepQuery;
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::BrepId;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let region = b
+            .regions
+            .iter()
+            .find(|&(id, r)| !r.is_infinite_region(&b, id))
+            .map(|(id, _)| id)
+            .unwrap();
+        let shell = b.region(region).unwrap().shells[0];
+        let query = BrepQuery::of_brep(&b);
+        let tol = b.tolerance();
+        // The x = 0 face is met at t = 0; the opposite face is at t = 10.
+        // max_dimension((0, 5, 5)) = 5, hence the refusal tolerance is 6 * EFF_ZERO.
+        let attempt = ray_fire(
+            &mut k,
+            &mut b,
+            BrepId::from_index(0),
+            shell,
+            &query,
+            ShellRayInput {
+                start: Point3::new(0.0, 5.0, 5.0),
+                direction: Vec3::new(1.0, 0.0, 0.0),
+                zone_tolerance: tol,
+                sphere_bound: Some(20.0),
+                state: ShellRayState {
+                    region: None,
+                    classification: PointClassification::<CacheObject>::new(tol),
+                },
+            },
+        );
+        let error = attempt.status.unwrap_err();
+        match error.topology_failure() {
+            Some(TopologyFailure::HitAtRayStart {
+                distance,
+                tolerance,
+            }) => {
+                assert!(distance.abs() < EFF_ZERO, "{error}");
+                assert_eq!(*tolerance, 6.0 * EFF_ZERO);
+            }
+            other => panic!("expected HitAtRayStart with its measurements, got {other:?}"),
+        }
     }
 
     #[test]
