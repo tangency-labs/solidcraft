@@ -4189,7 +4189,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // its imprinted vertex is on (`final_vertices_child`).
             if which_face == 0 {
-                which_face = self.final_vertices_child(brep, which, &[vd], old_face, new_face)?;
+                which_face =
+                    self.final_vertices_child(brep, which, &[&[vd]], old_face, new_face)?;
             }
             if which_face == 2 {
                 // move the VertexDefinition (passed on as the
@@ -4246,19 +4247,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // the imprinted vertices at its ends are on (`final_vertices_child`).
             if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
-                let mut vds = Vec::new();
-                for pv in [
+                let ends = [
                     self.edge_def_start_proto_vertex(ed)?,
                     self.edge_def_end_proto_vertex(ed)?,
-                ]
-                .into_iter()
-                .flatten()
+                ];
+                if let [Some(start), Some(end)] =
+                    ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
                 {
-                    if let Some(p) = self.proto_vertex(pv) {
-                        vds.extend_from_slice(p.vertex_definitions());
-                    }
+                    let ends = [start.vertex_definitions(), end.vertex_definitions()];
+                    which_face =
+                        self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
                 }
-                which_face = self.final_vertices_child(brep, which, &vds, old_face, new_face)?;
             }
             if which_face == 2 && in_face == Some(old_face) {
                 self.ed_mut(ed)?
@@ -4282,9 +4281,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     /// Not upstream (tangency-labs/solidcore#3700): which child of a split face the B-rep
-    /// `which` vertices already imprinted for `vds` are on, for a definition that
-    /// `classify_param_on_faces` finds on neither child's interior: 2 when one of them is
-    /// on `new_face` only and none on `old_face` only, else 0 (it stays on `old_face`, as
+    /// `which` vertices already imprinted for a definition are on, for a definition that
+    /// `classify_param_on_faces` finds on neither child's interior. `ends` holds the vertex
+    /// definitions at each of its ends (one end for a vertex definition, two for an edge
+    /// definition). 2 when every end has an imprinted vertex on `new_face`, one of them is on
+    /// `new_face` only and none is on `old_face` only; else 0 (it stays on `old_face`, as
     /// upstream). A definition within the tolerance of the splitting edge is on neither
     /// interior, but the vertex imprinted for it, or at its ends, was put on one child by
     /// the split itself; the definition has to follow it, because its edge is later looked
@@ -4296,24 +4297,31 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         &self,
         brep: &impl ProtoBrep<O>,
         which: i32,
-        vds: &[VertexDefId],
+        ends: &[&[VertexDefId]],
         old_face: O,
         new_face: O,
     ) -> Result<i32> {
-        let (mut on_old, mut on_new) = (false, false);
-        for &vd in vds {
-            let Some(vtx) = self.vd_ref(vd)?.final_vertex(which) else {
-                continue;
-            };
-            let faces = brep.vertex_use_faces(vtx)?;
-            let (old, new) = (
-                faces.contains(&Some(old_face)),
-                faces.contains(&Some(new_face)),
-            );
-            on_old |= old && !new;
-            on_new |= new && !old;
+        let (mut old_only, mut new_only) = (false, false);
+        for &vds in ends {
+            let mut end_on_new = false;
+            for &vd in vds {
+                let Some(vtx) = self.vd_ref(vd)?.final_vertex(which) else {
+                    continue;
+                };
+                let faces = brep.vertex_use_faces(vtx)?;
+                let (old, new) = (
+                    faces.contains(&Some(old_face)),
+                    faces.contains(&Some(new_face)),
+                );
+                old_only |= old && !new;
+                new_only |= new && !old;
+                end_on_new |= new;
+            }
+            if !end_on_new {
+                return Ok(0);
+            }
         }
-        Ok(if on_new && !on_old { 2 } else { 0 })
+        Ok(if new_only && !old_only { 2 } else { 0 })
     }
 
     /// Whether two vertex definitions can be combined, and which to delete

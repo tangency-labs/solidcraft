@@ -130,6 +130,7 @@ use crate::intersect::curve_class::p1::{
     object_dimension, src_zone_tol_3d_of, xsect_tol_2d_or_3d_for_classify_pair,
     CurveClassification, CurveInterval, IntervalPosition,
 };
+use crate::intersect::curve_class::p5::contained_mid;
 use crate::intersect::curve_class::p6::{Imprint, MergeIntervalBrep, Mutable, ReadOnly};
 use crate::intersect::curve_class::p7::{edge_of, vertex_of, CoincidentMaybe};
 use crate::intersect::point_class::{
@@ -446,14 +447,6 @@ pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
     let start = curve.evaluate_point(k, this.interval.min())?;
     let end = curve.evaluate_point(k, this.interval.max())?;
     Ok(start.distance(end) > reach)
-}
-
-/// A point class inside an object of the classification (an edge, a face or a region).
-fn contained_mid(c: PointClassType) -> bool {
-    matches!(
-        c,
-        PointClassType::Edge | PointClassType::Face | PointClassType::Region
-    )
 }
 
 // ---- helpers ------------------------------------------------------------------------------
@@ -2013,7 +2006,12 @@ impl<O: ClassObject> CurveClassification<O> {
                         // are two points is cut off at the curve's end. Upstream's squeeze
                         // gives its range to the neighbour, whose end then lies at the curve's
                         // end, farther than its tolerance from the point it is classified at.
-                        if two_points == Some(true) {
+                        // A closed curve's ends are one point, its last end set to its first
+                        // start after the merge, so its end pieces keep upstream's squeeze.
+                        if two_points == Some(true)
+                            && (ii == 0 || ii + 1 == self.size())
+                            && !curve.is_closed(k, &curve.natural_interval(), xsect_tol_3d)?
+                        {
                             if ii == 0 {
                                 end_of_cm = IntervalPosition::Start;
                             } else if ii + 1 == self.size() {
