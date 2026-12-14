@@ -2,7 +2,8 @@
 //!
 //! A bounded, conservative certificate: every overlapping line pair shares exact
 //! ends, no two overlaps of one edge touch, and what remains closes unambiguously
-//! into simple cycles, curved stretches of them proved apart on their control points.
+//! into simple cycles, curved stretches of them proved apart on their control points where
+//! those can be read.
 //! Several cycles are the pieces
 //! the loop falls into where its overlaps pinched it to nothing (a wall of a stepped
 //! box, where the ceiling under the step comes level with the wall's lower edge):
@@ -143,7 +144,8 @@ fn segments_touch(p1: Point3, p2: Point3, q1: Point3, q2: Point3, tolerance: f64
 }
 
 /// Whether two spans of the chains, not neighbours, touch each other: decided on the ends
-/// of two straight ones, else `true` unless they are proved apart ([`proved_apart`]).
+/// of two straight ones, else `true` unless they are proved apart ([`proved_apart`]). Where
+/// no proof can be read for one of them, [`polylines_touch`] answers.
 fn spans_touch(k: &Kernel, b: &Brep, f: FaceId, a: &Span, c: &Span) -> Result<bool> {
     let curve = |s: &Span| -> Result<&Curve> {
         let e = required(eu::edge(b, s.source)?, EDGE_MISSING, f)?;
@@ -159,12 +161,41 @@ fn spans_touch(k: &Kernel, b: &Brep, f: FaceId, a: &Span, c: &Span) -> Result<bo
             b.tolerance(),
         ));
     }
-    Ok(!proved_apart(
-        k,
-        (ca, a.interval),
-        (cc, c.interval),
+    let proved = proved_apart(k, (ca, a.interval), (cc, c.interval), b.tolerance())?;
+    if let Some(apart) = proved {
+        return Ok(!apart);
+    }
+    let shape = |s: &Span, curve: &Curve| -> Result<[Point3; 5]> {
+        let (lo, hi) = (s.interval.min(), s.interval.max());
+        let mut shape = [Vec3::ZERO; 5];
+        for (point, weight) in shape.iter_mut().zip(SAMPLES) {
+            *point = curve.evaluate_point(k, lo + (hi - lo) * weight)?;
+        }
+        if eu::orientation(b, s.source)? != OrientType::Same {
+            shape.reverse();
+        }
+        Ok(shape)
+    };
+    Ok(polylines_touch(
+        &shape(a, ca)?,
+        &shape(c, cc)?,
         b.tolerance(),
-    )?)
+    ))
+}
+
+/// Whether the polylines through five points of two spans touch. Not a proof that the spans
+/// are apart (a curve can cross the other between its points): the answer every curved span
+/// had before [`proved_apart`], kept for a curve no hull can be read for, so that a face
+/// with such a side is still rebuilt.
+fn polylines_touch(a: &[Point3; 5], c: &[Point3; 5], tolerance: f64) -> bool {
+    a.windows(2).any(|first| {
+        c.windows(2).any(|second| {
+            matches!(
+                (first, second),
+                ([p, q], [r, s]) if segments_touch(*p, *q, *r, *s, tolerance)
+            )
+        })
+    })
 }
 
 /// The most pairs of pieces [`proved_apart`] compares.
@@ -172,14 +203,15 @@ const MAX_PAIRS: usize = 1024;
 
 /// Whether two curves are proved farther than `tolerance` apart over their intervals: the
 /// hulls of their control points are, or those of their pieces are, the larger piece of a
-/// pair halved until its hulls part. `false` for curves that meet, for those too close to
-/// tell apart in [`MAX_PAIRS`] pairs, and for a kind without such a hull ([`hull`]).
+/// pair halved until its hulls part. `false` for curves that meet and for those too close to
+/// tell apart in [`MAX_PAIRS`] pairs; `None` where a curve or a piece of it has no hull
+/// ([`hull`]), which says nothing either way.
 fn proved_apart(
     k: &Kernel,
     a: (&Curve, Extent1d),
     c: (&Curve, Extent1d),
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let mut pairs = vec![(a.1, c.1)];
     for _ in 0..MAX_PAIRS {
         let Some((ia, ic)) = pairs.pop() else {
@@ -187,7 +219,7 @@ fn proved_apart(
         };
         k.check_cancelled(OP)?;
         let (Some(p), Some(q)) = (hull(k, a.0, &ia)?, hull(k, c.0, &ic)?) else {
-            return Ok(false);
+            return Ok(None);
         };
         if hulls_apart(&p, &q, tolerance) {
             continue;
@@ -197,7 +229,7 @@ fn proved_apart(
         let (lo, hi) = (whole.min(), whole.max());
         let middle = 0.5 * (lo + hi);
         if !(lo < middle && middle < hi) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         for half in [
             Extent1d::from_min_max(lo, middle),
@@ -206,7 +238,7 @@ fn proved_apart(
             pairs.push(if first { (half, ic) } else { (ia, half) });
         }
     }
-    Ok(pairs.is_empty())
+    Ok(Some(pairs.is_empty()))
 }
 
 /// Points whose convex hull holds a curve over an interval, each with the error bound of its
@@ -215,9 +247,8 @@ type Hull = Vec<(Point3, f64)>;
 
 /// The [`Hull`] of `curve` over `interval`: that of [`Curve::piece_hull_points`], or the one
 /// read from the curve it is made of for a curve on a surface, an offset and a curve
-/// projected along its plane's normal. `None` for the other kinds; of these a Hermite,
-/// iso-parametric or composite curve and a bare conic cannot be trimmed ([`Curve::trim`]),
-/// so no face is rebuilt with them.
+/// projected along its plane's normal. `None` for the other kinds, and where the points of
+/// the curve it is made of, or of its surface, cannot be read.
 fn hull(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Result<Option<Hull>> {
     match curve.kind() {
         CurveKind::CrvOnSurf(c) => surface_curve_hull(k, c, interval),
@@ -811,14 +842,18 @@ mod tests {
 
     use super::*;
     use crate::curve::projected_curve::OwnsCurve;
-    use crate::geom::attribute::AttributeStore;
+    use crate::geom::attribute::{Attribute, AttributeStore, Behavior};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::Vec2;
     use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
+    use crate::nurbs::srf_basic::Surface as NurbSurface;
     use crate::surface::plane::Plane;
-    use crate::topology::Region;
+    use crate::topology::{Region, RegionId};
+
+    use super::super::p1::OffsetOperation;
 
     fn at(x: f64, y: f64) -> Point3 {
         Point3::new(x, y, 0.0)
@@ -897,18 +932,22 @@ mod tests {
         Curve::from(BSplineCurve::from_nurb(net, 3, false))
     }
 
-    /// Two rings pinched apart along `x = 5`, `y` from 1 to 2: the lower one's top is
-    /// `top`, a [`wave`], the upper one's bottom runs along `y = 2`.
+    /// Two rings pinched apart over a height of 1: the lower one's top is `top`, running
+    /// from its right end to its left one, the upper one's bottom runs straight above it.
     fn pinched(k: &mut Kernel, top: Curve) -> (Brep, FaceId) {
+        let whole = top.natural_interval();
+        let from = top.evaluate_point(k, whole.min()).unwrap();
+        let to = top.evaluate_point(k, whole.max()).unwrap();
+        let (right, left) = (from.x, to.x);
         let curves = vec![
-            line(at(0.0, -9.0), at(5.0, -9.0)),
-            line(at(5.0, -9.0), at(5.0, 5.0)),
-            line(at(5.0, 5.0), at(0.0, 5.0)),
-            line(at(0.0, 5.0), at(0.0, 2.0)),
-            line(at(0.0, 2.0), at(5.0, 2.0)),
-            line(at(5.0, 2.0), at(5.0, 1.0)),
+            line(at(left, -9.0), at(right, -9.0)),
+            line(at(right, -9.0), at(right, 5.0)),
+            line(at(right, 5.0), at(left, 5.0)),
+            line(at(left, 5.0), at(left, to.y + 1.0)),
+            line(at(left, to.y + 1.0), at(right, from.y + 1.0)),
+            line(at(right, from.y + 1.0), from),
             top,
-            line(at(0.0, 1.0), at(0.0, -9.0)),
+            line(to, at(left, -9.0)),
         ];
         sheet(k, curves)
     }
@@ -968,7 +1007,7 @@ mod tests {
     #[test]
     fn a_side_made_of_another_curve_is_read_through_it() {
         let mut k = Kernel::default();
-        let domain = Extent2d::from_points(Point2::new(-20.0, -20.0), Point2::new(20.0, 20.0));
+        let domain = Extent2d::from_points(Point2::new(-100.0, -100.0), Point2::new(100.0, 100.0));
         // turned and scaled unevenly, so that neither shows in the UV curve
         let (x, y) = (Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8, 0.6, 0.0));
         let plane = Plane::new(Vec3::ZERO, x, y, Vec2::new(2.0, 0.5), &domain);
@@ -1057,28 +1096,103 @@ mod tests {
         assert!(hulls_apart(&p, &over(1e-3), 1e-6));
     }
 
-    /// A rebuilt face takes over from the vertices its sides end at, wherever those are
-    /// within tolerance, and from none where a side was cut.
+    /// [`repair`] of `b`, a sheet named as [`sheet`] names it, with the attributes given.
+    fn repaired(k: &mut Kernel, b: &mut Brep, attributes: &mut AttributeStore) {
+        let key_of = super::super::attributes::copy_key;
+        let unused = key_of(EntityRef::Vertex(VertexId::from_index(u32::MAX)));
+        let curve_ref = |_: EdgeId, _: i64| unused;
+        let source_lists = |_: bool, _: RegionId| [unused, unused];
+        let mut notifications = OffsetNotifications {
+            records: &mut topology::NotifyRecords::new(),
+            attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: unused,
+            merge_identities: None,
+        };
+        let mut exec = OffsetExecutive::new(OffsetOperation::SolidOffset, 1.0, 1e-6);
+        b.set_editing_enabled(true);
+        repair(&mut exec, k, b, &mut notifications).unwrap();
+    }
+
+    /// `top` has no hull at its ends or at all, and a face with it as a side is rebuilt into
+    /// its two rings, as before curved sides had to be proved apart.
+    fn rebuilt_without_a_hull(k: &mut Kernel, top: Curve) {
+        let whole = top.natural_interval();
+        assert!(hull(k, &top, &whole).unwrap().is_none());
+        let (mut b, f) = pinched(k, top);
+        repaired(k, &mut b, &mut AttributeStore::default());
+        let faces = bp1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 2);
+        assert!(!faces.contains(&f));
+    }
+
+    /// A side on the border of a B-spline surface's net, as the edges of an untrimmed face
+    /// are: the box of its UV hull, its error included, reaches past the net.
     #[test]
-    fn a_kept_side_carries_its_end_vertices_and_a_cut_one_none() {
+    fn a_side_on_the_border_of_a_net_is_rebuilt() {
         let mut k = Kernel::default();
-        let (mut b, f) = pinched(&mut k, wave(0.5));
-        let chains = plan(&k, &b, f).unwrap().unwrap();
-        let cut = chains.iter().flatten().find(|s| s.start == at(5.0, -9.0));
-        let e = eu::edge(&b, cut.unwrap().source).unwrap().unwrap();
-        let ends = [edge::start_vertex(&b, e), edge::end_vertex(&b, e)].map(Result::unwrap);
-        for v in ends.into_iter().flatten() {
+        let side = wave(0.5);
+        let base = side.b_spline_base().unwrap().gw_nurb().unwrap();
+        // the wall standing on the side, its lower border the side itself
+        let rows = base.cpts().iter().map(|p| {
+            let up = |z: f64| CPoint::new(p.x, p.y, z, NOW);
+            vec![up(0.0), up(3.0)]
+        });
+        let across = vec![0.0, 0.0, 1.0, 1.0];
+        let wall = NurbSurface::new(rows.collect(), 5, 1, base.knots().to_vec(), across).unwrap();
+        let wall = Surface::from(BSplineSurface::from_nurb(wall, false));
+        let uv = BSplineCurve::create_line_segment(2, at(0.0, 0.0), at(1.0, 0.0)).unwrap();
+        let top = CrvOnSurf::new(&k, Curve::from(uv), wall, None, 2).unwrap();
+        rebuilt_without_a_hull(&mut k, Curve::from(top));
+    }
+
+    /// A side on a fillet's procedural blend, whose net is not the surface: the foot of a
+    /// round on the plane `z = 0`.
+    #[test]
+    fn a_side_on_a_procedural_blend_is_rebuilt() {
+        let (mut k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(round);
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let uv = BSplineCurve::create_line_segment(2, at(hi.x, hi.y), at(lo.x, hi.y)).unwrap();
+        let top = CrvOnSurf::new(&k, Curve::from(uv), round, None, 2).unwrap();
+        rebuilt_without_a_hull(&mut k, Curve::from(top));
+    }
+
+    /// The vertices of a rebuilt face take the attributes of those its sides end at, also
+    /// where these lie 1e-7 off the sides' ends, and take none where a side was cut.
+    #[test]
+    fn rebuilt_vertices_take_the_attributes_of_kept_ends_and_none_of_cut_ones() {
+        let mut k = Kernel::default();
+        let (mut b, _) = pinched(&mut k, wave(0.5));
+        let key = |v: VertexId| super::super::attributes::copy_key(EntityRef::Vertex(v)).key;
+        let mut attributes = AttributeStore::default();
+        // the two ends of the side the pinch cuts in two, each with an attribute of its own
+        let ends = [(at(5.0, -9.0), 20001), (at(5.0, 5.0), 20002)];
+        for (end, id) in ends {
+            let vertices = bp1::vertices(&b, None).unwrap();
+            let on = |&v: &VertexId| b.vertex(v).unwrap().point == end;
+            let v = vertices.into_iter().find(on).unwrap();
+            let made = attributes.insert(Attribute::new(id, Behavior::Copy));
+            attributes.add_attribute(key(v), made.unwrap()).unwrap();
             b.vertex_mut(v).unwrap().point.x += 1e-7;
         }
-        let pieces = certain_pieces(&k, &mut b, f, &chains, OrientType::Same).unwrap();
-        let mut kept: Vec<_> = pieces
-            .unwrap()
-            .into_iter()
-            .flat_map(|(_, sources)| sources)
-            .filter_map(|(from, kept)| (from == e).then_some(kept))
-            .collect();
-        kept.sort_unstable();
-        assert_eq!(kept, [[None, ends[1]], [ends[0], None]]);
+        repaired(&mut k, &mut b, &mut attributes);
+        assert_eq!(bp1::faces(&b, None).unwrap().len(), 2);
+        let vertices = bp1::vertices(&b, None).unwrap();
+        assert_eq!(vertices.len(), 8);
+        for v in vertices {
+            let point = b.vertex(v).unwrap().point;
+            for (end, id) in ends {
+                let found = attributes.find_attribute(key(v), id).is_some();
+                let here = (point - end).length() < 1e-6;
+                assert_eq!(found, here, "attribute {id} at {point:?}");
+            }
+        }
     }
 
     /// Curves are proved apart up to the gap the tolerance asks for, at any angle.
@@ -1093,7 +1207,9 @@ mod tests {
         let apart = |gap: f64| {
             let over = line(at(-1.0, highest + gap), at(6.0, highest + gap));
             let over_whole = over.natural_interval();
-            proved_apart(&k, (&top, whole), (&over, over_whole), 1e-3).unwrap()
+            proved_apart(&k, (&top, whole), (&over, over_whole), 1e-3)
+                .unwrap()
+                .unwrap()
         };
         assert!(apart(2e-3));
         assert!(!apart(1e-4));
