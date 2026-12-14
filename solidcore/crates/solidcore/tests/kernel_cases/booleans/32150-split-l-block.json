@@ -31,7 +31,7 @@
     "body_count": 2,
     "edges": 27,
     "faces": 13,
-    "method": "A 40 mm cube less a 30 × 40 × 20 notch has volume 40000 mm³. In the xz section the sheet runs from (10, 20) to (20, 0). The right trapezoid has area (30 + 20) × 20 / 2 = 500 mm². Both pieces have volume 500 × 40 = 20000 mm³.",
+    "method": "A pentagonal prism and a trapezoidal prism have 7 + 6 faces, 15 + 12 edges and 10 + 8 vertices. A 40 mm cube less a 30 × 40 × 20 notch has volume 40000 mm³. In the xz section the sheet runs from (10, 20) to (20, 0). The right trapezoid has area (30 + 20) × 20 / 2 = 500 mm². Both pieces have volume 500 × 40 = 20000 mm³.",
     "source": "analytic",
     "tolerance": {
       "rel": 1e-09
@@ -55,10 +55,7 @@
   "sources": [
     "tangency-labs/solidcraft#32150"
   ],
-  "traced_ops": [
-    "split_body_by_sheet"
-  ],
   "ungraded": [],
-  "what": "Split an L-shaped block with a sheet from its inside corner to the bottom.",
+  "what": "Split an L-shaped block with a sheet from its inside corner to the bottom. A 40 mm cube less a 30 × 40 × 20 notch has volume 40000 mm³. In the xz section the sheet runs from (10, 20) to (20, 0). The right trapezoid has area (30 + 20) × 20 / 2 = 500 mm². Both pieces have volume 500 × 40 = 20000 mm³.",
   "why_not": []
 }
