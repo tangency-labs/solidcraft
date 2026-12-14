@@ -4875,6 +4875,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
     }
+    if !accepted::value_step_increment(&p) {
+        p.value_step_increment = Prefs::default().value_step_increment;
+    }
     if !accepted::arcball_sensitivity(&p) {
         p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
@@ -5239,6 +5242,9 @@ fn prepare_preferences(
     if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
         return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
+    if !accepted::value_step_increment(&new) {
+        return Err("`value_step_increment` must be 0.001…1000".into());
+    }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
@@ -5401,9 +5407,6 @@ fn prepare_preferences(
     }
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
-    }
-    if !accepted::value_step_increment(&new) {
-        return Err("`value_step_increment` must be 0.001…1000".into());
     }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};

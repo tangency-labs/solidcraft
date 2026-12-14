@@ -60,6 +60,63 @@ pub(crate) fn increment(ctx: &egui::Context) -> f64 {
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
 const MAX_NOTCHES: f32 = 100.0;
 
+#[derive(Clone, Default)]
+struct WheelTargets {
+    cur_frame: u64,
+    cur: Vec<egui::Rect>,
+    prev_frame: u64,
+    prev: Vec<egui::Rect>,
+}
+
+fn wheel_targets_id() -> egui::Id {
+    egui::Id::unique("value_step_wheel_targets")
+}
+
+fn note_wheel_target(ctx: &egui::Context, rect: egui::Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let targets = d.get_temp_mut_or_default::<WheelTargets>(wheel_targets_id());
+        if targets.cur_frame != frame {
+            targets.prev_frame = targets.cur_frame;
+            targets.prev = std::mem::take(&mut targets.cur);
+            targets.cur_frame = frame;
+        }
+        targets.cur.push(rect);
+    });
+}
+
+/// Whether `pos` lies inside a wheel-eligible value field drawn this frame or the previous frame
+/// (so canvas navigation does not steal wheel input over steppable fields, while labels and
+/// non-literal expressions still allow navigation).
+pub(crate) fn covers_wheel_target(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    if !wheel_enabled(ctx) {
+        return false;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| {
+        let Some(targets) = d.get_temp::<WheelTargets>(wheel_targets_id()) else { return false };
+        let in_cur = (targets.cur_frame == frame || targets.cur_frame.saturating_add(1) == frame) && targets.cur.iter().any(|r| r.contains(pos));
+        let in_prev = targets.prev_frame.saturating_add(1) == frame && targets.prev.iter().any(|r| r.contains(pos));
+        in_cur || in_prev
+    })
+}
+
+fn consume_tenths(ui: &egui::Ui, wheel_key: egui::Id, allow_keys: bool, allow_wheel: bool) -> i64 {
+    let mut tenths = if allow_keys { ui.input(key_tenths) } else { 0 };
+    if allow_wheel {
+        tenths = tenths.saturating_add(wheel_tenths(ui, wheel_key));
+        crate::navigation::claim_wheel(ui.ctx());
+    }
+    if tenths != 0 && allow_keys {
+        ui.ctx().input_mut(|i| {
+            i.events.retain(
+                |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
+            );
+        });
+    }
+    tenths
+}
+
 /// Step the number in `text` for this frame's Up/Down presses (while focused and `step_values` is
 /// on) and wheel input (while hovered and either `step_values_on_hover` is on or the field is
 /// focused with `step_values` on). Returns whether the text changed; when focused, the whole new
@@ -71,28 +128,20 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
     }
     let focused = resp.has_focus();
+    let plain_number = plain(text).is_some();
+    if ui.is_enabled() && plain_number && (hover_enabled(ui.ctx()) || (enabled(ui.ctx()) && focused)) {
+        note_wheel_target(ui.ctx(), resp.rect);
+    }
     let allow_keys = ui.is_enabled() && enabled(ui.ctx()) && focused;
     let allow_wheel = hovered && (hover_enabled(ui.ctx()) || (enabled(ui.ctx()) && focused));
-    if (!allow_keys && !allow_wheel) || plain(text).is_none() {
+    if (!allow_keys && !allow_wheel) || !plain_number {
         return false;
     }
-    let mut tenths = if allow_keys { ui.input(key_tenths) } else { 0 };
-    if allow_wheel {
-        tenths = tenths.saturating_add(wheel_tenths(ui, wheel_key));
-        crate::navigation::claim_wheel(ui.ctx());
-    }
+    let tenths = consume_tenths(ui, wheel_key, allow_keys, allow_wheel);
     if tenths == 0 {
         return false;
     }
     let Some(new) = stepped_by(text, tenths, increment(ui.ctx())) else { return false };
-    // Nothing after the field acts on these keys as well.
-    if allow_keys {
-        ui.ctx().input_mut(|i| {
-            i.events.retain(
-                |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
-            );
-        });
-    }
     *text = new;
     if focused {
         let n = text.chars().count();
@@ -105,46 +154,26 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     true
 }
 
-/// The wheel notches over a drag-or-type number field (the kit's `DragValue` fields: a length, an
-/// angle, a count, the section details' Offset) while it is being edited, signed, one per notch
-/// and ten with Shift. The field steps by that many arrow presses. The wheel is then this
-/// field's, so nothing under it scrolls or zooms. 0 with stepping off, the field without the
-/// keyboard, or the pointer off it.
-pub(crate) fn drag_notches(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+/// This frame's step delta (in written units, scaled by [`increment`]) for a drag-or-type number
+/// field (`DragValue`), covering both focused arrow/wheel stepping (`step_values`) and hovered
+/// wheel stepping (`step_values_on_hover`). Handled arrow events are consumed so `DragValue` does
+/// not also apply its own drag speed, and the wheel is claimed so nothing under the field moves.
+pub(crate) fn numeric_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
     let wheel_key = id.with("value_step_wheel");
     if !ui.is_enabled() || !hovered {
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
-        return 0;
     }
-    if !ui.memory(|m| m.has_focus(id)) {
-        return 0;
-    }
-    if !wheel_enabled(ui.ctx()) {
-        return 0;
-    }
-    // Read the wheel before claiming it: the claim takes the events.
-    let tenths = wheel_tenths(ui, wheel_key);
-    crate::navigation::claim_wheel(ui.ctx());
-    tenths / 10
-}
-
-/// The wheel delta for an unfocused drag-or-type number field when `step_values_on_hover` is on,
-/// scaled by the configured increment (`value_step_increment`). Focused fields are handled by
-/// [`drag_notches`]. Claims the wheel so the panel or camera under the field does not scroll.
-pub(crate) fn hover_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
-    let wheel_key = id.with("value_step_wheel");
-    if !ui.is_enabled() || !hovered {
-        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let allow_keys = ui.is_enabled() && enabled(ui.ctx()) && focused;
+    let allow_wheel = ui.is_enabled() && hovered && (hover_enabled(ui.ctx()) || (enabled(ui.ctx()) && focused));
+    if !allow_keys && !allow_wheel {
         return 0.0;
     }
-    if ui.memory(|m| m.has_focus(id)) || !hover_enabled(ui.ctx()) {
-        return 0.0;
-    }
-    let tenths = wheel_tenths(ui, wheel_key);
-    crate::navigation::claim_wheel(ui.ctx());
+    let tenths = consume_tenths(ui, wheel_key, allow_keys, allow_wheel);
     if tenths == 0 {
         return 0.0;
     }
+    ui.ctx().request_repaint();
     (tenths as f64 / 10.0) * increment(ui.ctx())
 }
 

@@ -512,3 +512,208 @@ fn flange_height_hover_scrolls_with_custom_increment_without_focus() {
     h.frames(2);
     assert_eq!(flange(&h).1, "7.5 mm", "two hover notches down step by 5.0 mm");
 }
+
+#[test]
+fn length_field_steps_by_configured_increment_hovered_and_focused() {
+    let ctx = egui::Context::default();
+    crate::params_dialog::install_expressions(&ctx);
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut length_mm = 10.0_f64;
+
+    let mut run = |length: &mut f64, events: Vec<Event>| -> (egui::Rect, egui::Id, bool) {
+        let mut out_rect = egui::Rect::NOTHING;
+        let mut out_id = egui::Id::NULL;
+        let mut out_changed = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+            |ui| {
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), true);
+                set_hover_enabled(ui.ctx(), true);
+                set_increment(ui.ctx(), 2.5);
+                let resp = crate::ui_kit::length_field(ui, length, "mm", 2);
+                out_rect = resp.rect;
+                out_id = resp.id;
+                out_changed = resp.changed();
+            },
+        );
+        out.textures_delta.clear();
+        (out_rect, out_id, out_changed)
+    };
+
+    let _ = run(&mut length_mm, Vec::new());
+    let (rect, id, _) = run(&mut length_mm, Vec::new());
+    assert!(!ctx.memory(|m| m.has_focus(id)));
+
+    // Unfocused hover notch steps by +2.5 mm.
+    let wheel = |dy: f32, modifiers: Modifiers| Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        modifiers,
+        phase: TouchPhase::Move,
+    };
+    let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
+    assert!((length_mm - 12.5).abs() < 1e-9, "hovered notch adds 2.5 mm, got {length_mm}");
+    assert!(changed);
+
+    // Focus the length_field and verify wheel and arrow keys also step by 2.5 mm (and Shift/Alt).
+    ctx.memory_mut(|m| m.request_focus(id));
+    let _ = run(&mut length_mm, Vec::new());
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
+    assert!((length_mm - 15.0).abs() < 1e-9, "focused wheel notch adds 2.5 mm, got {length_mm}");
+    assert!(changed);
+
+    let (_, _, changed) =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!((length_mm - 17.5).abs() < 1e-9, "focused ArrowUp adds 2.5 mm, got {length_mm}");
+    assert!(changed);
+
+    let _ =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT }]);
+    assert!((length_mm - 42.5).abs() < 1e-9, "focused Shift+ArrowUp adds 25.0 mm, got {length_mm}");
+
+    let _ =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT }]);
+    assert!((length_mm - 42.25).abs() < 1e-9, "focused Alt+ArrowDown subtracts 0.25 mm, got {length_mm}");
+}
+
+#[test]
+fn scalar_and_fraction_fields_step_by_configured_increment() {
+    let ctx = egui::Context::default();
+    crate::params_dialog::install_expressions(&ctx);
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut ior = 1.5_f64;
+    let mut frac = 0.5_f64;
+
+    let mut run = |ior: &mut f64, frac: &mut f64, events: Vec<Event>| -> (egui::Rect, egui::Rect) {
+        let mut scalar_rect = egui::Rect::NOTHING;
+        let mut frac_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+            |ui| {
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), true);
+                set_hover_enabled(ui.ctx(), true);
+                set_increment(ui.ctx(), 0.1);
+                scalar_rect = crate::ui_kit::scalar_field(ui, ior, 1.0..=3.0).rect;
+                frac_rect = crate::ui_kit::fraction_field(ui, frac).rect;
+            },
+        );
+        out.textures_delta.clear();
+        (scalar_rect, frac_rect)
+    };
+
+    let _ = run(&mut ior, &mut frac, Vec::new());
+    let (scalar_rect, frac_rect) = run(&mut ior, &mut frac, Vec::new());
+    let wheel = Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: TouchPhase::Move,
+    };
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(scalar_rect.center()), wheel.clone()]);
+    assert!((ior - 1.6).abs() < 1e-9, "scalar_field adds increment directly without 0.01 scaling, got {ior}");
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(frac_rect.center()), wheel]);
+    assert!((frac - 0.6).abs() < 1e-9, "fraction_field steps by increment 0.1, got {frac}");
+}
+
+#[test]
+fn integer_number_field_stepping_is_independent_of_frame_batching() {
+    let run_case = |events_per_case: Vec<Vec<Event>>| -> u32 {
+        let ctx = egui::Context::default();
+        crate::params_dialog::install_expressions(&ctx);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut seed = 10_u32;
+
+        let mut step = |seed: &mut u32, events: Vec<Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+                |ui| {
+                    crate::params_dialog::publish(&mut app, ui.ctx());
+                    set_enabled(ui.ctx(), true);
+                    set_hover_enabled(ui.ctx(), true);
+                    set_increment(ui.ctx(), 2.5);
+                    rect = crate::ui_kit::number_field(ui, seed, 0..=100, 1.0, "").rect;
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+
+        let _ = step(&mut seed, Vec::new());
+        let rect = step(&mut seed, Vec::new());
+        for mut batch in events_per_case {
+            let mut frame_events = vec![Event::PointerMoved(rect.center())];
+            frame_events.append(&mut batch);
+            let _ = step(&mut seed, frame_events);
+        }
+        seed
+    };
+
+    let notch = || Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: TouchPhase::Move,
+    };
+    let batched = run_case(vec![vec![notch(), notch()]]);
+    let separate = run_case(vec![vec![notch()], vec![notch()]]);
+    assert_eq!(batched, 15);
+    assert_eq!(separate, 15, "two 2.5 notches across separate frames must equal two in one frame");
+}
+
+#[test]
+fn invalid_saved_value_step_increment_normalizes_on_load() {
+    for bad in [0.0, -5.0, 5000.0] {
+        let loaded = crate::prefs::lenient(&json!({"value_step_increment": bad}));
+        assert_eq!(loaded.value_step_increment, 1.0, "invalid saved {bad} normalizes to 1.0");
+    }
+    let mut h = Harness::new();
+    h.app.preferences = crate::prefs::lenient(&json!({"value_step_increment": 0.0}));
+    assert_eq!(h.app.preferences.value_step_increment, 1.0);
+    crate::prefs::set(&mut h.app, &json!({"theme": "light"})).expect("unrelated update succeeds after normalizing saved increment");
+    assert!(crate::prefs::set(&mut h.app, &json!({"value_step_increment": 0.0})).is_err());
+}
+
+#[test]
+fn canvas_value_box_label_and_expression_do_not_block_camera_wheel() {
+    let ctx = egui::Context::default();
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut literal = "20 mm".to_owned();
+    let mut expr = "width / 2".to_owned();
+    let mut literal_rect = egui::Rect::NOTHING;
+    let mut label_rect = egui::Rect::NOTHING;
+    let mut expr_rect = egui::Rect::NOTHING;
+
+    let mut run = || {
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0))), ..Default::default() },
+            |ui| {
+                crate::expression_complete::begin_frame(ui.ctx());
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), false);
+                set_hover_enabled(ui.ctx(), true);
+                ui.horizontal(|ui| {
+                    label_rect = ui.label("Distance").rect;
+                    let r1 = ui.add(egui::TextEdit::singleline(&mut literal).id(egui::Id::unique("wheel_target_lit")));
+                    crate::params_dialog::complete(ui, &r1, &mut literal);
+                    literal_rect = r1.rect;
+                    let r2 = ui.add(egui::TextEdit::singleline(&mut expr).id(egui::Id::unique("wheel_target_expr")));
+                    crate::params_dialog::complete(ui, &r2, &mut expr);
+                    expr_rect = r2.rect;
+                });
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    run();
+    assert!(covers_wheel_target(&ctx, literal_rect.center()), "plain-number canvas box owns wheel");
+    assert!(!covers_wheel_target(&ctx, label_rect.center()), "label does not block camera navigation");
+    assert!(!covers_wheel_target(&ctx, expr_rect.center()), "non-literal expression does not block camera navigation");
+}

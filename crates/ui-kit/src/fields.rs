@@ -46,10 +46,10 @@ pub trait Expressions: Send + Sync {
     fn wheel_steps(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> i64 {
         0
     }
-    /// This frame's wheel delta (in written units, scaled by the configured increment) for an
-    /// unfocused drag-or-type number field `id` when hover-scrolling is enabled and `hovered` is
-    /// true. A host that does not hover-step answers `0.0`.
-    fn hover_wheel_delta(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> f64 {
+    /// This frame's step delta (in written units, scaled by the configured increment) for a
+    /// drag-or-type number field `id`, handling focused arrow/wheel stepping and unfocused hover
+    /// wheel stepping. A host that does not step answers `0.0`.
+    fn numeric_step_delta(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> f64 {
         0.0
     }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
@@ -1967,7 +1967,11 @@ pub fn number_pair_preserving<T: egui::emath::Numeric>(
 /// Retains the established 0.01 step, fractional range and locale parser.
 /// Locale-aware variable-radius position editor. Tokens: `scope control/font tokens`.
 pub fn fraction_field(ui: &mut Ui, value: &mut f64) -> Response {
-    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
+    let step_changed = super::step_f64(ui, value, Some(0.01..=0.99), 1.0);
+    let mut response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     solidcraft_ui_registry::publish_target(&format!("dialog:fraction:{}", label(ui)), response.rect);
     response
 }
@@ -2816,15 +2820,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
         value
     };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
-        let mut hover_changed = false;
-        let delta = super::take_hover_wheel_delta(ui);
-        if delta != 0.0 && delta.is_finite() {
-            let next = (*value + delta * 0.01).clamp(*range.start(), *range.end());
-            if next != *value {
-                *value = next;
-                hover_changed = true;
-            }
-        }
+        let step_changed = super::step_f64(ui, value, Some(range.clone()), 1.0);
         let field = egui::DragValue::new(value).range(range).speed(0.01);
         let field = if plain { field.fixed_decimals(2) } else { field };
         let mut resp = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
@@ -2832,7 +2828,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
         } else {
             super::add_plain_number(ui, field, parse)
         };
-        if hover_changed {
+        if step_changed {
             resp.mark_changed();
         }
         resp
@@ -2852,21 +2848,11 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Length held in millimetres, dragged or typed in the design's units ("0.5 in", "2 cm + 3 mm" parse).
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
-    let mut hover_changed = false;
-    let delta = super::take_hover_wheel_delta(ui);
-    if delta != 0.0 && delta.is_finite() {
-        let scale = expressions(ui.ctx()).map_or(1.0, |h| h.unit_scale(units).0);
-        if scale > 0.0 && scale.is_finite() {
-            let next = *value + delta / scale;
-            if next.is_finite() && next != *value {
-                *value = next;
-                hover_changed = true;
-            }
-        }
-    }
+    let scale = expressions(ui.ctx()).map_or(1.0, |h| h.unit_scale(units).0);
+    let step_changed = super::step_f64(ui, value, None, scale);
     let typed = std::cell::Cell::new(None);
     let mut response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
-    if hover_changed {
+    if step_changed {
         response.mark_changed();
     }
     let typed = typed.take();
@@ -2878,21 +2864,11 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
-    let mut hover_changed = false;
-    let delta = super::take_hover_wheel_delta(ui);
-    if delta != 0.0 && delta.is_finite() {
-        let scale = expressions(ui.ctx()).map_or(1.0, |h| h.unit_scale(units).0);
-        if scale > 0.0 && scale.is_finite() {
-            let next = (*value + delta / scale).clamp(*range.start(), *range.end());
-            if next.is_finite() && next != *value {
-                *value = next;
-                hover_changed = true;
-            }
-        }
-    }
+    let scale = expressions(ui.ctx()).map_or(1.0, |h| h.unit_scale(units).0);
+    let step_changed = super::step_f64(ui, value, Some(range.clone()), scale);
     let typed = std::cell::Cell::new(None);
     let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
-    if hover_changed {
+    if step_changed {
         response.mark_changed();
     }
     let typed = typed.take();
@@ -2912,17 +2888,9 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let mut hover_changed = false;
-    let delta = super::take_hover_wheel_delta(ui);
-    if delta != 0.0 && delta.is_finite() {
-        let next = shown + delta;
-        if next.is_finite() && next != shown {
-            shown = next;
-            hover_changed = true;
-        }
-    }
+    let step_changed = super::step_f64(ui, &mut shown, None, 1.0);
     let mut response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix("°"), parse_number);
-    if hover_changed {
+    if step_changed {
         response.mark_changed();
     }
     if response.changed() {
@@ -3008,20 +2976,36 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
-    let mut hover_changed = false;
-    let delta = super::take_hover_wheel_delta(ui);
+    let id = ui.next_auto_id();
+    let rem_key = id.with("sc_int_step_rem");
+    if T::INTEGRAL && !ui.memory(|m| m.has_focus(id)) && !super::hovered_number(ui, id) {
+        ui.data_mut(|d| d.remove::<f64>(rem_key));
+    }
+    let mut step_changed = false;
+    let delta = super::take_numeric_step_delta(ui);
     if delta != 0.0 && delta.is_finite() {
-        let step = if T::INTEGRAL { if delta.abs() < 1.0 { delta.signum() } else { delta.round() } } else { delta };
-        let next = (value.to_f64() + step).clamp(range.start().to_f64(), range.end().to_f64());
-        let converted = T::from_f64(next);
-        if converted.to_f64() != value.to_f64() {
-            *value = converted;
-            hover_changed = true;
+        let step = if T::INTEGRAL {
+            let mut total = ui.data(|d| d.get_temp::<f64>(rem_key)).unwrap_or(0.0) + delta;
+            let whole = total.trunc();
+            total -= whole;
+            ui.data_mut(|d| d.insert_temp(rem_key, total));
+            whole
+        } else {
+            delta
+        };
+        if step != 0.0 {
+            let next = (value.to_f64() + step).clamp(range.start().to_f64(), range.end().to_f64());
+            let converted = T::from_f64(next);
+            if converted.to_f64() != value.to_f64() {
+                *value = converted;
+                step_changed = true;
+            } else if T::INTEGRAL {
+                ui.data_mut(|d| d.remove::<f64>(rem_key));
+            }
         }
     }
     let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
     let mut response = if compact {
-        let id = ui.next_auto_id();
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
             if ctx.memory(|memory| memory.has_focus(id)) {
@@ -3036,7 +3020,7 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     } else {
         super::add_plain_number(ui, widget, parse_number)
     };
-    if hover_changed {
+    if step_changed {
         response.mark_changed();
     }
     if response.has_focus() {
@@ -3143,18 +3127,10 @@ pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -
     } else {
         ui.data_mut(|d| d.remove_temp::<f64>(start));
     }
-    let mut hover_changed = false;
-    let delta = super::take_hover_wheel_delta(ui);
-    if delta != 0.0 && delta.is_finite() {
-        let next = *value + delta;
-        if next.is_finite() && next != *value {
-            *value = next;
-            hover_changed = true;
-        }
-    }
+    let step_changed = super::step_f64(ui, value, None, 1.0);
     let mut response =
         super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
-    if hover_changed {
+    if step_changed {
         response.mark_changed();
     }
     Tokens::get().input_bevel(ui, &response);
