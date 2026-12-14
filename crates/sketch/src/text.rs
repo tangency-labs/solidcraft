@@ -29,6 +29,30 @@ use crate::model::{Result, Sketch, SketchError};
 /// Most characters in one text.
 pub const MAX_TEXT_CHARS: usize = 1000;
 
+/// The words of a text as a sketch keeps them: every line break as people and programs write it (CRLF, a lone CR, NEL,
+/// vertical tab, form feed, the Unicode line and paragraph separators) is the one `\n` the layout breaks lines at, and
+/// the characters that print nothing but that no font has a glyph for (byte-order mark, word joiner, variation
+/// selectors) are left out. Without this each of them was set as the `?` of a missing glyph, a stray mark at the end of
+/// every line of a pasted Windows text.
+pub fn clean_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{85}' | '\u{b}' | '\u{c}' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            '\u{feff}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 // Glyph noise may move the outline by at most 0.2% of cap height
 // (0.1524 mm for 76.2 mm text). This is a font cleanup, not a kernel tolerance.
 const GLYPH_NOISE_FRACTION: f64 = 1.0 / 500.0;
