@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::clearance::{Overlap, SkipWithin, ThreadEngagement, Unchecked};
+use super::clearance::{Overlap, SkipWithin, ThreadEngagement, ThreadHandMismatch, Unchecked};
 use super::config::NameList;
 use super::motion::{PartPlace, PartRef};
 
@@ -173,6 +173,11 @@ pub struct InterferenceResult {
     /// `ignore_thread_engagement`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_engagements: Vec<ThreadEngagement>,
+    /// The pairs of `interferences` that are a threaded part on the axis of a tapped hole of its
+    /// size but of the other hand: why they are no thread engagement. They stay in
+    /// `interferences`. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_hand_mismatches: Vec<ThreadHandMismatch>,
     /// How many solid bodies were checked (with `against`: those of `bodies`).
     pub checked: usize,
     /// The pairs that couldn't be checked, with the reason (a boolean that failed, or the time

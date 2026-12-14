@@ -479,12 +479,16 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     };
 
     // Regions and shells: each region gets its own copy of each shell it lists.
-    let enclosed_by = |s: u32| {
+    let outside_of = |s: u32| {
         rec.regions
             .iter()
             .enumerate()
-            .skip(1)
-            .find(|(_, g)| g.shells.first() == Some(&s))
+            .find(|(ri, g)| {
+                g.shells
+                    .iter()
+                    .enumerate()
+                    .any(|(pos, &x)| x == s && (*ri == 0 || pos > 0))
+            })
             .map(|(i, _)| i)
     };
     let listed = |s: u32| rec.regions.iter().filter(|g| g.shells.contains(&s)).count();
@@ -531,16 +535,17 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
                 }
             };
             let uses: Vec<(u32, bool)> = if listed(s) == 2 {
-                // A closed shell: its normals (out of the material) point into the region that
-                // is not material. As the outer shell of region ri the shell encloses ri; as an
-                // inner shell ri lies outside it.
-                let inside = enclosed_by(s)
-                    .ok_or(Unsupported::Invalid("a closed shell encloses no region"))?;
-                let inside_is_void = rec.regions.get(inside).is_some_and(|g| g.void);
+                // A closed shell: its normals (out of the enclosed region, or into a cavity in
+                // material) point into the outside region unless it is material. As the outer
+                // shell of region ri the shell encloses ri; as an inner shell ri lies outside it.
+                let outside = outside_of(s)
+                    .ok_or(Unsupported::Invalid("a closed shell has no outside region"))?;
+                let cavity_in_material =
+                    outside > 0 && rec.regions.get(outside).is_some_and(|g| !g.void);
                 let normals_into_this = if pos == 0 && ri > 0 {
-                    inside_is_void
+                    cavity_in_material
                 } else {
-                    !inside_is_void
+                    !cavity_in_material
                 };
                 faces
                     .iter()
