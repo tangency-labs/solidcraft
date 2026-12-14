@@ -170,6 +170,39 @@ mod weld_tests {
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 1);
     }
+    /// #24180 W35: a weld whose size, spans and overlap are expressions naming a parameter keeps
+    /// them, and its numbers and its symbol follow when the parameter changes; plain numbers keep
+    /// no expression. A change the weld cannot take (a size of 0) leaves it as it was. The
+    /// expressions survive a save, and undo takes the weld back with the parameter.
+    #[test]
+    fn a_weld_sized_by_a_parameter_follows_it() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"a":"plate * 0.3","s":"4 mm"},"overlap":"plate / 5",
+            "spans":{"count":3,"length_mm":"plate","pitch_mm":"plate * 3"}});
+        s.execute("weld.create", &weld).unwrap();
+        let settings = |s: &Session| s.doc.welds[0].settings.clone();
+        let throat = |s: &Session| s.doc.welds[0].symbol.as_ref().and_then(|w| w.arrow_side.as_ref()).and_then(|side| side.size);
+        let kept: Vec<_> = settings(&s).expressions.into_iter().collect();
+        let expected = [("overlap", "plate / 5"), ("size.a", "plate * 0.3"), ("spans.length_mm", "plate"), ("spans.pitch_mm", "plate * 3")];
+        assert_eq!(kept, expected.map(|(f, e)| (f.to_owned(), e.to_owned())));
+        assert_eq!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.0)));
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
+        let now = settings(&s);
+        assert!((now.size["a"] - 6.0).abs() < 1e-9 && now.size["s"] == 4.0, "{:?}", now.size);
+        let spans = now.spans.clone().unwrap();
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm, now.overlap), (3, 20.0, 60.0, Some(4.0)));
+        assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 6.0).abs() < 1e-9));
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "0 mm"})).unwrap();
+        assert_eq!(settings(&s), now, "a size of 0 is not taken");
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!((settings(&s).size["a"] - 3.0).abs() < 1e-9, "{:?}", settings(&s).size);
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"1.5 * 2"}})).unwrap();
+        assert!(s.doc.welds[1].settings.expressions.is_empty());
+    }
     #[test]
     fn weld_create_hostile_params_leave_document_unchanged() {
         let mut s = Session::default();

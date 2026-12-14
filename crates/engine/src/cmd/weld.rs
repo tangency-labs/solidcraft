@@ -236,6 +236,15 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
         raw.insert("face".into(), serde_json::json!("flat"));
     }
+    // An expression that names a parameter is kept with the weld, which follows it (#24180 W35);
+    // what the caller sends as `expressions` is not read.
+    raw.remove("expressions");
+    let mut expressions = serde_json::Map::new();
+    let mut keep = |field: String, expr: &solidcraft_doc::Expr| {
+        if !solidcraft_doc::expr::references(expr.as_str()).is_empty() {
+            expressions.insert(field, Value::String(expr.as_str().trim().to_owned()));
+        }
+    };
     if let Some(size) = raw.get("size") {
         let values = size.as_object().ok_or_else(|| bad(cmd, "size must be an object"))?;
         if values.len() > solidcraft_doc::weld::SIZE_KEYS.len() {
@@ -246,6 +255,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             let expr = req_expr(cmd, size, key)?;
             let value = s.doc.eval(&expr, if key == "n" { Kind::Unitless } else { Kind::Length }).map_err(|e| bad(cmd, e.to_string()))?;
             evaluated.insert(key.clone(), serde_json::json!(value));
+            keep(format!("size.{key}"), &expr);
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
@@ -254,22 +264,29 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             let expr = req_expr(cmd, spans, key)?;
             let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
+            keep(format!("spans.{key}"), &expr);
         }
     }
     if raw.contains_key("density") {
         let expr = req_expr(cmd, p, "density")?;
         let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("density".into(), serde_json::json!(value));
+        keep("density".into(), &expr);
     }
     if raw.contains_key("overlap") {
         let expr = req_expr(cmd, p, "overlap")?;
         let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("overlap".into(), serde_json::json!(value));
+        keep("overlap".into(), &expr);
     }
     if raw.contains_key("root_gap") {
         let expr = req_expr(cmd, p, "root_gap")?;
         let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("root_gap".into(), serde_json::json!(value));
+        keep("root_gap".into(), &expr);
+    }
+    if !expressions.is_empty() {
+        raw.insert("expressions".into(), Value::Object(expressions));
     }
     let settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
     settings.validate().map_err(|e| bad(cmd, e))?;
@@ -287,6 +304,37 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
+impl Session {
+    /// Welds whose fields keep expressions follow the parameters they name (#24180 W35): each
+    /// expressed field is evaluated again and the weld takes the new numbers when they make valid
+    /// settings; a symbol built from the weld's settings is built again. The document is touched
+    /// only when a weld changes, so a design without such welds stays the same document.
+    pub(crate) fn follow_weld_expressions(&mut self) {
+        if self.doc.welds.iter().all(|w| w.settings.expressions.is_empty()) {
+            return;
+        }
+        let doc = &self.doc;
+        let followed: Vec<(usize, WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> = doc
+            .welds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let settings = record.settings.followed(|text, kind| doc.eval(text, kind).ok())?;
+                let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+                let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
+                Some((index, settings, symbol))
+            })
+            .collect();
+        if followed.is_empty() {
+            return;
+        }
+        let doc = self.doc_mut();
+        for (index, settings, symbol) in followed {
+            doc.welds[index].settings = settings;
+            doc.welds[index].symbol = symbol;
+        }
+    }
+}
 /// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
 /// undo step. Each weld's settings are checked as weld.create checks them. A symbol that was built
 /// from the weld's settings is built again from the new ones; one the weld was given stays.
