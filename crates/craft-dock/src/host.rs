@@ -282,7 +282,7 @@ impl Host {
         let mut events = Vec::new();
         self.send_releases(&mut events);
         for expired in self.peer.expire(Instant::now()) {
-            answered(&mut events, expired.req, expired.kind, Err(expired.failure));
+            events.extend(failed(expired.req, expired.kind, expired.failure));
         }
         while self.exited.is_none() {
             let Ok(received) = self.rx.try_recv() else { break };
@@ -302,8 +302,8 @@ impl Host {
                 if cancelled && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
                     return;
                 }
-                match read_answer(kind, outcome) {
-                    Ok(outcome) => answered(events, req, kind, outcome),
+                match answered(req, kind, outcome) {
+                    Ok(event) => events.extend(event),
                     Err(e) => {
                         let ended = self.peer.protocol_error(&e);
                         self.take(events, ended);
@@ -321,7 +321,7 @@ impl Host {
             }
             Inbound::Ended { reason, unanswered } => {
                 for (req, kind) in unanswered {
-                    answered(events, req, kind, Err(session::ended(&reason)));
+                    events.extend(failed(req, kind, session::ended(&reason)));
                 }
                 self.exited = Some(reason.clone());
                 events.push(HostEvent::Exited(reason));
@@ -840,11 +840,6 @@ impl Host {
         }
     }
 
-    /// Paste `text` into the guest, which has the keyboard (feature `clipboard`).
-    pub fn paste(&mut self, text: String) {
-        self.note_quietly(HostNote::Paste(Clipboard { text }));
-    }
-
     /// Ask the guest to close (`session.close`). It answers and exits, which `poll` reports as
     /// `Exited`.
     pub fn close(&mut self) {
@@ -854,36 +849,37 @@ impl Host {
     }
 }
 
-/// The answer to a request of `kind` read as that request's result: a result that does not read is
-/// the guest breaking the protocol.
-fn read_answer(kind: Asked, outcome: std::result::Result<Value, Failure>) -> std::result::Result<std::result::Result<Value, Failure>, String> {
-    fn check<T: DeserializeOwned>(kind: Asked, result: &Value) -> std::result::Result<(), String> {
-        serde_json::from_value::<T>(result.clone()).map(|_| ()).map_err(|e| format!("its answer to {kind:?} does not read: {e}"))
-    }
-    if let Ok(result) = &outcome {
-        match kind {
-            Asked::Save => check::<SaveOutcome>(kind, result)?,
-            Asked::Design | Asked::Look | Asked::Close => check::<Empty>(kind, result)?,
-            Asked::Run => {}
+/// The event of request `req`'s answer, read as the result of its `kind`; `None` for a request
+/// nobody waits on. A result that does not read is the guest breaking the protocol.
+fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>) -> std::result::Result<Option<HostEvent>, String> {
+    fn read<T: DeserializeOwned>(
+        kind: Asked,
+        outcome: std::result::Result<Value, Failure>,
+    ) -> std::result::Result<std::result::Result<T, Failure>, String> {
+        match outcome {
+            Ok(result) => serde_json::from_value(result).map(Ok).map_err(|e| format!("its answer to {kind:?} does not read: {e}")),
+            Err(failure) => Ok(Err(failure)),
         }
     }
-    Ok(outcome)
+    Ok(match kind {
+        Asked::Save => Some(HostEvent::Saved { req, outcome: read::<SaveOutcome>(kind, outcome)? }),
+        Asked::Design => Some(HostEvent::Design { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::Run => Some(HostEvent::Ran { req, result: outcome }),
+        Asked::Look => Some(HostEvent::LookTaken { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::Close => {
+            // The guest exits after its answer; a refusal is only for the log.
+            if let Err(failure) = read::<Empty>(kind, outcome)? {
+                log::info!("the guest's answer to session.close: {failure}");
+            }
+            None
+        }
+    })
 }
 
-/// Hand the answer to request `req` to whatever asked; the answer has been read as its kind's.
-fn answered(events: &mut Vec<HostEvent>, req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>) {
-    match kind {
-        Asked::Save => {
-            let outcome = outcome.and_then(|result| {
-                serde_json::from_value(result).map_err(|e| Failure::new(Class::Defect, crate::envelope::BAD_PARAMS, e.to_string()))
-            });
-            events.push(HostEvent::Saved { req, outcome });
-        }
-        Asked::Design => events.push(HostEvent::Design { req, result: outcome.map(|_| ()) }),
-        Asked::Run => events.push(HostEvent::Ran { req, result: outcome }),
-        Asked::Look => events.push(HostEvent::LookTaken { req, result: outcome.map(|_| ()) }),
-        Asked::Close => {}
-    }
+/// The event of request `req` failing with `failure`, unanswered.
+fn failed(req: u64, kind: Asked, failure: Failure) -> Option<HostEvent> {
+    // A failure reads as any result.
+    answered(req, kind, Err(failure)).ok().flatten()
 }
 
 impl Drop for Host {

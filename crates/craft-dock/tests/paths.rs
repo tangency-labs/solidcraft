@@ -29,8 +29,9 @@
 //!   ([`guest_crash_is_reported`], [`host_close_ends_guest_cleanly`], [`protocol_mismatch_is_refused`]);
 //! - the envelope on a real host: a ping answered, an unknown method refused, and an unknown note
 //!   ending the session ([`the_host_answers_and_refuses_by_the_envelope`]);
-//! - resizes while frames are on their way ([`resizing_while_frames_are_in_flight_keeps_the_session`]),
-//!   and a request left open when the guest goes ([`a_request_open_when_the_guest_goes_fails`]).
+//! - a frame on its way when its textures are replaced ([`a_frame_in_flight_across_a_new_pool_keeps_the_session`]),
+//!   a request left open when the guest goes ([`a_request_open_when_the_guest_goes_fails`]), and an
+//!   answer after its request timed out ([`a_late_answer_after_a_timeout_keeps_the_session`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
 // backend) and which GPU ran it; the allowance for tests covers only the test functions.
@@ -609,13 +610,31 @@ fn a_parts_menu_reaches_past_it() {
 // ---------------------------------------------------------------------------------------------
 
 /// An eframe app that runs one command, `echo`, answering with its parameters.
-struct CommandApp;
+/// `slow` answers [`SLOW`] after it is asked, with its parameters.
+#[derive(Default)]
+struct CommandApp {
+    slow: Vec<(u64, Instant, serde_json::Value)>,
+}
+
+/// How long [`CommandApp`]'s `slow` takes.
+const SLOW: Duration = Duration::from_millis(400);
 
 impl eframe::App for CommandApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         for run in craft_dock::commands::take_runs(ui.ctx()) {
-            let result = if run.command == "echo" { Ok(run.params) } else { Err(craft_dock::commands::unknown(&run.command)) };
-            craft_dock::commands::answer(ui.ctx(), run.req, result);
+            match run.command.as_str() {
+                "echo" => craft_dock::commands::answer(ui.ctx(), run.req, Ok(run.params)),
+                "slow" => self.slow.push((run.req, Instant::now(), run.params)),
+                other => craft_dock::commands::answer(ui.ctx(), run.req, Err(craft_dock::commands::unknown(other))),
+            }
+        }
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slow).into_iter().partition(|(_, at, _)| at.elapsed() >= SLOW);
+        for (req, _, params) in done {
+            craft_dock::commands::answer(ui.ctx(), req, Ok(params));
+        }
+        self.slow = waiting;
+        if !self.slow.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(20));
         }
     }
 }
@@ -626,7 +645,8 @@ impl eframe::App for CommandApp {
 fn eframe_app_runs_the_hosts_command() {
     if craft_dock::is_docked() {
         let options = craft_dock::eframe_guest::Options { commands: true, ..Default::default() };
-        craft_dock::eframe_guest::run(&app("CommandApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp)))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("CommandApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp::default()))))
+            .expect("eframe guest");
         return;
     }
 
@@ -660,6 +680,54 @@ fn eframe_app_runs_the_hosts_command() {
     assert_eq!(echoed, Ok(serde_json::json!({"mesh": 3})));
     let refused = refused.expect_err("the unknown command's failure");
     assert_eq!((refused.class, refused.code.as_str()), (Class::Unavailable, "commands.unknown"));
+    close(&mut host);
+}
+
+/// A command that answers after its request timed out: the host fails the request with `Timeout`
+/// and cancels it, the app's late answer is taken for nobody, and the session goes on.
+#[test]
+fn a_late_answer_after_a_timeout_keeps_the_session() {
+    if craft_dock::is_docked() {
+        let options = craft_dock::eframe_guest::Options { commands: true, ..Default::default() };
+        craft_dock::eframe_guest::run(&app("CommandApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp::default()))))
+            .expect("eframe guest");
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_late_answer_after_a_timeout_keeps_the_session", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    let slow = host.run("slow", serde_json::json!({"n": 1}), Some(SLOW / 8)).expect("run");
+    let answers = |seen: &[HostEvent], req: u64| {
+        seen.iter()
+            .filter_map(|event| match event {
+                HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    until("the timeout", || {
+        poll(&mut host, &mut seen);
+        (!answers(&seen, slow).is_empty()).then_some(())
+    });
+    // Past the app's own answer: it arrives, and is taken for nobody.
+    let after = Instant::now();
+    while after.elapsed() < SLOW * 2 {
+        poll(&mut host, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let timed_out = answers(&seen, slow);
+    assert_eq!(timed_out.len(), 1, "the timed-out request is answered once: {timed_out:?}");
+    assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
+    let echo = host.run("echo", serde_json::json!({"after": true}), None).expect("run");
+    let echoed = until("the next answer", || {
+        poll(&mut host, &mut seen);
+        answers(&seen, echo).pop()
+    });
+    assert_eq!(echoed, Ok(serde_json::json!({"after": true})));
     close(&mut host);
 }
 
@@ -1336,29 +1404,71 @@ fn guest_panel_shows_and_forwards() {
     close(&mut host);
 }
 
-/// The panel resized past and back under its textures many times while the animating guest's frames
-/// are on their way: every replaced pool's textures are removed after the frames drawn into them, so
-/// the session survives and the last size is drawn.
+/// How many full clears the guest's slow frame does: enough GPU work that the frame is still on its
+/// way when the guest replaces its textures.
+const SLOW_FRAME_CLEARS: usize = 1000;
+
+/// A frame still being drawn when its textures are replaced: the guest draws a slow frame, then
+/// takes the host's resize, which replaces its pool, before that frame is done. The textures'
+/// removal follows the frame drawn into them, so the session goes on and the new size is drawn.
 #[test]
-fn resizing_while_frames_are_in_flight_keeps_the_session() {
+fn a_frame_in_flight_across_a_new_pool_keeps_the_session() {
     if craft_dock::is_docked() {
-        return run_animated_guest();
+        let mut guest = Guest::connect(&app("crossing"), Vec::new()).expect("guest handshake");
+        let clear = |guest: &mut Guest, index: usize, clears: usize| {
+            let mut encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for _ in 0..clears {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: guest.view(index),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLUE), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+            }
+            let submission = guest.queue.submit([encoder.finish()]);
+            guest.present(index, submission).expect("present");
+        };
+        let free = |guest: &mut Guest| loop {
+            if let Some(index) = guest.acquire() {
+                return Some(index);
+            }
+            if guest.wait(Duration::from_millis(5)).iter().any(|event| matches!(event, GuestEvent::Close)) {
+                return None;
+            }
+        };
+        let Some(index) = free(&mut guest) else { return };
+        clear(&mut guest, index, 1);
+        // The host resizes once it sees that frame; the resize waits, unread, in the channel.
+        std::thread::sleep(Duration::from_millis(1000));
+        let Some(index) = free(&mut guest) else { return };
+        clear(&mut guest, index, SLOW_FRAME_CLEARS);
+        // Read at once: the resize replaces the pool while the slow frame is still drawn.
+        let _ = guest.wait(Duration::ZERO);
+        let Some(index) = free(&mut guest) else { return };
+        clear(&mut guest, index, 1);
+        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        guest.closed();
+        return;
     }
     let Some(gpu) = host_gpu() else { return };
-    let mut host = spawn(&gpu, "resizing_while_frames_are_in_flight_keeps_the_session", config(SIZE.0, SIZE.1, Vec::new()));
-    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let first = (1024, 1024);
+    let mut host = spawn(&gpu, "a_frame_in_flight_across_a_new_pool_keeps_the_session", config(first.0, first.1, Vec::new()));
     let mut seen = Vec::new();
-    // Each size is past the last one's textures, or well under them: a new pool every time.
-    let sizes = [(700, 500), (64, 64), (900, 260), (80, 600)];
-    for size in sizes.iter().cycle().take(40) {
-        host.resize(size.0, size.1, 1.0);
-        for _ in 0..3 {
-            poll(&mut host, &mut seen);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    let last = sizes[(40 - 1) % sizes.len()];
-    until_frame(&gpu, &mut host, last, bgra(BASE), "a frame at the last size");
+    until("the first frame", || {
+        poll(&mut host, &mut seen);
+        host.frame().map(|_| ())
+    });
+    // Past the first textures (1024 is drawn in 1280): a new pool.
+    let resized = (1600, 1300);
+    host.resize(resized.0, resized.1, 1.0);
+    until("a frame at the new size", || {
+        poll(&mut host, &mut seen);
+        host.frame().filter(|frame| (frame.width, frame.height) == resized).map(|_| ())
+    });
     close(&mut host);
 }
 
