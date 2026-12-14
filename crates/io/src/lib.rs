@@ -19,6 +19,7 @@ mod design;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;
+mod dxf3d;
 mod dxf_out;
 mod e57;
 mod excellon;
@@ -81,6 +82,7 @@ pub use design::read_design_provenance_summary_file;
 pub use design::read_design_thumbnail;
 pub use design::read_design_thumbnail_file;
 pub use design::read_design_with_model;
+pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
@@ -217,6 +219,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
+pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -886,7 +889,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -940,7 +943,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
 pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
     let _span = solidcraft_profile::span("import", "native_records_import_feature");
     let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }
@@ -1237,11 +1240,21 @@ impl MeshQuality {
 pub struct MeshOptions {
     pub quality: MeshQuality,
     pub planar: solidcraft_kernel::PlanarFaces,
+    /// How the curved faces are meshed: shaped, or to the chord alone (#25950).
+    pub curved: solidcraft_kernel::CurvedFaces,
+}
+
+impl MeshOptions {
+    /// How the mesh meshes each kind of face.
+    #[must_use]
+    pub fn faces(&self) -> solidcraft_kernel::FaceModes {
+        solidcraft_kernel::FaceModes { planar: self.planar, curved: self.curved }
+    }
 }
 
 impl From<MeshQuality> for MeshOptions {
     fn from(quality: MeshQuality) -> Self {
-        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default() }
+        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default(), curved: solidcraft_kernel::CurvedFaces::default() }
     }
 }
 
@@ -1273,7 +1286,7 @@ pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOpt
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
 fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
     let spec = options.quality.spec(size);
-    let (mesh, stats) = b.export_mesh_with(&spec, options.planar)?;
+    let (mesh, stats) = b.export_mesh_with(&spec, options.faces())?;
     Ok((mesh, mesh_notes(&stats, &spec)))
 }
 
@@ -2117,7 +2130,7 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.planar, rel).map_err(named)?,
+        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
@@ -2137,7 +2150,7 @@ type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, s
 /// placements asking for the mesh wait for that one mesh rather than make it too.
 struct PartMesh {
     original: solidcraft_kernel::Body,
-    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, bool), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
+    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, solidcraft_kernel::FaceModes), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
 }
 
 /// Meshes a [`PartMesh`] keeps at most (the oldest goes first).
@@ -2148,16 +2161,17 @@ impl PartMesh {
         PartMesh { original, made: std::sync::Mutex::new(Vec::new()) }
     }
 
-    /// The part's mesh to `spec`, its flat faces as `planar` says
+    /// The part's mesh to `spec`, its faces as `faces` says
     /// ([`solidcraft_kernel::Body::export_mesh_with`]), made now or kept.
     fn mesh(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
     ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
-        let make = || self.original.export_mesh_with(spec, planar).map(std::sync::Arc::new);
+        let faces = faces.into();
+        let make = || self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new);
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
-        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), planar == solidcraft_kernel::PlanarFaces::Compact);
+        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), faces);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
             return Ok(m.clone());
         }
@@ -2174,10 +2188,10 @@ impl PartMesh {
     fn placed(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
         rel: &solidcraft_doc::Mat,
     ) -> Result<Option<(Mesh, Vec<String>)>> {
-        let made = self.mesh(spec, planar)?;
+        let made = self.mesh(spec, faces)?;
         Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
     }
 }
@@ -2457,10 +2471,14 @@ pub fn export_with_parts_as_noted(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh is refused there,
-    // not dropped without a word (#24520). Every other format either writes it or is refused below.
+    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh or a chord-only
+    // curved one is refused there, not dropped without a word (#24520, #25950). Every other
+    // format either writes it or is refused below.
     if quality.planar == solidcraft_kernel::PlanarFaces::Compact && matches!(format, Format::Step | Format::Iges) {
         return Err(IoError::Invalid("`flat_faces: compact` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
+    }
+    if quality.curved == solidcraft_kernel::CurvedFaces::Chord && matches!(format, Format::Step | Format::Iges) {
+        return Err(IoError::Invalid("`curved_faces: chord` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
     }
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
