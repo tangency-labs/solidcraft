@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::bom;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
 use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
 
@@ -918,7 +919,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
-    let held: std::collections::BTreeSet<u64> =
+    let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
     let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
         solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
@@ -984,12 +985,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
 /// features or joints before it) that now holds none and no folder, then each folder around one
 /// removed that is left empty by it. A folder that was empty before stays, as the user made it.
-fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<u64>) {
-    let mut emptied: std::collections::BTreeSet<u64> = held.clone();
-    let mut gone: Vec<u64> = Vec::new();
+fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<ObjectId>) {
+    let mut emptied: std::collections::BTreeSet<ObjectId> = held.clone();
+    let mut gone: Vec<ObjectId> = Vec::new();
     loop {
         let groups = &d.timeline_groups;
-        let empty: Vec<u64> = groups
+        let empty: Vec<ObjectId> = groups
             .iter()
             .filter(|g| emptied.contains(&g.id) && g.features.is_empty() && g.joints.is_empty())
             .filter(|g| !groups.iter().any(|child| child.parent == Some(g.id)))
