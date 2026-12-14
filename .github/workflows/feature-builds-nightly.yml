@@ -69,11 +69,15 @@ jobs:
         run: |
           cargo nextest run -p solidcraft-kernel --no-default-features --lib \
             --cargo-profile ci --locked --profile ci-features --no-tests=fail
+      # One package at a time: the engine's and the window's test libraries compiled side by side
+      # outgrow the runner's memory.
       - name: The Mac App Store build's tests
         if: ${{ !cancelled() }}
         run: |
-          cargo nextest run -p solidcraft-engine -p solidcraft-ui-egui --features mas --lib \
-            --cargo-profile ci --locked --profile ci-features --no-tests=fail -E 'test(/the_store_build_/)'
+          for p in solidcraft-engine solidcraft-ui-egui; do
+            cargo nextest run -p "$p" --features mas --lib \
+              --cargo-profile ci --locked --profile ci-features --no-tests=fail -E 'test(/the_store_build_/)'
+          done
       - name: The tests of the renderer without the CPU ray tracer and the bundled render library
         if: ${{ !cancelled() }}
         run: |
