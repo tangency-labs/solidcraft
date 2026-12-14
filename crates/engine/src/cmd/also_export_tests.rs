@@ -176,3 +176,19 @@ fn a_save_follows_the_designs_own_choice() {
     assert!(off.get("also_exported").is_none(), "{off}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A design saved under a name with a dot and no design extension, `rev 1.2`, keeps that whole
+/// name for its exports: `rev 1.3` saved beside it has its own, and neither replaces the other's.
+#[test]
+fn a_design_name_with_a_dot_keeps_it_in_the_export_names() {
+    let dir = folder("dotted");
+    let mut s = plate();
+    for name in ["rev 1.2", "rev 1.3"] {
+        let design = dir.join(name);
+        let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["stl"]}));
+        let sibling = dir.join(format!("{name}.stl"));
+        assert_eq!(reply["also_exported"], json!([{"format": "stl", "path": sibling.to_string_lossy()}]), "{reply}");
+    }
+    assert_eq!(names(&dir), ["rev 1.2", "rev 1.2.stl", "rev 1.3", "rev 1.3.stl"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
