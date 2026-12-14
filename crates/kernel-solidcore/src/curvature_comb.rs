@@ -248,7 +248,7 @@ const FLAT: f64 = 1e-6;
 
 /// The smallest radius of curvature of face `face` of `body` and where it is: the largest
 /// principal curvature (either sign) of the face's exact surface, from its own partial
-/// derivatives (never from the display mesh). A first look samples a grid of points inside the
+/// derivatives (never from the display mesh): a blend's definition, not its net. A first look samples a grid of points inside the
 /// face's trims ([`RADIUS_GRID`] rows each way); a compass search then closes in on the
 /// sharpest of them, staying inside the face, until its step is a billionth of the face's
 /// parameter extent. `None` for a face that does not bend (a plane, or every curvature under
@@ -265,9 +265,24 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
             return Ok(None);
         }
         let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?;
+        // A blend's net only comes within a distance of its definition, which bounds no
+        // curvature: it is read on its definition, the face's exact surface.
+        let definition = match f.surface {
+            solidcore_record::brep::Surface::Blend { .. } => Some(
+                solidcore_ops::face_surface::FaceSurface::of(body.record(), face)
+                    .map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?,
+            ),
+            _ => None,
+        };
         // The largest principal curvature at (u, v), as a magnitude, and the point there, from the
         // first and second derivatives only: the higher partials cost more and are not read.
         let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
+            if let Some(exact) = &definition {
+                let [k1, k2] = exact.principal_curvatures([u, v]).ok()?;
+                let [x, y, z] = exact.point([u, v]).ok()?;
+                let (k, at) = (k1.abs().max(k2.abs()), Vec3::new(x, y, z));
+                return (k.is_finite() && at.is_finite()).then_some((k, at));
+            }
             let (at, su, sv) = surface.derivs(u, v)?;
             let (suu, suv, svv) = surface.second(u, v)?;
             let mut d = solidcore_ops::eval_surface::Partials::default();

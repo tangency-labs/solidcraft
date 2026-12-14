@@ -296,6 +296,21 @@ fn a_spline_faces_radius_is_its_profiles() {
     assert!(((at[0] - 60.0).abs() < 1e-3 || (at[0] - 80.0).abs() < 1e-3) && at[1].abs() < 1e-3, "{face}");
 }
 
+/// A round along a curved edge reads the round's radius: a blend face is read on its
+/// definition, the face's exact surface, not on the net that only comes within a distance of it
+/// (#32050). A rolling ball's round bends across at the ball's radius everywhere.
+#[test]
+fn a_rounds_radius_is_its_definitions() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "nC"})).unwrap();
+    s.execute("sketch.spline.fit_point", &json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "nC", "distance": 20, "body_name": "Px", "name": "Px"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[70, -8, 20]], "radius": 1})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
+}
+
 /// Triangles read and time taken before and after on a mesh, after checking the results agree.
 fn bench_row(name: &str, m: &Mesh) {
     OLD_TRIANGLES_READ.with(|n| n.set(0));

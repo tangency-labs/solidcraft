@@ -91,31 +91,22 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
 }
 
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d` (`d[i][j]` the
-/// derivative `i` times in u and `j` times in v): the eigenvalues of the shape operator, from the
-/// first fundamental form `(E, F, G)` and the second `(L, M, N)` along the natural normal
-/// `r_u × r_v`, signed positive where the surface bends towards that normal. They are
-/// the eigenvalues of `I⁻¹ II`, `H ± √(((s₁₁ − s₂₂)/2)² + s₁₂ s₂₁)` with `H` the mean curvature,
-/// half its trace. `None` where the normal is zero (a pole, a degenerate
-/// point) or a value is not finite.
+/// derivative `i` times in u and `j` times in v), signed positive where the surface bends towards
+/// its natural normal `r_u × r_v`: the surface evaluator's own
+/// ([`crate::surface::surface::p2::evaluate_geometric`]), from the first and second derivatives.
+/// `None` where the normal is zero (a pole, a degenerate point), where the evaluator refuses the
+/// fundamental forms, or where a value is not finite.
 pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
-    let (ru, rv) = (d[1][0], d[0][1]);
-    let normal = ru.cross(rv);
-    // |r_u × r_v|² = EG − F²: the first form's determinant.
-    let area = normal.dot(normal);
-    if !(area > 0.0 && area.is_finite()) {
-        return None;
-    }
-    let n = normal * (1.0 / det::sqrt(area));
-    let (e, f, g) = (ru.dot(ru), ru.dot(rv), rv.dot(rv));
-    let (l, m, nn) = (d[2][0].dot(n), d[1][1].dot(n), d[0][2].dot(n));
-    // The shape operator I⁻¹ II, its eigenvalues from its trace and the difference of its
-    // diagonal: no cancellation where the two curvatures are equal (an umbilic, a sphere).
-    let (s11, s12) = ((g * l - f * m) / area, (g * m - f * nn) / area);
-    let (s21, s22) = ((e * m - f * l) / area, (e * nn - f * m) / area);
-    let mean = 0.5 * (s11 + s22);
-    let half = 0.5 * (s11 - s22);
-    let spread = det::sqrt((half * half + s12 * s21).max(0.0));
-    let k = [mean + spread, mean - spread];
+    // Only the first and second derivatives; [2][2] is where the evaluator looks for a stored
+    // normal, which a table of partials does not hold.
+    let [[p, rv, rvv, ..], [ru, ruv, ..], [ruu, ..], ..] = *d;
+    let mut eval = [
+        [p, rv, rvv],
+        [ru, ruv, Vec3::ZERO],
+        [ruu, Vec3::ZERO, Vec3::ZERO],
+    ];
+    let g = crate::surface::surface::p2::evaluate_geometric(&mut eval).ok()?;
+    let k = [g.principle_curvature1, g.principle_curvature2];
     k.iter().all(|x| x.is_finite()).then_some(k)
 }
 
