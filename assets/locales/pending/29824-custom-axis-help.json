@@ -1,0 +1,42 @@
+{
+  "en": {
+    "dialog.custom_axis_help": "Custom axis\nClick to select a replacement axis",
+    "dialog.custom_axis_help_at": "Custom axis\nThe edge or face at {point}\nClick to select a replacement axis",
+    "dialog.custom_axis_help_line": "Custom axis\nOrigin: {origin}\nDirection: {direction}\nClick to select a replacement axis"
+  },
+  "ar": {
+    "dialog.custom_axis_help": "محور مخصص\nانقر لتحديد محور بديل",
+    "dialog.custom_axis_help_at": "محور مخصص\nالحافة أو الوجه عند {point}\nانقر لتحديد محور بديل",
+    "dialog.custom_axis_help_line": "محور مخصص\nنقطة الأصل: {origin}\nالاتجاه: {direction}\nانقر لتحديد محور بديل"
+  },
+  "de": {
+    "dialog.custom_axis_help": "Eigene Achse\nKlicken, um eine Ersatzachse auszuwählen",
+    "dialog.custom_axis_help_at": "Eigene Achse\nDie Kante oder Fläche bei {point}\nKlicken, um eine Ersatzachse auszuwählen",
+    "dialog.custom_axis_help_line": "Eigene Achse\nUrsprung: {origin}\nRichtung: {direction}\nKlicken, um eine Ersatzachse auszuwählen"
+  },
+  "he": {
+    "dialog.custom_axis_help": "ציר מותאם\nלחצו כדי לבחור ציר חלופי",
+    "dialog.custom_axis_help_at": "ציר מותאם\nהמקצוע או הפאה ב-{point}\nלחצו כדי לבחור ציר חלופי",
+    "dialog.custom_axis_help_line": "ציר מותאם\nראשית: {origin}\nכיוון: {direction}\nלחצו כדי לבחור ציר חלופי"
+  },
+  "ja": {
+    "dialog.custom_axis_help": "カスタム軸\nクリックして代わりの軸を選択",
+    "dialog.custom_axis_help_at": "カスタム軸\n{point} のエッジまたは面\nクリックして代わりの軸を選択",
+    "dialog.custom_axis_help_line": "カスタム軸\n原点: {origin}\n方向: {direction}\nクリックして代わりの軸を選択"
+  },
+  "ko": {
+    "dialog.custom_axis_help": "사용자 정의 축\n클릭하여 대체 축 선택",
+    "dialog.custom_axis_help_at": "사용자 정의 축\n{point}의 모서리 또는 면\n클릭하여 대체 축 선택",
+    "dialog.custom_axis_help_line": "사용자 정의 축\n원점: {origin}\n방향: {direction}\n클릭하여 대체 축 선택"
+  },
+  "vi": {
+    "dialog.custom_axis_help": "Trục tùy chỉnh\nNhấp để chọn trục thay thế",
+    "dialog.custom_axis_help_at": "Trục tùy chỉnh\nCạnh hoặc mặt tại {point}\nNhấp để chọn trục thay thế",
+    "dialog.custom_axis_help_line": "Trục tùy chỉnh\nGốc tọa độ: {origin}\nHướng: {direction}\nNhấp để chọn trục thay thế"
+  },
+  "zh": {
+    "dialog.custom_axis_help": "自定义轴\n单击以选择替代轴",
+    "dialog.custom_axis_help_at": "自定义轴\n位于 {point} 的边或面\n单击以选择替代轴",
+    "dialog.custom_axis_help_line": "自定义轴\n原点：{origin}\n方向：{direction}\n单击以选择替代轴"
+  }
+}

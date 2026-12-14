@@ -42,7 +42,7 @@ fn raise_band_on_a_rounded_rim() {
 /// joined under the floor adds its 20 × 10 × 1 to the band's area times its height.
 #[test]
 fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
-    use solidcore_record::brep::{Curve2, Loop};
+    use solidcraft_kernel::api::record::brep::{Curve2, Loop};
     for r in [20.0, 30.0, 35.0, 40.0, 45.0, 50.0] {
         let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
         let sh = shell(&b, &[Vec3::new(0.0, 0.0, 20.0)], 4.0).unwrap();
@@ -266,4 +266,107 @@ fn raise_band_refuses_a_band_whose_far_edge_crosses_itself_at_a_neck() {
     assert_eq!(counts(&lip), (f + 25, e + 60, n + 36));
     let text = raise_band(&plate, at, 3.0, 2.0, true).unwrap_err().to_string();
     assert!(text.contains("crosses itself"), "{text}");
+}
+
+/// A lip on a body a kernel holds that raises bands itself (a kernel with no solidcore form of
+/// the body, not the loopback) is that kernel's band, asked with the lip's numbers and adopted,
+/// and no record of the body is made. A kernel that does not raise bands, or fails, has the band
+/// built from solidcore's form of the body: solidcore's lip, record for record.
+#[test]
+fn a_kernel_holding_the_body_raises_its_band_itself() {
+    use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldKernel, HeldMesh};
+    use std::sync::{Arc, Mutex};
+    #[derive(Debug)]
+    struct Held(Body);
+    impl HeldBody for Held {
+        fn backend(&self) -> BackendId {
+            BackendId("bands")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Ok(Exported { record: self.0.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            Some((self.0.face_count(), self.0.edge_count()))
+        }
+        // Drawn as solidcore draws the same body: what picking its face asks when solidcore
+        // builds the band instead.
+        fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+            let m = match self.0.mesh(&MeshTolerance { chord, angle }) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(BackendError::Invalid(e.to_string()))),
+            };
+            let p = |v: Vec3| [v.x, v.y, v.z];
+            Some(Ok(HeldMesh {
+                positions: m.positions.iter().copied().map(p).collect(),
+                normals: m.normals.iter().copied().map(p).collect(),
+                triangles: m.triangles.clone(),
+                tri_face: m.tri_face.iter().copied().map(u64::from).collect(),
+                edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
+                edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(u64::from).collect()).collect(),
+                edge_ids: Vec::new(),
+                seams: m.seams.clone(),
+                smooth: m.smooth_edges.clone(),
+                sharp: m.sharp_edges.clone(),
+            }))
+        }
+    }
+    #[derive(Debug)]
+    enum Answer {
+        Band(Box<Body>),
+        Open(Box<Body>),
+        Declines,
+        Fails,
+    }
+    #[derive(Debug)]
+    struct Bands {
+        answer: Answer,
+        asked: Mutex<Vec<(Vec3, f64, f64, bool)>>,
+    }
+    impl HeldKernel for Bands {
+        fn backend(&self) -> BackendId {
+            BackendId("bands")
+        }
+        fn raise_band(
+            &self,
+            body: &dyn HeldBody,
+            at: Vec3,
+            width: f64,
+            height: f64,
+            outside: bool,
+        ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+            assert_eq!(body.backend(), BackendId("bands"), "asked of its own body");
+            self.asked.lock().unwrap().push((at, width, height, outside));
+            match &self.answer {
+                Answer::Band(made) | Answer::Open(made) => Some(Ok(Arc::new(Held((**made).clone())))),
+                Answer::Declines => None,
+                Answer::Fails => Some(Err(BackendError::Invalid("no band".into()))),
+            }
+        }
+    }
+    let b = box_solid(Vec3::new(-40.0, -30.0, 0.0), Vec3::new(40.0, 30.0, 30.0)).unwrap();
+    let sh = shell(&b, &[Vec3::new(0.0, 0.0, 30.0)], 2.0).unwrap();
+    let at = Vec3::new(0.0, 29.0, 30.0);
+    let want = raise_band(&sh, at, 1.0, 1.5, false).unwrap();
+    for answer in [Answer::Band(Box::new(want.clone())), Answer::Declines, Answer::Fails] {
+        let raises = matches!(answer, Answer::Band(_));
+        let kernel = Arc::new(Bands { answer, asked: Mutex::new(Vec::new()) });
+        let held = Body::held(Arc::new(Held(sh.clone())));
+        let lip = api::asked::with(kernel.clone(), || raise_band(&held, at, 1.0, 1.5, false)).unwrap();
+        assert_eq!(*kernel.asked.lock().unwrap(), [(at, 1.0, 1.5, false)], "raises: {raises}");
+        assert_eq!(lip.held_body().map(|h| h.backend()), raises.then_some(BackendId("bands")), "the kernel's band, held by it");
+        assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !raises, "the body taken apart only when solidcore builds the band");
+        assert_eq!(lip.record(), want.record(), "raises: {raises}");
+    }
+    // A band that is not a closed solid (its bottom face taken away) is refused as solidcore
+    // refuses its own, never taken as the lip.
+    let (_, open) = unstitch(&want, &[Vec3::new(0.0, 0.0, 0.0)]).unwrap();
+    let open = open.expect("the faces left");
+    assert!(!open.validity().is_empty(), "an open band");
+    let kernel = Arc::new(Bands { answer: Answer::Open(Box::new(open)), asked: Mutex::new(Vec::new()) });
+    let held = Body::held(Arc::new(Held(sh.clone())));
+    let refused = api::asked::with(kernel, || raise_band(&held, at, 1.0, 1.5, false)).expect_err("an open band is refused");
+    assert!(refused.to_string().contains("raising a band: shell 0 is open"), "{refused}");
 }

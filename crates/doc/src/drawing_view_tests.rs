@@ -1,5 +1,6 @@
 use cad_values::Vec3;
 use serde_json::json;
+use solidcraft_geom::Vec3Geom;
 
 use super::*;
 
@@ -57,4 +58,34 @@ fn view_settings_refuse_what_they_cant_draw() {
     let own: ViewOverrides = serde_json::from_value(json!({"visual_style": "shaded"})).unwrap();
     assert_eq!(own.visual_style, Some(VisualStyle::Shaded));
     assert!(serde_json::from_value::<ViewOverrides>(json!({"display_style": "shaded"})).is_err());
+}
+
+#[test]
+fn rotated_named_views_preserve_line_of_sight_and_round_trip() {
+    for named in NamedView::ALL {
+        assert_eq!(ViewDirection::rotated(named, 0.0), ViewDirection::Named(named));
+        assert_eq!(ViewDirection::rotated(named, 360.0), ViewDirection::Named(named));
+        assert_eq!(ViewDirection::rotated(named, f64::NAN), ViewDirection::Named(named));
+        assert_eq!(ViewDirection::Named(named).named_and_angle(), Some((named, 0.0)));
+        let base = named.basis();
+        let base_dir = base.y.cross(base.x);
+        for &(input, expected) in &[(90.0, 90.0), (180.0, 180.0), (270.0, 270.0), (-90.0, 270.0), (35.25, 35.25), (405.0, 45.0)] {
+            let rotated = ViewDirection::rotated(named, input);
+            assert!(matches!(rotated, ViewDirection::Looking(_)), "{named:?} @ {input}");
+            let plane = rotated.basis().unwrap();
+            let dir = plane.y.cross(plane.x);
+            assert!(dir.dot(base_dir) > 1.0 - 1e-12, "line of sight unchanged for {named:?} @ {input}");
+            assert_eq!(rotated.named_and_angle(), Some((named, expected)), "round-trip {named:?} @ {input}");
+        }
+    }
+    // Front turned 90° anticlockwise moves model +X (originally paper right) to paper up.
+    let front_90 = ViewDirection::rotated(NamedView::Front, 90.0).basis().unwrap();
+    assert!((front_90.y - Vec3::X).len() < 1e-12);
+    assert!((front_90.x + Vec3::Z).len() < 1e-12);
+
+    // An arbitrary oblique view or shifted origin is not misclassified as a named view.
+    let oblique = ViewDirection::Looking(Looking { direction: [1.0, 2.0, 3.0], up: [0.0, 0.0, 1.0], origin: [0.0, 0.0, 0.0] });
+    assert_eq!(oblique.named_and_angle(), None);
+    let shifted = ViewDirection::Looking(Looking { direction: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], origin: [10.0, 0.0, 0.0] });
+    assert_eq!(shifted.named_and_angle(), None);
 }

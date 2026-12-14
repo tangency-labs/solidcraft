@@ -2342,6 +2342,40 @@ fn a_3d_point_is_held_on_a_planar_face_and_dimensioned_from_it() {
     assert!((solved_fit(&reopened, sketch, &w, 1).z - 35.0).abs() < 1e-7);
 }
 
+/// A 3D point held on the top face of a further placement of a part (`Block (Part:2)`, the box
+/// 30 up) keeps following that face once the part, then the body, is renamed (`Block (Panel:2)`,
+/// then `Lid (Panel:2)`): a taller box lifts it, in the session and in the reopened design.
+#[test]
+fn a_3d_point_on_a_further_placements_face_follows_renames() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "h", "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 30]}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let q = run(&mut s, "sketch.point3d", json!({"point": [5, 5, 50]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [5, 5, 40], "body": "Block (Part:2)"}}));
+    near(fit(&s, &q, 0), Vec3::new(5.0, 5.0, 40.0));
+    run(&mut s, "sketch.finish", json!({}));
+    for (k, (cmd, p)) in
+        [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Block", "name": "Lid"}))]
+            .into_iter()
+            .enumerate()
+    {
+        run(&mut s, cmd, p.clone());
+        let h = 15.0 + 5.0 * k as f64;
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for (what, s) in [("session", &s), ("reopened", &reopened)] {
+            let error = s.model.result(sketch).and_then(|r| r.error.clone());
+            assert!(error.is_none(), "{cmd} {p}, {what}: {error:?}");
+            let z = solved_fit(s, sketch, &q, 0).z;
+            assert!((z - (30.0 + h)).abs() < 1e-7, "{cmd} {p}, {what}: the point is at z = {z}, not on the face at {}", 30.0 + h);
+        }
+    }
+}
+
 #[test]
 fn a_paste_into_another_design_drops_what_is_held_to_this_designs_model() {
     let mut s = Session::default();
@@ -2888,4 +2922,45 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     }
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
+}
+
+/// #31004: a point of a drawn 3D curve is named with `@` as with `.`, and one out of range gets
+/// the 3D refusal, not the planar "unknown entity".
+#[test]
+fn fix_reads_the_at_form_of_a_3d_point_and_refuses_one_out_of_range_as_3d() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let a = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}@0")}));
+    let err = s.execute("sketch.constraint.fix", &json!({"entity": format!("{a}@99")})).unwrap_err().to_string();
+    assert!(err.contains("is not a drawn 3D curve or point"), "{err}");
+}
+
+/// Regression for the 0.63.0 uninitialized-frame bug (#25294): constraining a 3D line to a
+/// 2D line of the same sketch must work on the very first constraint and after reopening a saved
+/// design, when `Sketch::frame` has not been populated yet.
+#[test]
+fn first_3d_to_2d_constraints_work_without_intermediate_edits_or_after_reopen() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[2, 4, 5], [8, 18, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    // Immediately constrain `w1` to `l2` with no other 3D edits in between.
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{w1}.end"), "b": l2}));
+    let end = fit(&s, &w1, 1);
+    assert!((end.y - 10.0).abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
+
+    // Reopen the saved design and immediately add 3D-to-2D Perpendicular and Parallel on fresh lines.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": sketch}));
+    let w2 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 0, 5], [10, 5, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w3 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 20, 5], [5, 30, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut reopened, "sketch.constraint.perpendicular", json!({"a": w2, "b": l2}));
+    run(&mut reopened, "sketch.constraint.parallel", json!({"a": w3, "b": l2}));
+    let d2 = fit(&reopened, &w2, 1) - fit(&reopened, &w2, 0);
+    let d3 = fit(&reopened, &w3, 1) - fit(&reopened, &w3, 0);
+    assert!(d2.x.abs() < 1e-6, "perpendicular to X-aligned 2D line: {d2:?}");
+    assert!(d3.y.abs() < 1e-6 && d3.z.abs() < 1e-6, "parallel to X-aligned 2D line: {d3:?}");
 }

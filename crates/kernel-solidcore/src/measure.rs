@@ -1,49 +1,11 @@
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::Result;
 use crate::body::Body;
-use crate::topo::{TopoCounts, merged_topology};
-
-/// Measured properties of a body.
-#[derive(Clone, Debug, Serialize)]
-pub struct BodyMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// Raw kernel topology counts (closed curves and surfaces may be split in pieces).
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub shells: usize,
-    /// Counts after merging split pieces of the same analytic surface/curve (comparable with
-    /// systems that use periodic faces and edges).
-    pub merged: TopoCounts,
-    /// What volume, area and centre come from: `smlib` (exact, integrated on the surfaces),
-    /// `mesh` (a mesh body's own triangles), or the name of the kernel holding the body.
-    pub measured_by: &'static str,
-    /// Anything the measurement says about itself.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
-
-/// Volume, area, centre and box of a body, as [`measure`] works them out, without the topology
-/// counts.
-#[derive(Clone, Debug, Serialize)]
-pub struct MassMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// As [`BodyMeasure::measured_by`].
-    pub measured_by: &'static str,
-    /// As [`BodyMeasure::notes`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
+use crate::topo::merged_topology;
+pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
 /// ([`solidcraft_smlib::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
@@ -440,6 +402,28 @@ mod tests {
         assert!((tilted.normal() - Vec3::new(s, s, 0.0)).len() < 1e-12, "{:?}", tilted.normal());
         let [lo, hi] = levels_along(&block, &tilted).unwrap();
         assert!(lo.abs() < 1e-9 && (hi - 20.0 * s).abs() < 1e-9, "{lo} {hi}");
+    }
+
+    /// The pull-side facts through the adapter: a 10 mm cube with a Ø4 hole along y through
+    /// its middle, pulled up from its bottom (z = 0). The four sides lie along the pull, the top
+    /// and bottom across it, and the hole across the pull off the plane, a hole; one plane face
+    /// lies in the plane. A pull with no direction is refused.
+    #[test]
+    fn pull_side_facts_read_each_face_against_the_pull() {
+        use solidcraft_kernel_api::pull_side::{Catch, Lie, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let hole = cylinder(Vec3::new(5.0, -1.0, 5.0), Vec3::Y, 2.0, 12.0).unwrap();
+        let holed = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&holed, &pull).unwrap();
+        let lies = |lie: Lie| facts.iter().filter(|f| f.lie == lie && f.shape == Shape::Plane).count();
+        assert_eq!((lies(Lie::Along), lies(Lie::Across)), (4, 2), "{facts:?}");
+        let holes: Vec<_> = facts.iter().filter(|f| f.shape == Shape::Cylinder).collect();
+        assert!(!holes.is_empty() && holes.iter().all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole), "{holes:?}");
+        assert_eq!(crate::pull_side::faces_on_pull_plane(&holed, &pull).unwrap().count, 1);
+        let none = Pull { direction: Vec3::ZERO, ..pull };
+        assert!(crate::pull_side::pull_side_facts(&holed, &none).is_err());
+        assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body

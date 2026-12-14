@@ -64,7 +64,8 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                 return Err("native Form guide station count exceeds its budget".into());
             }
             spend(remaining, route.points.len())?;
-            let face = native.body.record().faces.get(route.face as usize).ok_or("native Form guide lost its exact face")?;
+            let face =
+                native.body.try_record().map_err(|e| e.to_string())?.faces.get(route.face as usize).ok_or("native Form guide lost its exact face")?;
             if face.loops.len() > 4096 {
                 return Err("native Form guide face exceeds its loop budget".into());
             }
@@ -181,8 +182,9 @@ fn station_uv(body: &Body, face: usize, station: &DisplayGuidePoint, remaining: 
             Ok(point)
         }
         DisplayGuidePoint::Edge { edge, parameter } => {
-            let source = body.record().faces.get(face).ok_or("missing native Form guide face")?;
-            let native_edge = body.record().edges.get(edge as usize).ok_or("missing intrinsic Form guide edge")?;
+            let record = body.try_record().map_err(|e| e.to_string())?;
+            let source = record.faces.get(face).ok_or("missing native Form guide face")?;
+            let native_edge = record.edges.get(edge as usize).ok_or("missing intrinsic Form guide edge")?;
             if !parameter.is_finite() || parameter < native_edge.interval[0] || parameter > native_edge.interval[1] {
                 return Err("native Form guide station escaped its edge interval".into());
             }
@@ -260,7 +262,7 @@ fn surface_line(surface: &GuideSurface, a: [f64; 2], b: [f64; 2], remaining: &mu
     }
 }
 fn intrinsic_edge_pieces(body: &Body, edge: usize, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<HPoint>>> {
-    let edge = body.record().edges.get(edge).ok_or("missing native Form intrinsic curve")?;
+    let edge = body.try_record().map_err(|e| e.to_string())?.edges.get(edge).ok_or("missing native Form intrinsic curve")?;
     if range.iter().any(|value| !value.is_finite() || *value < edge.interval[0] || *value > edge.interval[1]) || range[0] == range[1] {
         return Err("native Form curve restriction has no valid intrinsic interval".into());
     }
@@ -276,7 +278,7 @@ fn intrinsic_edge_pieces(body: &Body, edge: usize, range: [f64; 2], remaining: &
     Ok(pieces)
 }
 fn source_curve(source: &Curve, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<HPoint>>> {
-    solidcraft_kernel::services::form_guide_curves::source_curve(source, range, remaining)
+    solidcraft_kernel::form_maths::source_curve(source, range, remaining)
         .map(|pieces| pieces.into_iter().map(|piece| piece.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect()).collect())
 }
 
