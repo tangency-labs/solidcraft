@@ -7584,7 +7584,7 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 /// Drafts against closed forms (SolidCraft's `draft_*` cases, on record face indices), the oblique
 /// neutral plane's, and the refusals.
 mod drafts {
-    use super::{all_fixes, block, face, order, rel, through, top, volume, ABC};
+    use super::{all_fixes, block, face, order, rel, top, volume, ABC};
     use crate::offset::{draft, draft_with, mark_moved, moved_faces};
     use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
@@ -7770,7 +7770,7 @@ mod drafts {
             ])
             .unwrap();
             let o = order(&b);
-            let wall = through(&b, &o, placed([l, 20000.0, 12500.0]));
+            let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
             draft(&b, &o, &[wall], far, Z, Z, atan_fifth)
                 .unwrap_or_else(|err| panic!("turn {turn} far {far:?} e {e}: {err:?}"));
             assert!(b.is_manifold_solid().unwrap());
