@@ -26203,6 +26203,93 @@ fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
     groups.iter().all(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() <= 1)
 }
 
+/// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
+/// (#6478): every face `after` has and `before` has not (one a blend added or changed) is grouped
+/// with those whose boxes, widened by the body's tolerance, meet it, and no group may lie near the
+/// picks of two copies (`copies`, each copy's pick points, which lie on the edges it blends). A
+/// blend changes only the faces about its edges, so two copies whose blends met would share a
+/// face, an edge or a vertex in `after`, and their faces would fall in one group; the boxes hold
+/// their faces, so groups apart hold blends apart. A group near no copy's picks, or a face count
+/// or box the kernel cannot give, keeps the one-by-one path (`false`). The faces' boxes are
+/// sorted along x and swept, so the grouping costs about `n log n` for `n` changed faces.
+fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
+    let (Some(old), Some(new)) = (before.face_boxes(), after.face_boxes()) else { return false };
+    let tol = after.tolerance().max(before.tolerance());
+    // A face the blends left alone has its old box again, within the tolerance (a box worked out
+    // again from a rebuilt body may differ in its last bits): each new box takes an unused old box
+    // that matches it, found among the old boxes sorted by their low x.
+    let mut old = old;
+    old.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let mut used = vec![false; old.len()];
+    let same = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| {
+        let (ga, gb) = (a.inflated(tol), b.inflated(tol));
+        ga.contains(b.min) && ga.contains(b.max) && gb.contains(a.min) && gb.contains(a.max)
+    };
+    let mut changed: Vec<solidcraft_geom::Aabb3> = Vec::new();
+    for b in new {
+        // (the old boxes that can match start within `grown` along x, and stop past it)
+        let grown = b.inflated(tol);
+        let from = old.partition_point(|o| o.min.x < grown.min.x);
+        let found = old
+            .iter()
+            .zip(used.iter())
+            .enumerate()
+            .skip(from)
+            .take_while(|(_, (o, _))| o.min.x <= grown.max.x)
+            .find(|(_, (o, u))| !**u && same(o, &b))
+            .map(|(i, _)| i);
+        match found.and_then(|i| used.get_mut(i)) {
+            Some(u) => *u = true,
+            None => changed.push(b.inflated(tol)),
+        }
+    }
+    changed.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    // Union-find over the changed faces whose widened boxes meet.
+    let mut parent: Vec<usize> = (0..changed.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            let up = parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for (i, a) in changed.iter().enumerate() {
+        for (j, b) in changed.iter().enumerate().skip(i + 1) {
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.meets(b) {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if let Some(slot) = parent.get_mut(ri) {
+                    *slot = rj;
+                }
+            }
+        }
+    }
+    // The copy each group lies near: one at most, and at least one.
+    let mut owner: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for (i, b) in changed.iter().enumerate() {
+        let near: std::collections::BTreeSet<usize> =
+            copies.iter().enumerate().filter(|(_, ps)| ps.iter().any(|p| b.distance_to(*p) <= tol)).map(|(c, _)| c).collect();
+        let r = root(&mut parent, i);
+        let slot = owner.entry(r).or_insert(None);
+        for c in near {
+            match *slot {
+                None => *slot = Some(c),
+                Some(o) if o == c => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    owner.values().all(Option::is_some)
+}
+
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
 /// one blend of each copy after the other would make them. Each blend rebuilds the whole body and
 /// checks the whole result for openings, so one per copy grows with the copies: 96 copies of a
@@ -26258,25 +26345,23 @@ fn fillet_copies_together(
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
-    // No copy's edges may meet another copy's before any is blended: where they do (rounds on one
-    // shared face), nothing is blended here, so the one-by-one path does no work twice.
-    if !copies_apart(&before.body, &copies.concat(), found.len()) {
-        return Ok(false);
-    }
+    // Copies whose edges share no face or vertex cannot meet. Copies on one shared face (rims of
+    // holes on a plate's top) are blended together too, and their result is kept only where
+    // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
+    let apart = copies_apart(&before.body, &copies.concat(), found.len());
     // The first copy on its own: the faces one copy adds.
     let Some(made) = blend(&before, first)? else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
     let all = || -> Option<ModelBody> {
         let added = one.body.face_count().checked_sub(before.body.face_count())?;
-        // The other copies' edges, picked on that result, must not meet across copies.
+        // The other copies' edges, picked on that result.
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
-        if !copies_apart(&one.body, &pts, found.len()) {
-            return None;
-        }
+        let apart = apart && copies_apart(&one.body, &pts, found.len());
         let together = blend(&one, &pts).ok()??;
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
-        (expected == Some(together.body.face_count())).then(|| one.remade(together))
+        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
+            .then(|| one.remade(together))
     };
     let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
         // The first copy's blend is redone one by one: work done twice, counted for the tests.
