@@ -22,7 +22,7 @@
     "ui.drawing_section.kind": "Tipo",
     "ui.drawing_section.pick_view": "Empieza la línea de corte sobre una vista o junto a ella",
     "ui.drawing_section.step_end": "Haz clic donde termina. Mayús la mantiene horizontal o vertical.",
-    "ui.drawing_section.step_half_end": "Haz clic donde termina. La línea gira en sentido contrario a hacia donde mira la sección.",
+    "ui.drawing_section.step_half_end": "Haz clic donde termina. La línea gira en sentido opuesto a la dirección de la sección.",
     "ui.drawing_section.step_side": "Haz clic en el lado de la línea donde va la sección.",
     "ui.drawing_section.step_start": "Haz clic sobre una vista o junto a ella, donde empieza la línea de corte.",
     "ui.drawing_section.step_turn": "Haz clic donde gira la línea de corte. Mayús la mantiene horizontal o vertical.",
