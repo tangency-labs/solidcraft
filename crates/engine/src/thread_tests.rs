@@ -400,7 +400,7 @@ fn unified_threads_refuse_mismatched_shafts_and_suggest_a_catalogued_size() {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius":5,"height":10}));
         let before = s.doc.to_json();
-        let error = s.execute("solid.thread", &json!({"face":[5,0,5],"designation":"1/4-20 UNC","modeled":modeled})).unwrap_err().to_string();
+        let error = s.execute("solid.thread", &json!({"face":[5,0,5],"designation":"1/4-20 UNC","modeled":modeled,"fit_face":false})).unwrap_err().to_string();
         assert!(error.contains("does not fit a 10.00 mm shaft") && error.contains("this shaft takes 3/8-16 UNC"), "{error}");
         assert_eq!(s.doc.to_json(), before);
         let error = s.execute("solid.thread", &json!({"face":[5,0,5],"designation":"3/8-16 UNC-2B","modeled":modeled})).unwrap_err().to_string();
@@ -1164,8 +1164,8 @@ fn an_m14_thread_turns_a_14_6_mm_boss_down_to_14_mm() {
     assert!((over_crests(&s, "Part") - 14.0).abs() < 1e-6, "{}", over_crests(&s, "Part"));
 }
 
-/// A shaft thinner than the thread's minor diameter is refused, and so is a thread on a shaft
-/// far thicker than it.
+/// With `fit_face: false` a shaft thinner than the thread's minor diameter is refused, and so is a
+/// thread on a shaft far thicker than it, as a cosmetic thread there is.
 #[test]
 fn a_shaft_far_off_the_threads_size_is_refused() {
     let refused = |s: &mut Session, body: &str, p: Value| {
@@ -1176,7 +1176,7 @@ fn a_shaft_far_off_the_threads_size_is_refused() {
     };
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 2.4, "height": 10, "body_name": "Shaft"}));
-    let e = refused(&mut s, "Shaft", json!({"face": [2.4, 0, 5], "designation": "M6", "modeled": true}));
+    let e = refused(&mut s, "Shaft", json!({"face": [2.4, 0, 5], "designation": "M6", "modeled": true, "fit_face": false}));
     assert!(e.contains("does not fit a 4.80 mm shaft") || e.contains("too thin"), "{e}");
 
     let mut s = Session::default();
@@ -1184,7 +1184,7 @@ fn a_shaft_far_off_the_threads_size_is_refused() {
     let e = refused(&mut s, "Shaft", json!({"face": [4, 0, 5], "designation": "M6"}));
     assert!(e.contains("an M6 thread does not fit a 8.00 mm shaft"), "{e}");
 
-    let e = refused(&mut s, "Shaft", json!({"face": [4, 0, 5], "designation": "M6", "modeled": true}));
+    let e = refused(&mut s, "Shaft", json!({"face": [4, 0, 5], "designation": "M6", "modeled": true, "fit_face": false}));
     assert!(e.contains("an M6 thread does not fit a 8.00 mm shaft"), "{e}");
 }
 
@@ -4291,8 +4291,8 @@ fn a_modelled_thread_in_a_hole_as_wide_as_it_narrows_the_bore() {
 }
 
 /// A hole that already has the wall for the groove (10.2 mm, M12's drill) is set to the thread's
-/// minor diameter as any face is, with no warning, and a size nowhere near the hole is refused with
-/// the size it does take.
+/// minor diameter as any face is, with no warning. With `fit_face: false` a size nowhere near the
+/// hole is refused with the size it does take.
 #[test]
 fn a_hole_with_wall_for_the_groove_is_set_to_the_minor_diameter_with_no_warning() {
     let mut s = block_with_bore(10.2);
@@ -4300,7 +4300,7 @@ fn a_hole_with_wall_for_the_groove_is_set_to_the_minor_diameter_with_no_warning(
     assert!(s.model.result(made["feature"].as_u64().unwrap()).and_then(|r| r.warning.clone()).is_none());
     assert!((across_crests(&s, "Blk") - (12.0 - 1.082532 * 1.75)).abs() < 1e-6, "{}", across_crests(&s, "Blk"));
     let mut s = block_with_bore(20.0);
-    let e = s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true})).unwrap_err().to_string();
+    let e = s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true, "fit_face": false})).unwrap_err().to_string();
     assert!(e.contains("does not fit a 20.00 mm hole") && e.contains("takes M20"), "{e}");
 }
 
