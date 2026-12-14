@@ -1261,8 +1261,11 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
                 opts,
             );
         }
-        let target =
-            if matches!(name, "batch" | "run_script" | "model_as_code" | "set_design_code") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let target = if matches!(name, "batch" | "run_script" | "model_as_code" | "set_design_code") {
+            if let Some(active) = b.batch_backend() { active } else { b }
+        } else {
+            b
+        };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
     }
@@ -2281,7 +2284,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
-        "run_script" | "model_as_code" | "set_design_code" => Err("`run_script`, `model_as_code` and `set_design_code` are tools, not commands: call them on their own".into()),
+        "run_script" | "model_as_code" | "set_design_code" => {
+            Err("`run_script`, `model_as_code` and `set_design_code` are tools, not commands: call them on their own".into())
+        }
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),

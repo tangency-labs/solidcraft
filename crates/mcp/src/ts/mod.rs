@@ -46,7 +46,9 @@ fn refusal(id: &str, read_only: bool) -> Option<String> {
     // Reading picks back as selectors rolls the marker to before a fillet and back (the caller
     // puts the design back from a checkpoint).
     if read_only
-        && !(c.starts_with("inspect.") || c.starts_with("model.") || matches!(c, "document.inspect" | "timeline.export_script" | "timeline.roll_to" | "timeline.roll_to_end"))
+        && !(c.starts_with("inspect.")
+            || c.starts_with("model.")
+            || matches!(c, "document.inspect" | "timeline.export_script" | "timeline.roll_to" | "timeline.roll_to_end"))
     {
         return Some(format!("`{c}` is not a read"));
     }
@@ -278,9 +280,11 @@ pub(crate) fn with_code(b: &mut dyn Backend, ctx: &CallContext, mut reply: Value
         return reply;
     }
     if dry_run && let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
-        content.push(json!({"type": "text", "text": "code: this design is code-backed, and a dry run shows the window's change alone. Made for real, \
+        content.push(
+            json!({"type": "text", "text": "code: this design is code-backed, and a dry run shows the window's change alone. Made for real, \
 a parameter change reruns the code, so what the code computes from that parameter (`L.value`) follows it: to see that, change it with \
-set_design_code {edits} (rolled back on error) or make the change and undo it."}));
+set_design_code {edits} (rolled back on error) or make the change and undo it."}),
+        );
     }
     if let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
         content.push(json!({"type": "text", "text": format!("code: {}", c)}));

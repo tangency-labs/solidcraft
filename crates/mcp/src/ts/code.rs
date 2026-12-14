@@ -228,8 +228,7 @@ pub(crate) fn snapshot(b: &mut dyn Backend) -> Result<Value, String> {
             recs.push(c["params"]["feature"].clone());
         }
     }
-    let names: BTreeMap<u64, String> =
-        recs.iter().filter_map(|f| Some((f["id"].as_u64()?, f["name"].as_str()?.to_string()))).collect();
+    let names: BTreeMap<u64, String> = recs.iter().filter_map(|f| Some((f["id"].as_u64()?, f["name"].as_str()?.to_string()))).collect();
     let mut features = Vec::new();
     let mut records = Map::new();
     for f in &recs {
@@ -253,8 +252,7 @@ pub(crate) fn snapshot(b: &mut dyn Backend) -> Result<Value, String> {
 
 /// What a code-backed design keeps of a snapshot.
 fn baseline_of(s: &Value) -> Value {
-    let digests: Map<String, Value> =
-        s["records"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), json!(digest(v)))).collect();
+    let digests: Map<String, Value> = s["records"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), json!(digest(v)))).collect();
     json!({"params": s["params"], "features": s["features"], "digests": digests})
 }
 
@@ -307,8 +305,13 @@ fn wipe(b: &mut dyn Backend) -> Result<(), String> {
         exec(b, "timeline.delete", json!({"features": ids}))?;
     }
     let pl = exec(b, "parameters.list", json!({}))?;
-    let users: Vec<String> =
-        pl["parameters"].as_array().into_iter().flatten().filter(|p| p["source"] == "user").filter_map(|p| p["name"].as_str().map(String::from)).collect();
+    let users: Vec<String> = pl["parameters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["source"] == "user")
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
     // A parameter another one uses can't go first, whatever order they were made in (an edit
     // outside the code may have made an earlier one use a later one): retry until none is left.
     let mut left: Vec<String> = users.into_iter().rev().collect();
@@ -381,9 +384,7 @@ fn provenance(calls: &[CallRec]) -> Value {
 /// the code (a loop rewritten, a block moved into a helper) keeps the ids of features whose
 /// names stay; the keys of earlier runs are kept too, so moving a line back gets its ids back.
 fn plan_of(st: Option<&Value>) -> BTreeMap<String, u64> {
-    st.and_then(|s| s["prov"]["ids"].as_object())
-        .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect())
-        .unwrap_or_default()
+    st.and_then(|s| s["prov"]["ids"].as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect()).unwrap_or_default()
 }
 
 /// A run's site keys and names, with the earlier runs' keys whose ids nothing took this time.
@@ -644,7 +645,8 @@ fn follow(ix: &Index, src: &str, frames: &[usize], mut node: usize, mut k: usize
                         }
                     });
                     if let Some((i, key, default)) = hit {
-                        let call = *frames.get(k + 1).ok_or_else(|| format!("`{name}` (line {line}) is an argument, but its caller wasn't recorded"))?;
+                        let call =
+                            *frames.get(k + 1).ok_or_else(|| format!("`{name}` (line {line}) is an argument, but its caller wasn't recorded"))?;
                         if call >= ix.calls.len() {
                             return Err("the recorded caller is not in the code".into());
                         }
@@ -741,7 +743,10 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
     if let Some(at) = cn.iter().position(|n| added.contains(n))
         && cn[at..].iter().any(|n| !added.contains(n))
     {
-        problems.push(format!("feature {} was inserted before the end of the timeline: only features added at the end can be appended to the code", cn[at]));
+        problems.push(format!(
+            "feature {} was inserted before the end of the timeline: only features added at the end can be appended to the code",
+            cn[at]
+        ));
     }
     for f in cur["features"].as_array().into_iter().flatten() {
         let n = f["name"].as_str().unwrap_or("");
@@ -797,7 +802,9 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
         if let Some(d) = base["digests"].get(n)
             && *d != json!(digest(&cur["records"][n]))
         {
-            problems.push(format!("feature {n} was changed outside the code in a way that is not a parameter or dimension (a typed position, a pick or an option)"));
+            problems.push(format!(
+                "feature {n} was changed outside the code in a way that is not a parameter or dimension (a typed position, a pick or an option)"
+            ));
         }
     }
     if edits.is_empty() && new_params.is_empty() && added.is_empty() && problems.is_empty() {
@@ -899,7 +906,9 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
                 code.push_str(&format!("{line} // added outside the code\n"));
                 written.push(json!({"added": line}));
             }
-            Err(e) => return diverged(vec![format!("feature {n} was added outside the code and could not be written as code: {}", e["message"])], options),
+            Err(e) => {
+                return diverged(vec![format!("feature {n} was added outside the code and could not be written as code: {}", e["message"])], options);
+            }
         }
     }
     // The patched code must rebuild exactly the model the window has.
@@ -907,16 +916,14 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
     let ran = match run_code(b, ctx, &code, false, plan.clone()) {
         Ok(r) => r,
         Err(e) => {
-            return diverged(
-                vec![format!("the code with the window's changes written in fails: {} (line {})", e["message"], e["line"])],
-                options,
-            );
+            return diverged(vec![format!("the code with the window's changes written in fails: {} (line {})", e["message"], e["line"])], options);
         }
     };
     let diffs = differences(&cur, &ran.snap);
     if diffs.is_empty() {
         // The code rebuilds exactly the window's model: keep the model (and its feature ids).
-        if let Err(e) = store(b, &json!({"lang": "ts", "source": code, "prov": window_ids(ran.prov, &ran.snap, &cur), "baseline": baseline_of(&cur)})) {
+        if let Err(e) = store(b, &json!({"lang": "ts", "source": code, "prov": window_ids(ran.prov, &ran.snap, &cur), "baseline": baseline_of(&cur)}))
+        {
             return json!({"status": "error", "message": e});
         }
         return json!({"status": "synced", "written": written});
@@ -947,18 +954,10 @@ pub(crate) fn reconcile(b: &mut dyn Backend, ctx: &CallContext) -> Value {
 /// The side run's ids, made the window's: the window's model is kept, so each site key maps to
 /// the id the window's feature of the same name has (a feature added outside keeps its id).
 fn window_ids(mut prov: Value, side: &Value, cur: &Value) -> Value {
-    let name_of: BTreeMap<u64, String> = side["features"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| Some((f["id"].as_u64()?, f["name"].as_str()?.to_string())))
-        .collect();
-    let id_of: BTreeMap<String, u64> = cur["features"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| Some((f["name"].as_str()?.to_string(), f["id"].as_u64()?)))
-        .collect();
+    let name_of: BTreeMap<u64, String> =
+        side["features"].as_array().into_iter().flatten().filter_map(|f| Some((f["id"].as_u64()?, f["name"].as_str()?.to_string()))).collect();
+    let id_of: BTreeMap<String, u64> =
+        cur["features"].as_array().into_iter().flatten().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["id"].as_u64()?))).collect();
     if let Some(ids) = prov["ids"].as_object_mut() {
         for v in ids.values_mut() {
             if let Some(w) = v.as_u64().and_then(|i| name_of.get(&i)).and_then(|n| id_of.get(n)) {
@@ -993,7 +992,9 @@ fn coupled(ix: &Index, src: &str, site: &Site, old: f64) -> Vec<(u32, u32)> {
                 let bytes = lit.as_bytes();
                 let mut i = 0;
                 while i < bytes.len() {
-                    if bytes[i].is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.')) {
+                    if bytes[i].is_ascii_digit()
+                        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.'))
+                    {
                         let j = (i..bytes.len()).find(|&j| !(bytes[j].is_ascii_digit() || bytes[j] == b'.')).unwrap_or(bytes.len());
                         if lit[i..j].parse::<f64>().is_ok_and(|v| (v - old).abs() < 1e-9) {
                             out.push((n.span.0 + i as u32, n.span.0 + j as u32));
@@ -1027,16 +1028,24 @@ fn apply_to_all_options(
     options: &mut Vec<Value>,
 ) {
     let line = ix.line_of(site.span().0);
-    let mut tries: Vec<(&str, Vec<(u32, u32)>, String)> = vec![("apply_to_all", vec![site.span()], format!("write {new_text} at line {line}, so every copy gets it: {}", who.join(", ")))];
+    let mut tries: Vec<(&str, Vec<(u32, u32)>, String)> =
+        vec![("apply_to_all", vec![site.span()], format!("write {new_text} at line {line}, so every copy gets it: {}", who.join(", ")))];
     let old_n = num_of(old);
     let new_n = num_of(&json!(new_text));
     if let (Some(o), Some(_)) = (old_n, new_n) {
         let more = coupled(ix, source, site, o);
         if !more.is_empty() {
-            let places: Vec<String> = more.iter().map(|s| format!("line {} `{}`", ix.line_of(s.0), source.lines().nth(ix.line_of(s.0) as usize - 1).unwrap_or("").trim())).collect();
+            let places: Vec<String> = more
+                .iter()
+                .map(|s| format!("line {} `{}`", ix.line_of(s.0), source.lines().nth(ix.line_of(s.0) as usize - 1).unwrap_or("").trim()))
+                .collect();
             let mut spans = vec![site.span()];
             spans.extend(more.iter().copied());
-            tries.push(("apply_to_all_with_coupled", spans, format!("also write {new_text} where the same function holds the same number {o}: {}", places.join("; "))));
+            tries.push((
+                "apply_to_all_with_coupled",
+                spans,
+                format!("also write {new_text} where the same function holds the same number {o}: {}", places.join("; ")),
+            ));
         }
     }
     for (what, spans, why) in tries {
@@ -1138,7 +1147,9 @@ pub(crate) fn set_design_code(b: &mut dyn Backend, a: &Map<String, Value>, ctx: 
             };
             match code.matches(old).count() {
                 1 => code = code.replacen(old, new, 1),
-                0 => return (json!({"ok": false, "error": format!("edits[{i}]: `old` is not in the code (read it again with model_as_code)")}), true),
+                0 => {
+                    return (json!({"ok": false, "error": format!("edits[{i}]: `old` is not in the code (read it again with model_as_code)")}), true);
+                }
                 n => return (json!({"ok": false, "error": format!("edits[{i}]: `old` is in the code {n} times: give more of the line")}), true),
             }
         }
@@ -1155,7 +1166,8 @@ pub(crate) fn set_design_code(b: &mut dyn Backend, a: &Map<String, Value>, ctx: 
     match run_code(b, ctx, &source, true, plan) {
         Ok(r) => {
             let feats: Vec<Value> = r.snap["features"].as_array().into_iter().flatten().map(|f| f["name"].clone()).collect();
-            let mut reply = json!({"ok": true, "features": feats, "bodies": r.snap["bodies"], "volume_mm3": r.snap["volume"], "lines": source.lines().count()});
+            let mut reply =
+                json!({"ok": true, "features": feats, "bodies": r.snap["bodies"], "volume_mm3": r.snap["volume"], "lines": source.lines().count()});
             if !r.value.is_null() {
                 reply["value"] = r.value;
             }

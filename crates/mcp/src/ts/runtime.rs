@@ -124,7 +124,12 @@ pub(crate) fn run(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>) -> Re
 
 /// [`run`], with each feature the code makes taking the id `plan` gives its site key (a
 /// code-backed design's rerun keeps its features' ids and persistent names).
-pub(crate) fn run_planned(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool>, plan: std::collections::BTreeMap<String, u64>) -> Result<Outcome, Failure> {
+pub(crate) fn run_planned(
+    code: &str,
+    exec_cmd: RunCommand,
+    stop: Arc<AtomicBool>,
+    plan: std::collections::BTreeMap<String, u64>,
+) -> Result<Outcome, Failure> {
     use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime};
     let ix = super::codemap::Index::build(code).ok();
     let js = strip::strip(code).map_err(|e| {
@@ -160,14 +165,18 @@ pub(crate) fn run_planned(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool
             let mut sites: Vec<usize> = serde_json::from_str(&sites).unwrap_or_default();
             let path = sites.iter().map(|&i| keys.get(i).map_or("?", String::as_str)).collect::<Vec<_>>().join(" > ");
             sites.reverse();
-            let key = (!path.is_empty() && may_make(&id)).then(|| format!("{path} #{}", made_at.lock().map(|m| m.get(&path).copied().unwrap_or(0)).unwrap_or(0) + 1));
+            let key = (!path.is_empty() && may_make(&id))
+                .then(|| format!("{path} #{}", made_at.lock().map(|m| m.get(&path).copied().unwrap_or(0)).unwrap_or(0) + 1));
             let by_name = || p.get("name").and_then(Value::as_str).and_then(|n| plan.get(&format!("name:{n}")));
             if let Some(planned) = key.as_ref().and_then(|k| plan.get(k).or_else(by_name)) {
                 let _ = exec_cmd("__plan_id", json!({"id": planned}));
             }
             match exec_cmd(&id, p) {
                 Ok(v) => {
-                    let fid = v.get("feature").and_then(Value::as_u64).or_else(|| if id == "sketch.create" { v.get("sketch").and_then(Value::as_u64) } else { None });
+                    let fid = v
+                        .get("feature")
+                        .and_then(Value::as_u64)
+                        .or_else(|| if id == "sketch.create" { v.get("sketch").and_then(Value::as_u64) } else { None });
                     let made = match (key, fid) {
                         (Some(k), Some(f)) => {
                             if let Ok(mut m) = made_at.lock() {

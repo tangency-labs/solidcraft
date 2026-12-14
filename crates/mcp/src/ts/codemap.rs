@@ -227,7 +227,10 @@ impl Index {
             let key = match &c.named {
                 Some(n) => format!("\"{n}\""),
                 None => {
-                    let within = ix.func_at(c.span.0).map(|f| f.name.clone().unwrap_or_else(|| format!("fn@{}", ix.line_of(f.span.0)))).unwrap_or_else(|| "top".into());
+                    let within = ix
+                        .func_at(c.span.0)
+                        .map(|f| f.name.clone().unwrap_or_else(|| format!("fn@{}", ix.line_of(f.span.0))))
+                        .unwrap_or_else(|| "top".into());
                     let callee = src.get(c.callee.0 as usize..c.callee.1 as usize).unwrap_or("").split_whitespace().collect::<String>();
                     let base = format!("{within}/{callee}");
                     let k = seen.entry(base.clone()).or_default();
