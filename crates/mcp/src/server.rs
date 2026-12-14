@@ -1181,7 +1181,7 @@ impl Server {
                             if in_flight.load(Ordering::SeqCst) > 0
                                 && let Some((id, tool_name, args)) = side_call(line)
                                 && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
-                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
+                                && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
                             {
                                 let side_out = reader_out.clone();
                                 let own_args = with_own_document(&tool_name, &args, own.as_deref());
