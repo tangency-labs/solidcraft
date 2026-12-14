@@ -59,6 +59,68 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// The roofs touch at x = 0. For a positive gap they share only the
+/// vertical edge, even when the local curvature check accepts them as
+/// coincident (#32311). The cutter covers the overlap in both cases.
+#[test]
+fn subtract_extrusions_with_a_shared_tangent_edge() {
+    fn roof(width: f64, sag: f64, floor: f64, z: f64) -> Body {
+        let span = width / 30.0;
+        let y = -sag * (span * span);
+        let a = [-width, y, z];
+        let b = [0.0, 0.0, z];
+        let c = [0.0, floor, z];
+        let d = [-width, floor, z];
+        let line = |start, end| Curve::Line { start, end };
+        let body = extrude(
+            &[
+                Curve::Nurbs {
+                    degree: 2,
+                    points: vec![
+                        [-width, y, z, 1.0],
+                        [-width / 2.0, 0.0, z, 1.0],
+                        [0.0, 0.0, z, 1.0],
+                    ],
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                },
+                line(b, c),
+                line(c, d),
+                line(d, a),
+            ],
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        body
+    }
+
+    all_fixes();
+    for (width, delta) in [(36., 0.), (36., 0.01), (36., 3e-5), (42., 3e-5)] {
+        let sag = 0.2 + delta;
+        let cut = boolean(
+            roof(width, sag, -10., 5.),
+            roof(30., 0.2, -20., 0.),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        // Integrate 10 - sag * (x / 30)^2. The cutter covers the
+        // lower five units of the sweep over its full width of 30.
+        let section = |w: f64| 10. * w - sag * w * w * w / 2700.;
+        let expected = 10. * section(width) - 5. * section(30.);
+        let volume = cut.volume(1e-9).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "{width} {delta}: {volume} vs {expected}"
+        );
+    }
+}
+
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
 /// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
 /// the third plane while the exact boundary of the box is unchanged.
