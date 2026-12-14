@@ -2249,7 +2249,8 @@ fn ring_from_the_top() -> (Session, u64) {
 
 /// A horizontal or vertical dimension across a ring seen face on ends at its rims' outermost
 /// points (#28247): from x = -50 to 50 the outer rim reads 2 x 50 = 100, from -40 to 40 the inner
-/// rim reads 2 x 40 = 80, and from y = -50 to 50 vertically 100 again. A point picked where no
+/// rim reads 2 x 40 = 80, and from y = -50 to 50 vertically 100 again; a baseline set from x = -50
+/// reads 90 to the inner rim and 100 to the outer. A point picked where no
 /// corner is saves its rim's edge by name, as the outermost point that lies least far (`low`) or
 /// farthest (`high`) along the dimension; a corner there (where the rim meets its seam) stays a
 /// corner. After the design is saved and opened again the same record reads the same, and with
@@ -2271,6 +2272,12 @@ fn a_dimension_across_a_ring_seen_face_on_ends_at_its_rims_outermost_points() {
     let kind = &upright["record"]["kind"]["linear"];
     assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{upright}");
     assert_eq!(kind["a"]["edges"], kind["b"]["edges"], "one rim at both ends: {upright}");
+    // A baseline set from the outer rim's left: to the inner rim's right 50 + 40 = 90, to the outer's 100.
+    let set = add(&mut s, top, json!({"baseline": {"origin": [-50, 0, 10], "targets": [[40, 0, 10], [50, 0, 10]], "direction": "horizontal"}}));
+    let read = set["members"].as_array().cloned().unwrap_or_default();
+    let read: Vec<_> = read.iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(read, ["90.00", "100.00"], "{set}");
+    assert_eq!(set["record"]["kind"]["baseline"]["origin"]["extreme"], json!("low"), "{set}");
 
     let drawing = s.drawing("test").unwrap().id;
     let mut opened = reopened(&mut s, drawing, "ring-across.sc");
