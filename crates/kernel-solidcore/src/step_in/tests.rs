@@ -1722,6 +1722,42 @@ fn round_trip_spheres_with_faces_cut_or_joined_into_them() {
     round_trip(&joined);
 }
 
+/// A ball joined to a block with its centre on one of the block's edges keeps the part of it that
+/// stands out through a STEP round trip (#31934): three quarters of the ball, or five eighths on
+/// the lower edge of a 45 degree chamfer. One or both poles of its sphere lie on the block's faces
+/// there, so the ball's face is bounded through a pole, and it came back as the other part of the
+/// sphere, the one inside the block: a dent, the volume short by the whole ball.
+#[test]
+fn round_trip_balls_joined_on_an_edge_of_a_block() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let chamfered = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 3.0).unwrap();
+    let narrow = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+    let [half, one, more] = [0.5, 1.0, 1.5].map(|wall| crate::shell(&chamfered, &[], wall).unwrap());
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+    for (body, centre, volume) in [
+        (&block, Vec3::new(10.0, 0.0, 0.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(10.0, 0.0, 20.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(0.0, 0.0, 10.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(20.0, 20.0, 10.0), 8000.0 + 0.75 * ball),
+        (&chamfered, Vec3::new(10.0, 0.0, 17.0), 7910.0 + 0.625 * ball),
+        (&narrow, Vec3::new(10.0, 0.0, 18.0), 7960.0 + 0.625 * ball),
+        // hollowed first: the ball reaches through the wall into the cavity
+        (&half, Vec3::new(10.0, 0.0, 17.0), 1148.385),
+        (&one, Vec3::new(10.0, 0.0, 17.0), 2153.989),
+        (&more, Vec3::new(10.0, 0.0, 17.0), 3056.545),
+    ] {
+        let joined = boolean(body, &sphere(centre, 2.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        // The reader says where it gave the ball's face its seam, so [`round_trip`], which takes no
+        // notes, is not for it.
+        let imp = step_import(&step_export(&[&joined], "test").unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "at {centre:?}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "at {centre:?}: {:?}", imp.warnings);
+        let (read, made) = (measure(&imp.bodies[0].body).unwrap(), measure(&joined).unwrap());
+        assert!(rel(read.volume, volume) < 1e-6, "at {centre:?}: {}, {volume} expected", read.volume);
+        assert!(rel(read.area, made.area) < 1e-6, "at {centre:?}: {}, {} expected", read.area, made.area);
+    }
+}
+
 /// Robustness seed 17: a thin three-quarter tube shelled with its bottom open reads back whole
 /// (an export once wrote a 270° wall on a quarter of its surface, and the part read back about
 /// 7% short with no warning).
@@ -4443,9 +4479,16 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
         solidcore_step::read::Reader::new(&ex, Default::default()).curve(3).map(|_| ())
     };
     // These diagnostics come from the checks before expansion; wall-clock time depends on CI load.
-    let error = read(&curve(1_000_000, 64)).unwrap_err();
+    // Test change (#32001): 1,000,000 entries on 2 points of degree 1 are longer than
+    // 2 + 1 + 1 = 4, so both reads stop before any multiplicity is converted.
+    for mult in [64, 2] {
+        let error = read(&curve(1_000_000, mult)).unwrap_err();
+        assert!(error.contains("too many knots for the control points"), "{error}");
+    }
+    // Lists short enough to reach the multiplicity and sum checks (2 + 2 + 2 is 6, not 4).
+    let error = read(&curve(2, 64)).unwrap_err();
     assert!(error.contains("bad knot multiplicity"), "{error}");
-    let error = read(&curve(1_000_000, 2)).unwrap_err();
+    let error = read(&curve(3, 2)).unwrap_err();
     assert!(error.contains("knot multiplicities do not match"), "{error}");
     // A degree-1 curve with two control points needs exactly four knot values.
     assert!(read(&curve(2, 2)).is_ok());

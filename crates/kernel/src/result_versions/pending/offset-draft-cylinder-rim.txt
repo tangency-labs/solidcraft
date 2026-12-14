@@ -1,0 +1,1 @@
+offset: a cylinder flat drafted past its rim is rebuilt by slicing instead of refused, keeping its face and neutral-edge references (SolidCore #3639)

@@ -5715,6 +5715,185 @@ fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
     assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
 }
 
+/// A 20 x 20 x 10 mm part B in the component Group, turned a quarter round, beside the grounded A.
+fn boxes_with_a_group() -> SolveApp {
+    let mut app = two_boxes();
+    for (id, p) in [
+        ("component.create", json!({"name": "Group"})),
+        ("component.create", json!({"name": "C"})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})),
+        ("component.activate", json!({"component": "root"})),
+    ] {
+        app.run(id, p).unwrap();
+    }
+    let group = occ(&app, "Group");
+    app.run("occurrence.move", json!({"occurrence": group, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    app
+}
+
+/// What the Joint Origin dialog saves for `picks` on one part, Between Two Faces for more than one.
+fn saved_origin(app: &mut SolveApp, picks: Vec<Sel>) -> JointOrigin {
+    app.start("joint.origin");
+    let mut d = app.dialog.take().unwrap();
+    let between = picks.len() > 1;
+    if let Kind::Assembly(Asm::JointOrigin { between_faces, .. }) = &mut d.kind {
+        *between_faces = between;
+    }
+    sync_joint_origin_inputs(app, between, &mut d.inputs, &mut d.active);
+    for (input, pick) in d.inputs.iter_mut().zip(picks) {
+        input.items.push(pick);
+    }
+    for (id, p) in apply_commands(app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    app.session.doc.assembly.origins.last().unwrap().origin.clone()
+}
+
+/// #32223: a pick on a part a shown exploded view has moved is taken where the design has the
+/// part: the joint origin is the one the same pick gives without the view.
+#[test]
+fn a_joint_origin_picked_on_an_exploded_part_is_where_the_part_is() {
+    let exploded = |part: &'static str, by: [i32; 3]| {
+        move |app: &mut SolveApp| {
+            let o = occ(app, part);
+            app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": o, "translate": by}]})).unwrap();
+            app.run("explode.show", json!({"view": "Apart"})).unwrap();
+        }
+    };
+    let ways: [(&str, &str, Box<dyn Fn(&mut SolveApp)>); 3] = [
+        ("exploded", "B", Box::new(exploded("B", [25, 0, 0]))),
+        ("in an exploded group", "C", Box::new(exploded("Group", [0, 35, 0]))),
+        ("exploded in a turned group", "C", Box::new(exploded("C", [0, 35, 0]))),
+    ];
+    for (way, part, show) in &ways {
+        let mut placed = boxes_with_a_group();
+        let mut shown = boxes_with_a_group();
+        show(&mut shown);
+        let body = |app: &SolveApp| {
+            let o = occ(app, part);
+            let st = app.session.world_state().unwrap();
+            let name = st.bodies.iter().find(|b| placement_of_body(&app.session, &b.name).is_some_and(|p| p.last() == Some(&o)));
+            st.body(&name.unwrap().name).unwrap().clone()
+        };
+        let (here, there) = (body(&placed), body(&shown));
+        // The same faces, edge and corner of the part, at the points each app shows them at.
+        let face = |b: &solidcraft_engine::doc::ModelBody, index: usize| {
+            let point = b.joint_faces().unwrap().iter().find(|f| f.index == index).unwrap().centroid;
+            Sel::Face { body: b.name.clone(), index, point }
+        };
+        let edge = |b: &solidcraft_engine::doc::ModelBody| Sel::Edge { body: b.name.clone(), index: 0, point: polyline_mid(&b.mesh().edges[0]) };
+        let corner = |b: &solidcraft_engine::doc::ModelBody| Sel::Vertex { body: b.name.clone(), point: b.mesh().edges[0][0] };
+        let normal = |index: usize| here.joint_faces().unwrap().iter().find(|f| f.index == index).unwrap().plane_normal.unwrap();
+        let opposite = (1..6).find(|i| normal(*i).dot(normal(0)) < -0.9).unwrap();
+        let side = (1..6).find(|i| normal(*i).dot(normal(0)).abs() < 0.1).unwrap();
+        let picks: [(&str, Vec<Sel>, Vec<Sel>); 5] = [
+            ("two faces", vec![face(&here, 0), face(&here, opposite)], vec![face(&there, 0), face(&there, opposite)]),
+            (
+                "two faces and a snap",
+                vec![face(&here, 0), face(&here, opposite), face(&here, side)],
+                vec![face(&there, 0), face(&there, opposite), face(&there, side)],
+            ),
+            ("a face", vec![face(&here, 0)], vec![face(&there, 0)]),
+            ("an edge", vec![edge(&here)], vec![edge(&there)]),
+            ("a corner", vec![corner(&here)], vec![corner(&there)]),
+        ];
+        for (what, on_placed, on_shown) in picks {
+            let expected = saved_origin(&mut placed, on_placed);
+            let saved = saved_origin(&mut shown, on_shown);
+            let at = |app: &SolveApp, o: &JointOrigin| app.session.doc.origin_world(&app.session.model.state(), o).unwrap();
+            let (e, s) = (at(&placed, &expected), at(&shown, &saved));
+            assert!(e.iter().flatten().zip(s.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-6), "{what}, {way}: {s:?} wants {e:?}");
+            let named = |o: &JointOrigin| format!("{:?}", side_pick(&placed, o).map(|sel| body_of(&sel).map(str::to_string)));
+            assert_eq!(named(&saved), named(&expected), "{what}, {way}: kept by the same item of the part");
+        }
+    }
+}
+
+/// #32223: with an exploded view shown, Between Two Faces in the Joint dialog takes the faces
+/// where they show, draws its marker between them there, and Edit Joint shows them there again,
+/// so one face can be picked anew.
+#[test]
+fn joint_between_two_faces_of_an_exploded_part_is_made_and_edited_where_it_shows() {
+    let mut app = two_boxes();
+    let b = occ(&app, "B");
+    app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": b, "translate": [25, 0, 0]}]})).unwrap();
+    app.run("explode.show", json!({"view": "Apart"})).unwrap();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        let was = f.between_faces;
+        f.between_faces[0] = true;
+        sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
+    }
+    // B is at x = 30 to 50 and shows at x = 55 to 75.
+    d.inputs[0].items.push(face_sel(&app.session, Vec3::new(55.0, 10.0, 5.0)).unwrap());
+    d.inputs[1].items.push(face_sel(&app.session, Vec3::new(75.0, 10.0, 5.0)).unwrap());
+    d.inputs[3].items.push(face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+    let param = between_faces_param(&app, &d.inputs, 0).unwrap();
+    assert_eq!(param["faces"], json!([[30.0, 10.0, 5.0], [50.0, 10.0, 5.0]]));
+    let marker = between_faces_snap_pt(&app, &param).unwrap().at;
+    assert!(marker.dist(Vec3::new(65.0, 10.0, 5.0)) < 1e-6, "the marker is on the part as shown: {marker:?}");
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.doc.assembly.joints[0].clone();
+    let mut edit = edit_joint(&app, joint.id).unwrap();
+    let world = app.session.world_state().unwrap();
+    for (i, input) in edit.inputs[..2].iter().enumerate() {
+        let Some(Sel::Face { body, index, point }) = input.items.first() else { panic!("face {i}: {:?}", input.items) };
+        let off = face_dist(&world.body(body).unwrap().mesh(), *index, *point).unwrap();
+        assert!(off < 1e-6, "face {i} is picked {off} mm off the part as shown");
+    }
+    // Pick the second face anew: the first, as the dialog loaded it, is sent with it.
+    if let Some(Sel::Face { point, .. }) = edit.inputs[1].items.first_mut() {
+        *point += Vec3::new(0.0, 2.0, 0.0);
+    }
+    let commands = apply_commands(&app, &edit).unwrap();
+    assert!(commands[0].1["a"]["faces"].is_array(), "{commands:?}");
+    for (id, p) in commands {
+        app.run(&id, p).unwrap();
+    }
+    let names = |o: &JointOrigin| match &o.snap {
+        Snap::BetweenFaces { a, b, .. } => [a.face.clone(), b.face.clone()],
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(names(&app.session.doc.assembly.joints[0].a), names(&joint.a));
+}
+
+/// #32223: a face picked on the preview of a joint that turns an exploded part goes back to where
+/// that part shows without the preview, as the picks made before it are.
+#[test]
+fn a_pick_on_a_joints_preview_goes_back_to_where_the_exploded_part_shows() {
+    let mut app = two_boxes();
+    let b = occ(&app, "B");
+    app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": b, "translate": [25, 0, 0]}]})).unwrap();
+    app.run("explode.show", json!({"view": "Apart"})).unwrap();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for p in [Vec3::new(65.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, p).unwrap());
+    }
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        f.angle = "90 deg".into();
+    }
+    app.dialog = Some(d);
+    settle_alignment_update(&mut app, &egui::Context::default());
+    let interaction = app.preview.interaction.as_ref().unwrap();
+    let world = app.session.world_state().unwrap();
+    let mut turned = false;
+    for body in &interaction.state.bodies {
+        let to_shown = interaction.to_document[&body.name];
+        turned |= to_shown[0][0].abs() < 0.5;
+        let before = world.body(&body.name).unwrap().joint_faces().unwrap();
+        for face in body.joint_faces().unwrap().iter() {
+            let want = before.iter().find(|f| f.index == face.index).unwrap().centroid;
+            let got = solidcraft_engine::doc::apply_point(&to_shown, face.centroid);
+            assert!(got.dist(want) < 1e-6, "face {} of {}: {got:?} wants {want:?}", face.index, body.name);
+        }
+    }
+    assert!(turned, "the joint turns the part");
+}
+
 /// #29708: with Between Two Faces on both sides, each face pick goes on to the next face; the
 /// optional snaps are left for the user to click, and a pick there stays where it is asked for.
 #[test]
@@ -6015,6 +6194,56 @@ fn interference_results_copy_as_csv() {
     assert!(interference_csv(&json!({"overlaps": [], "near": [], "unchecked": []})).is_none());
 }
 
+/// Edit Feature of a circular pattern about a straight edge keeps the reference to that edge: OK
+/// on an unchanged form sent the edge as a fixed line, so the pattern no longer followed the edge
+/// when it moved.
+#[test]
+fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
+    // The edge picked at its middle and away from it.
+    for height in [10, 5] {
+        for (placing, matrix) in [
+            ("unplaced", None),
+            ("moved", Some(json!({"translate": [40, 15, 5]}))),
+            ("turned", Some(json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+            for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+                h.app
+                    .run("solid.box", json!({"corner": corner, "length": 60, "width": 40, "height": 20, "body_name": name, "operation": "new"}))
+                    .unwrap();
+            }
+            let id =
+                h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, height]}, "count": 3})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap();
+            if let Some(mut mv) = matrix {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                mv["occurrence"] = json!(occ(&h.app, "Part"));
+                h.app.run("occurrence.move", mv).unwrap();
+                h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+            }
+            let saved = |app: &SolveApp| {
+                let axis_ref = match &app.session.doc.feature(id).unwrap().kind {
+                    solidcraft_engine::doc::FeatureKind::Pattern {
+                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, ..
+                    } => axis_ref.clone(),
+                    other => panic!("{other:?}"),
+                };
+                let state = app.session.world_state().unwrap();
+                let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+                (axis_ref, bounds)
+            };
+            let before = saved(&h.app);
+            assert!(before.0.is_some(), "{placing}, height {height}: made with a reference to the edge");
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{placing}, height {height}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}, height {height}: {e}"));
+            assert_eq!(saved(&h.app), before, "{placing}, height {height}: the pattern still follows the edge");
+        }
+    }
+}
+
 /// #26225: the window's own button, after a check that found an overlap.
 #[test]
 fn interference_window_copies_its_results() {
@@ -6029,6 +6258,373 @@ fn interference_window_copies_its_results() {
     h.step(&json!({"widget": "Copy as CSV"})).unwrap();
     h.settle();
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
+}
+
+/// Edit Feature of a surface command (or a Pipe along edges) that keeps the faces or edges it was
+/// picked on, in a moved or turned component: OK on an unchanged form took the shown points for
+/// points of the component. Offset, Extend, Untrim, Blend, Patch, Fillet, Chamfer and Pipe were
+/// refused ("no face of PB at [70, 35, 25]"), and Unstitch and Reverse Normal kept the shown
+/// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
+/// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
+/// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+#[test]
+fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
+    fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
+        h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    fn line(h: &mut crate::scenario::Harness, name: &str, plane: &str, points: [[i32; 2]; 2]) {
+        h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
+        h.app.run("sketch.line", json!({"points": points, "ids": ["a"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    fn patch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2], body: &str) {
+        sketch(h, name, plane, p0, p1);
+        h.app.run("surface.patch", json!({"sketch": name, "body_name": body})).unwrap();
+    }
+    let block = |h: &mut crate::scenario::Harness| {
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+    };
+    type Make = Box<dyn Fn(&mut crate::scenario::Harness) -> u64>;
+    let run = |command: &'static str, params: Value| -> Make {
+        Box::new(move |h| h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap())
+    };
+    fn two_sheets(h: &mut crate::scenario::Harness) {
+        patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+        patch(h, "U", json!("XY"), [50, 0], [90, 40], "Srf3");
+    }
+    fn blend(h: &mut crate::scenario::Harness, key: &str, points: Value) -> u64 {
+        two_sheets(h);
+        let mut p = json!({"from": {"body": "Srf", "edges": [[40, 20, 0]]}, "to": {"body": "Srf3", "edges": [[50, 20, 0]]}});
+        p[key] = points;
+        h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
+    }
+    let cases: Vec<(&str, Make)> = vec![
+        ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
+        ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
+        (
+            "surface.patch point",
+            Box::new(move |h| {
+                block(h);
+                run("surface.patch", json!({"edges": [[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]], "body": "PB", "points": [[30, 20, 25]]}))(
+                    h,
+                )
+            }),
+        ),
+        (
+            "surface.extend up_to",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [10, 0], [40, 40], "Srf");
+                patch(h, "W", json!("YZ"), [-50, -50], [50, 50], "Wall");
+                h.app
+                    .run("surface.extend", json!({"body": "Srf", "edges": [[10, 20, 0]], "up_to": {"body": "Wall", "point": [2, 20, 0]}}))
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.untrim",
+            Box::new(|h| {
+                h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+                h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+                h.app.run("sketch.circle.center", json!({"center": [20, 20], "diameter": 10})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "Srf"})).unwrap();
+                h.app.run("surface.untrim", json!({"face": {"body": "Srf", "point": [5, 5, 0]}})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.chamfer",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "T", json!("XZ"), [0, 0], [40, 30], "Srf2");
+                h.app
+                    .run(
+                        "surface.chamfer",
+                        json!({"a": {"body": "Srf", "point": [20, 20, 0]}, "b": {"body": "Srf2", "point": [20, 0, -15]}, "distance": 4}),
+                    )
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.offset",
+            Box::new(move |h| {
+                block(h);
+                h.app.run("surface.offset", json!({"faces": [[30, 20, 20]], "body": "PB", "distance": 3, "name": "Off"})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.unstitch",
+            Box::new(move |h| {
+                block(h);
+                h.app.run("surface.unstitch", json!({"body": "PB", "faces": [[30, 20, 20]]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.reverse_normal",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                h.app.run("surface.reverse_normal", json!({"body": "Srf", "faces": [[20, 20, 0]]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extend",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                h.app.run("surface.extend", json!({"body": "Srf", "edges": [[40, 20, 0]], "distance": 5})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.patch",
+            Box::new(move |h| {
+                block(h);
+                run("surface.patch", json!({"edges": [[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]], "body": "PB"}))(h)
+            }),
+        ),
+        (
+            "surface.blend",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "U", json!("XY"), [50, 0], [90, 40], "Srf3");
+                h.app
+                    .run("surface.blend", json!({"from": {"body": "Srf", "edges": [[40, 20, 0]]}, "to": {"body": "Srf3", "edges": [[50, 20, 0]]}}))
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.fillet",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "T", json!("XZ"), [0, 0], [40, 30], "Srf2");
+                h.app
+                    .run(
+                        "surface.fillet",
+                        json!({"a": {"body": "Srf", "point": [20, 20, 0]}, "b": {"body": "Srf2", "point": [20, 0, -15]}, "radius": 4}),
+                    )
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.ruled face",
+            Box::new(move |h| {
+                block(h);
+                let rim = json!([[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]]);
+                run("surface.ruled", json!({"body": "PB", "edges": rim, "distance": 2, "mode": "tangent", "face": [30, 20, 20]}))(h)
+            }),
+        ),
+        (
+            "surface.ruled direction",
+            Box::new(move |h| {
+                block(h);
+                run("surface.ruled", json!({"body": "PB", "edges": [[30, 0, 20]], "distance": 2, "mode": "direction", "direction": [0, -1, 1]}))(h)
+            }),
+        ),
+        (
+            "surface.match",
+            Box::new(move |h| {
+                two_sheets(h);
+                run("surface.match", json!({"body": "Srf3", "faces": [[70, 20, 0]], "target": "Srf", "edges": [[40, 20, 0]], "order": "g1"}))(h)
+            }),
+        ),
+        (
+            "surface.fair",
+            Box::new(move |h| {
+                h.app.run("solid.box", json!({"length": 28, "width": 28, "height": 20, "corner": [-14, -14, 0], "body_name": "Saddle"})).unwrap();
+                h.app
+                    .run(
+                        "solid.cylinder",
+                        json!({"radius": 40, "height": 120, "base": [0, -60, 50], "axis": "Y", "operation": "cut", "targets": ["Saddle"]}),
+                    )
+                    .unwrap();
+                // Where the cylinder's underside is at x.
+                let z = |x: f64| 50.0 - (1600.0 - x * x).sqrt();
+                let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)]]);
+                h.app.run("surface.patch", json!({"edges": rim, "body": "Saddle", "body_name": "Shell"})).unwrap();
+                run("surface.fair", json!({"body": "Shell", "faces": [[14, 0, z(14.0)]], "tolerance": 1.0, "iterations": 3}))(h)
+            }),
+        ),
+        (
+            "surface.morph",
+            Box::new(move |h| {
+                patch(h, "S", json!("XY"), [0, 0], [10, 10], "Base");
+                h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Low"})).unwrap();
+                h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "High"})).unwrap();
+                patch(h, "T", json!("Low"), [2, 2], [8, 8], "Target");
+                patch(h, "C", json!("High"), [0, 0], [10, 10], "Control");
+                run(
+                    "surface.morph",
+                    json!({"body": "Target", "faces": [[5, 5, 2]], "base": "Base", "base_face": [5, 5, 0], "control": "Control",
+                        "control_face": [5, 5, 5], "projection": "direction", "direction": [0.25, 0, 1]}),
+                )(h)
+            }),
+        ),
+        (
+            "surface.sweep edges",
+            Box::new(move |h| {
+                block(h);
+                line(h, "Prof", "YZ", [[0, 0], [0, 2]]);
+                run("surface.sweep", json!({"sketch": "Prof", "curves": ["a"], "path_body": "PB", "path_edges": [[30, 0, 20]], "body_name": "Swept"}))(
+                    h,
+                )
+            }),
+        ),
+        (
+            "surface.sweep direction",
+            Box::new(move |h| {
+                line(h, "Prof", "XY", [[0, 0], [2, 0]]);
+                line(h, "Path", "XZ", [[0, 0], [0, 30]]);
+                let params =
+                    json!({"sketch": "Prof", "curves": ["a"], "path_sketch": "Path", "path": ["a"], "orientation": [0, 1, 1], "body_name": "Swept"});
+                run("surface.sweep", params)(h)
+            }),
+        ),
+        (
+            "solid.pipe",
+            Box::new(move |h| {
+                block(h);
+                run(
+                    "solid.pipe",
+                    json!({"path_body": "PB", "path_edges": [[30, 0, 20], [60, 20, 20]], "diameter": 2, "operation": "new", "body_name": "Tube"}),
+                )(h)
+            }),
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (command, make) in &cases {
+        for (placing, matrix) in [
+            ("moved", json!({"translate": [40, 15, 5]})),
+            ("turned", json!({"matrix": [[0, -1, 0, 10], [0.8660254037844386, 0, -0.5, 20], [0.5, 0, 0.8660254037844386, 3]]})),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+            let id = make(&mut h);
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let mut mv = matrix.clone();
+            mv["occurrence"] = json!(occ(&h.app, "Part"));
+            h.app.run("occurrence.move", mv).unwrap();
+            let shown = |app: &SolveApp| {
+                let state = app.session.world_state().unwrap();
+                let volumes: Vec<_> = state
+                    .bodies
+                    .iter()
+                    .map(|b| format!("{}: {:.3}", b.name, solidcraft_engine::doc::kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume)))
+                    .collect();
+                // Numbers to a millionth (a turned component's points come back with float dust),
+                // and a length typed bare or in mm alike (the form writes `2 mm` for a saved `2`).
+                fn rounded(v: &mut Value) {
+                    match v {
+                        Value::String(text) => *v = json!(text.trim_end_matches(" mm")),
+                        Value::Number(n) => *v = json!((n.as_f64().unwrap_or(0.0) * 1e6).round() / 1e6),
+                        Value::Array(items) => items.iter_mut().for_each(rounded),
+                        Value::Object(fields) => fields.values_mut().for_each(rounded),
+                        _ => {}
+                    }
+                }
+                let mut kind = serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+                rounded(&mut kind);
+                (kind, volumes)
+            };
+            let before = shown(&h.app);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+            match crate::dialogs::run_dialog(&mut h.app, &d) {
+                Err(e) => failed.push(format!("{command} {placing}: {e}")),
+                Ok(_) => {
+                    let after = shown(&h.app);
+                    if after != before {
+                        failed.push(format!("{command} {placing}: {before:?} became {after:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
+}
+
+/// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
+/// unchanged form pinned the feature to the first placement the shown body name resolves to, so
+/// the part's other placements lost their copies.
+#[test]
+fn edit_pattern_and_mirror_of_bodies_keep_copying_every_placement() {
+    for twice in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+            h.app
+                .run("solid.box", json!({"corner": corner, "length": 20, "width": 20, "height": 20, "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let line = json!({"bodies": ["B2"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
+        let pattern = h.app.run("solid.pattern.rectangular", line.clone()).unwrap()["feature"].as_u64().unwrap();
+        let mirror = h.app.run("solid.mirror", json!({"bodies": ["PB"], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "translate": [40, 15, 5]})).unwrap();
+        if twice {
+            h.app.run("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "X"})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp, id: u64| {
+            let state = app.session.world_state().unwrap();
+            let mut bodies: Vec<String> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            bodies.sort();
+            (serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap(), bodies)
+        };
+        for (what, id) in [("pattern", pattern), ("mirror", mirror)] {
+            let before = shown(&h.app, id);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{what}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(shown(&h.app, id), before, "{what}, placed twice: {twice}: after an unchanged OK");
+        }
+        // A new count with the same bodies still copies at every placement.
+        let copies = |app: &SolveApp| app.session.world_state().unwrap().bodies.iter().filter(|b| b.name.starts_with("B2")).count();
+        let before = copies(&h.app);
+        let mut longer = line.clone();
+        longer["count1"] = json!(4);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": longer})).unwrap();
+        assert_eq!(copies(&h.app), before + if twice { 2 } else { 1 }, "placed twice: {twice}: one more copy at each placement");
+        // A copy skipped by that edit is left out at every placement, and stays out after another OK.
+        let places = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let mut places: Vec<String> = state.bodies.iter().map(|b| format!("{:?}", b.mesh().bounds())).collect();
+            places.sort();
+            places
+        };
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": line})).unwrap();
+        let mut kept = places(&h.app);
+        // The copies one step along, 30 mm past the bodies at y 15.
+        kept.retain(|at| !at.starts_with("Aabb3 { min: Vec3 { x: 140.0, y: 45.0,") && !at.starts_with("Aabb3 { min: Vec3 { x: -80.0, y: 45.0,"));
+        assert_eq!(places(&h.app).len() - kept.len(), if twice { 2 } else { 1 }, "placed twice: {twice}: the copies to skip");
+        let mut skipping = line.clone();
+        skipping["skip_members"] = json!([[2, 0, 0]]);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": skipping})).unwrap();
+        assert_eq!(places(&h.app), kept, "placed twice: {twice}: the skipped copy is gone at each placement");
+        let before = shown(&h.app, pattern);
+        h.app.edit_feature(pattern);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("no dialog after a skip"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(shown(&h.app, pattern), before, "placed twice: {twice}: an unchanged OK after a skip");
+        if twice {
+            // The body picked at the other placement is a choice of that placement, and is kept.
+            let mut other = line.clone();
+            other["bodies"] = json!(["B2 (Part:2)"]);
+            h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": other})).unwrap();
+            let kind = shown(&h.app, pattern).0.to_string();
+            assert!(kind.contains("\"placements\":[["), "{kind}");
+        }
+    }
 }
 
 /// The Motion Trace dialog's preview, a frame of its rows at a time.
