@@ -188,6 +188,8 @@ pub enum Mo {
         scale: f64,
         preview: Option<Box<ExplodePreview>>,
         saved: Option<BTreeMap<u64, Mat>>,
+        /// The exploded view's placements shown before the dialog showed anything.
+        shown: Option<BTreeMap<u64, Mat>>,
         error: Option<String>,
     },
     Configurations {
@@ -654,7 +656,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 SelInput::new("Against", BODIES, true),
             ],
         ),
-        "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, error: None }, vec![]),
+        "explode.create" => {
+            (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])
+        }
         "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
         _ => return None,
     };
@@ -973,7 +977,13 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
             restore(app, saved);
         }
         // OK shows the new view itself (explode.show).
-        Mo::Explode { saved, .. } if !applied => restore(app, saved),
+        Mo::Explode { saved, shown, .. } if !applied => {
+            let displayed = saved.is_some();
+            restore(app, saved);
+            if let Some(shown) = shown.take().filter(|_| displayed) {
+                app.session.exploded = shown;
+            }
+        }
         _ => {}
     }
 }
@@ -1247,7 +1257,9 @@ fn preview_explode(
     };
     match moves {
         Ok(moves) => {
-            display(app, saved, moves);
+            // Marked as a view's: they are shown only, not moves of the user's to keep.
+            display(app, saved, moves.clone());
+            app.session.exploded = moves;
             *error = None;
         }
         Err(e) => *error = Some(e),
@@ -1378,12 +1390,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
-        Mo::Explode { name, scale, preview, saved, error } => {
+        Mo::Explode { name, scale, preview, saved, shown, error } => {
             host.show([
                 Field::text("explode_name", "Name", name, ""),
                 Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
             ]);
             let revision = app.session.revision;
+            // The view shown before the dialog showed anything, for Cancel.
+            if saved.is_none() {
+                *shown = Some(app.session.exploded.clone());
+            }
             preview_explode(app, *scale, preview, saved, error);
             if revision != app.session.revision {
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -2128,7 +2144,7 @@ mod tests {
                     preview: Box::default(),
                 }
             } else {
-                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, error: None }
+                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, shown: None, error: None }
             };
             let mut d = Dialog::new(Kind::Motion(mo), vec![]);
             closed(&mut app, &mut d, applied);

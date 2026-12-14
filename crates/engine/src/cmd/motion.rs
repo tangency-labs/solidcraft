@@ -2426,7 +2426,7 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.show";
     if p.get("view").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|x| x.eq_ignore_ascii_case("none"))) {
         // Only the view's placements go: moves not captured yet are the user's.
-        let own = moves_not_of_a_view(s);
+        let own = s.uncaptured_moves().into_owned();
         s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
         s.pending_moves = own;
         s.exploded.clear();
@@ -2441,7 +2441,8 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A move not captured yet stays beside the view. The view can't be shown over one: its
     // placement would take the move's place, and nothing would bring the move back.
-    let mut own = moves_not_of_a_view(s);
+    // What a view put there is what `exploded` says, not what a saved view's numbers match.
+    let mut own = s.uncaptured_moves().into_owned();
     let over: Vec<&str> =
         s.doc.occurrences.iter().filter(|o| moves.contains_key(&o.id) && own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
     if !over.is_empty() {
@@ -2458,22 +2459,6 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_moves = own;
     s.revision += 1;
     typed_reply(cmd, ExplodeShown { view: Some(v.id), name: Some(v.name), param_warnings: Vec::new() })
-}
-
-/// The pending moves that no exploded view put there: the user's own, not captured yet.
-fn moves_not_of_a_view(s: &Session) -> BTreeMap<u64, Mat> {
-    if !s.moved_uncaptured() {
-        return BTreeMap::new();
-    }
-    let mut own = s.uncaptured_moves().into_owned();
-    // Undo puts a shown view's placements back without `exploded`: they are the saved view's.
-    if s.exploded.is_empty() {
-        for view in &s.doc.assembly.exploded {
-            let shown = exploded_at(&explode_moves(s, view), 1.0);
-            own.retain(|id, m| shown.get(id) != Some(m));
-        }
-    }
-    own
 }
 
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the

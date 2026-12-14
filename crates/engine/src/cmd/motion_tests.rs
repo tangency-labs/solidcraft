@@ -6132,3 +6132,34 @@ fn explode_show_keeps_moves_not_captured() {
     run(&mut s, "explode.show", json!({}));
     assert!(s.pending_moves.is_empty() && !s.moved_uncaptured());
 }
+
+/// What a view put there is told by the view, not by its numbers: a move by the same
+/// translation a saved view gives is still the user's. Undo keeps telling the two apart.
+#[test]
+fn explode_show_keeps_a_move_equal_to_a_saved_views() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 20], "capture": false}));
+    let moved = s.pending_moves.clone();
+    run(&mut s, "explode.show", json!({"view": "none"}));
+    assert_eq!(s.pending_moves, moved);
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves, moved);
+    // Undo to a shown view with the move beside it: hiding the view leaves the move alone.
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let both = s.pending_moves.clone();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.pending_moves, both);
+    let save = s.execute("file.save_as", &json!({"path": std::env::temp_dir().join("sc-explode-own.sc").to_string_lossy()})).unwrap_err().to_string();
+    assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(s.pending_moves, moved);
+}
