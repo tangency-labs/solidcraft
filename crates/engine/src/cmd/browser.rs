@@ -8440,6 +8440,6 @@ mod tests {
         assert_eq!(shown_bodies(&s), bodies, "both bodies show");
         assert!(!crate::view::sketch_shown(&s, sketch), "the copy that showed is hidden");
         assert!(crate::view::sketch_shown_at(&s, sketch, &[copy]), "the hidden copy shows");
-        assert_eq!(r["changed"].as_u64(), Some(OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
+        assert_eq!(r["changed"].as_u64(), Some(crate::cmd::browser::OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
     }
 }
