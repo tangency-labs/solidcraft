@@ -2238,7 +2238,7 @@ fn a_half_ball_with_no_ring_beside_it_moves_to_its_new_radius() {
         let before = volume(&body);
         let o = order(&body);
         offset_faces(&body, &o, &caps, 0.5).unwrap();
-        let grown = 2.0 / 3.0 * PI * (6.5_f64.powi(3) - 216.0);
+        let grown = 2.0 / 3.0 * PI * (6.5 * 6.5 * 6.5 - 216.0);
         assert!(
             rel(volume(&body) - before, grown) < 1e-8,
             "groove {groove}: {} for {grown}",
