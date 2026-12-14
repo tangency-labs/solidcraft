@@ -57,8 +57,16 @@ pub struct Body {
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology =
-    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
+static NO_TOPOLOGY: Topology = Topology {
+    faces: Vec::new(),
+    edges: Vec::new(),
+    vertices: 0,
+    material_regions: 0,
+    shells: 0,
+    face_shells: 0,
+    shell_members: Vec::new(),
+    regions: Vec::new(),
+};
 
 /// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
 /// keeps none.
@@ -454,6 +462,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it numbers no body's record.
     pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
+    }
+
+    /// The body's record, shared with a query that outlives the body handle.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<solidcraft_kernel_api::record::brep::Brep>> {
         refused("the body's record")
     }
 
@@ -1046,6 +1062,25 @@ impl Body {
     /// Always, in the stub build: it reads no face.
     pub fn face_plane_band(&self, _face: usize, _zone: f64) -> Result<Option<f64>> {
         refused("a face's band about its plane")
+    }
+}
+
+impl Body {
+    /// The points of face `face`'s surface nearest each of `points`, in order, as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::face_surface_points`]).
+    ///
+    /// # Errors
+    /// A face past the body's, and where its kernel gives no topology or no answer (an error, or
+    /// an answer of the wrong length): the stub reads no record.
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "a face's surface points";
+        let Some(id) = self.numbered().and_then(|(_, n)| n.face_id(face)) else { return refused(WHAT) };
+        match self.held.face_surface_points(id, points) {
+            Some(Ok(given)) if given.len() == points.len() => Ok(given),
+            Some(Ok(given)) => Err(KernelError::Failed(format!("{WHAT}: {} gives {} for {} points", self.held.backend(), given.len(), points.len()))),
+            Some(Err(e)) => Err(KernelError::Failed(format!("{WHAT}: {e}"))),
+            None => refused(WHAT),
+        }
     }
 }
 
