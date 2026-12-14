@@ -2423,9 +2423,19 @@ fn homogenize_boundaries<O: ClassObject>(
             };
             let up = (pos == IntervalPosition::Start && param < ivl.min())
                 || (pos == IntervalPosition::End && param < ivl.max());
-            if ivl.mid.point_class() == end.point_class()
-                && ((up && upper == Pc::Unknown) || (!up && lower == Pc::Unknown))
-            {
+            // the source's piece between its boundary and the end it was found at
+            let piece = if up { upper } else { lower };
+            // Not upstream (tangency-labs/solidcore#3700): a piece the source has inside its
+            // object is kept too when its two ends are two points, farther apart than the
+            // larger of their tolerances ("One point or two", docs/booleans.md). The snap
+            // takes the boundary onto the end within the sum of the tolerances, the squeeze
+            // that follows then drops the shortest interval, that piece, and a crossing of a
+            // sliver face 7e-7 long between two of its edges became a point at one end,
+            // while the faces beside it kept their curves' ends at the other: the loop was
+            // left open between them.
+            let two_points = matches!(piece, Pc::Face | Pc::Edge)
+                && found.end_dist_3d.abs() > tol.max(end.obj_zone_tol_3d(k, geometry)?);
+            if ivl.mid.point_class() == end.point_class() && (piece == Pc::Unknown || two_points) {
                 pos = IntervalPosition::Inside;
                 force = true;
             }

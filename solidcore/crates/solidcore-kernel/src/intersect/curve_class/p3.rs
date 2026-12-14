@@ -408,6 +408,49 @@ pub fn curve_is_degenerate(
     }
 }
 
+/// Not upstream (tangency-labs/solidcore#3700): interval `index` lies inside both
+/// classifications' objects (an edge, a face or a region on each side) and its two ends are
+/// two points: farther apart than the larger of the tolerances they are known to (each end's
+/// deviation, zone tolerance and object's zone tolerance, on both sides), the rule of "One
+/// point or two" (`docs/booleans.md`). `cleanup_and_validate` then keeps it though it is
+/// shorter than the intersection tolerance, the sum of the zone tolerances: the proto stage
+/// keeps its two ends apart, so removing it left the curves beside it ending at both points
+/// with nothing between them. A wall triangle of a faceted body whose corner lies 1.4e-5
+/// below a cutting plane is crossed over 7e-7 between two of its edges, past the tolerance of
+/// 5e-7 and short of their sum; the crossing was removed and the loop left open there.
+/// A NaN distance keeps upstream's removal.
+fn contained_between_two_points<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    cc: &CurveClassification<O>,
+    other: &CurveClassification<O>,
+    index: usize,
+    curve: &Curve,
+) -> Result<bool> {
+    let contained = |c: PointClassType| {
+        matches!(
+            c,
+            PointClassType::Edge | PointClassType::Face | PointClassType::Region
+        )
+    };
+    let this = cc.at(index)?;
+    let mate = other.at(index)?;
+    if curve.dim() == 2 || !contained(this.mid.point_class()) || !contained(mate.mid.point_class())
+    {
+        return Ok(false);
+    }
+    let mut reach = 0.0_f64;
+    for pc in [&this.start, &this.end, &mate.start, &mate.end] {
+        reach = reach
+            .max(pc.deviation())
+            .max(pc.src_zone_tol_3d())
+            .max(pc.obj_zone_tol_3d(k, geometry)?);
+    }
+    let start = curve.evaluate_point(k, this.interval.min())?;
+    let end = curve.evaluate_point(k, this.interval.max())?;
+    Ok(start.distance(end) > reach)
+}
+
 // ---- helpers ------------------------------------------------------------------------------
 
 fn unresolved(op: &'static str) -> SolidError {
@@ -1936,7 +1979,9 @@ impl<O: ClassObject> CurveClassification<O> {
                 if coin == Coincident::No && self.size() > 1 {
                     let curve = cc_curve(self, geometry, OP_CLEANUP)?;
                     let ivl = self.at(ii)?.interval;
-                    if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                    if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)?
+                        && !contained_between_two_points(k, geometry, self, other, ii, curve)?
+                    {
                         coin = Coincident::Yes;
                         // Have to set eEndOfCM: doesn't matter except at ends of CC.
                         end_of_cm = if ii == 0 {
