@@ -1417,6 +1417,26 @@ fn a_dimension_role_saves_refuses_a_tolerance_and_reads_in_parentheses() {
     assert_eq!(in_role(DimensionRole::Normal, "80 ±0.1".into()), "80 ±0.1");
 }
 
+/// A role is a drawing-format change, so a release that reads up to format 26 knows a drawing with
+/// one is newer, not damaged. A role this build can't read, in a newer drawing, sets only its
+/// dimension aside: the rest opens, the notice names it, and a save puts it back as it was.
+#[test]
+fn a_newer_dimension_role_is_set_aside_and_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a role is numbered as one format 26 can read");
+    let (d, [linear, length, angle]) = measured();
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["role"] = json!("future_role");
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses an unknown role");
+
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert!(opened.dimension(linear).is_none(), "the dimension with the role is set aside");
+    assert!(opened.dimension(length).is_some() && opened.dimension(angle).is_some(), "the others open");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}
+
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
 /// and enforces validation and unknown-field rules on both lines.
