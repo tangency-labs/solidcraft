@@ -12,6 +12,9 @@
 //! ([`crate::nurbs::srf_deviation::certified_distance`]), which the fit's domain allows directly,
 //! since the fit is on the surface's own domain, its ends the very same numbers.
 //!
+//! A side the surface closes to one point (a pole: its boundary row one point) is that point in
+//! the refit too, exactly.
+//!
 //! [`held_row`] answers whether a boundary row of the surface lies in the space of a refit
 //! along that boundary, and gives it there: the surface raised to the refit's degree and refined
 //! to its knots, exactly ([`elevate_degree`], [`insert_knots`]), when its knots are a part of
@@ -201,7 +204,27 @@ pub fn refit(
         let fit = approx_knots(row, &pv, &knots_v, nv.saturating_sub(1), dv)?;
         net.push(fit.cpts().to_vec());
     }
-    Surface::new(net, du, dv, uk, vk)
+    let mut out = Surface::new(net, du, dv, uk, vk)?;
+    // a side the surface closes to one point (a pole) stays one point: the fit of its constant
+    // samples is that point only to rounding
+    let [u_min, v_min, u_max, v_max] = s.clamped_collapsed_sides(0.0);
+    let (n, m) = (out.n(), out.m());
+    for (pole, at_u, index) in [
+        (u_min, true, 0),
+        (u_max, true, n),
+        (v_min, false, 0),
+        (v_max, false, m),
+    ] {
+        let Some(p) = pole else {
+            continue;
+        };
+        let along = if at_u { m } else { n };
+        for k in 0..=along {
+            let (i, j) = if at_u { (index, k) } else { (k, index) };
+            *out.cpt_mut(i, j)? = CPoint::from_point(p);
+        }
+    }
+    Ok(out)
 }
 
 /// The direction a boundary row along `side` runs in: the u = const sides run along v.
@@ -416,6 +439,25 @@ mod tests {
             "the bend is not bilinear"
         );
         assert!(refit(&s, [3, 3], [100, 100], 1000).is_err());
+    }
+
+    /// A pole (a side whose row is one point) stays one point, exactly, in a refit that moves the
+    /// rest.
+    #[test]
+    fn a_pole_stays_one_point() {
+        let mut s = bent();
+        let apex = s.cpt(0, 0).unwrap();
+        for j in 0..=s.m() {
+            *s.cpt_mut(0, j).unwrap() = apex;
+        }
+        let r = refit(&s, [2, 3], [3, 2], 1 << 20).unwrap();
+        for j in 0..=r.m() {
+            assert_eq!(r.cpt(0, j).unwrap(), apex, "point {j} of the pole row");
+        }
+        assert!(
+            r.cpt(r.n(), 0).unwrap() != r.cpt(r.n(), r.m()).unwrap(),
+            "the far side is no pole"
+        );
     }
 
     /// A cubic boundary is held by a cubic space on knots that contain its own (none here, a

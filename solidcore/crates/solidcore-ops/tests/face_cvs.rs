@@ -993,10 +993,12 @@ fn a_wall_rebuilt_as_a_quadratic_keeps_its_caps_by_following() {
         .filter(|e| e.kind == EdgeKind::Held)
         .count();
     assert_eq!((followed, held), (2, 2), "{report:?}");
-    // the rebuilt rows lie in the caps' planes exactly
+    // the rebuilt rows lie in the caps' planes: z = 0 exactly (sums of zeros), z = 2 to rounding
     let net = face_net(&after, f).unwrap();
     assert!(
-        net.points.iter().all(|p| p[2] == 0.0 || p[2] == 2.0),
+        net.points
+            .iter()
+            .all(|p| p[2] == 0.0 || (p[2] - 2.0).abs() <= 1e-12),
         "{net:?}"
     );
     let (before, made) = (
@@ -1082,4 +1084,112 @@ fn a_dense_sheet_rebuilds_within_its_tolerance() {
         matches!(coarse, Err(EditRefusal::PastTolerance { bound, .. }) if bound > 1e-3),
         "{coarse:?}"
     );
+}
+
+/// A quadratic panel and a straight one sewn along their seam, the straight one going on along
+/// the quadratic's own cross tangent there, so the two meet tangent (G1); with the seam edge.
+fn tangent_panels() -> (Brep, usize) {
+    let a = loft(
+        &[
+            vec![cubic(0.0, [0.0; 4])],
+            vec![cubic(0.5, [0.2, 0.6, 0.6, 0.2])],
+            vec![seam_curve()],
+        ],
+        2,
+        false,
+    )
+    .unwrap();
+    let ra = record(&a);
+    let na = face_net(&ra, 0).unwrap();
+    // the net's lines across (the quadratic direction) and along (the cubic one)
+    let across_u = na.degree[0] == 2;
+    let (n_across, n_along) = if across_u {
+        (na.rows, na.cols)
+    } else {
+        (na.cols, na.rows)
+    };
+    let p = |r: usize, c: usize| {
+        if across_u {
+            at(&na, (r, c))
+        } else {
+            at(&na, (c, r))
+        }
+    };
+    let last = if p(n_across - 1, 0)[1] == 1.0 {
+        n_across - 1
+    } else {
+        0
+    };
+    let prev = if last == 0 { 1 } else { last - 1 };
+    let mut on: Vec<[f64; 4]> = (0..n_along)
+        .map(|c| {
+            let (s, q) = (p(last, c), p(prev, c));
+            [2.0 * s[0] - q[0], 2.0 * s[1] - q[1], 2.0 * s[2] - q[2], 1.0]
+        })
+        .collect();
+    if on.first().unwrap()[0] > on.last().unwrap()[0] {
+        on.reverse();
+    }
+    let b = loft(
+        &[
+            vec![seam_curve()],
+            vec![Curve3::Nurbs {
+                degree: 3,
+                points: on,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            }],
+        ],
+        1,
+        false,
+    )
+    .unwrap();
+    let sewn = sew(&[&a, &b], 1e-6).unwrap();
+    let r = record(&sewn.body);
+    let shared: Vec<usize> = (0..r.edges.len())
+        .filter(|&e| r.edges[e].uses.len() == 2)
+        .collect();
+    let [seam] = shared[..] else {
+        panic!("one shared edge: {shared:?}")
+    };
+    (r, seam)
+}
+
+/// The quadratic panel rebuilt straight across keeps its seam (held: the cubic is in the new
+/// space along it) but no longer meets its neighbour tangent: refused with `keep`, naming the
+/// seam and the angle it opened; made when only G0 is asked.
+#[test]
+fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
+    let (r, seam) = tangent_panels();
+    let quadratic = (0..2)
+        .find(|&f| face_net(&r, f).unwrap().degree.contains(&2))
+        .unwrap();
+    let asked = rebuild_as(&r, quadratic, |n| {
+        let across = usize::from(n.degree[0] != 2);
+        let mut degree = n.degree;
+        degree[across] = 1;
+        (degree, [1, 1])
+    });
+    let kept = EditLimits {
+        tolerance: 1.0,
+        keep: keep(),
+    };
+    let refused = edit_faces(&r, &[asked], &kept);
+    assert!(
+        matches!(
+            refused,
+            Err(EditRefusal::ContinuityLost { edge, before, after, angle_after_deg, .. })
+                if edge == seam && before >= 1 && after < Some(before) && angle_after_deg > 1.0
+        ),
+        "{refused:?}"
+    );
+    let g0 = EditLimits {
+        tolerance: 1.0,
+        keep: None,
+    };
+    let (after, report) = edit_faces(&r, &[asked], &g0).unwrap();
+    assert!(
+        kinds(&report).contains(&(seam, EdgeKind::Held)),
+        "{report:?}"
+    );
+    Body::from_record(&after, false).unwrap();
 }

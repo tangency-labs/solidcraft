@@ -251,8 +251,9 @@ enum Meets {
 /// # Errors
 /// [`EditRefusal`]: arguments (no faces, a face twice, a degree of 0 or past the record's most,
 /// no spans, past 4096 control points, a tolerance not finite or negative) and sample budgets
-/// before anything is read; then each face's net, each edge's kind, each bound and the
-/// continuity kept, in that order.
+/// before anything is read; then each face's net (all of them before any fit), each edge's kind
+/// (a held or followed edge decided before any bound, since no tolerance makes it so), each
+/// bound and the continuity kept, in that order.
 pub fn edit_faces(
     body: &Brep,
     edits: &[FaceRebuild],
@@ -260,8 +261,16 @@ pub fn edit_faces(
 ) -> Result<(Brep, EditReport), EditRefusal> {
     check(edits, limits)?;
     let mut picked: BTreeMap<usize, Picked> = BTreeMap::new();
+    // every net read before any is fitted, so a face the edit cannot take costs no fit
     for asked in edits {
-        picked.insert(asked.face, read_and_fit(body, *asked)?);
+        picked.insert(asked.face, read(body, asked.face)?);
+    }
+    for asked in edits {
+        let p = picked.get_mut(&asked.face).ok_or(Error::Argument)?;
+        let original = &p.original;
+        p.fit = run(CALL, |_| {
+            refit(original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
+        })??;
     }
     // each edge's kind, and the rows it sets
     let mut kinds: BTreeMap<usize, EdgeKind> = BTreeMap::new();
@@ -387,17 +396,6 @@ pub fn edit_faces(
         let p = picked.get_mut(f).ok_or(Error::Argument)?;
         set_row(&mut p.fit, *side, row).map_err(status)?;
     }
-    // each face certified as it now is
-    for (&f, p) in &mut picked {
-        let (original, fit) = (&p.original, &p.fit);
-        let bound = run(CALL, |_| {
-            certified_distance(original, fit).map(Ok::<f64, Error>)
-        })??;
-        if bound.is_nan() || bound > limits.tolerance {
-            return Err(EditRefusal::PastTolerance { face: f, bound });
-        }
-        p.bound = bound;
-    }
     // each face's one-face sheet, its edges the refit's boundary curves
     let mut sheets: BTreeMap<usize, Brep> = BTreeMap::new();
     for (&f, p) in &picked {
@@ -414,6 +412,17 @@ pub fn edit_faces(
             });
         }
         kinds.insert(e, EdgeKind::Followed);
+    }
+    // each face certified as it now is
+    for (&f, p) in &mut picked {
+        let (original, fit) = (&p.original, &p.fit);
+        let bound = run(CALL, |_| {
+            certified_distance(original, fit).map(Ok::<f64, Error>)
+        })??;
+        if bound.is_nan() || bound > limits.tolerance {
+            return Err(EditRefusal::PastTolerance { face: f, bound });
+        }
+        p.bound = bound;
     }
     // the continuity before
     let two_faced: Vec<usize> = kinds
@@ -548,10 +557,9 @@ fn check(edits: &[FaceRebuild], limits: &EditLimits) -> Result<(), EditRefusal> 
     Ok(())
 }
 
-/// Face `asked.face` of `body` read ([`face_spline`]: a B-spline face of its own, untrimmed,
-/// clamped, not rational) and refitted by the kernel.
-fn read_and_fit(body: &Brep, asked: FaceRebuild) -> Result<Picked, EditRefusal> {
-    let face = asked.face;
+/// Face `face` of `body` read ([`face_spline`]: a B-spline face of its own, untrimmed, clamped,
+/// not rational), its fit for now the surface itself.
+fn read(body: &Brep, face: usize) -> Result<Picked, EditRefusal> {
     let (read, original) = face_spline(body, face, REBUILD_MAX_SAMPLES)
         .map_err(|why| EditRefusal::Net { face, why })?;
     if read.rational {
@@ -568,16 +576,13 @@ fn read_and_fit(body: &Brep, asked: FaceRebuild) -> Result<Picked, EditRefusal> 
             Ok((e, side, rises(&u.pcurve, side)))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let fit = run(CALL, |_| {
-        refit(&original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
-    })??;
     Ok(Picked {
         before: NetShape {
             degree: read.net.degree,
             count: [read.net.rows, read.net.cols],
         },
+        fit: original.clone(),
         original,
-        fit,
         uses,
         bound: 0.0,
     })
