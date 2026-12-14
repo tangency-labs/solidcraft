@@ -5817,8 +5817,11 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
             && !readout.is_some_and(|r| r.contains(p))
             // And the agent's chip with its Stop button, where it was drawn last frame (#29997
             // review).
-            && !(app.agent_computing().is_some()
-                && ui.ctx().data(|d| d.get_temp::<Rect>(agent_chip_rect_id(ui.ctx().viewport_id()))).is_some_and(|r| r.contains(p)))
+            && !(app.agent_computing().is_some() && {
+                // the id is read before the data lock: `viewport_id` locks the context too
+                let id = agent_chip_rect_id(ui.ctx().viewport_id());
+                ui.ctx().data(|d| d.get_temp::<Rect>(id)).is_some_and(|r| r.contains(p))
+            })
     })
 }
 
@@ -13834,7 +13837,10 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
         let pos = r.min;
         crate::scenario::publish_rect("agent:chip", r);
         // For the batched press gate, which runs before the chip is drawn.
-        ui.ctx().data_mut(|d| d.insert_temp(agent_chip_rect_id(ui.ctx().viewport_id()), r));
+        // The id is read before the data lock: `viewport_id` locks the context too, and inside
+        // `data_mut` it waited on the write lock forever whenever the agent was computing.
+        let id = agent_chip_rect_id(ui.ctx().viewport_id());
+        ui.ctx().data_mut(|d| d.insert_temp(id, r));
         painter.rect_filled(r, t.radius_sm, t.overlay);
         painter.rect_stroke(r, t.radius_sm, Stroke::new(1.0, solidcraft_look::pointer::agent()), egui::StrokeKind::Inside);
         egui::Spinner::new()
