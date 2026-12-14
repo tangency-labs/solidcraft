@@ -4039,7 +4039,7 @@ fn folder_label(folder: &str) -> &'static str {
 /// the item still isn't drawn (#31170).
 pub(crate) fn hidden_by_folder(app: &SolveApp, key: &str) -> String {
     let last = key.rsplit_once('/').map_or(key, |(_, last)| last);
-    let group = last.strip_prefix('g').and_then(|id| id.parse().ok()).and_then(|id| find_group(app, id));
+    let group = last.strip_prefix('g').and_then(|id| id.parse::<u64>().ok()).and_then(|id| find_group(app, ObjectId::numbered(id)));
     let folder = group.map_or_else(|| solidcraft_ui_text::tr_label(folder_label(last)), |g| g.name.as_str());
     tr!("browser.hidden_by_folder", folder = folder)
 }
