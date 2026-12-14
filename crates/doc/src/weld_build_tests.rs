@@ -630,6 +630,31 @@ fn fillets_in_lengths_on_both_sides_or_round_a_rod_are_laid_in_passes() {
     }
 }
 
+/// An 8 x 20 foot from z 8 to 40, its upright edges rounded to `r` (0: sharp); the corner at
+/// +x +y turns about (4 − r, 10 − r).
+fn rounded_box(r: f64) -> Body {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    use std::f64::consts::FRAC_PI_2;
+    if r == 0.0 {
+        return block([-4.0, -10.0, 8.0], [4.0, 10.0, 40.0]);
+    }
+    let (hx, hy) = (4.0 - r, 10.0 - r);
+    let centres = [[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy]];
+    let mut segs = Vec::new();
+    for (k, c) in centres.iter().enumerate() {
+        let start = k as f64 * FRAC_PI_2;
+        let arc = Seg2::Arc { center: Vec2::new(c[0], c[1]), radius: r, start, sweep: FRAC_PI_2 };
+        let next = centres[(k + 1) % 4];
+        // the side from this arc's end to the next arc's start
+        let t = start + FRAC_PI_2;
+        let a = Vec2::new(c[0] + r * t.cos(), c[1] + r * t.sin());
+        let b = Vec2::new(next[0] + r * t.cos(), next[1] + r * t.sin());
+        segs.extend([arc, Seg2::Line { a, b }]);
+    }
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 8.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 32.0).unwrap()
+}
+
 /// pg2 group 5c: a fillet all around a block, and all around a box of rounded corners (radius 3),
 /// standing on a plate, its corners wrapped: each pass swept round the foot's loop, not drawn
 /// whole. Legs 12 pass GMAW's single-pass fillet of 10 in PB (AWS D1.1:2025 Table 5.3): laid
@@ -637,30 +662,8 @@ fn fillets_in_lengths_on_both_sides_or_round_a_rod_are_laid_in_passes() {
 /// round, and they move with the parts turned by an odd angle and read back.
 #[test]
 fn a_fillet_all_around_a_foot_with_its_corners_wrapped_is_laid_in_passes() {
-    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-    use std::f64::consts::FRAC_PI_2;
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
-    // an 8 x 20 foot from z 8 to 40, its upright edges rounded to `r` (0: sharp)
-    let standing = |r: f64| {
-        if r == 0.0 {
-            return block([-4.0, -10.0, 8.0], [4.0, 10.0, 40.0]);
-        }
-        let (hx, hy) = (4.0 - r, 10.0 - r);
-        let centres = [[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy]];
-        let mut segs = Vec::new();
-        for (k, c) in centres.iter().enumerate() {
-            let start = k as f64 * FRAC_PI_2;
-            let arc = Seg2::Arc { center: Vec2::new(c[0], c[1]), radius: r, start, sweep: FRAC_PI_2 };
-            let next = centres[(k + 1) % 4];
-            // the side from this arc's end to the next arc's start
-            let t = start + FRAC_PI_2;
-            let a = Vec2::new(c[0] + r * t.cos(), c[1] + r * t.sin());
-            let b = Vec2::new(next[0] + r * t.cos(), next[1] + r * t.sin());
-            segs.extend([arc, Seg2::Line { a, b }]);
-        }
-        let plane = Plane { origin: Vec3::new(0.0, 0.0, 8.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
-        solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 32.0).unwrap()
-    };
+    let standing = rounded_box;
     for r in [0.0, 3.0] {
         let what = if r == 0.0 { "a block" } else { "rounded corners" };
         let build = |there: bool, process: Option<&str>| {
@@ -698,6 +701,61 @@ fn a_fillet_all_around_a_foot_with_its_corners_wrapped_is_laid_in_passes() {
         assert_eq!(passes.bodies.len(), 3, "{what} read back: {:?}", passes.notices);
         let (got, want) = (volume(&passes.bodies), volume(&bead.bodies));
         assert!((got - want).abs() <= 1e-4 * want, "{what} read back: passes {got}, bead {want}");
+    }
+}
+
+/// pg2 group 5c: a fillet along one rounded corner of a box standing on a plate (radius 3, an
+/// open curved run), alone and with the side next to it: the corner's bead laid in passes swept
+/// round the corner (the side's straight), not drawn whole. Legs 12 pass GMAW's single-pass
+/// fillet of 10 in PB (AWS D1.1:2025 Table 5.3): each bead laid 1, 2; the passes add up to the
+/// beads, each of the corner's runs from the side's end (y 7) round to the end's (x 1), and they
+/// move with the parts turned by an odd angle and read back.
+#[test]
+fn a_fillet_along_an_open_curved_run_is_laid_in_passes_swept_along_it() {
+    let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let build = |there: bool, side: bool, process: Option<&str>| {
+        let [web, base] = placed([rounded_box(3.0), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], there);
+        // half way round the corner about (1, 7)
+        let corner = web.face_hits_by_ray(at([1.0 + 30.0 * c, 7.0 + 30.0 * c, 20.0], there), dir([-c, -c, 0.0], there)).unwrap()[0];
+        let mut line = vec![face("web", corner.face, corner.point)];
+        if side {
+            let w = at([4.0, 0.0, 20.0], there);
+            line.push(face("web", face_at(&web, dir([1.0, 0.0, 0.0], there), w), w));
+        }
+        let b = at([25.0, 30.0, 8.0], there);
+        line.push(face("base", face_at(&base, dir(UP, there), b), b));
+        let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| {
+            (s.face, s.size_by_leg, s.process) = ("flat".into(), true, process.map(Into::into));
+        });
+        build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    for side in [false, true] {
+        let (what, beads) = if side { ("corner and side", 2) } else { ("corner", 1) };
+        let whole = build(false, side, None);
+        assert_eq!(whole.bodies.len(), beads, "{what}: {:?}", whole.notices);
+        let laid = build(false, side, Some("135"));
+        assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{what}: {:?}", laid.notices);
+        assert!(laid.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{what}: {:?}", laid.notices);
+        assert_eq!(laid.bodies.len(), 3 * beads, "{what}");
+        let (got, want) = (volume(&laid.bodies), volume(&whole.bodies));
+        assert!((got - want).abs() <= 1e-4 * want, "{what}: passes {got}, bead {want}");
+        // the corner's passes, each round it from the plane y 7 to the plane x 1
+        let round: Vec<_> = laid.bodies.iter().map(|p| p.exact_bounds().unwrap()).filter(|bb| bb.min.y > 0.0).collect();
+        assert_eq!(round.len(), 3, "{what}: {round:?}");
+        for bb in &round {
+            assert!((bb.min.x - 1.0).abs() < 1e-6 && (bb.min.y - 7.0).abs() < 1e-6 && bb.max.x > 4.0 && bb.max.y > 10.0, "{what}: {bb:?}");
+        }
+        // turned and read back: as here; where the bead read back is built smaller (the bead
+        // builder's, as all around a rounded box), the passes held to that bead
+        let (bead, passes) = (build(true, side, None), build(true, side, Some("135")));
+        assert_eq!(passes.bodies.len(), 3 * beads, "{what} read back: {:?}", passes.notices);
+        if bead.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. })) {
+            let (got, want) = (volume(&passes.bodies), volume(&bead.bodies));
+            assert!((got - want).abs() <= 1e-4 * want, "{what} read back: passes {got}, bead {want}");
+        } else {
+            same_moved(&laid.bodies, &passes.bodies, what);
+        }
     }
 }
 

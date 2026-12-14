@@ -23,7 +23,8 @@
 //! The passes are laid out in the weld's section, a plane square to the weld, with planar
 //! booleans, and each pass's section is made a body once: extruded along a straight weld, turned
 //! a whole turn for a ring round a tube or a stud, swept round a foot's loop for a weld all
-//! around with its corners wrapped ([`Section`]). Laid out as 3D bodies cut with 3D booleans, six
+//! around with its corners wrapped, or along an open run of a foot's edges (one curved edge, or
+//! edges meeting tangent) ([`Section`]). Laid out as 3D bodies cut with 3D booleans, six
 //! passes took 2.9 s in a test build (pg2 group 5b, task 1). A straight weld with tapered ends
 //! is laid out in its middle's section, each pass then cut to the weld; with rounded ends that
 //! cut is refused by the kernel's boolean, and the weld is drawn whole.
@@ -38,8 +39,9 @@
 //!
 //! # Not covered
 //!
-//! A weld along any other curved joint (an open curved run), or one whose section changes along
-//! it other than at its ends, is drawn whole.
+//! A weld along any other curved joint (an open run with tapered or rounded ends, on the other
+//! side, in lengths, round an inside curve or a sharp corner), or one whose section changes along
+//! it other than at a straight weld's ends, is drawn whole.
 
 use std::f64::consts::{SQRT_2, TAU};
 
@@ -324,6 +326,14 @@ impl Section {
             return bad("a swept weld with no section at its root");
         }
         Ok(Self { plane, regions, run: Run::Swept { path } })
+    }
+
+    /// This section laid in `plane` instead, its regions as they are in their own coordinates:
+    /// read inside a swept weld whose section is the same all along, and laid where its path
+    /// starts.
+    #[must_use]
+    pub fn placed(self, plane: Plane) -> Self {
+        Self { plane, ..self }
     }
 
     /// The section of `weld`, a ring round the axis through `origin` along `axis` (coordinates
