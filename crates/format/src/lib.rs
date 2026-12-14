@@ -160,9 +160,14 @@ impl<E> Family<'_, E> {
     }
 
     /// The version in one of this family's format tags; `None` for any other tag, another
-    /// family's included.
+    /// family's included. The number is ASCII digits only: `u32`'s parser alone would take a
+    /// leading `+`.
     pub fn version_of(&self, s: &str) -> Option<u32> {
-        s.strip_prefix(self.prefix).or_else(|| self.legacy_prefix.and_then(|p| s.strip_prefix(p)))?.parse().ok()
+        let digits = s.strip_prefix(self.prefix).or_else(|| self.legacy_prefix.and_then(|p| s.strip_prefix(p)))?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
     }
 
     /// The change a name a file of format `version` lists stands for: its alias's, or itself.

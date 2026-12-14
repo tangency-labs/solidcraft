@@ -88,6 +88,10 @@ fn tags_and_numbers() {
     assert_eq!(FAMILY.version_of("app/4"), Some(4));
     assert_eq!(FAMILY.version_of("old/3"), Some(3), "the legacy tag is read");
     assert_eq!(FAMILY.version_of("other/3"), None);
+    // A number is digits only: a sign or a space would be a damaged tag, not a format.
+    for tag in ["app/+4", "app/ 4", "app/4 ", "old/+3", "app/+0006"] {
+        assert_eq!(FAMILY.version_of(tag), None, "{tag:?}");
+    }
     assert_eq!(FAMILY.pending_names(), vec!["d".to_string(), "e".to_string()]);
 }
 
