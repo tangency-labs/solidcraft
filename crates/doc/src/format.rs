@@ -1164,6 +1164,10 @@ fn finish_decode(
         d.features.iter().map(|f| f.id).chain(d.components.iter().map(|c| c.id)).chain(d.occurrences.iter().map(|o| o.id)).max().unwrap_or(0);
     let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("damaged design: the id space is exhausted".into()))?;
     d.next_id = d.next_id.max(floor).max(1);
+    // Repair saved user parameter groups before they contribute to `next_item_id`, so bogus or
+    // exhausted group ids (such as `u64::MAX` / `u64::MAX - 1`) are dropped with a warning while
+    // valid group ids still raise the shared counter floor before `normalise` allocates new ids.
+    d.validate_user_parameter_groups();
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;

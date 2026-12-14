@@ -7020,7 +7020,11 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_params: Vec<crate::text_params::TextParam>,
     /// Named user parameter groups and their members. Expressions do not read this section.
-    #[serde(default, skip_serializing_if = "crate::params::UserParameterGroups::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::params::UserParameterGroups::is_empty",
+        deserialize_with = "crate::params::deserialize_user_parameter_groups"
+    )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
     #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
@@ -7585,6 +7589,30 @@ impl Document {
             .unwrap_or(0);
         let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(self.next_id.max(floor).max(1))
+    }
+
+    /// Whether `id` is already held by any feature, component, occurrence or auxiliary item.
+    pub(crate) fn item_id_used(&self, id: u64) -> bool {
+        let a = &self.assembly;
+        self.features.iter().any(|f| f.id == id)
+            || self.components.iter().any(|c| c.id == id)
+            || self.occurrences.iter().any(|o| o.id == id)
+            || self.browser_groups.iter().any(|g| g.id == id)
+            || self.timeline_groups.iter().any(|g| g.id == id)
+            || self.user_parameter_groups.groups().iter().any(|g| g.id == id)
+            || self.canvases.iter().any(|c| c.id == id)
+            || self.point_clouds.iter().any(|c| c.id == id)
+            || self.notes.iter().any(|n| n.id == id)
+            || self.annotations.ids().any(|x| x == id)
+            || self.welds.iter().any(|w| w.id == id)
+            || self.bend_notes.iter().any(|n| n.id == id)
+            || a.joints.iter().any(|j| j.id == id)
+            || a.contact_sets.iter().any(|c| c.id == id)
+            || a.studies.iter().any(|s| s.id == id)
+            || a.exploded.iter().any(|v| v.id == id)
+            || a.rigid_groups.iter().any(|g| g.id == id)
+            || self.cable_routes.iter().any(|r| r.id == id)
+            || self.configs.rows.iter().any(|r| r.id == id)
     }
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
@@ -8663,7 +8691,6 @@ impl Document {
         }
         let mut d = crate::format::read(s)?;
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
-        d.validate_user_parameter_groups();
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }

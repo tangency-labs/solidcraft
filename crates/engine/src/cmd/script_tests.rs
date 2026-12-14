@@ -124,6 +124,46 @@ fn parameter_group_namespaces_precede_the_parameters_that_drive_a_sketch() {
 }
 
 #[test]
+fn namespaces_added_after_features_and_empty_namespaces_export_cleanly() {
+    // 1. Box created first (id 1), then empty namespace added afterward: export omits unused
+    //    empty namespace instead of failing on sim_next == 1.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    run(&mut s, "parameters.group.create", json!({"name": "unused", "namespace": true}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(omitted.contains(&"user parameter groups"), "{omitted:?}");
+    let mut t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    same(&mut s, &mut t);
+
+    // 2. Box created first (id 1), then namespace + nested subgroup + parameter added afterward
+    //    and used by a second box: recorded feature IDs are preserved and replay matches.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.add", json!({"name": "servo.mount.span", "expression": "12 mm"}));
+    run(&mut s, "solid.box", json!({"length": "servo.mount.span", "width": 8, "height": 6, "corner": [30, 0, 0]}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+
+    // 3. Dimensioned part created first (ids 1, 2), then namespace created afterward (id 3) and
+    //    the earlier sketch's parameter renamed into the namespace: namespace precedes the
+    //    parameter with a non-colliding replay id and feature ids 1, 2 are preserved.
+    let mut s = Session::default();
+    plate(&mut s);
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.rename", json!({"name": "w", "new_name": "servo.mount.width"}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
 fn a_dimensioned_part_replays_into_the_same_design() {
     let mut s = Session::default();
     plate(&mut s);

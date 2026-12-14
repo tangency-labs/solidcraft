@@ -731,7 +731,7 @@ fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.group.create";
     let input: ParamGroupCreate = group_input(cmd, p)?;
     let inherited = input.parent.map(|id| s.doc.user_parameter_groups.group(id)).transpose()?.is_some_and(|g| g.namespace);
-    let group = s.doc_mut().create_parameter_group(&input.name, input.parent, input.namespace.unwrap_or(inherited))?;
+    let group = s.doc_mut().create_parameter_group_with_id(&input.name, input.parent, input.namespace.unwrap_or(inherited), input.id)?;
     reply(cmd, ParamGroupSaved { group: ParameterGroup::from(&group) })
 }
 

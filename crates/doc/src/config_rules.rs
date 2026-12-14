@@ -480,15 +480,26 @@ impl ConfigRule {
         references
     }
     /// Rename parameter `old` to `new`, renaming it in expressions with `rename`
-    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them).
-    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) {
+    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them), and
+    /// refusing any rewritten expression that exceeds the 4,096-byte saved-rule limit.
+    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<()> {
+        let mut err = None;
         self.visit_parameters(&mut |text, expression| {
+            if err.is_some() {
+                return;
+            }
             if expression {
-                *text = rename(text, old, new);
+                let rewritten = rename(text, old, new);
+                if rewritten != *text && rewritten.len() > 4096 {
+                    err = Some(invalid("expression is empty or too long"));
+                    return;
+                }
+                *text = rewritten;
             } else if text == old {
                 *text = new.to_string();
             }
         });
+        err.map_or(Ok(()), Err)
     }
     pub(super) fn clone_for_targets(&self, maps: &super::ConfigCloneMaps) -> Option<Self> {
         let mapped = match &self.effect {

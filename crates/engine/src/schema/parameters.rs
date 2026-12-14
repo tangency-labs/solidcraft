@@ -803,6 +803,9 @@ pub struct ParamGroupCreate {
     pub parent: Option<u64>,
     /// Explicitly create a root namespace for qualified user names.
     pub namespace: Option<bool>,
+    /// Optional explicit group ID for script replay; omitted for normal creation.
+    #[serde(default)]
+    pub id: Option<u64>,
 }
 
 fn parent_change<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
@@ -827,14 +830,17 @@ pub struct ParamGroupDelete {
     pub group: u64,
 }
 
+fn assign_group_schema(schema: &mut Schema) {
+    require(schema, "group");
+}
+
 /// Move a parameter into a group. An explicit null removes its assignment.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = assign_group_schema)]
 pub struct ParamGroupAssign {
     #[serde(deserialize_with = "param_name")]
     pub name: String,
     #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(required)]
     pub group: Option<u64>,
 }
 

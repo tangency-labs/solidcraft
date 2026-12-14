@@ -474,7 +474,7 @@ impl Document {
                 (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
                 (Some(_), _) => self.text_value_with(lookup, n, vals, reads),
                 (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
-                (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
+                (None, None) if self.has_parameter(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
                 (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
             },
             &number,

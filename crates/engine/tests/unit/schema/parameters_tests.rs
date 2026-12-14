@@ -578,7 +578,13 @@ fn parameter_group_completion_is_opt_in_and_scoped() {
 
 #[test]
 fn parameter_group_commands_reply_with_their_schemas() {
-    use super::{ParamGroupAssigned, ParamGroupDeleted, ParamGroupSaved};
+    use super::{ParamGroupAssign, ParamGroupAssigned, ParamGroupDeleted, ParamGroupSaved};
+
+    let assign_input = input_schema_for::<ParamGroupAssign>();
+    let assign_v = assign_input.as_value();
+    assert!(conforms(assign_v, assign_v, &json!({"name": "span", "group": 1})), "integer group must conform: {assign_v}");
+    assert!(conforms(assign_v, assign_v, &json!({"name": "span", "group": null})), "explicit null group must conform: {assign_v}");
+    assert!(!conforms(assign_v, assign_v, &json!({"name": "span"})), "missing group must be rejected: {assign_v}");
 
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|why| panic!("{id} {p}: {why}"));
