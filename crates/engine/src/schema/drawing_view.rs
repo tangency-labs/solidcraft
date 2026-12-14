@@ -957,6 +957,9 @@ pub struct InspectResult {
     /// Its manual centre lines, in id order; absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub centre_lines: Vec<String>,
+    /// Its pitch circles, in id order; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub centre_circles: Vec<String>,
     /// What the person named it, when they have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
