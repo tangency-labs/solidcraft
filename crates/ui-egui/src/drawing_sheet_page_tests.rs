@@ -729,8 +729,12 @@ fn the_sheet_menu_moves_a_view_to_another_sheet_in_one_undo_step() {
     h.frames(3);
     let rows = crate::context_menu::describe(&h.app)["items"].as_array().cloned().unwrap_or_default();
     let labels: Vec<&str> = rows.iter().filter_map(|row| row["label"].as_str()).collect();
-    assert_eq!(&labels[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{labels:?}");
-    let sheets: Vec<&str> = rows[3]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
+    assert_eq!(
+        &labels[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{labels:?}"
+    );
+    let sheets: Vec<&str> = rows[4]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
     assert_eq!(sheets, ["Sheet 1", "Detail"], "a row per sheet");
     let undo = h.app.session.undo.len();
     // Move's flyout is listed before Copy's, so its Detail is the one picked.
