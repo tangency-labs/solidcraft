@@ -63,13 +63,21 @@ fn push(frame: &mut PointerFrame, mut event: PointerEvent) {
     if event.phase == Phase::Move && event.sample.sanitized().is_some() {
         let last = frame.events.iter().rposition(|e| e.source == event.source && e.id == event.id);
         let joined = last.filter(|&i| frame.events.get(i).is_some_and(|e| e.phase == Phase::Move && e.buttons == event.buttons));
-        let mut samples = match joined {
-            Some(i) => frame.events.remove(i).coalesced,
-            None => Vec::new(),
+        let Some((i, old)) = joined.and_then(|i| Some((i, frame.events.get_mut(i)?))) else {
+            event.coalesced = vec![event.sample];
+            frame.push(event);
+            return;
         };
+        let mut samples = std::mem::take(&mut old.coalesced);
         samples.push(event.sample);
         samples.drain(..samples.len().saturating_sub(MAX_SAMPLES));
         event.coalesced = samples;
+        // The joined move takes the old one's room, so a frame full of state events keeps it.
+        if let Some(event) = event.sanitized() {
+            frame.events.remove(i);
+            frame.events.push(event);
+        }
+        return;
     }
     frame.push(event);
 }
@@ -154,6 +162,7 @@ impl WinitPointers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_ui_egui::input_sources::MAX_EVENTS;
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Touch};
 
@@ -230,6 +239,18 @@ mod tests {
         assert_eq!(f.events.len(), 1);
         assert_eq!(f.events[0].coalesced.len(), MAX_SAMPLES);
         assert_eq!(f.events[0].coalesced.last().map(|s| s.pos.x), Some((MAX_SAMPLES + 9) as f32));
+
+        // A frame already full of downs and ups still takes the joined move: it takes the old one's room.
+        p.note(&moved(1.0), 1.0);
+        for _ in 0..MAX_EVENTS {
+            p.note(&touch(1, TouchPhase::Started, 10.0, None), 1.0);
+            p.note(&touch(1, TouchPhase::Ended, 10.0, None), 1.0);
+        }
+        p.note(&moved(2.0), 1.0);
+        let f = p.take();
+        assert!(f.events.len() >= MAX_EVENTS);
+        let mouse: Vec<_> = f.events.iter().filter(|e| e.source == Source::Mouse).map(|e| e.coalesced.len()).collect();
+        assert_eq!(mouse, vec![2]);
     }
 
     /// Unusable scales and positions are dropped; losing the focus loses every contact.
