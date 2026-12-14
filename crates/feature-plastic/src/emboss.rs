@@ -45,7 +45,7 @@ const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is 
 /// only as boxes round such curves, and a profile reaches one.
 const REACHES_CURVED_CUT: &str =
     "a profile reaches a curved cut on the wall that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)";
-const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
+const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
 /// The start of every refusal of an emboss onto a picked face ([`refuse`]).
 const REFUSED: &str = "emboss: ";
 /// A refusal of an emboss onto a picked face.
@@ -53,7 +53,7 @@ fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("{REFUSED}{s}"))
 }
 /// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
-/// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+/// the sketch is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
 #[must_use]
 pub fn refused_by_picked_face(error: &str) -> bool {
     error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
@@ -820,6 +820,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         } else {
                             "profile crosses a cylinder seam or endcap boundary"
                         }));
+                    }
+                    // Past a seam, on the plane's own outline: a cut may have notched it.
+                    if flats.iter().any(|f| !f.holds(*s, tol, &mut 256)) {
+                        return Err(fail("profile crosses an edge of a plane tangent to the cylindrical face"));
                     }
                 }
             }
@@ -3325,6 +3329,37 @@ mod tests {
         }
     }
 
+    /// A cut that notches the tangent plane (#21423's case table): the wrap carries on onto the
+    /// plane where its material is, as on a plane without the notch, and a profile reaching into
+    /// the notch is refused.
+    #[test]
+    fn a_wrap_carries_on_onto_a_tangent_plane_a_cut_has_notched() {
+        let seam = 5. * std::f64::consts::PI;
+        let body = round_ended(15.);
+        let notch = |x0: f64, z0: f64| {
+            let tool = solidcraft_kernel::box_solid(Vec3::new(x0, -11., z0), Vec3::new(x0 + 2., -9., 21.)).unwrap();
+            solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        // From 12 to 20 along the wall, heights 7 to 13: on the plane y = -10, x 0 to 20 - 5π.
+        let rect =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(12., -3.), Vec2::new(20., -3.), Vec2::new(20., 3.), Vec2::new(12., 3.)]), holes: vec![] };
+        // The notch at the plane's top edge, clear of the profile.
+        let notched = notch(10., 17.);
+        let before = volume(&notched);
+        for depth in [0.5, -0.5] {
+            let result = emboss_cylinder(&notched, &on_round_end(), std::slice::from_ref(&rect), depth).unwrap();
+            assert_eq!(result.shell_count(), 1);
+            assert!(result.validity().is_empty());
+            let rr: f64 = 10. + depth;
+            let want = depth.signum() * (seam - 12.) * 6. * (rr * rr - 100.).abs() / 20. + depth * (20. - seam) * 6.;
+            let change = volume(&result) - before;
+            assert!((change - want).abs() < 1e-6, "depth {depth}: {change} vs {want}");
+        }
+        // The notch down to height 12, over the profile's part on the plane.
+        let e = emboss_cylinder(&notch(2., 12.), &on_round_end(), std::slice::from_ref(&rect), 0.5).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("an edge of a plane tangent"), "{e}");
+    }
+
     #[test]
     fn the_wrap_onto_a_plane_stops_at_its_end_and_takes_a_chamfered_edge() {
         let seam = 5. * std::f64::consts::PI;
@@ -3710,9 +3745,14 @@ mod tests {
         // face) is refused, not cut short at the edge.
         let over =
             Region2 { outer: Loop2::polygon(&[Vec2::new(15., -5.), Vec2::new(25., -5.), Vec2::new(25., 5.), Vec2::new(15., 5.)]), holes: vec![] };
+        let under =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(-25., -5.), Vec2::new(-15., -5.), Vec2::new(-15., 5.), Vec2::new(-25., 5.)]), holes: vec![] };
+        let refusal = "invalid input: emboss: the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
         for depth in [2., -2.] {
             let e = emboss_project_face(&block, top, at, &sketch, &[square(5.), over.clone()], depth).unwrap_err();
-            assert!(e.to_string().contains("profile 2 of 2 lies off it"), "{e}");
+            assert_eq!(e.to_string(), format!("{refusal} (profile 2 of 2 lies off it)"));
+            let e = emboss_project_face(&block, top, at, &sketch, &[over.clone(), under.clone()], depth).unwrap_err();
+            assert_eq!(e.to_string(), format!("{refusal} (profiles 1 and 2 of 2 lie off it)"));
         }
     }
 
