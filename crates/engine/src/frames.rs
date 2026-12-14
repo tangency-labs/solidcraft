@@ -26,6 +26,10 @@ enum K {
     /// A list of picks on the body `tool.body` names, not `body`: Split Body's other tool faces
     /// lie on its tool, and `body` is what it cuts (#9305).
     ToolPicks,
+    /// A trim's tool face `{body, point}` or curves `{sketch, curves, direction}`, which the trim
+    /// reads in its own component's frame: the point into the active component's frame, a
+    /// direction `[x, y, z]` turned with it (one given by name stays).
+    ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
     /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
@@ -80,6 +84,11 @@ enum K {
     /// frame (a cylinder's or a cone's reference edges): into the active component's frame,
     /// whichever body is under them, as the feature's `base` and `axis` go.
     ActivePicks,
+    /// Points on bodies that the feature reads in the world and the active component's frame
+    /// takes in whole afterwards (a sweep's or a pipe's `path_edges`): only a pick on a part
+    /// whose move is not captured goes from where the part is shown to where the design has it
+    /// ([`pending_pick_frame`]).
+    PendingPicks,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -142,7 +151,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
-        "solid.sweep" => &[("face", Pick), ("face_body", Body)],
+        "solid.sweep" => &[("face", Pick), ("face_body", Body), ("path_edges", PendingPicks)],
+        // These keep the rest of their geometry in the world for `to_active_frame`.
+        "solid.pipe" | "surface.sweep" => &[("path_edges", PendingPicks)],
         // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
         "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
@@ -164,8 +175,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
-        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
-        "solid.scale" => &[("origin", Moved), ("bodies", Body)],
+        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
+        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
+        "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
@@ -191,6 +203,11 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
+        // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
+        // plane given by points.
+        // Its tool face and curves it reads in its own component, as the whole trim was taken.
+        "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -287,9 +304,45 @@ pub(crate) fn pending_pick_frame(s: &Session, p: Vec3) -> Option<Mat> {
     let (shown, _) = frame_at(s, &world, &f, p, None, Some(&mut placements))?;
     let name = placements.first()?;
     let designed = s.doc.body_frames_with_source(&s.model.state()).into_iter().find(|(world, ..)| world == name).map(|(.., m)| m)?;
+    pending_frame_between(s, &f.active, &shown, &designed)
+}
+
+/// [`pending_pick_frame`] for a world point given in the air, on no body, or for a plane: it goes
+/// with the sketch the feature extends or turns, whose component is `owner`. Evaluation places
+/// that sketch through the lowest common ancestor of `owner` and the active component, which it
+/// takes where it is shown, and reads `owner` within it where the design has it. So the point goes
+/// `ancestor shown * owner designed within it * inverse(owner shown within it) * inverse(ancestor
+/// shown)`. `None` for a sketch of the active component and while no move is pending.
+fn pending_component_frame(s: &Session, owner: u64) -> Option<Mat> {
+    if s.pending_moves.is_empty() || owner == s.active_component {
+        return None;
+    }
+    let placed = s.placed_document();
+    let lca = placed.common_ancestor(s.active_component, owner);
+    let ancestor = if lca == s.active_component { s.active_component_frame() } else { crate::cmd::active_ancestor_frame(s, &placed, lca) };
+    let shown = placed.component_transform_in(owner, lca);
+    let designed = s.doc.component_transform_in(owner, lca);
+    let mul = solidcraft_doc::mat_mul;
+    let m = mul(&mul(&mul(&ancestor, &designed), &mat_inverse(&shown)?), &mat_inverse(&ancestor)?);
+    (!is_identity(&m)).then_some(m)
+}
+
+/// The component of the sketch an extrude or a revolve with `params` takes its profile from, by
+/// the constructor's own rule ([`crate::cmd::feature_sketch`]: the one named, else the active,
+/// the just finished or the last one). `None` when the profile is a face.
+fn sketch_component(s: &Session, params: &Map<String, Value>) -> Option<u64> {
+    if ["face", "faces"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
+        return None;
+    }
+    let sketch = crate::cmd::feature_sketch(s, &Value::Object(params.clone()), "").ok()?;
+    s.doc.feature(sketch).map(|f| f.component)
+}
+
+/// `active shown * inverse(active designed) * designed * inverse(shown)`, `None` for the identity.
+fn pending_frame_between(s: &Session, active_shown: &Mat, shown: &Mat, designed: &Mat) -> Option<Mat> {
     let active_designed = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.doc.path_placement(&s.active_path())?.1 };
     let mul = solidcraft_doc::mat_mul;
-    let m = mul(&mul(&mul(&f.active, &mat_inverse(&active_designed)?), &designed), &mat_inverse(&shown)?);
+    let m = mul(&mul(&mul(active_shown, &mat_inverse(&active_designed)?), designed), &mat_inverse(shown)?);
     (!is_identity(&m)).then_some(m)
 }
 
@@ -449,6 +502,9 @@ struct Mapper<'a> {
     changed: bool,
     /// Picks go into the sketch's frame (`Here`), not the frame of the body under them.
     here: bool,
+    /// For an extrude or a revolve whose sketch is in a part with moves not captured: where a
+    /// point in the air or a plane goes from where the part is shown to where the design has it.
+    design: Option<Mat>,
 }
 
 impl Mapper<'_> {
@@ -493,11 +549,18 @@ impl Mapper<'_> {
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
+        self.make_in(v, true)
+    }
+
+    /// [`Self::make`]; `design` false leaves a point in the air where it is, for one already
+    /// taken to where the design has the part.
+    fn make_in(&mut self, v: &Value, design: bool) -> Option<Value> {
         // A plane an extrude or revolve ends on, given as a plane object (`{plane: {origin,
         // normal}}`, #8527): the plane into the active component's frame, as a new sketch's plane
         // goes. A plane name stays: the command reads it in the active component.
         if let Some(plane) = v.get("plane").filter(|p| p.is_object()) {
-            let mapped = self.active_plane(plane)?;
+            let moved = self.design_plane(plane);
+            let mapped = self.active_plane(moved.as_ref().unwrap_or(plane)).or_else(|| moved.clone())?;
             let mut out = v.as_object()?.clone();
             out.insert("plane".into(), mapped);
             return Some(Value::Object(out));
@@ -507,7 +570,69 @@ impl Mapper<'_> {
         let xyz = xyz_array(v);
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
+        // A point in the air goes where the design has the sketch's part, as a plane does.
+        if let Some(design) = self.design.filter(|_| design)
+            && frame_at(self.s, self.world, &self.f, p, None, None).is_none()
+        {
+            self.changed = true;
+            return Some(pt(apply_point(&mat_inverse(&m)?, apply_point(&design, p))));
+        }
         self.local_point(&m, p)
+    }
+
+    /// [`K::PendingPicks`]: each point of a list.
+    fn pending_points(&mut self, v: &Value) -> Option<Value> {
+        let mut any = false;
+        let moved: Vec<Value> = v
+            .as_array()?
+            .iter()
+            .map(|x| match crate::params::vec3(x).and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) {
+                Some((p, m)) => {
+                    any = true;
+                    pt(apply_point(&m, p))
+                }
+                None => x.clone(),
+            })
+            .collect();
+        any.then(|| {
+            self.changed = true;
+            Value::Array(moved)
+        })
+    }
+
+    /// A plane object an extrude or a revolve ends on, where the design has the sketch's part
+    /// ([`Mapper::design`]); `None` when it stays or is a plane of a face.
+    fn design_plane(&mut self, plane: &Value) -> Option<Value> {
+        let design = self.design?;
+        let o = plane.as_object()?;
+        if o.contains_key("face") {
+            return None;
+        }
+        let mut out = o.clone();
+        // A plane without an origin passes through the world's, which the design has elsewhere.
+        let origin = o.get("origin").cloned().unwrap_or_else(|| pt(Vec3::ZERO));
+        if let Some(origin) = self.designed_point(&origin) {
+            out.insert("origin".into(), origin);
+        }
+        for k in ["normal", "x_dir", "y_dir"] {
+            if let Some(d) = o.get(k).and_then(crate::params::vec3) {
+                out.insert(k.into(), pt(apply_vector(&design, d)));
+            }
+        }
+        self.changed = true;
+        Some(Value::Object(out))
+    }
+
+    /// A point in any form a plane's or an axis' origin takes (`[x, y, z]` or `{x, y, z}`, of
+    /// numbers or length expressions, which stay expressions), through [`Mapper::design`];
+    /// `None` when there is nothing to do or it is not a point.
+    fn designed_point(&mut self, v: &Value) -> Option<Value> {
+        let design = self.design?;
+        let xyz = xyz_array(v);
+        let v = xyz.as_ref().unwrap_or(v);
+        let Some(p) = vec3(v) else { return self.map_expr(&mat_inverse(&design)?, v, map_point_expr) };
+        self.changed = true;
+        Some(pt(apply_point(&design, p)))
     }
 
     /// [`K::SheetPoints`]: one point, or each point of a list.
@@ -562,6 +687,23 @@ impl Mapper<'_> {
     fn active_dir(&mut self, v: &Value) -> Option<Value> {
         let frame = self.f.active;
         self.local_dir(&frame, v)
+    }
+
+    /// [`K::ActiveTool`]: a trim's tool face or curves, read in the active component's frame.
+    fn active_tool(&mut self, v: &Value) -> Option<Value> {
+        let o = v.as_object()?;
+        let frame = self.f.active;
+        let mut out = o.clone();
+        let mut changed = false;
+        if let Some(mapped) = o.get("point").and_then(crate::params::vec3).and_then(|p| self.local_point(&frame, p)) {
+            out.insert("point".into(), mapped);
+            changed = true;
+        }
+        if let Some(turned) = o.get("direction").filter(|d| d.is_array() || d.is_object()).and_then(|d| self.local_dir(&frame, d)) {
+            out.insert("direction".into(), turned);
+            changed = true;
+        }
+        changed.then_some(Value::Object(out))
     }
 
     /// A new box, given along the world axes (its corner or centre, its length along X, width
@@ -925,6 +1067,13 @@ impl Mapper<'_> {
         let (sketch, first) = (self.f.sketch, self.first.take());
         self.f.sketch = self.f.active;
         self.here = true;
+        // An origin written `{x, y, z}` with length expressions maps as `[x, y, z]` does.
+        let normalized = v.get("origin").and_then(xyz_array).map(|origin| {
+            let mut plane = v.clone();
+            plane["origin"] = origin;
+            plane
+        });
+        let v = normalized.as_ref().unwrap_or(v);
         let expressed = v.get("origin").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
         let r = if expressed {
             // A sketch's plane has no normal; a plane a feature ends on may.
@@ -1176,7 +1325,7 @@ impl Nested {
         });
         if outer {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| !table(i).is_empty())));
+            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)
@@ -1764,6 +1913,16 @@ fn map_local_with_input(
                 }
             }
         }
+        // The Trim window shows no box for the direction its curves cut along and gives it back as
+        // saved, in the feature's frame: turning it again would turn the cut.
+        if let (solidcraft_doc::FeatureKind::SurfaceTrim { curves: Some(c), .. }, "surface.trim") = (&feature.kind, cmd)
+            && let Some(dir) = c.direction
+            && let Some(given) = params.get("params").and_then(|p| p.get("curves")).and_then(|c| c.get("direction"))
+            && same_coordinates(given, &pt(dir.0))
+            && let Some(curves) = inner.get_mut("curves").and_then(Value::as_object_mut)
+        {
+            curves.insert("direction".into(), given.clone());
+        }
         // A combine's offset faces given back as it saved them (`timeline.inspect`), in its
         // target's frame, stay as they are; picked again, they are points in the world.
         if let (solidcraft_doc::FeatureKind::Combine { offset_faces, .. }, "solid.combine") = (&feature.kind, cmd)
@@ -1886,7 +2045,10 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
+    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design: None };
+    if matches!(id, "solid.extrude" | "solid.revolve") {
+        m.design = sketch_component(s, obj).and_then(|c| pending_component_frame(s, c));
+    }
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
@@ -1965,6 +2127,11 @@ fn map_local_with_input(
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
             }
+            // A saved reference to scale about (an object with `type`, as Edit Feature gives it
+            // back) holds its point in the body's frame already: it is not a new pick.
+            if id == "solid.scale" && *k == "about" && v.get("type").is_some() {
+                continue;
+            }
             // Split Face ignores its plane when it is given a tool face: that plane must not set
             // the frame the tool face's point is read in.
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
@@ -1985,11 +2152,13 @@ fn map_local_with_input(
                 Pick => m.pick(v, body.as_deref()),
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
+                ActiveTool => m.active_tool(v),
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
+                PendingPicks => m.pending_points(v),
                 HereDir => {
                     let frame = m.f.sketch;
                     m.local_dir(&frame, v)
@@ -2042,8 +2211,22 @@ fn map_local_with_input(
                         // An `{origin, dir}` axis without its origin passes through the world's,
                         // which the component may have moved.
                         let origin = axis.get("origin").cloned().or_else(|| axis.contains_key("dir").then(|| pt(Vec3::ZERO)));
-                        if let Some(origin) = origin.and_then(|o| m.make(&o)) {
+                        // The sketch it turns about is read where the design has its part, not
+                        // where the part is shown while its moves are not captured.
+                        let pending = m.design;
+                        let origin = origin.map(|o| m.designed_point(&o).unwrap_or(o));
+                        if let (Some(pending), Some(dir)) = (&pending, axis.get("dir").and_then(crate::params::vec3)) {
+                            axis.insert("dir".into(), pt(apply_vector(pending, dir)));
+                            m.changed = true;
+                        }
+                        let mapped = origin.as_ref().and_then(|o| m.make_in(o, false));
+                        if let Some(origin) = mapped {
                             axis.insert("origin".into(), origin);
+                        } else if pending.is_some()
+                            && let Some(origin) = origin
+                        {
+                            axis.insert("origin".into(), origin);
+                            m.changed = true;
                         }
                         if let Some(dir) = axis.get("dir").and_then(crate::params::vec3)
                             && !is_identity(&m.f.active)

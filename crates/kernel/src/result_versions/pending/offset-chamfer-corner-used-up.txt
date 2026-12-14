@@ -1,1 +1,0 @@
-offset: a shell thicker than a chamfer that runs round a rounded corner leaves the chamfer out of its cavity instead of being refused (tangency-labs/solidcraft#31609)
