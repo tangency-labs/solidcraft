@@ -3878,21 +3878,27 @@ fn a_void_written_facing_out_is_turned_by_the_certified_check() {
     }
 }
 
-/// A solid with a void whose outer shell's edge uses disagree: the reader turns a face to make
-/// them cancel, and the volume estimate then puts every shell on the side its place gives it,
-/// so the declared order is kept without an enclosure.
+/// A solid with a void whose outer shell lists one face against its neighbours: parity repair
+/// settles the relative sides, and stage 13 then certifies every shell's absolute side, so the
+/// declared order is kept.
 #[test]
-fn a_reoriented_solid_with_a_void_keeps_its_declared_order() {
+fn a_parity_repaired_solid_with_a_void_certifies_every_shell() {
     let mut w = W::default();
-    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle { wrong_edge: true, ..Default::default() }, &mut |_, _| Vec::new());
-    let outer = closed_shell(&mut w, &outer);
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let listed = outer.first().copied().map(|first| {
+        let against = w.add(format!("ORIENTED_FACE('',*,#{first},.F.)"));
+        let mut listed = vec![against];
+        listed.extend(outer.iter().copied().skip(1));
+        listed
+    });
+    let outer = w.add(format!("CLOSED_SHELL('',({}))", list(&listed.unwrap_or_default())));
     let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
     let inner = closed_shell(&mut w, &inner);
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
     let before = crate::kernel::shell_signs_certified();
     let s = one_solid(&w.file(&[solid]));
-    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "the estimate settles both sides after the repair");
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 2, "every repaired shell's absolute side is certified");
     assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     for (shell, p, n) in sides(&s.brep) {

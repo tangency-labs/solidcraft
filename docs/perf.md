@@ -59,7 +59,9 @@ needs. `solidcore_step::kernel::shell_volume_positive_at_its_place` now tries th
 translation-invariant volume estimate first, as `solid_faces_out` has for a solid without voids:
 an estimate that puts the shell on the side its place gives it (the outer shell out, a void into
 its cavity) keeps that side, and only an estimate that does not asks for the certified enclosure,
-which alone turns a shell. A six-shell part whose voids are written as declared runs no enclosure
+which alone turns a shell. The estimate settles only a shell whose sides the file writes
+consistently: after parity repair every shell's absolute side is still certified, as the import's
+stage 13 requires. A six-shell part whose voids are written as declared runs no enclosure
 per read (`a_solid_with_five_voids_is_oriented_without_an_enclosure`), while a void written
 facing out is still certified and turned. The file's shell order is still declared as kept only
 when every shell's side is known this way (`enclosing_shell_first`).

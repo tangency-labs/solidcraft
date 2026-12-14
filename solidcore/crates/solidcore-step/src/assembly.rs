@@ -1638,13 +1638,12 @@ impl<'t> Assembly<'t> {
         let mut flipped_shells = false;
         let mut sides_known = false;
         if reoriented {
-            // Parity fixes relative sides only. Settle every shell's absolute side, including
-            // cavities: the traversal's starting face may itself be reversed. The volume
-            // estimate keeps the side a shell's place gives it; only a certified opposite side
-            // turns it.
+            // Parity fixes relative sides only. Every shell's absolute side is then certified,
+            // including a cavity's: the traversal's starting face may itself be reversed, and a
+            // repaired shell is not settled by the volume estimate (import-assembly.md, stage 13).
             for shell in 0..brep.shells.len() {
                 let cavity = kind == Kind::Voids && shell > 0;
-                let positive = crate::kernel::shell_volume_positive_at_its_place(&brep, shell, cavity)?;
+                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
                     for side in faces {
