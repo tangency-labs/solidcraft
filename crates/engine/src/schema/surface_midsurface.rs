@@ -98,8 +98,10 @@ pub struct MidsurfaceParams {
 /// Propose the mid-surface pairs of a thin-walled solid, without changing the design: each pair
 /// of faces that face each other across material, with its thickness, area, aspect, confidence
 /// and notes; every other face with the reason it is in no pair (a rim of a wall is accounted
-/// for); the wall thicknesses found, with a limit suggested for each; and what building the
-/// confident pairs would leave out.
+/// for); the wall thicknesses found, with a limit suggested for each; where walls meet and how
+/// their sheets are joined there (the T, X and L joint lines between flat walls with their ends,
+/// the circles where flat walls meet round ones) or why not; and what building the confident
+/// pairs would leave out.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidsurfaceAnalyzeParams {
@@ -237,22 +239,63 @@ pub struct MidsurfaceCluster {
     pub suggested_limit: f64,
 }
 
-/// Where a flat wall meets a round wall, or two round walls meet, and how the analysis proposes
-/// their sheets meet.
+/// Where walls meet, and how their sheets meet: a flat wall and a round wall, two round walls, or
+/// flat walls (on a straight joint line).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceJoint {
-    /// The flat wall's pair and the round wall's, as indices into `pairs`; for two round walls,
-    /// their two pairs, the lower index first.
-    pub pairs: [usize; 2],
-    /// `circle` (proposed: the flat wall is square to the round wall's axis, and a build of both
-    /// pairs joins the sheets on the circle where the flat wall's halfway plane meets the round
-    /// wall's halfway cylinder), `tangent` (the faces meet smoothly, as a bend and its leg: the
-    /// sheets meet on the tangent line, no joint to make) or `not_joined` (see `why`). This is the
-    /// analysis, made before any pairs are chosen: whether a build made the joint is in that
-    /// build's warning (a build that leaves either pair out, finds that the flat wall does not
-    /// reach all the way round the round wall, or cannot carry the round sheet's end to the plane,
-    /// says the joint was not made).
+    /// The walls' pairs, as indices into `pairs`. A flat wall and a round wall: the flat wall's
+    /// pair, then the round wall's. Two round walls: their two pairs, the lower index first. Flat
+    /// walls joined (`l`, `t`, `x`, `star`): every pair with a sheet on the joint line, in
+    /// increasing order (a wall the others cut in pieces is several pairs: a floor split by two
+    /// crossing ribs is four, each rib two). Flat walls `not_joined`: two pairs; when the build's
+    /// warning names the joint (it does on one pair's sheet), that pair first, then the one it
+    /// meets; when the build would fail, the lower index first. Flat walls `unread`: two pairs, the
+    /// lower index first. Round entries always have two pairs; flat ones made have two or more.
+    pub pairs: Vec<usize>,
+    /// A flat wall and a round wall, or two round walls: `circle` (proposed: the flat wall is
+    /// square to the round wall's axis, and a build of both pairs joins the sheets on the circle
+    /// where the flat wall's halfway plane meets the round wall's halfway cylinder), `tangent`
+    /// (the faces meet smoothly, as a bend and its leg: the sheets meet on the tangent line, no
+    /// joint to make) or `not_joined` (see `why`). This is the analysis, made before any pairs are
+    /// chosen: whether a build made the joint is in that build's warning (a build that leaves
+    /// either pair out, finds that the flat wall does not reach all the way round the round wall,
+    /// or cannot carry the round sheet's end to the plane, says the joint was not made).
+    ///
+    /// Flat walls, as a build of every pair listed in `pairs` (`include_review_pairs`) joins
+    /// them, read from that build's own joining: the sheets meet on the straight line their
+    /// halfway planes meet in, from one of `ends` to the other. `l`: two walls each ending on the
+    /// line, a corner (two walls of a tray). `t`: one wall ending on the line and one running on
+    /// past it on both sides (a rib standing on a floor). `x`: two walls each running on past the
+    /// line on both sides (two ribs crossing). `star`: three walls or more on one line.
+    /// A joint the build makes is listed made whatever the angle between the walls. `not_joined`
+    /// (see `why`): the build leaves the first pair's sheet its own edge there and says so in its
+    /// warning, or the build moved both sheets onto the line but they share no stretch of it (the
+    /// lower index first; the build says nothing about it); between walls meeting at a slant (not square to each other), `why` says so and
+    /// gives the angle, as the build does not make every such joint yet. When the build would
+    /// fail on one of these joints, every flat joint is `not_joined`, each two pairs once, and the
+    /// first one's `why` holds the build's error. `unread` (see `why`): how the build joins the two
+    /// flat walls is not known, so nothing is said either way (the build may join them): a sheet
+    /// of either has curved edges in its outline, which joint lines are not read from yet (the
+    /// build does not extend or trim such a sheet), or the joint lines could not be read at all
+    /// (more than 10,000 meetings), when every two flat walls meeting are `unread`. A build of
+    /// fewer pairs makes only the joints between the pairs it builds, and their ends may then lie
+    /// elsewhere.
     pub kind: String,
+    /// For `l`, `t`, `x` and `star`: the joint line's two ends, mm, `[[x, y, z], [x, y, z]]`, on
+    /// the halfway planes of all the walls on it: where the stretch on which the same walls meet
+    /// the same way, with a sheet's edge the build puts on the line all along it, starts and ends
+    /// (a rib's foot on a floor: from one end of the rib to the other, on the floor's halfway
+    /// plane; a line where two walls cross for part of its length and one ends on the other for
+    /// the rest is an `x` and one or two `t`s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<[[f64; 3]; 2]>,
+    /// For `l`, `t`, `x` and `star`: what the build's warning still says about this joint, when it
+    /// says anything (a floor the line runs across has no edge of its own there, so the build
+    /// names the joint not made on the floor's sheet, though the rib's sheet ends on it): "on the
+    /// sheet of faces [a, b]: " and then the build's note on that sheet word for word, several
+    /// joined by "; ". Every joint line that holds both pairs the note names carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// For `circle`: the proposed joint circle's centre, on the round wall's axis in the flat
     /// wall's halfway plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,9 +303,12 @@ pub struct MidsurfaceJoint {
     /// For `circle`: the proposed joint circle's radius, the round wall's halfway radius, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
-    /// For `not_joined`: why, in words (a flat wall along the round wall's axis or across it at a
+    /// For `not_joined` and `unread`: why, in words (a flat wall along the round wall's axis or across it at a
     /// slant, a round wall that does not go all the way round its axis, and two round walls
-    /// meeting, are not joined yet; a round wall that is not built).
+    /// meeting, are not joined yet; a round wall that is not built; two flat walls meeting at a
+    /// slant, with the angle between their halfway planes in degrees, or whose sheets the build
+    /// leaves apart; the build's error, when it would fail; for `unread`, the sheet with curved
+    /// edges, or why the joint lines could not be read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -306,9 +352,12 @@ pub struct MidsurfaceAnalysis {
     pub leftovers: Vec<MidsurfaceLeftover>,
     /// The wall thicknesses found, thinnest first.
     pub clusters: Vec<MidsurfaceCluster>,
-    /// Where a flat wall meets a round one, or two round walls meet, each two walls once: a
-    /// proposed circle joint, meeting tangentially, or not joined and why (the build's warning
-    /// says which joints a build made).
+    /// Where walls meet, and how their sheets meet. First a flat wall meeting a round one, or two
+    /// round walls meeting, each two walls once: a proposed circle joint, meeting tangentially, or
+    /// not joined and why (the build's warning says which joints a build made). Then the flat
+    /// walls, as a build of every pair joins them: each joint line (`l`, `t`, `x`, `star`, with
+    /// its ends), each two flat walls the build does not join, with why, and each two whose
+    /// joint could not be read (`unread`), with why.
     pub joints: Vec<MidsurfaceJoint>,
     /// What building the confident pairs would cover.
     pub completeness: MidsurfaceCompleteness,

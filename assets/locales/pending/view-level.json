@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.view_level": "تسوية العرض"
+  },
+  "de": {
+    "cmd.view_level": "Ansicht ausrichten"
+  },
+  "en": {
+    "cmd.view_level": "Level View"
+  },
+  "fr": {
+    "cmd.view_level": "Mettre la vue à niveau"
+  },
+  "he": {
+    "cmd.view_level": "יישור התצוגה"
+  },
+  "ja": {
+    "cmd.view_level": "ビューを水平にする"
+  },
+  "vi": {
+    "cmd.view_level": "Cân bằng khung nhìn"
+  },
+  "zh": {
+    "cmd.view_level": "水平视图"
+  }
+}

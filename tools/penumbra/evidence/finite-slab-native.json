@@ -1,0 +1,209 @@
+{
+  "scope": "native single-transmitted-path finite lighting for one certified planar slab, one matte quad, and supported finite emitters",
+  "true_opus_full_render": false,
+  "original_asset_edited": false,
+  "normal_app_registration_changed": false,
+  "arbitrary_closed_glass_finite_light_transport": false,
+  "multiple_internal_reflections_included": false,
+  "source_selection": "uniform positive PMF for a mixed permitted rig, inverse PMF in estimator",
+  "snell_mapping_and_endpoint_jacobian": true,
+  "reciprocal_fresnel_and_beer": true,
+  "source_types": [
+    "rectangle",
+    "point",
+    "spot"
+  ],
+  "native_frames_per_backend": 10,
+  "quantitative_checks_per_backend": 6,
+  "synthetic_only": true,
+  "backends": {
+    "radeon": {
+      "quantitative_checks": {
+        "point": {
+          "measured_mean_linear_rgb": [
+            0.02024541528579513,
+            0.01619633223994502,
+            0.012147249168836943
+          ],
+          "reference": [
+            0.02024541984398317,
+            0.016196335875186537,
+            0.0121472519063899
+          ],
+          "max_absolute_mean_rgb_error": 4.558188038822353e-09,
+          "threshold": 0.00015
+        },
+        "spot": {
+          "measured_mean_linear_rgb": [
+            0.01491240910857284,
+            0.011929927304195839,
+            0.008947445471442604
+          ],
+          "reference": [
+            0.014912454482089147,
+            0.011929963585671317,
+            0.008947472689253489
+          ],
+          "max_absolute_mean_rgb_error": 4.537351630702624e-08,
+          "threshold": 0.0005
+        },
+        "off-cone": {
+          "measured_mean_linear_rgb": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "reference": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "max_absolute_mean_rgb_error": 0.0,
+          "threshold": 0.0
+        },
+        "rectangle": {
+          "measured_mean_linear_rgb": [
+            0.09100969647739215,
+            0.07280776271862643,
+            0.05460581787961668
+          ],
+          "reference": [
+            0.09101294713409593,
+            0.07281035770727674,
+            0.054607768280457554
+          ],
+          "max_absolute_mean_rgb_error": 3.2506567037710044e-06,
+          "threshold": 0.001
+        },
+        "mixed": {
+          "measured_mean_linear_rgb": [
+            0.12622816126885092,
+            0.10098253456027513,
+            0.07573689682903932
+          ],
+          "reference": [
+            0.12617082146016825,
+            0.1009366571681346,
+            0.07570249287610094
+          ],
+          "max_absolute_mean_rgb_error": 5.733980868266597e-05,
+          "threshold": 0.001
+        },
+        "matched-index-point": {
+          "measured_mean_linear_rgb": [
+            0.019481792791962757,
+            0.015585434283483274,
+            0.011689075650844772
+          ],
+          "reference": [
+            0.019481798012205356,
+            0.015585438409764287,
+            0.011689078807323214
+          ],
+          "max_absolute_mean_rgb_error": 5.220242599301983e-09,
+          "threshold": 0.00015
+        }
+      },
+      "prior_optical_exports_byte_identical": 68,
+      "single_source_exports_unchanged_after_mix_support": 16
+    },
+    "software": {
+      "quantitative_checks": {
+        "point": {
+          "measured_mean_linear_rgb": [
+            0.020245416099974784,
+            0.016196332870666602,
+            0.01214724967186547
+          ],
+          "reference": [
+            0.02024541984398317,
+            0.016196335875186537,
+            0.0121472519063899
+          ],
+          "max_absolute_mean_rgb_error": 3.744008384570785e-09,
+          "threshold": 0.00015
+        },
+        "spot": {
+          "measured_mean_linear_rgb": [
+            0.014912412906830598,
+            0.011929930369556781,
+            0.008947447770125499
+          ],
+          "reference": [
+            0.014912454482089147,
+            0.011929963585671317,
+            0.008947472689253489
+          ],
+          "max_absolute_mean_rgb_error": 4.15752585483653e-08,
+          "threshold": 0.0005
+        },
+        "off-cone": {
+          "measured_mean_linear_rgb": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "reference": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "max_absolute_mean_rgb_error": 0.0,
+          "threshold": 0.0
+        },
+        "rectangle": {
+          "measured_mean_linear_rgb": [
+            0.09100970723874136,
+            0.0728077685813852,
+            0.05460582294430683
+          ],
+          "reference": [
+            0.09101294713409593,
+            0.07281035770727674,
+            0.054607768280457554
+          ],
+          "max_absolute_mean_rgb_error": 3.2398953545703657e-06,
+          "threshold": 0.001
+        },
+        "mixed": {
+          "measured_mean_linear_rgb": [
+            0.12622817651052692,
+            0.10098254459860202,
+            0.07573690437587044
+          ],
+          "reference": [
+            0.12617082146016825,
+            0.1009366571681346,
+            0.07570249287610094
+          ],
+          "max_absolute_mean_rgb_error": 5.735505035867061e-05,
+          "threshold": 0.001
+        },
+        "matched-index-point": {
+          "measured_mean_linear_rgb": [
+            0.01948179440608198,
+            0.015585435558334991,
+            0.011689076637152799
+          ],
+          "reference": [
+            0.019481798012205356,
+            0.015585438409764287,
+            0.011689078807323214
+          ],
+          "max_absolute_mean_rgb_error": 3.6061233756046196e-09,
+          "threshold": 0.00015
+        }
+      },
+      "prior_optical_exports_byte_identical": 68,
+      "single_source_exports_unchanged_after_mix_support": 16
+    }
+  },
+  "gallery_sha256": "aa6d825869a7dc5d80fbe389bc171167c7df3e5ed4f551f0a30848334007175a",
+  "installed_release_read_only_preflight": {
+    "setup": "OPUS Master",
+    "exit_status": 1,
+    "render_launched": false,
+    "original_file_unchanged": true,
+    "refusal": "Saved job defines the active method and options; runtime experimental_executor cannot override it."
+  }
+}

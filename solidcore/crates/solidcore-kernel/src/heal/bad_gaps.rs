@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{ignored, Result, SolidError};
+use crate::error::{ignored, native_failure, Result, SolidError};
 use crate::geom::assert_array::AssertArray;
 use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
@@ -953,16 +953,315 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
-/// Remove the importer's margins only from widths the check refuses. The edge's
+/// Re-enclose a copied boundary whose old width exceeds the result's limit.
+/// Build missing trims on the copy before proving the widths it will keep.
+pub(crate) fn tighten_copied_edge_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    copied: &BTreeSet<EdgeId>,
+) -> Result<()> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    for &e in copied {
+        k.check_cancelled(OP)?;
+        if !b
+            .edges()
+            .get(e)
+            .is_some_and(|edge| edge.tolerance.is_finite() && edge.tolerance >= limit)
+        {
+            continue;
+        }
+        // A failed tightening leaves the boundary as the merge produced it.
+        let _ = native_failure(b.with_rollback(
+            |b| {
+                if !prepare_copied_edge_trims(k, b, e)? {
+                    return Ok(false);
+                }
+                Ok(tighten_wide_edges(k, b, [e])?.0 != 0)
+            },
+            |r| matches!(r, Ok(true)),
+        ))?;
+    }
+    Ok(())
+}
+
+/// Give the edge and its ends the trims the tolerance proof will check.
+fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Result<bool> {
+    let mut edges = BTreeSet::from([candidate]);
+    for v in edge::vertices(b, candidate, None)?.into_iter().flatten() {
+        edges.extend(vertex::edges(b, v, None)?);
+    }
+    for e in edges {
+        k.check_cancelled(OP)?;
+        for f in edge::faces(b, e, None)? {
+            // These gap bounds can read a surface on its net. A separate definition
+            // needs its own bound before this pass can tighten the copied edge.
+            if b.face(f)?
+                .surface
+                .as_ref()
+                .and_then(Surface::procedural_definition)
+                .is_some_and(|definition| definition.bound() != 0.0)
+            {
+                return Ok(false);
+            }
+        }
+        let edge = b.edge(e)?;
+        let (interval, width) = (edge.interval, edge.tolerance);
+        let mut built_trim = false;
+        for eu in b.edge(e)?.edgeuses.clone() {
+            if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                let fetch = k.with_held_trim_raise_ref(|k| {
+                    eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)
+                })?;
+                fetch.status?;
+                built_trim = true;
+            }
+        }
+        if b.edge(e)?.interval != interval {
+            return Ok(false);
+        }
+        // The candidate's trims enter the tightening proof below. A neighbour
+        // keeps its width, so prove that its new trims would raise nothing.
+        if e != candidate
+            && built_trim
+            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width / 2.0)?.is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What [`tighten_wide_tolerances`] lowered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Tightened {
+    /// Edges whose tolerance went down.
+    pub edges: usize,
+    /// Vertices whose tolerance went down.
+    pub vertices: usize,
+    /// Whether the body's own tolerance went down.
+    pub body: bool,
+}
+
+/// Remove proved excess width from tolerances; nothing grows, and all curves, trims, surfaces
+/// and points stay in place.
+///
+/// First every candidate edge at or past the body's limit ([`tighten_wide_edges`]). Then, where
+/// the body's tolerance is still wider than the context's zone tolerance and a face's coincident
+/// edge tests (`SmFace` #33, #34) or a loop's side test (`SmLoop` #2) fail, every edge, vertex and
+/// face goes to the width its geometry is proved to need, and the body to the smallest
+/// tolerance those widths allow ([`tighten_to_proved_widths`]): an import's uniform tolerance
+/// can be wider than the features it holds apart. A face that still fails then stays reported.
+/// The candidate list may include edges that cleanup removed from the body.
+pub(super) fn tighten_wide_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    candidates: impl IntoIterator<Item = EdgeId>,
+) -> Result<Tightened> {
+    let (edges, vertices) = tighten_wide_edges(k, b, candidates)?;
+    let mut tightened = Tightened {
+        edges,
+        vertices,
+        body: false,
+    };
+    if let Some((edges, vertices)) = tighten_to_proved_widths(k, b)? {
+        tightened.edges += edges;
+        tightened.vertices += vertices;
+        tightened.body = true;
+    }
+    Ok(tightened)
+}
+
+/// Whether a face's coincident edge tests (`SmFace` #33, #34) or one of its loops' side test
+/// (`SmLoop` #2) fails: the defects a tolerance wider than the face's features causes.
+fn fails_spacing_tests(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    use crate::topology::brep::validation::assert_test_face34;
+    use crate::topology::face::assert_tests::assert_test_face33;
+    if !assert_test_face33(k, b, f)? || !assert_test_face34(k, b, f)? {
+        return Ok(true);
+    }
+    for l in face::p2::loops(b, f, false, None)? {
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        if !loopuse::is_loopuse_side_in_surface(k, b, lu, None, None)?.in_surface {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Lower a body whose tolerance is wider than its features to the widths its geometry is proved
+/// to need ([`tighten_wide_tolerances`]' second step). Each edge goes to its certified width
+/// ([`certified_edge_width`]) and each vertex to the widest of its edges where its own width is
+/// certified ([`certified_vertex_width`]), never under the context's zone tolerance; an entity
+/// whose width is not proved keeps its tolerance. A face goes to its narrowest edge's width. The
+/// body then goes to the smallest tolerance that keeps every entity inside the check's ratio
+/// band (over 0.99 times the body's, under [`LARGE_SMALL_SIZE_RATIO`] times it), and an entity
+/// under it rises to it. Nothing ends wider than it was: where the band would need that, nothing
+/// changes. The change stands only where the checks of every face and edge do not regress.
+///
+/// Returns the edges and vertices lowered, `None` where nothing changed.
+fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usize, usize)>> {
+    use crate::topology::brep::p1 as brep1;
+    let zone = k.tolerances.zone_tol_3d;
+    let body_old = b.tolerance();
+    if !body_old.is_finite() || !zone.is_finite() || zone <= 0.0 || body_old <= zone {
+        return Ok(None);
+    }
+    let faces = brep1::faces(b, None)?;
+    let mut failing = false;
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        if fails_spacing_tests(k, b, f)? {
+            failing = true;
+            break;
+        }
+    }
+    if !failing {
+        return Ok(None);
+    }
+    let edges = brep1::edges(b, None)?;
+    let vertices = brep1::vertices(b, None)?;
+    let mut edge_widths = Vec::new();
+    for &e in &edges {
+        k.check_cancelled(OP)?;
+        let old = b.edge(e)?.tolerance;
+        let proved = if old.is_finite() && old > zone {
+            certified_edge_width(k, b, e, old)?
+        } else {
+            None
+        };
+        edge_widths.push((e, old, proved.map_or(old, |w| w.max(zone).min(old))));
+    }
+    if edge_widths.iter().all(|&(_, old, new)| new >= old) {
+        return Ok(None);
+    }
+    let kept = b.with_rollback(
+        |b| {
+            use super::tolerance_defects::{is_fatal_error, local_check};
+            let before = local_check(k, b, &faces, &edges)?;
+            let lowered = match lower_to_widths(k, b, &edge_widths, &vertices, &faces, body_old) {
+                Ok(Some(lowered)) => lowered,
+                Err(err) if is_fatal_error(&err) => return Err(err),
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            let after = match local_check(k, b, &faces, &edges) {
+                Ok(after) => after,
+                Err(err) if is_fatal_error(&err) => return Err(err),
+                Err(_) => return Ok(None),
+            };
+            let regressed = match (before.as_ref(), after.as_ref()) {
+                (Some(before), Some(after)) => after.regressed_from(before),
+                _ => false,
+            };
+            Ok((!regressed).then_some(lowered))
+        },
+        |r| matches!(r, Ok(Some(_))),
+    )?;
+    Ok(kept)
+}
+
+/// [`tighten_to_proved_widths`]' edit: the edges to their widths, then the vertices, faces and
+/// body. `None`, part done, where the body's band would widen an entity or nothing narrows.
+fn lower_to_widths(
+    k: &Kernel,
+    b: &mut Brep,
+    edge_widths: &[(EdgeId, f64, f64)],
+    vertices: &[VertexId],
+    faces: &[FaceId],
+    body_old: f64,
+) -> Result<Option<(usize, usize)>> {
+    use crate::topology::face::p3 as face3;
+    // (the check's band for a face, edge or vertex: over this times the body's tolerance)
+    const BAND_LOW: f64 = 0.99;
+    let zone = k.tolerances.zone_tol_3d;
+    for &(e, _, new) in edge_widths {
+        edge::set_tolerance(b, e, new, false, false)?;
+    }
+    let mut vertex_widths = Vec::new();
+    for &v in vertices {
+        let old = b.vertex(v)?.tolerance;
+        let mut width = zone;
+        for e in vertex::edges(b, v, None)? {
+            width = width.max(b.edge(e)?.tolerance);
+        }
+        let new = if width < old && certified_vertex_width(k, b, v, width)? {
+            width
+        } else {
+            old
+        };
+        vertex_widths.push((v, old, new));
+    }
+    for &(v, _, new) in &vertex_widths {
+        vertex::set_tolerance(b, v, new, false, false)?;
+        super::tolerance_defects::reset_vertex_gap_caches(b, v)?;
+    }
+    let mut face_widths = Vec::new();
+    for &f in faces {
+        // (an edge's width covers its face's, so a face is no wider than its narrowest edge)
+        let old = b.face(f)?.tolerance;
+        let mut width = old;
+        for e in crate::topology::topology_traverser::face_edges(b, f)? {
+            width = width.min(b.edge(e)?.tolerance);
+        }
+        face_widths.push((f, old, width.max(zone).min(old)));
+    }
+    for &(f, _, new) in &face_widths {
+        face3::set_tolerance(b, f, new, false, false)?;
+    }
+    // The band: every entity over BAND_LOW times the body's tolerance and under the ratio times
+    // it. The body takes the finest entity's width, or a ratio-th of the widest's with the
+    // band's margin where that is more.
+    let all = || {
+        edge_widths
+            .iter()
+            .copied()
+            .map(|(_, old, new)| (old, new))
+            .chain(vertex_widths.iter().map(|&(_, old, new)| (old, new)))
+            .chain(face_widths.iter().map(|&(_, old, new)| (old, new)))
+    };
+    let (finest, widest, narrowest_old) = all().fold(
+        (f64::INFINITY, 0.0_f64, f64::INFINITY),
+        |(lo, hi, old_lo), (old, new)| (lo.min(new), hi.max(new), old_lo.min(old)),
+    );
+    let body = finest
+        .max(widest / (BAND_LOW * LARGE_SMALL_SIZE_RATIO))
+        .max(zone);
+    // (raising an entity to the body's tolerance must not widen it past what it was)
+    if !body.is_finite() || body >= body_old || body > narrowest_old {
+        return Ok(None);
+    }
+    crate::topology::brep::p2::set_tolerance(k, b, body, false, false)?;
+    Ok(Some((
+        edge_widths
+            .iter()
+            .filter(|&&(e, old, _)| b.edge(e).is_ok_and(|d| d.tolerance < old))
+            .count(),
+        vertex_widths
+            .iter()
+            .filter(|&&(v, old, _)| b.vertex(v).is_ok_and(|d| d.tolerance < old))
+            .count(),
+    )))
+}
+
+/// Remove excess width only from edge tolerances at or past the body's limit. The edge's
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
 /// twice its largest gap. All curves, trims, surfaces and points stay in place.
-pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+/// The candidate list may include edges that cleanup removed from the body.
+pub(super) fn tighten_wide_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    candidates: impl IntoIterator<Item = EdgeId>,
+) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
-    for e in b.edge_list().to_vec() {
-        let width = b.edge(e)?.tolerance;
+    for e in candidates {
+        let Some(edge) = b.edges().get(e) else {
+            continue;
+        };
+        let width = edge.tolerance;
         if !width.is_finite() || width < limit {
             continue;
         }
@@ -1012,6 +1311,7 @@ pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(u
     }
     let mut tightened_vertices = 0;
     for (v, gap) in ends {
+        k.check_cancelled(OP)?;
         let width = b.vertex(v)?.tolerance;
         if !width.is_finite() || width < limit {
             continue;
@@ -1034,32 +1334,95 @@ pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(u
     Ok((tightened_edges, tightened_vertices))
 }
 
+/// The proved width edge `e`'s geometry needs, below `limit`: its trims' gap, twice its
+/// vertices' gaps and its curve's gap to its faces, each enclosed ([`other_needs`] without the
+/// body's and faces' tolerances, and the edge/face gap of [`tighten_wide_tolerances`]). `None`
+/// where any of them is not proved, or not below `limit`. Nothing is changed.
+///
+/// # Errors
+///
+/// Those of the enclosures (the kernel's unported and cancelled statuses).
+pub(super) fn certified_edge_width(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    limit: f64,
+) -> Result<Option<f64>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return Ok(None);
+    }
+    let Some((needed, _)) = geometric_needs(k, b, e, limit)? else {
+        return Ok(None);
+    };
+    let Some(gap) =
+        super::heal_data::p2::certified_edge_face_gap_capped(k, b, e, limit / 100.0, Some(needed))?
+    else {
+        return Ok(None);
+    };
+    let needed = needed.max(gap);
+    Ok((needed < limit).then_some(needed))
+}
+
+/// Whether `width` is proved wide enough for vertex `v`: twice its enclosed gap to its edges
+/// and faces, and its incident trims' ends ([`tighten_wide_tolerances`]'s vertex rule). The
+/// incident edges' tolerances are read as they stand.
+///
+/// # Errors
+///
+/// Those of the enclosures (the kernel's unported and cancelled statuses).
+pub(super) fn certified_vertex_width(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    width: f64,
+) -> Result<bool> {
+    if !width.is_finite() || width <= 0.0 {
+        return Ok(false);
+    }
+    let gaps = VertexGaps::read(k, b, v)?;
+    if gaps.missing_curve {
+        return Ok(false);
+    }
+    let Ok(bound) = gaps.bound(k, b, v)? else {
+        return Ok(false);
+    };
+    if (Ivl::from(2.0) * Ivl::from(bound)).hi > width {
+        return Ok(false);
+    }
+    trim_ends_within(k, b, v, width)
+}
+
 /// The width an edge needs without its edge/face gap and the bounds at its vertices that
 /// prove it ([`other_needs`]).
 type OtherNeeds = (f64, Vec<(VertexId, f64)>);
 
 /// The width edge `e` needs for [`tighten_wide_tolerances`] but for its edge/face gap, and the
 /// bounds at its vertices that prove it, or `None` where the edge is not tightened whatever
-/// that gap is: an edge use without its trim, a trim whose gap is not enclosed, a vertex whose
-/// bound is not, or a width of `limit` or more.
+/// that gap is: a required trim is missing, a stored trim's gap is not enclosed, a vertex's
+/// bound is not enclosed, or the required width reaches `limit`.
 fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
+    let Some((mut needed, proved)) = geometric_needs(k, b, e, limit)? else {
+        return Ok(None);
+    };
+    needed = needed.max(b.tolerance());
+    for f in edge::faces(b, e, None)? {
+        needed = needed.max(b.face(f)?.tolerance);
+    }
+    Ok((needed < limit).then_some((needed, proved)))
+}
+
+/// [`other_needs`] from the geometry alone: the trims' gap and twice each vertex's gap.
+fn geometric_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
     // A mated pair can store its common trim on either use.
-    let mut all_trimmed = true;
     for &eu in &b.edge(e)?.edgeuses {
         if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
-            all_trimmed = false;
+            return Ok(None);
         }
-    }
-    if !all_trimmed {
-        return Ok(None);
     }
     let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
         return Ok(None);
     };
-    let mut needed = b.tolerance().max(trim_gap);
-    for f in edge::faces(b, e, None)? {
-        needed = needed.max(b.face(f)?.tolerance);
-    }
+    let mut needed = trim_gap;
     let vertices = edge::vertices(b, e, None)?;
     let mut proved = Vec::new();
     for &v in vertices.iter().flatten() {
@@ -1222,11 +1585,15 @@ fn rebuild_edgeuse_trim(k: &Kernel, b: &mut Brep, e: EdgeId, eu: EdgeuseId) -> R
             Some(map) => {
                 let trimmed = if let CurveKind::Line(_) = curve.kind() {
                     let ivl = b.edge(e)?.interval;
-                    let p0 = curve.evaluate_point(k, ivl.min())?;
-                    let p1 = curve.evaluate_point(k, ivl.max())?;
-                    crate::curve::line::Line::create_line_segment(3, p0, p1, None)
-                        .ok()
-                        .map(Curve::from)
+                    if ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max() {
+                        let p0 = curve.evaluate_point(k, ivl.min())?;
+                        let p1 = curve.evaluate_point(k, ivl.max())?;
+                        crate::curve::line::Line::create_line_segment(3, p0, p1, Some(&ivl))
+                            .ok()
+                            .map(Curve::from)
+                    } else {
+                        None
+                    }
                 } else {
                     edge::create_trimmed_nurbs_curve(k, b, e)?
                 };
@@ -1258,6 +1625,68 @@ fn rebuild_edgeuse_trim(k: &Kernel, b: &mut Brep, e: EdgeId, eu: EdgeuseId) -> R
         }
     }
     Ok(())
+}
+
+/// Verifies every loop edgeuse on `e` holds a UV trim curve and proves an enclosed upper bound
+/// on `||S(uv(t)) - C(t)||` over `e`'s active interval within `max_gap`.
+fn prove_edge_trim_gap(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    target_tol: f64,
+    max_gap: f64,
+) -> Result<std::result::Result<f64, GapRefusal>> {
+    let ed = b.edge(e)?;
+    if ed.curve.is_none()
+        || !(ed.interval.min().is_finite()
+            && ed.interval.max().is_finite()
+            && ed.interval.min() < ed.interval.max())
+    {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let mut has_loop_use = false;
+    for &eu in &ed.edgeuses {
+        if eu1::is_loop_edgeuse(b, eu)? {
+            has_loop_use = true;
+            if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            }
+        }
+    }
+    if !has_loop_use {
+        return Ok(Err(GapRefusal::MissingGeometry));
+    }
+    let check_tol = target_tol.min(max_gap);
+    if check_tol > 0.0 {
+        if let Some(bound) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, check_tol)? {
+            if bound.is_finite() && bound <= max_gap {
+                return Ok(Ok(bound));
+            }
+        }
+    }
+    let Some(mut hi) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, max_gap)? else {
+        return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+    };
+    if !hi.is_finite() {
+        return Ok(Err(GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+    }
+    if hi > max_gap {
+        return Ok(Err(GapRefusal::ExceedsMaxGap { gap: hi, max_gap }));
+    }
+    let mut lo = check_tol.max(0.0);
+    if hi > lo {
+        for _ in 0..8 {
+            let mid = if lo > 0.0 { (lo * hi).sqrt() } else { 0.5 * hi };
+            if !(mid > lo && mid < hi) || hi <= lo * 1.05 {
+                break;
+            }
+            match crate::query::api_queries::edge_trim_gap_bound(k, b, e, mid)? {
+                Some(bound) if bound.is_finite() && bound <= hi => hi = bound,
+                _ => lo = mid,
+            }
+        }
+    }
+    Ok(Ok(hi))
 }
 
 struct EdgeEndTargets {
@@ -1469,32 +1898,30 @@ fn try_snap_edge_ends(
             }
         }
 
-        let mut final_gap = certified_max;
-        let mut final_e_tol = new_e_tol;
         for &eu in &edgeuses {
-            if let Some(g) = eu1::max_edge_face_gap(k, b, eu, true)? {
-                if !g.gap_3d.is_finite() {
-                    return Ok(Err(GapRefusal::UncertifiedSurface));
-                }
-                if g.gap_3d > max_gap {
-                    return Ok(Err(GapRefusal::ExceedsMaxGap {
-                        gap: g.gap_3d,
-                        max_gap,
-                    }));
-                }
-                final_gap = final_gap.max(g.gap_3d);
-                if g.gap_3d > final_e_tol {
-                    final_e_tol = bump_ulps(g.gap_3d, GUARD_ULPS);
-                }
-            }
+            b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
         }
+        // Neutralize any uncertified tolerance raise inside `edgeuse::p3::finish` before checking
+        // the certified trim-image enclosure.
+        b.edge_mut(e)?.tolerance = new_e_tol;
+        for &(v, pre_v) in &snapshot.v_tols {
+            b.vertex_mut(v)?.tolerance = pre_v.max(new_e_tol);
+        }
+
+        let trim_gap = match prove_edge_trim_gap(k, b, e, new_e_tol, max_gap)? {
+            Ok(g) => g,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let final_gap = certified_max.max(trim_gap);
+        let final_e_tol = bump_ulps(final_gap, GUARD_ULPS).max(new_e_tol);
+        let final_ivl = b.edge(e)?.interval;
         if final_e_tol > new_e_tol {
             end_verts = match check_edge_tolerance_caps(
                 k,
                 b,
                 e,
                 &new_curve,
-                new_ivl,
+                final_ivl,
                 final_e_tol,
                 edge_ratio_limit,
                 vertex_ratio_limit,
@@ -1503,10 +1930,11 @@ fn try_snap_edge_ends(
                 Err(reason) => return Ok(Err(reason)),
             };
             b.edge_mut(e)?.tolerance = final_e_tol;
-            for &(v, old_v) in &end_verts {
-                b.vertex_mut(v)?.tolerance = old_v.max(final_e_tol);
+            for &(v, pre_v) in &snapshot.v_tols {
+                b.vertex_mut(v)?.tolerance = pre_v.max(final_e_tol);
             }
         }
+        end_verts.clone_from(&snapshot.v_tols);
         for &(v, _) in &end_verts {
             reset_vertex_gap_caches(b, v)?;
         }
@@ -1666,18 +2094,20 @@ fn try_rebuild_loop_trims(
         return Ok(0);
     }
 
-    // Snapshot every affected edgeuse (including mates) and edge/vertex tolerances before editing.
+    // Snapshot every edgeuse (including all radial uses on affected edges), edge interval &
+    // tolerance, and end-vertex tolerances before editing.
     let mut trim_snaps = Vec::new();
     let mut seen_eus = BTreeSet::new();
-    let mut seen_edges = BTreeMap::new();
+    let mut seen_edges: BTreeMap<EdgeId, (f64, Extent1d)> = BTreeMap::new();
     let mut seen_verts = BTreeMap::new();
-    for &(eu, e) in &edge_eus {
-        for candidate_eu in [Some(eu), eu1::mate(b, eu)?].into_iter().flatten() {
+    for &(_, e) in &edge_eus {
+        let ed = b.edge(e)?;
+        for &candidate_eu in &ed.edgeuses {
             if seen_eus.insert(candidate_eu) {
                 trim_snaps.push(EdgeuseTrimSnapshot::capture(b, candidate_eu)?);
             }
         }
-        seen_edges.entry(e).or_insert(b.edge(e)?.tolerance);
+        seen_edges.entry(e).or_insert((ed.tolerance, ed.interval));
         let (sv, ev) = edge::start_end_vertices(b, e)?;
         for v in [sv, ev].into_iter().flatten() {
             seen_verts.entry(v).or_insert(b.vertex(v)?.tolerance);
@@ -1686,14 +2116,17 @@ fn try_rebuild_loop_trims(
 
     let restore_all = |b: &mut Brep,
                        trims: Vec<EdgeuseTrimSnapshot>,
-                       edges: &BTreeMap<EdgeId, f64>,
+                       edges: &BTreeMap<EdgeId, (f64, Extent1d)>,
                        verts: &BTreeMap<VertexId, f64>|
      -> Result<()> {
+        for (&e, &(tol, ivl)) in edges {
+            if b.edge(e)?.curve.is_some() {
+                edge::set_interval(b, e, &ivl)?;
+            }
+            b.edge_mut(e)?.tolerance = tol;
+        }
         for snap in trims {
             snap.restore(b)?;
-        }
-        for (&e, &tol) in edges {
-            b.edge_mut(e)?.tolerance = tol;
         }
         for (&v, &tol) in verts {
             b.vertex_mut(v)?.tolerance = tol;
@@ -1718,8 +2151,17 @@ fn try_rebuild_loop_trims(
             }
         }
 
+        // Restore pre-attempt edge/vertex tolerances so uncertified `edgeuse::p3::finish` raises
+        // do not leak into subsequent clearance checks or tolerance caps.
+        for (&e, &(old_e_tol, _)) in &seen_edges {
+            b.edge_mut(e)?.tolerance = old_e_tol;
+        }
+        for (&v, &pre_v_tol) in &seen_verts {
+            b.vertex_mut(v)?.tolerance = pre_v_tol;
+        }
+
         let mut grown_updates = Vec::new();
-        for (&e, &old_e_tol) in &seen_edges {
+        for (&e, &(old_e_tol, _)) in &seen_edges {
             let (curve_opt, interval, eus) = {
                 let ed = b.edge(e)?;
                 (ed.curve.clone(), ed.interval, ed.edgeuses.clone())
@@ -1727,19 +2169,17 @@ fn try_rebuild_loop_trims(
             let Some(curve) = curve_opt else {
                 return Ok(false);
             };
-            let mut needed_tol = old_e_tol;
-            let mut max_face_gap = 0.0_f64;
             for &eu in &eus {
-                if let Some(g) = eu1::max_edge_face_gap(k, b, eu, true)? {
-                    if !g.gap_3d.is_finite() || g.gap_3d > max_gap {
-                        return Ok(false);
-                    }
-                    max_face_gap = max_face_gap.max(g.gap_3d);
-                    if g.gap_3d > needed_tol {
-                        needed_tol = bump_ulps(g.gap_3d, GUARD_ULPS);
-                    }
-                }
+                b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
             }
+            let Ok(trim_gap) = prove_edge_trim_gap(k, b, e, old_e_tol, max_gap)? else {
+                return Ok(false);
+            };
+            let needed_tol = if trim_gap > old_e_tol {
+                bump_ulps(trim_gap, GUARD_ULPS).max(old_e_tol)
+            } else {
+                old_e_tol
+            };
             let Ok(end_verts) = check_edge_tolerance_caps(
                 k,
                 b,
@@ -1754,14 +2194,19 @@ fn try_rebuild_loop_trims(
                 return Ok(false);
             };
             b.edge_mut(e)?.tolerance = needed_tol;
-            for &(v, old_v) in &end_verts {
-                b.vertex_mut(v)?.tolerance = old_v.max(needed_tol);
+            for &(v, _) in &end_verts {
+                let cur_v = b.vertex(v)?.tolerance;
+                b.vertex_mut(v)?.tolerance = cur_v.max(needed_tol);
                 reset_vertex_gap_caches(b, v)?;
             }
-            if verify_edge_clearance(k, b, e, &end_verts)?.is_some() {
+            let clearance_verts: Vec<(VertexId, f64)> = end_verts
+                .iter()
+                .map(|&(v, old_v)| (v, seen_verts.get(&v).copied().unwrap_or(old_v)))
+                .collect();
+            if verify_edge_clearance(k, b, e, &clearance_verts)?.is_some() {
                 return Ok(false);
             }
-            grown_updates.push((e, old_e_tol, needed_tol, max_face_gap, end_verts));
+            grown_updates.push((e, old_e_tol, needed_tol, trim_gap, clearance_verts));
         }
 
         let after_fails = loop_trim_failures(k, b, surface, l, face_tol)?;
@@ -2146,17 +2591,62 @@ mod tests {
         assert!(!healed.moved_vertices.is_empty());
         assert!(!healed.grown_edges.is_empty());
 
-        let after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let after_check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(
-            after.is_valid(),
+            after_check.is_valid(),
             "expected valid brep after heal_bad_gaps, failed: {:?}",
-            after
+            after_check
                 .reports
                 .reports()
                 .iter()
-                .chain(after.pointer_reports.reports().iter())
+                .chain(after_check.pointer_reports.reports().iter())
                 .filter(|r| !r.ok)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn rebuild_edgeuse_trim_preserves_non_unit_line_interval() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                matches!(
+                    b.edge(e).unwrap().curve.as_ref().map(Curve::kind),
+                    Some(CurveKind::Line(_))
+                )
+            })
+            .unwrap();
+        let (sv, ev) = edge::start_end_vertices(&b, e).unwrap();
+        let p0 = vertex::point(&b, sv.unwrap()).unwrap();
+        let p1 = vertex::point(&b, ev.unwrap()).unwrap();
+        let custom_ivl = Extent1d::from_min_max(2.0, 4.0);
+        let new_line = Line::create_line_segment(3, p0, p1, Some(&custom_ivl)).unwrap();
+        let eus = b.edge(e).unwrap().edgeuses.clone();
+        edit_brep(&mut k, &mut b, |k, b, scope| {
+            edge::replace_3d_curve(b, e, Some(Curve::from(new_line)), scope.env)?;
+            edge::set_interval(b, e, &custom_ivl)?;
+            for &eu in &eus {
+                rebuild_edgeuse_trim(k, b, e, eu)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        for &eu in &eus {
+            if let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0 {
+                assert_eq!(trim.natural_interval(), custom_ivl);
+            }
+        }
+        assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
     }
 }

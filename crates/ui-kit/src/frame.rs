@@ -60,6 +60,13 @@ pub fn dock_offset_of(ctx: &egui::Context, key: &str, opened: u64) -> egui::Vec2
     ctx.data(|d| d.get_temp::<egui::Vec2>(dock_offset_id(key))).filter(|v| v.is_finite()).unwrap_or(egui::Vec2::ZERO)
 }
 
+/// A title drag of the panel with this key that ended this frame: how far from where the panel
+/// is drawn this frame it was dropped.
+pub fn dock_dropped(ctx: &egui::Context, key: &str) -> Option<egui::Vec2> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, egui::Vec2)>(dock_offset_id(key).with("dropped"))).filter(|(at, v)| *at == frame && v.is_finite()).map(|(_, v)| v)
+}
+
 pub fn set_dock_offset(ctx: &egui::Context, key: &str, offset: egui::Vec2) {
     ctx.data_mut(|d| d.insert_temp(dock_offset_id(key), offset));
 }
@@ -124,6 +131,10 @@ pub fn drag_dock_named(ui: &Ui, handle: &str, band: egui::Rect, key: &str, moved
             _ => applied + response.drag_delta(),
         };
         set_dock_offset(ui.ctx(), key, to);
+        if response.drag_stopped() {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(dock_offset_id(key).with("dropped"), (frame, to - applied)));
+        }
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     } else if moved != applied {

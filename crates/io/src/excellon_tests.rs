@@ -2,6 +2,7 @@
 //! tools export; expected values are worked out by hand from the format rules.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
@@ -420,7 +421,7 @@ fn slot_outline_is_one_closed_loop_with_shared_end_points() {
         for (arc, centre, away) in [(&g[1], b, (b.0 - a.0, b.1 - a.1)), (&g[3], a, (a.0 - b.0, a.1 - b.1))] {
             let Geom2::Arc { c, a: p, b: q } = arc else { panic!("expected an arc, got {arc:?}") };
             assert!(at(*c, centre.0, centre.1));
-            let (rp, rq) = ((p.x - c.x).hypot(p.y - c.y), (q.x - c.x).hypot(q.y - c.y));
+            let (rp, rq) = ((p.x - c.x).det_hypot(p.y - c.y), (q.x - c.x).det_hypot(q.y - c.y));
             assert!(close(rp, 0.5) && close(rq, 0.5));
             // Turning counter-clockwise from p, the quarter point lies along `away`.
             let mid = (-(p.y - c.y), p.x - c.x);

@@ -1,6 +1,7 @@
 //! Helpers the schema tests share (`conforms`, `assert_keys`, ...). They use only the engine's
 //! public API, so the tests in src/ (as `crate::schema::tests::...`) and the ones in
-//! tests/unit/schema/ (the same path there) build this one file.
+//! tests/unit/schema/ (the same path there) build this one file. Each build uses only some of them.
+#![allow(dead_code)]
 
 use schemars::Schema;
 use serde_json::Value;
@@ -13,7 +14,7 @@ use crate::schema::{ParamCheck, schema_keys};
 /// fields, which the tests in tests/unit/ cannot name).
 #[allow(clippy::field_reassign_with_default)]
 pub(crate) fn session_at(level: ParamCheck) -> Session {
-    let mut s = Session::default();
+    let mut s = super::new_session();
     s.param_check = level;
     s
 }
@@ -21,7 +22,7 @@ pub(crate) fn session_at(level: ParamCheck) -> Session {
 /// A box design's drawing, open, checking parameters at `level`, and its source's id: where the
 /// drawing commands' schemas are tested.
 pub(crate) fn drawing_session(level: ParamCheck) -> (Session, Value) {
-    let mut s = Session::default();
+    let mut s = super::new_session();
     let design = json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"});
     for (id, p) in [("solid.box", design), ("drawing.create", json!({}))] {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
