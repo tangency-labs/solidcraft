@@ -3,9 +3,9 @@
 //! their surface can ([`crate::viewport_present_mode`]), a frame can be taken over by a
 //! [`crate::FrameCompositor`] (the blur behind panels), the frame is acquired before paint
 //! callbacks are prepared, and a window larger than the device's largest texture gets a clamped
-//! surface ([`crate::clamp_surface_extent`]). Left out of the copy: `set_window_unsafe`, and the
-//! macOS live-resize transaction presentation behind egui-wgpu's off-by-default
-//! `macos-window-resize-jitter-fix` feature; and its `expect`s are warnings instead. A frame that
+//! surface ([`crate::clamp_surface_extent`]). Left out of the copy: `set_window_unsafe`; the macOS
+//! live-resize presentation is egui-wgpu's [`egui_wgpu::winit::set_live_resize_presentation`],
+//! which holds the `unsafe` this crate may not; and its `expect`s are warnings instead. A frame that
 //! meets a driver reset is skipped instead of ending the app ([`survive_device_loss`], #14544), and
 //! a device that refuses egui's renderer is an error instead of a crash ([`OpenError`], #26819).
 
@@ -218,6 +218,13 @@ impl Painter {
     /// Configures the surface; `true` when a frame may be taken from it.
     fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) -> bool {
         let SurfaceConfig { present_mode, desired_maximum_frame_latency } = *config;
+        // As in egui-wgpu: transaction presentation can hold a drawable during a macOS live
+        // resize, so the surface takes three drawables while resizing.
+        let desired_maximum_frame_latency = if cfg!(target_os = "macos") && surface_state.resizing {
+            Some(desired_maximum_frame_latency.unwrap_or(2).max(2))
+        } else {
+            desired_maximum_frame_latency
+        };
 
         let width = surface_state.width;
         let height = surface_state.height;
@@ -474,7 +481,13 @@ impl Painter {
             return;
         }
 
+        // Set before reconfiguring, for the latency bump in `configure_surface`.
         state.resizing = resizing;
+        if let Some(render_state) = self.render_state.as_ref()
+            && egui_wgpu::winit::set_live_resize_presentation(&state.surface, resizing)
+        {
+            Self::configure_surface(state, render_state, &self.config.surface);
+        }
     }
 
     pub fn on_window_resized(&mut self, viewport_id: ViewportId, width_in_pixels: NonZeroU32, height_in_pixels: NonZeroU32) {

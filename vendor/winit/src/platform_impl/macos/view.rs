@@ -9,6 +9,7 @@ use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClas
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
     NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSViewLayerContentsRedrawPolicy,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -197,6 +198,25 @@ declare_class!(
             let logical_size = LogicalSize::new(rect.size.width as f64, rect.size.height as f64);
             let size = logical_size.to_physical::<u32>(self.scale_factor());
             self.queue_event(WindowEvent::Resized(size));
+
+            // SolidCraft: redraw in AppKit's display pass for this frame (`updateLayer`), which
+            // commits in the same transaction as the new size; drawing at the run loop's end shows
+            // a stretched or shifted frame while the window is resized.
+            unsafe { self.setNeedsDisplay(true) };
+        }
+
+        // SolidCraft: AppKit then calls `updateLayer` in its display pass, also during live resize.
+        #[method(wantsUpdateLayer)]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[method(updateLayer)]
+        fn update_layer(&self) {
+            trace_scope!("updateLayer");
+            if let Some(window) = self.ivars()._ns_window.load() {
+                self.ivars().app_delegate.handle_redraw(window.id());
+            }
         }
 
         #[method(drawRect:)]
@@ -824,6 +844,13 @@ impl WinitView {
         let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
         this.setPostsFrameChangedNotifications(true);
+        // SolidCraft: let AppKit redisplay the layer while the view is resized, so layer-backed
+        // surfaces keep painting during live resize.
+        unsafe {
+            this.setLayerContentsRedrawPolicy(
+                NSViewLayerContentsRedrawPolicy::NSViewLayerContentsRedrawDuringViewResize,
+            )
+        };
         let notification_center = unsafe { NSNotificationCenter::defaultCenter() };
         unsafe {
             notification_center.addObserver_selector_name_object(

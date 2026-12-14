@@ -216,6 +216,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         normal_geometry: None,
         shown_settings: None,
         proxy: accesskit_proxy,
+        resized_viewport: None,
     }));
     egui::Context::set_immediate_viewport_renderer({
         let shared = Rc::downgrade(&shared);
@@ -333,6 +334,9 @@ struct Shared {
     shown_settings: Option<egui_winit::WindowSettings>,
     /// For AccessKit (screen readers) to wake the loop.
     proxy: EventLoopProxy<UserEvent>,
+    /// The window being resized, as in eframe: its surface presents for a macOS live resize
+    /// until it gets an event other than `Resized` (or `Moved` on macOS).
+    resized_viewport: Option<ViewportId>,
 }
 
 impl Shared {
@@ -917,11 +921,23 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
             return;
         }
         let mut shared = self.shared.borrow_mut();
-        let Shared { painter, viewports, .. } = &mut *shared;
+        let Shared { painter, viewports, resized_viewport, .. } = &mut *shared;
+        // A live resize ends at the window's first other event (eframe, emilk/egui#903).
+        let keeps_resizing = matches!(event, WindowEvent::Resized(_)) || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Moved(_)));
+        if !keeps_resizing && *resized_viewport == Some(id) {
+            painter.on_window_resize_state_change(id, false);
+            *resized_viewport = None;
+        }
         let Some(viewport) = viewports.get_mut(&id) else { return };
         match &event {
             WindowEvent::Resized(size) => {
                 if let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+                    if *resized_viewport != Some(id) {
+                        if let Some(previous) = resized_viewport.replace(id) {
+                            painter.on_window_resize_state_change(previous, false);
+                        }
+                        painter.on_window_resize_state_change(id, true);
+                    }
                     painter.on_window_resized(id, width, height);
                 }
             }

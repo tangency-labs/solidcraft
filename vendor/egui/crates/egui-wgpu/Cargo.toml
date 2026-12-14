@@ -54,7 +54,8 @@ fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
 ## Enables the macOS live-resize jitter fix, which uses `present_with_transaction`.
 ## This requires the `wgpu/metal` backend. Disable this feature if you want to use egui-wgpu
 ## with a different backend (e.g. Vulkan or GL) on macOS without pulling in Metal.
-macos-window-resize-jitter-fix = ["wgpu/metal"]
+## SolidCraft: it also anchors the Metal layer's contents to the window's top left while resizing.
+macos-window-resize-jitter-fix = ["wgpu/metal", "dep:objc2-quartz-core"]
 
 [dependencies]
 epaint = { workspace = true, default-features = false, features = ["bytemuck"] }
@@ -73,3 +74,7 @@ wgpu = { workspace = true, features = ["wgsl"] }
 
 egui = { workspace = true, optional = true, default-features = false }
 winit = { workspace = true, optional = true, default-features = false }
+
+# SolidCraft: the layer gravity of `set_live_resize_presentation`.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-quartz-core = { workspace = true, optional = true, features = ["std", "CALayer", "CAMetalLayer"] }
