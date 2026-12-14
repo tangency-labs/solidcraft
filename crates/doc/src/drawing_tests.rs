@@ -67,6 +67,7 @@ pub(crate) fn plate() -> Drawing {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         id
     };
@@ -116,10 +117,20 @@ pub(crate) fn plate() -> Drawing {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
-    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None, along: None })]);
+    d.balloons.add([Arc::new(Balloon {
+        id,
+        view: front,
+        edge: edge("F1:front|F1:top"),
+        at: [60.0, 45.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
     d.validate().unwrap();
     d
 }
@@ -375,6 +386,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     assert_eq!(read(&wider).unwrap().line_group, LineGroup::Mm0_7);
     for hostile in [json!("0.6"), json!(0.5), json!(null), json!(""), json!("Mm0_5"), json!({"wide": "0.5"})] {
         assert_ne!(refused(&d, |v| v["line_group"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
     }
 }
 
@@ -1034,6 +1063,49 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
 }
 
 #[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
+    profile.number.trailing_zeros = false;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
 fn newer_drawing_list_elements_are_reported_and_restored() {
     use table::{Kind, Place, SheetTable};
 
@@ -1107,7 +1179,13 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
     use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
 
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
     // The readable origin and the unknown sketch entities together use the full budget.
@@ -1977,6 +2055,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             owner: Owner::Sheet(d.sheets[0].id),
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
+            format: false,
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -2026,7 +2105,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();

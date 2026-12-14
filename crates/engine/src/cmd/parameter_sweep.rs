@@ -4,6 +4,7 @@
 //! design, many sizes) can be checked across its whole range before it is trusted, and the
 //! report says what moved where, so a lost face or a flipped joint is found before a part is.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,7 +106,7 @@ fn look(s: &Session) -> Look {
 /// The angle between two directions, in degrees (none if either has no length).
 fn degrees(a: Vec3, b: Vec3) -> Option<f64> {
     let (a, b) = (a.normalized()?, b.normalized()?);
-    Some(a.dot(b).clamp(-1.0, 1.0).acos().to_degrees())
+    Some(a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees())
 }
 
 /// What changed from `base` (the design as it is) to `at` (at one value).

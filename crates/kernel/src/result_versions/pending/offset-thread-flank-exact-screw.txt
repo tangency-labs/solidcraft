@@ -1,1 +1,0 @@
-offset: Offset Face on a modelled thread flank keeps its exact screw surface and rejoins its neighbours there (#13768)

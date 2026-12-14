@@ -17,18 +17,21 @@ pub use cad_geom::UnitVec3;
 /// until this crate's callers name them there.
 pub use cad_geom::numbered;
 pub use cad_geom::plane_geom::PlaneGeom;
-pub use cad_geom::profile::{ArcMap, Loop2Geom, MAX_DERIVATIVE_ORDER, Region2Geom, Seg2Geom, Similarity2, bezier, binom, coordinates, regions_apart};
+pub use cad_geom::profile::{
+    ArcMap, Loop2Geom, MAX_DERIVATIVE_ORDER, Region2Geom, Seg2Geom, Similarity2, bezier, binom, coordinates, cubic_cleanup_chord, regions_apart,
+};
 pub use cad_geom::rigid::{Rigid2, Rigid3};
 /// The boxes and chains are `cad-geom`'s too, named here until this crate's callers name them
 /// there.
 pub use cad_geom::ring::*;
 /// The vector maths is `cad-geom`'s (`vec_geom`), named here until this crate's callers name it
 /// there.
-pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, span_along};
+pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, nearest_on_polylines, span_along};
 pub use cad_geom::{Aabb2, Box2};
 pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// The maths traits, for a glob import.
 pub mod prelude {
+    pub use cad_geom::det::DetMath as _;
     pub use cad_geom::prelude::*;
 }

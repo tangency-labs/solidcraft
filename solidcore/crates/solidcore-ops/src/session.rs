@@ -653,7 +653,7 @@ pub fn take_failure_detail() -> Option<String> {
 /// session runs gives one, a refusal its answer carries included; a cancellation is no failure
 /// and gives none. An argument an operation refuses before it starts a call is no call's
 /// failure and leaves none: an application that wants a code for it makes one
-/// ([`FailureCode::of_ops`]). Taken, as
+/// ([`Error::failure_code`]). Taken, as
 /// [`take_failure_detail`] is: the next call returns `None` until a call on this thread fails
 /// again, so an application takes it before a call (to drop an older one) and after the call
 /// fails.
@@ -894,7 +894,7 @@ fn run_with<T: Answer>(
         Ok(Ok(v)) => (Ok(v), true),
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
-            kernel_code = Some(FailureCode::of_kernel(call, &e));
+            kernel_code = Some(e.failure_code(call));
             (Err(status(e)), true)
         }
         Err(p) => (
@@ -923,7 +923,7 @@ fn run_with<T: Answer>(
                 operation,
                 class,
             },
-            _ => FailureCode::of_ops(call, &e),
+            _ => e.failure_code(call),
         });
         CODE.with(|c| c.set(Some(code)));
         (e.to_string(), code)
@@ -1075,6 +1075,8 @@ pub(crate) fn with_body_proof<T: Answer>(
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
+        // (#27064) a ring offset counts itself; an edit not kept made no ring
+        let rings_before = k.work_counters.cylinder_rings();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
             brep.with_rollback(
@@ -1087,6 +1089,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            k.work_counters.set_cylinder_rings(rings_before);
         } else {
             b.keep_proof(made);
         }
