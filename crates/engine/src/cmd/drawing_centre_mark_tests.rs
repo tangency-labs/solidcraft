@@ -1063,6 +1063,8 @@ fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
     let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
     let d = s.drawing("test").unwrap().clone();
     let copied_circle = d.centre_circles.iter().find(|c| c.view == copy_view).unwrap().id;
+    let angles = |on: u64| d.dimensions.iter().filter(|x| x.view == on && matches!(x.kind, DimensionKind::CentreAngle { .. })).count();
+    assert_eq!(angles(copy_view), angles(view), "the copy carries each angle once, the other-side twin too");
     let at_copy = d
         .dimensions
         .iter()
