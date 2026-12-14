@@ -74,7 +74,7 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         if matches!(surface, b::Surface::Torus { .. }) {
             range[1] = first_turn(range[1]);
         }
-        let flip = agree((&f.surface, f.domain), (&surface, range), tol)?;
+        let flip = agree(i, (&f.surface, f.domain), (&surface, range), tol)?;
         let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
@@ -120,7 +120,8 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // A rational quadratic arc is a circle's only with a circle's own numbers. The fit below
     // cannot say so of a flat one: its points lie within any share of a radius of the circle
     // through three of them once that circle is large enough.
-    if arc_knots.len() == first.len() + 3 && !circular_spans(arc_knots, first, tol) {
+    let quadratic = arc_knots.len() == first.len() + 3;
+    if quadratic && !circular_spans(arc_knots, first, tol) {
         return None;
     }
     let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
@@ -137,6 +138,10 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
+    let on_circle = |q: Vec3| (q.dot(x).det_hypot(q.dot(y)) - radius).abs() <= tol && q.dot(z).abs() <= tol;
+    if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
+        return None;
+    }
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
     // rational circle is under half a turn, so a few samples in each advance by a small part of
     // a turn however many turns the whole range winds (a count of samples over the whole range
@@ -161,6 +166,11 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         let (from, to) = (*span.first()?, *span.get(1)?);
         for i in 1..=SAMPLES_PER_SPAN {
             let q = arc.point(from + (to - from) * f64::from(i) / f64::from(SAMPLES_PER_SPAN))? - center;
+            // Higher degrees have no control-point proof of circularity. Advancing
+            // angles alone also accepts non-circular rational cubic rows.
+            if !quadratic && !on_circle(q) {
+                return None;
+            }
             let mut a = q.dot(y).det_atan2(q.dot(x));
             while a - prev > std::f64::consts::PI {
                 a -= TAU;
@@ -574,8 +584,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
 /// Checks the analytic surface against the record's over the face's domain, 5 × 5 points within
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
-fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
-    let bad = Unsupported::Invalid("a surface its analytic form does not match");
+fn agree(face: usize, (record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
+    let bad = Unsupported::AnalyticMismatch { face };
     let s = ExactSurface::new(record).map_err(|_| bad.clone())?;
     let a = ExactSurface::new(analytic).map_err(|_| bad.clone())?;
     let [[u0, u1], [v0, v1]] = domain;
@@ -674,6 +684,20 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn a_revolution_mismatch_names_its_face_and_remains_an_error() {
+        let record = b::Surface::PlacedRevolution {
+            profile: Box::new(b::Curve::Line { start: [7.0, 0.0, 0.0], end: [7.0, 0.0, 3.0] }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            forward: true,
+        };
+        let wrong = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 8.0 };
+        let error = agree(7, (&record, [[0.0, 1.0], [0.0, FRAC_PI_2]]), (&wrong, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-9).unwrap_err();
+        assert_eq!(error.to_string(), "face 7: a surface its analytic form does not match");
+    }
 
     #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
