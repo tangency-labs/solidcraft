@@ -380,6 +380,8 @@ If the folder can't be made or written, SolidCraft keeps its log in its data fol
 Disabled or Not configured: the log stays in the logs folder of SolidCraft's data folder.
 
 The change applies the next time SolidCraft starts.</string>
+      <string id="ShowManagedIndicator">Show managed indicator</string>
+      <string id="ShowManagedIndicator_Explain">Not configured: show the title-bar badge only when a setting is locked. Disabled (0): never show the badge. Enabled (1): show it whenever any policy is set. Locked controls always say Set by your organization.</string>
     </stringTable>
     <presentationTable>
       <presentation id="CheckForUpdates" />
@@ -470,6 +472,7 @@ The change applies the next time SolidCraft starts.</string>
           <label>Log folder path:</label>
         </textBox>
       </presentation>
+      <presentation id="ShowManagedIndicator" />
     </presentationTable>
   </resources>
 </policyDefinitionResources>

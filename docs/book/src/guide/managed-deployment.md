@@ -3,8 +3,7 @@
 An administrator can set some SolidCraft settings for everyone who uses a computer: with Group
 Policy or Microsoft Intune on Windows, a configuration profile or MDM on macOS, and a file in
 `/etc` on Linux and FreeBSD. A setting under policy shows in Preferences as **Set by your
-organization**, and people cannot change it. While any policy is set, SolidCraft says it is
-**Managed by** the organization.
+organization**, and people cannot change it. When a setting is locked, the title bar says **Managed by** the organization.
 
 A computer without a policy behaves exactly as before. SolidCraft only reads the policy: it
 writes nothing, and it sends nothing about the policy anywhere.
@@ -146,12 +145,23 @@ crashed on. `AllowCrashReports` = `0` stops SolidCraft writing them.
 Linked designs and fonts on network locations are read from your own file servers
 (Preferences, General, Network locations).
 
+## What people see
+
+- With `ShowManagedIndicator` unset, the title-bar badge appears only for mandatory preference locks, feature switches, or disabled usage statistics. Mandatory `ThemeFile` counts; update rules do not. Recommended values, a configuration source or signing key, a settings profile, a view navigator, plugins, and an organization name alone show no badge.
+- Mandatory `ShowManagedIndicator: 0` hides the title-bar badge even with locks, for owners managing their own computers.
+- Mandatory `ShowManagedIndicator: 1` shows the badge whenever any policy is set, keeping the previous behavior.
+
+Locked controls always retain **Set by your organization**, including when the badge is hidden.
+`ShowManagedIndicator` is a mandatory switch (Windows DWORD or macOS integer `0`/`1`),
+available from each local policy source and in a configuration document's `Policies` object.
+It has no effect under `Recommended`. Remove it from the deployment examples to use the lock-based default.
+
 ## Check that a policy applies
 
-While any policy is set, the application bar shows a briefcase and **Managed by** with the
+When a setting is locked, the application bar shows a briefcase and **Managed by** with the
 organization's name (**Managed by your organization** without `OrganizationName`). A narrow
 window shows **Managed** or the briefcase alone, and the tooltip has the whole text. Clicking it
-opens Preferences, General. Preferences and About show the same line.
+opens Preferences, General. Preferences and About retain their policy information.
 
 In Preferences, each setting a policy sets is greyed out, shows the organization's choice, and
 says **Set by your organization**: Updates, Language, Saving and Community on the General page,
@@ -283,6 +293,8 @@ The document uses the same policy names and value types as local policies:
   }
 }
 ```
+
+The document key list includes `Policies.ShowManagedIndicator` (integer `0` or `1`), alongside the existing policy names.
 
 Local policy keys win over document keys. Within the document the order is
 mandatory policy, the person's saved choice, recommended value, then the default.

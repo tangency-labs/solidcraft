@@ -27,7 +27,6 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
-use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
@@ -807,7 +806,7 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the classified bodies still to prepare, in order (`None` for a mesh body),
+    // The classified bodies still to prepare, in order (`None` for a mesh body),
     // with the section's edges and the tangent edges left out.
     let wanted: Vec<_> = firsts
         .iter()
@@ -820,16 +819,16 @@ fn prepare(
             } else {
                 Vec::new()
             };
-            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel, *omit, left_out);
+        let made = prepare_body(*body, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
@@ -885,18 +884,18 @@ enum Made {
     Fallback(Fallback),
 }
 
-/// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
+/// `body` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
 ///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
 /// edges a view hiding them leaves out.
 fn prepare_body(
-    record: Option<&Brep>,
+    body: Option<&solidcraft_kernel::Body>,
     opts: &hlr::Options,
     cancel: &(dyn Fn() -> bool + Sync),
     omit: Option<&SectionEdges>,
     left_out: &[usize],
 ) -> Option<Made> {
-    let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
+    let Some(body) = body else { return Some(Made::Fallback(Fallback::MeshBody)) };
+    Some(match hlr::prepare_body_unless_freeform(body, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(None) => Made::Fallback(Fallback::Unsupported),

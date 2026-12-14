@@ -114,6 +114,9 @@ pub struct Lock {
     kind: Kind,
 }
 
+/// Mandatory override for the title-bar indicator.
+pub const SHOW_MANAGED_INDICATOR: &str = "ShowManagedIndicator";
+
 /// Every preference a policy can set. Keep `packaging/windows/policies/` in step.
 pub const LOCKS: &[Lock] = &[
     Lock { policy: "AgentControl", pref: "agent_control", kind: Kind::Switch },
@@ -216,6 +219,7 @@ pub enum Value {
 /// One level of policy: each field is `None` until the administrator sets it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
+    pub show_managed_indicator: Option<bool>,
     pub config_url: Option<String>,
     pub config_signing_key: Option<String>,
     /// The valid values of [`LOCKS`], by the preference they set.
@@ -329,6 +333,10 @@ impl Layer {
             None => None,
         };
         Layer {
+            show_managed_indicator: match get(SHOW_MANAGED_INDICATOR).and_then(|v| parse(Kind::Switch, &v)) {
+                Some(Setting::Switch(on)) => Some(on),
+                _ => None,
+            },
             config_url: match get(document::CONFIG_URL) {
                 Some(Value::Text(s)) => clean_feed_url(&s),
                 _ => None,
@@ -363,7 +371,10 @@ impl Layer {
 
     /// Whether any value is set.
     fn any(&self) -> bool {
-        !self.settings.is_empty()
+        self.show_managed_indicator.is_some()
+            || self.config_url.is_some()
+            || self.config_signing_key.is_some()
+            || !self.settings.is_empty()
             || !self.allowed.is_empty()
             || self.usage_statistics.is_some()
             || self.update_check_hours.is_some()
@@ -388,6 +399,7 @@ impl Layer {
             }
         }
         Layer {
+            show_managed_indicator: self.show_managed_indicator.or(under.show_managed_indicator),
             config_url: self.config_url.or(under.config_url),
             config_signing_key: self.config_signing_key.or(under.config_signing_key),
             settings: self.settings,
@@ -615,6 +627,19 @@ impl Policy {
     /// The administrator set a mandatory value: SolidCraft says it is managed.
     pub fn managed(&self) -> bool {
         self.mandatory.any()
+    }
+
+    /// Visibility of the title-bar indicator; update rules do not count as preference locks.
+    pub fn show_managed_indicator(&self) -> bool {
+        match self.mandatory.show_managed_indicator {
+            Some(false) => false,
+            Some(true) => self.mandatory.any() || self.recommended.any(),
+            None => {
+                self.mandatory.settings.keys().any(|pref| *pref != "check_updates")
+                    || !self.mandatory.allowed.is_empty()
+                    || self.mandatory.usage_statistics == Some(false)
+            }
+        }
     }
 
     /// The folder the administrator gave for SolidCraft's log, if any.
@@ -890,6 +915,9 @@ const TAB_ROOM: f32 = 140.0;
 /// it opens Preferences › General. Its rect (None: not shown).
 pub fn badge(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: bool) -> Option<egui::Rect> {
     use crate::ui_kit::BackingTooltipExt as _;
+    if !app.policy.show_managed_indicator() {
+        return None;
+    }
     let full = app.policy.managed_by()?;
     let labels = [full.as_str(), tr!("policy.managed_short")];
     let (rect, response) = crate::toolbar::offer_pill(ui, span, labeled, &labels, TAB_ROOM, "briefcase", "titlebar:managed", true)?;
@@ -1042,6 +1070,56 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    fn managed_indicator_follows_locks_and_mandatory_override() {
+        use serde_json::json;
+        for values in [
+            json!({"Recommended": {"Theme": "dark"}}),
+            json!({"ConfigUrl": "https://example.org/config.json"}),
+            json!({"ConfigSigningKey": "key"}),
+            json!({"OrganizationName": "Example"}),
+            json!({"CheckForUpdates": 0, "UpdateCheckInterval": 24,
+                "UpdateFeedUrl": "https://example.org/latest.json", "UpdateMaxVersion": "1.0"}),
+        ] {
+            assert!(!Policy::from_json(&values.to_string()).show_managed_indicator(), "{values}");
+        }
+        for (key, value) in [
+            ("Theme", json!("dark")),
+            ("ThemeFile", json!("/etc/solidcraft/theme.json")),
+            ("AllowCrashReports", json!(0)),
+            ("AllowCrashReports", json!(1)),
+            ("UsageStatistics", json!(0)),
+        ] {
+            let mut values = json!({key: value});
+            assert!(Policy::from_json(&values.to_string()).show_managed_indicator(), "{values}");
+            values[SHOW_MANAGED_INDICATOR] = json!(0);
+            assert!(!Policy::from_json(&values.to_string()).show_managed_indicator(), "{values}");
+        }
+        assert!(Policy::from_json(r#"{"OrganizationName":"Example","ShowManagedIndicator":1}"#).show_managed_indicator());
+        let local = Policy::from_json(r#"{"ShowManagedIndicator":0}"#);
+        let remote = Policy::from_json(r#"{"ShowManagedIndicator":1,"Theme":"dark"}"#);
+        assert!(!local.or(remote).show_managed_indicator());
+        assert!(Policy::from_json(r#"{"Theme":"dark","Recommended":{"ShowManagedIndicator":0}}"#).show_managed_indicator());
+        let document = crate::managed_config::resolve(br#"{"Policies":{"Theme":"dark","ShowManagedIndicator":0}}"#, false).unwrap();
+        assert!(document.locks("theme"));
+        assert!(!document.show_managed_indicator());
+    }
+
+    #[test]
+    fn managed_indicator_hidden_keeps_locked_control_notice() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.policy = Policy::from_json(r#"{"SavedModelCompression":"smallest","ShowManagedIndicator":0}"#);
+        h.frame();
+        h.call("ui.prefs", serde_json::json!({"language":"en","open":"General"}));
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        assert!(h.app.policy.locks("saved_model_compression"));
+        assert!(h.widget("Set by your organization").is_some());
+        assert!(crate::scenario::rect_of("titlebar:managed").is_none());
     }
 
     #[test]
@@ -2091,6 +2169,7 @@ mod tests {
         let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
         for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
             LOG_FOLDER,
+            SHOW_MANAGED_INDICATOR,
             ORGANIZATION_NAME,
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,

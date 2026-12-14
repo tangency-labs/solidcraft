@@ -1069,15 +1069,48 @@ pub fn read_claude_compact_settings_from(dir: &std::path::Path, env_pct_override
     cfg
 }
 
-/// Claude Code's effective compaction settings on this computer (`CLAUDE_CONFIG_DIR` or
-/// `~/.claude`, plus `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
-pub fn claude_compact_settings() -> ClaudeCompactSettings {
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
+/// Claude Code's own folder on this computer: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn claude_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_absolute())
             .map(|home| home.join(".claude"))
-    });
+    })
+}
+
+/// The folder Claude Code keeps a session's tool results in when they are too long to return
+/// whole: the result names the file it was saved to, and the agent reads it back with its own
+/// `Read` and `grep`.
+pub const TOOL_RESULTS_FOLDER: &str = "tool-results";
+
+/// Where Claude Code keeps the sessions it runs in `cwd`: `<claude>/projects/<cwd>`, the working
+/// folder named with every UTF-16 unit other than an ASCII letter or digit made `-`. A name longer
+/// than Claude Code keeps whole (200) is shortened by it with a hash this doesn't repeat: `None`.
+pub fn claude_project_dir(claude: &std::path::Path, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name: String = cwd
+        .to_string_lossy()
+        .encode_utf16()
+        .map(|u| match char::from_u32(u32::from(u)) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect();
+    (name.len() <= 200).then(|| claude.join("projects").join(name))
+}
+
+/// `path`, resolved through links, is a session's [`TOOL_RESULTS_FOLDER`] in `project` (see
+/// [`claude_project_dir`]) or a file right in it.
+pub fn is_tool_result(project: &std::path::Path, path: &std::path::Path) -> bool {
+    let (Ok(project), Ok(real)) = (std::fs::canonicalize(project), std::fs::canonicalize(path)) else { return false };
+    let Some(folder) = (if real.is_dir() { Some(real.as_path()) } else { real.parent() }) else { return false };
+    folder.file_name().is_some_and(|n| n == TOOL_RESULTS_FOLDER) && folder.parent().and_then(std::path::Path::parent) == Some(project.as_path())
+}
+
+/// Claude Code's effective compaction settings on this computer (`CLAUDE_CONFIG_DIR` or
+/// `~/.claude`, plus `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+pub fn claude_compact_settings() -> ClaudeCompactSettings {
+    let dir = claude_dir();
     let env_pct = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
     match dir {
         Some(dir) => read_claude_compact_settings_from(&dir, env_pct.as_deref()),

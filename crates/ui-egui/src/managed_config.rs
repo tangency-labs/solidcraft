@@ -214,6 +214,7 @@ fn log_unknown(doc: &Value) {
                         policy::UPDATE_FEED_URL,
                         policy::USAGE_STATISTICS,
                         policy::ORGANIZATION_NAME,
+                        policy::SHOW_MANAGED_INDICATOR,
                         policy::LOG_FOLDER,
                         SETTINGS_PROFILE,
                         "UpdateMaxVersion",
