@@ -412,8 +412,9 @@ pub fn curve_is_degenerate(
 /// Not upstream (tangency-labs/solidcore#3700): the ends of `this`, an interval of a
 /// classification of `curve`, and of `mate`, the same interval of the other classification
 /// of the curve, are two points: farther apart than the larger of the tolerances they are
-/// known to (each end's deviation, zone tolerance and object's zone tolerance, in both
-/// classifications), the rule of "One point or two" (`docs/booleans.md`). The curve
+/// known to (`zone_tol_3d`, the larger of the two classifications' zone tolerances, and each
+/// end's deviation, zone tolerance and object's zone tolerance, in both classifications), the
+/// rule of "One point or two" (`docs/booleans.md`). The curve
 /// classification and the proto stage treat a piece shorter than the intersection
 /// tolerance, the sum of the zone tolerances, as a point, though the proto vertices keep its
 /// two ends apart. A wall triangle of a faceted body whose corner lies 1.4e-5 below a cutting
@@ -433,11 +434,12 @@ pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
     this: &CurveInterval<O>,
     mate: &CurveInterval<O>,
     curve: &Curve,
+    zone_tol_3d: f64,
 ) -> Result<bool> {
     if curve.dim() == 2 {
         return Ok(false);
     }
-    let mut reach = 0.0_f64;
+    let mut reach = zone_tol_3d;
     for pc in [&this.start, &this.end, &mate.start, &mate.end] {
         reach = reach
             .max(pc.deviation())
@@ -1984,6 +1986,7 @@ impl<O: ClassObject> CurveClassification<O> {
                             self.at(ii)?,
                             other.at(ii)?,
                             curve,
+                            src_zone_tol_3d.max(other.src_zone_tol_3d()),
                         )?)
                     } else {
                         None
@@ -6579,7 +6582,10 @@ mod tests {
         let f0 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[0];
         let f1 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[1];
 
-        // Circle arc of radius 5e-4, split at mid so the first sub-interval is ~1.5e-5 (< 2e-5).
+        // Circle arc of radius 5e-4, split at mid so the first sub-interval is ~1.5e-5 (< 4e-5,
+        // the sum of the zone tolerances, and under each of them, 2e-5: one point, so the
+        // squeeze collapses it; at tolerances of 1e-5 its ends would be two points and it would
+        // stay, tangency-labs/solidcore#3700).
         let arc = Curve::from(
             Ellipse::new_circle(
                 &k,
@@ -6609,7 +6615,7 @@ mod tests {
             let mut a = CurveClassification::<H>::new(&k);
             a.set_curve(Some(curve_h), false);
             a.set_face(Some(f0_h));
-            a.set_src_zone_tol_3d(1.0e-5);
+            a.set_src_zone_tol_3d(2.0e-5);
             a.set_size(&k, 2).expect("size");
             a.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
             a.at_mut(0)
@@ -6641,7 +6647,7 @@ mod tests {
             let mut b = CurveClassification::<H>::new(&k);
             b.set_curve(Some(curve_h), false);
             b.set_face(Some(f1_h));
-            b.set_src_zone_tol_3d(1.0e-5);
+            b.set_src_zone_tol_3d(2.0e-5);
             b.set_size(&k, 2).expect("size");
             b.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
             b.at_mut(0)
