@@ -22302,7 +22302,8 @@ fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() 
 /// corners are already rounded to the same radius must build far from the origin just as at
 /// the origin (both solid at `r = 5` and shelled to wall 5 with bottom removed at `r = 4`),
 /// matching `V0 - 100*(1 - pi/4)*r^2 - (1 - pi/4)*r^2*(200 - 8*r) - pi*r^3/3`, while a top
-/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large.
+/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large. A
+/// round 0.00001 short of the corner rounds was refused too, until #31946; it builds.
 #[test]
 fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
     rig_fixes();
@@ -22384,16 +22385,19 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
     }
 
     // Negative controls at 229m:
-    // 1) A round just short of the corner radius (r = 4.99999 on r = 5 corners) leaves an arc
-    //    rail shorter than the part's resolution and is still refused as TooLarge.
+    // 1) A chamfer just short of the corner radius (d = 4.99999 on r = 5 corners) leaves an
+    //    arc rail shorter than the part's resolution and is still refused as TooLarge. (A round
+    //    of that size closes to the corner's axis and builds: the first two rows, #31946.)
     // 2) A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past
     //    the arc's axis and is still refused as TooLarge.
-    let origin = [100000.0, -200000.0, 50000.0];
-    let [ox, oy, oz] = origin;
-    for (label, kind, size) in [
-        ("below-resolution", Blend::Round, 4.99999),
-        ("past-axis", Blend::Chamfer, 5.5),
+    let far = [100000.0, -200000.0, 50000.0];
+    for (label, origin, kind, size) in [
+        ("rail-a-point, origin", [0.0; 3], Blend::Round, 4.99999),
+        ("rail-a-point, 229m", far, Blend::Round, 4.99999),
+        ("below-resolution", far, Blend::Chamfer, 4.99999),
+        ("past-axis", far, Blend::Chamfer, 5.5),
     ] {
+        let [ox, oy, oz] = origin;
         let b = make_box(origin, [60.0, 40.0, 25.0]).unwrap();
         let (rec, _) = b.to_record().unwrap();
         let (b, _) = Body::from_record(&rec, true).unwrap();
@@ -22421,7 +22425,27 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         .iter()
         .map(|&p| edge_at(&b, p))
         .collect();
-        let err = blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled).unwrap_err();
+        let made = blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled);
+        if kind == Blend::Round {
+            made.unwrap();
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{label}: check failed: {check}");
+            // the round's section (1 - pi/4) r^2 along the straight edges, and round each
+            // corner, R - r from the axis to the section's near side (Pappus)
+            let (big, r) = (5.0, size);
+            let section = (1.0 - PI / 4.0) * r * r;
+            let want = 60000.0
+                - 100.0 * (1.0 - PI / 4.0) * big * big
+                - section * (200.0 - 8.0 * big)
+                - 2.0 * PI * ((big - r) * section + r * r * r / 6.0);
+            let vol = b.volume(1e-9).unwrap();
+            assert!(
+                (vol - want).abs() <= 1e-8 * want,
+                "{label}: volume {vol:.12} != expected {want:.12}"
+            );
+            continue;
+        }
+        let err = made.unwrap_err();
         assert!(
             matches!(err, Error::TooLarge { .. }),
             "{label}: expected TooLarge at 229m, got {err:?}"
