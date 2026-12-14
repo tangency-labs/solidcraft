@@ -189,6 +189,39 @@ impl CuttingLine {
         (along, arrows)
     }
 
+    /// The line looking the other way, its arrows on its other side (#32740). A half line also mirrors
+    /// its last leg through its turn, so that it still turns away from its arrows. Checked as a new
+    /// line is.
+    pub fn flipped(&self) -> Result<CuttingLine> {
+        let arrows = match self.arrows {
+            ArrowSide::Left => ArrowSide::Right,
+            ArrowSide::Right => ArrowSide::Left,
+        };
+        let mut points = self.points.clone();
+        if let (SectionKind::Half, [_, turn, end]) = (self.kind, points.as_mut_slice()) {
+            *end = turn.lerp(*end, -1.0);
+        }
+        CuttingLine::new(self.kind, points, arrows)
+    }
+
+    /// The line as a `kind` line, full or half (#32740): a full line turns at its middle, its second
+    /// half a quarter turn away from its arrows; a half line's first leg goes on through its turn as
+    /// far again. The first segment keeps its way, so the section looks the same way, and there and
+    /// back gives the line it started from. Checked as a new line is.
+    pub fn switched(&self, kind: SectionKind) -> Result<CuttingLine> {
+        let points = match (self.kind, kind, self.points.as_slice()) {
+            (from, to, _) if from == to => return Ok(self.clone()),
+            (SectionKind::Full, SectionKind::Half, [a, b]) => {
+                let turn = a.lerp(*b, 0.5);
+                let (_, arrows) = self.first_way();
+                vec![*a, turn, turn - arrows * turn.dist(*b)]
+            }
+            (SectionKind::Half, SectionKind::Full, [a, turn, _]) => vec![*a, a.lerp(*turn, 2.0)],
+            _ => return Err(DocError::Invalid("only a full or a half section's cutting line switches between the two".into())),
+        };
+        CuttingLine::new(kind, points, self.arrows)
+    }
+
     /// The section view's basis, looking the arrows' way across the first segment: the parent's
     /// basis turned a quarter turn about the segment, through the parent's origin, as a projected
     /// view is turned about the edge it shares with its parent ([`solidcraft_geom::drawing_view::projected_basis`]).

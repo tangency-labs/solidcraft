@@ -1,12 +1,15 @@
 use serde_json::{Value, json};
+use solidcraft_engine::doc::DocError;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
+    cutting_line::{CuttingLine, SectionKind},
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
+use solidcraft_engine::drawing_view::not_cut_yet_kind;
 
 use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
@@ -440,6 +443,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
+    // A section view's cutting line, for Flip direction and Kind: each runs one `drawing.view.edit` of
+    // its `line` at once, as a callout button does (#32740). A kind not cut yet offers neither.
+    let cut = app.session.drawing("drawing.inspect").ok().and_then(|drawing| match &drawing.view(view)?.kind {
+        ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some(line.clone()),
+        _ => None,
+    });
+    let mut recut = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction, name.clone());
@@ -491,6 +501,22 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
             valid &= pick.valid;
             orient_apply = pick.apply;
+        }
+        if let Some(line) = &cut {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.cutting_line"));
+            if ui_kit::button(ui, tr!("ui.drawing_panel.flip_direction"), Button::Normal).clicked() {
+                recut = Some(line.flipped());
+            }
+            // Full and half switch; an offset line keeps its steps.
+            let kinds = [SectionKind::Full, SectionKind::Half];
+            if let Some(mut chosen) = kinds.iter().position(|kind| *kind == line.kind()) {
+                let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
+                let row = ui_kit::choice_row(ui, tr!("ui.drawing_section.kind"), "drawing:edit:cut_kind", &mut chosen, &labels);
+                crate::scenario::publish_handle("drawing:edit:cut_kind", row.rect.right_center() - egui::vec2(12.0, 0.0));
+                if let Some(kind) = kinds.get(chosen).filter(|kind| **kind != line.kind()) {
+                    recut = Some(line.switched(*kind));
+                }
+            }
         }
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
         let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
@@ -595,6 +621,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         app.drawing_workspace.view_edit = Some(edit);
         return false;
     }
+    if let Some(line) = recut {
+        recut_section(app, view, line);
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
+    }
     let mut settings = serde_json::Map::new();
     if edit.name.trim() != name {
         settings.insert("name".into(), json!(edit.name.trim()));
@@ -658,6 +689,23 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             app.set_status(error, true);
             false
         }
+    }
+}
+
+/// Sends section view `view`'s new cutting line as one `drawing.view.edit` (#32740). A line the
+/// drawing's rule refuses sends nothing: the status line gives the rule's words.
+fn recut_section(app: &mut SolveApp, view: u64, line: Result<CuttingLine, DocError>) {
+    let line = match line {
+        Ok(line) => line,
+        Err(why) => {
+            app.set_status(crate::friendly_error("drawing.view.edit", &why.to_string()), true);
+            return;
+        }
+    };
+    let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+    let set = json!({"line": {"kind": line.kind(), "points": points, "arrows": line.arrows()}});
+    if let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set})) {
+        app.set_status(error, true);
     }
 }
 
