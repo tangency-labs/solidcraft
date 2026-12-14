@@ -267,7 +267,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MotionStudies>)
         .params(
             "no parameters → studies: [{id, name, steps, keys: [{joint, joint_name, index, unit, points: [[step, value]], expressions?, easings?, curves?}], configs?, params?, errors?}], \
-             key values in the units motion.study takes (deg or mm), so a listed study can go back to motion.study unchanged; \
+             key values in the units motion.study takes (deg or mm), so a listed study's keys can go back to motion.study unchanged \
+             (to change that study, pass its id as study: motion.study takes no id key); \
              traces: [{sketch, motion, samples, error}], the design's associative traces. Read-only",
         ),
     CommandSpec::new("motion.delete", "Delete Motion Study", crate::checked!("motion.delete", delete_study))

@@ -170,7 +170,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ModelThreads>)
         .params(
             "no parameters → threads: [{feature, body, designation, major_diameter, radius, pitch, internal, series, class?, hand, starts, axis_point, axis, start, end}] \
-             (mm), the design's threads, cosmetic and modelled, in timeline order. Read-only",
+             (mm), the threads of the design as built, cosmetic and modelled, in timeline order: none from a suppressed feature or one past the history marker. Read-only",
         ),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
         .icon("inspect")
