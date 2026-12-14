@@ -128,6 +128,10 @@ pub enum PlaneRef {
         /// turning the base about the line where it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         through_axis: bool,
+        /// No plane was picked. `base` is the authoring XY frame, not a fixed choice of
+        /// reference: use its XZ instead whenever the current axis is square to XY.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_base: bool,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -6603,13 +6607,10 @@ fn onto_axis(base: Plane, at: Vec3, dir: Vec3) -> Result<Plane> {
     Plane::new(origin.into(), x.into(), y.into()).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
 }
 
-/// Plane at Angle with no base: the reference to save and its position at 0° for the handle.
-/// Use XZ when Through the axis cannot align XY to a vertical or nearly vertical axis.
-pub fn angle_axis_plane(origin: Vec3, dir: Vec3) -> Result<(&'static str, Plane)> {
-    match onto_axis(Plane::XY, origin, dir) {
-        Ok(plane) => Ok(("XY", plane)),
-        Err(_) => Ok(("XZ", onto_axis(Plane::XZ, origin, dir)?)),
-    }
+/// Plane at Angle at 0° without a picked base. Try XY on every rebuild. If the axis
+/// is square to XY, use XZ (x, −z) in the same frame, even inside a rotated component.
+pub fn angle_axis_plane(xy: Plane, origin: Vec3, dir: Vec3) -> Result<Plane> {
+    onto_axis(xy, origin, dir).or_else(|_| onto_axis(Plane { origin: xy.origin, x: xy.x, y: -xy.normal() }, origin, dir))
 }
 
 /// A standard part (fastener, pin, bearing) inserted as a component.
@@ -9373,7 +9374,7 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(length(distance)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
                 let (axis_origin, axis_dir) = match line {
@@ -9412,7 +9413,11 @@ impl Document {
                     let d = axis_dir.normalized().ok_or_else(|| DocError::Invalid("rotation axis".into()))?;
                     (axis_origin, d)
                 };
-                let b = if *through_axis && !*direction_only { onto_axis(b, axis_origin, d)? } else { b };
+                let b = if *through_axis && !*direction_only {
+                    if *auto_base { angle_axis_plane(b, axis_origin, d)? } else { onto_axis(b, axis_origin, d)? }
+                } else {
+                    b
+                };
                 solidcraft_kernel::datum::plane_at_angle(&b, (axis_origin, d), a).map_err(DocError::from)
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),

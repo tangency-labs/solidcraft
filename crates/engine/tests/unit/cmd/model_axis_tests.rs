@@ -2,6 +2,7 @@
 //! Revolve, Circular Pattern and Plane at Angle turn about a circular edge's or a cylinder's
 //! axis, and follow it when a parameter moves the cylinder.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -237,6 +238,30 @@ fn plane_at_angle_from_a_construction_axis_alone_follows_it_after_reopening() {
     assert!((pl.normal().z - 0.5_f64.sqrt()).abs() < 1e-9, "{pl:?}");
 }
 
+#[test]
+fn plane_at_angle_reselects_the_reference_when_an_axis_turns_vertical_and_back() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [3, 5, 7]}, "b": {"point": [23, 5, 7]}, "name": "Hinge"}));
+    run(&mut s, "construct.plane.at_angle", json!({"axis": "Hinge", "angle": "30 deg", "name": "Slanted"}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let cos = 3.0_f64.sqrt() / 2.0;
+    for (end, normal) in [([3.0, 5.0, 27.0], Vec3::new(-0.5, cos, 0.0)), ([23.0, 5.0, 7.0], Vec3::new(0.0, -0.5, cos))] {
+        run(&mut reopened, "timeline.edit", json!({"feature": "Hinge", "set": {"def.b": {"type": "point", "p": end}}}));
+        let pl = slanted(&reopened);
+        assert!(pl.height(Vec3::new(3.0, 5.0, 7.0)).abs() < 1e-9 && pl.height(Vec3::from(end)).abs() < 1e-9, "{pl:?}");
+        assert!(pl.normal().dist(normal) < 1e-9, "30° from the current reference: {pl:?}");
+    }
+}
+
+#[test]
+fn plane_at_angle_one_degree_from_vertical_still_starts_from_xy() {
+    let mut s = Session::default();
+    let tilt = 1.0_f64.to_radians();
+    let axis = json!({"origin": [0, 0, 0], "dir": [tilt.det_sin(), 0, tilt.det_cos()]});
+    run(&mut s, "construct.plane.at_angle", json!({"axis": axis, "angle": "0 deg", "name": "Slanted"}));
+    assert!(slanted(&s).normal().dist(Vec3::new(-tilt.det_cos(), 0.0, tilt.det_sin())) < 1e-9);
+}
+
 /// A box `h` high with a construction axis "Rim" on its top front edge (y = 0, along X), and a
 /// plane "Slanted" turned 45 degrees about that axis, with or without a reference plane.
 fn slanted_about_a_named_axis(base: Value) -> Session {
@@ -329,7 +354,7 @@ fn tall_box() -> Session {
 }
 
 /// #17274: with no base, a sketch `axis` must be a line of a flat sketch; anything else, the options
-/// that need a base, and a face or world axis alone are refused in plain words and leave the
+/// that need a base, and a face alone are refused in plain words and leave the
 /// design as it was.
 #[test]
 fn plane_at_angle_from_one_sketch_line_refuses_arcs_wires_faces_and_options_that_need_a_base() {

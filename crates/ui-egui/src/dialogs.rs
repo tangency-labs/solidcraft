@@ -10927,7 +10927,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             // An edited plane made from a fixed plane keeps it until another Plane is picked (#29494).
             let saved_base = d.extra.get("base").filter(|_| sels(d, 0).is_empty()).cloned();
             let edge_only = saved_base.is_none() && sels(d, 0).is_empty() && matches!(sels(d, 1).first(), Some(Sel::Edge { .. }));
-            let axis_only = one_axis_angle_plane(d);
+            let axis_only = one_axis_angle_plane(s, d).is_some();
             if axis_only && *direction_only {
                 return Err("pick a plane: Use axis direction only projects the axis onto it".into());
             }
@@ -12824,14 +12824,25 @@ fn sketch_point_at(app: &SolveApp, sketch: u64, at: Vec3) -> Option<String> {
         .map(|(_, p)| p.id.clone())
 }
 
-/// A new Plane at Angle with only an origin, construction or component datum axis picked.
-/// A saved fixed base, or an edited plane whose base is missing, never becomes axis-only.
-pub(crate) fn one_axis_angle_plane(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::AnglePlane { .. })
-        && d.editing.is_none()
-        && !d.extra.contains_key("base")
-        && sels(d, 0).is_empty()
-        && matches!(sels(d, 1).first(), Some(Sel::Axis { .. }))
+/// The authoring XY frame for a plane made with only an axis. A missing picked base
+/// is not an automatic one. An edited numeric axis may have no pick to display.
+pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values::Plane> {
+    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.extra.contains_key("base") || !sels(d, 0).is_empty() {
+        return None;
+    }
+    match sels(d, 1).first() {
+        Some(Sel::Axis { .. }) => {}
+        None if d.extra.contains_key("axis") && d.editing.is_some() => {}
+        _ => return None,
+    }
+    let Some((id, _)) = d.editing else { return Some(cad_values::Plane::XY) };
+    let f = s.doc.feature(id)?;
+    let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, auto_base: true, .. } } = &f.kind else { return None };
+    let xy = match &**base {
+        PlaneRef::Custom { plane } => *plane,
+        _ => cad_values::Plane::XY,
+    };
+    if f.component == 0 { Some(xy) } else { solidcraft_engine::doc::map_plane(&feature_frame(s, f.component), &xy) }
 }
 
 /// Whether a Plane at Angle dialog builds from one sketch line (#17274): no plane is picked, so
@@ -13003,7 +13014,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
             return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
         }
-        return axis_of(app, sel);
+        return picked_axis(app, sel);
     }
     let stored = d.extra.get("axis")?;
     // The numbers an edited feature stored: an origin and a direction.
@@ -13025,7 +13036,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             }
         }
     }?;
-    axis_of(app, &sel)
+    picked_axis(app, &sel)
 }
 
 /// A stored point reference back into a dialog pick: a body vertex, sketch point or construction point.
@@ -14797,10 +14808,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, axis_origin, axis_dir, line, direction_only, pivot, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, axis_origin, axis_dir, line, direction_only, pivot, auto_base, .. } } => {
             let mut d = start("construct.plane.at_angle")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             match &**base {
+                _ if *auto_base => d.inputs[0].items.clear(),
                 // A fixed plane ("Use fixed plane", #29494) stays as saved until another Plane is
                 // picked: a face that happens to lie at its origin is not what it was made from.
                 // It goes back in the component's own frame, as the axis below does: an edit reads

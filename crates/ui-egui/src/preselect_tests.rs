@@ -5353,6 +5353,7 @@ fn plane_at_angle_from_one_preselected_axis_applies_and_reopens() {
     assert!(plane.height(Vec3::new(0.0, 0.0, 10.0)).abs() < 1e-6);
     h.app.edit_feature(id);
     let reopened = h.app.dialog.as_mut().unwrap();
+    assert!(reopened.inputs[0].items.is_empty(), "the automatic reference is not a picked plane");
     assert_eq!(reopened.inputs[1].items, vec![axis]);
     let Kind::AnglePlane { angle, .. } = &mut reopened.kind else { panic!("expected Plane at Angle") };
     *angle = "60 deg".into();
@@ -5362,9 +5363,13 @@ fn plane_at_angle_from_one_preselected_axis_applies_and_reopens() {
     let (edited, _, turned) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
     assert_eq!(edited, id);
     assert!(turned.height(Vec3::new(40.0, 0.0, 10.0)).abs() < 1e-6 && (turned.normal().z - 0.5).abs() < 1e-6, "{turned:?}");
+    h.app.run("timeline.edit", json!({"feature": "Bore axis", "set": {"def.b": {"type": "point", "p": [0, 0, 50]}}})).unwrap();
+    let (_, _, vertical) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert!(vertical.normal().dist(Vec3::new(-3.0_f64.sqrt() / 2.0, 0.5, 0.0)) < 1e-6, "{vertical:?}");
 }
 
-/// A component datum picked before starting Plane at Angle keeps its placement as the axis.
+/// A hidden component datum picked in the Browser keeps its placement and Plane at Angle's
+/// canvas controls, both when starting the command and when editing the plane.
 #[test]
 fn plane_at_angle_from_one_preselected_component_axis_contains_the_moved_datum() {
     use solidcraft_engine::origins;
@@ -5374,11 +5379,17 @@ fn plane_at_angle_from_one_preselected_component_axis_contains_the_moved_datum()
     let occurrence = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).unwrap().id;
     h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [30, 20, 10]})).unwrap();
     h.app.run("component.activate", json!({"component": 0})).unwrap();
-    h.app.run("browser.visibility", json!({"tree_folders": [origins::folder(&[occurrence])], "visible": true})).unwrap();
+    h.app.run("browser.visibility", json!({"tree_folders": [origins::folder(&[occurrence])], "visible": false})).unwrap();
     let key = origins::key(&[occurrence], "Z");
+    assert!(!h.app.session.construction_visible(&key), "the Origin folder stays hidden");
     h.app.session.selection = vec![Sel::Axis { name: key.clone(), feature: None }];
     h.app.start("construct.plane.at_angle");
-    h.frames(2);
+    h.frames(4);
+    let (anchor, direction) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("the hidden datum anchors the angle box");
+    assert!(anchor.dist(Vec3::new(30.0, 20.0, 10.0)) < 1e-6, "{anchor:?}");
+    assert_eq!(direction, None);
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "the angle box is shown");
+    assert!(crate::scenario::handle_at("angle_plane").is_some(), "the rotation handle is shown");
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     let (id, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane is created");
@@ -5386,8 +5397,11 @@ fn plane_at_angle_from_one_preselected_component_axis_contains_the_moved_datum()
         assert!(plane.height(Vec3::new(30.0, 20.0, z)).abs() < 1e-6, "{plane:?}");
     }
     h.app.edit_feature(id);
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: key, feature: None }]);
-    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: key.clone(), feature: None }]);
+    h.frames(4);
+    assert!(!h.app.session.construction_visible(&key), "editing does not reveal the Origin folder");
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "editing keeps the angle box");
+    assert!(crate::scenario::handle_at("angle_plane").is_some(), "editing keeps the rotation handle");
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none());
 }

@@ -411,6 +411,7 @@ fn angled_attachment_tracks_source_plane_and_reopens() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     s.refresh();
     let height = s.doc.find_feature("BaseFeature").unwrap().param_names[2].clone();

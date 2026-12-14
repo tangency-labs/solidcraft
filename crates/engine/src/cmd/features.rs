@@ -497,7 +497,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ for a vertical or nearly vertical axis); a flat face along a body edge; perpendicular to the sketch for a sketch line. A face axis needs base; ",
+            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
@@ -6576,17 +6576,19 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         direction_only,
         pivot,
         through_axis,
+        auto_base: axis_only,
     };
     if axis_only {
-        // Save the reference, not the aligned plane: Through the axis follows later axis edits.
-        let (name, _) = solidcraft_doc::angle_axis_plane(Vec3::ZERO, axis_dir).map_err(|e| bad(cmd, e.to_string()))?;
-        let base = if super::component::moves_into_active_frame(s)
-            && let Some(plane) = cad_values::Plane::named(name)
+        // A new plane uses world XY, carried into the component with the axis. Editing
+        // in the component's frame keeps that original orientation.
+        let base = if super::component::moves_into_active_frame(s) {
+            solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
+        } else if let Some(FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. } }) =
+            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
         {
-            // A named origin plane would be local to the part, not the world plane we chose.
-            solidcraft_doc::PlaneRef::Custom { plane }
+            (**base).clone()
         } else {
-            solidcraft_doc::PlaneRef::Origin { name: name.into() }
+            solidcraft_doc::PlaneRef::Origin { name: "XY".into() }
         };
         return add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) });
     }

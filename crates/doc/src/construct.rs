@@ -2265,6 +2265,7 @@ impl PlaneRef {
             direction_only: false,
             pivot: None,
             through_axis: false,
+            auto_base: false,
         }
     }
 

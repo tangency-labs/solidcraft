@@ -535,11 +535,18 @@ The **Axis** option under the angle says how the axis is used:
 
 Leave **Plane** empty to make the plane pass through the selected **Axis**. The 0° reference depends on the pick:
 
-- **Origin or construction axis:** XY aligned to the axis, or XZ for a vertical or nearly vertical axis.
-- **Straight edge:** a flat face along the edge.
-- **2D sketch line:** a plane perpendicular to the sketch.
+- **Origin or construction axis:** XY aligned to the axis. XZ is used instead only when the length
+  of the unit XY normal projected perpendicular to the current axis is at most `1e-6`.
+  This length is the sine of the angle between the axis and vertical: even an axis 1° off
+  vertical uses XY.
+- **Straight edge with an adjacent flat face along it:** that face supplies the reference.
+  A straight edge without such a face cannot be used alone.
+- **2D sketch line:** a plane perpendicular to the sketch. A 3D sketch line cannot be used alone.
 
-**Use axis direction only** needs a **Plane**.
+This reference is calculated anew from the current axis or supporting geometry at each rebuild;
+it is not a stored base plane. Explicitly picked planes are unchanged by this automatic choice.
+
+**Use axis direction only** needs a **Plane**; it is unavailable when using the axis alone.
 
 From a script, the command is `construct.plane.at_angle`:
 
