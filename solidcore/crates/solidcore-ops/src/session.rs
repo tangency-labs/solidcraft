@@ -283,6 +283,26 @@ fn most_idle() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+/// The memos the calls this thread makes share, when the application named none
+/// ([`set_shared_memos`]): every kernel a call or its workers run on shares them for the call
+/// ([`run_with`], [`run_parallel`]), so what one of this thread's calls worked out serves its
+/// next ones, whichever pooled kernel each ran on, and other threads' calls add nothing to them.
+/// `None` when the application named memos: those are every kernel's already ([`fresh`]).
+fn thread_memos() -> Option<SharedMemos> {
+    let named = SHARED_MEMOS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if named {
+        return None;
+    }
+    Some(THREAD_MEMOS.with(|m| {
+        m.borrow_mut()
+            .get_or_insert_with(SharedMemos::default)
+            .clone()
+    }))
+}
+
 /// A kernel for a call: the idle one given back last, or a fresh one when none is idle.
 fn take() -> Kernel {
     let idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner).pop();
@@ -373,6 +393,8 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        // the caller's memos, which a pooled kernel may hold another thread's in place of
+        let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -404,12 +426,14 @@ where
             for _ in 1..workers {
                 let run_loop = &run_loop;
                 let stop = &stop;
+                let memos = &memos;
                 let cancel = cancel.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
                     let _depth = WorkerDepth;
                     let mut wk = take();
+                    wk.share_memos(memos);
                     start_clean(&mut wk);
                     wk.fixes = fixes;
                     wk.cancel.clone_from(&cancel);
@@ -492,6 +516,9 @@ where
 struct Empty(Option<(u64, u64)>);
 
 thread_local! {
+    /// The memos this thread's calls share when the application names none ([`thread_memos`]).
+    static THREAD_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
+        const { std::cell::RefCell::new(None) };
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
@@ -838,7 +865,15 @@ fn run_with<T: Answer>(
     if token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(Error::Cancelled);
     }
-    let mut k = take();
+    // A call whose polls are counted runs on a fresh kernel: the memos a pooled kernel holds of
+    // its own change no result, only the work, so what they hold, which depends on the calls that
+    // ran on it before (other threads' among them), would change the count. The memos kernels
+    // share it shares as every call does: the application's, or this thread's.
+    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let mut k = if counted { fresh() } else { take() };
+    if let Some(memos) = thread_memos() {
+        k.share_memos(&memos);
+    }
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
