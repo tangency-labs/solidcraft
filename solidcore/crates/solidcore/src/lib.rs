@@ -6,6 +6,17 @@
 #![forbid(unsafe_code)]
 
 pub use solidcore_blend::blend;
+pub use solidcore_deform::deform;
+pub use solidcore_develop::develop;
+pub use solidcore_faceted::{faceted_exchange, mesh_reduce};
+pub use solidcore_forms::{
+    form_cage, form_curves, form_match, form_pipe, form_subdivision, form_symmetry,
+};
+pub use solidcore_hlr::hlr;
 pub use solidcore_kernel::*;
+pub use solidcore_local::{gap_wedge, line_split, vertex_chamfer};
+pub use solidcore_meshfit::mesh_reconstruction;
+pub use solidcore_numerics as numerics;
 pub use solidcore_offset::{offset, topology};
 pub use solidcore_sweep::{prism, sweep};
+pub use solidcore_threads::threads;

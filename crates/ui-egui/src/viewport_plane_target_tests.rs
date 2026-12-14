@@ -62,7 +62,7 @@ fn create_sketch_picks_an_origin_plane_through_a_body() {
         let hits = crate::viewport::pick(&h.app, &proj, pos);
         let face = hits.iter().find_map(|x| if let Hit::Face { point, .. } = x { Some(*point) } else { None });
         let on_plane = hits.iter().find_map(|x| match x {
-            Hit::Plane { name, point } if name == plane => Some(*point),
+            Hit::Plane { name, point, .. } if name == plane => Some(*point),
             _ => None,
         });
         let (Some(face), Some(on_plane)) = (face, on_plane) else { panic!("{plane}: the box and the plane are under the pointer: {hits:?}") };
@@ -297,7 +297,7 @@ fn origin_axes_are_picked_at_the_size_they_are_drawn() {
         let p = proj.to_screen(Vec3::X * along).expect("in front of the eye");
         crate::viewport::pick(&h.app, &proj, p)
     };
-    assert!(hits_at(arm * 0.9).iter().any(|x| matches!(x, Hit::Axis { name } if name == "X")), "the drawn arm is picked");
+    assert!(hits_at(arm * 0.9).iter().any(|x| matches!(x, Hit::Axis { name, .. } if name == "X")), "the drawn arm is picked");
     assert!(!hits_at(arm * 4.0).iter().any(|x| matches!(x, Hit::Axis { .. })), "past the tip nothing is picked");
 }
 
@@ -327,4 +327,83 @@ fn the_highlight_key_follows_the_origin_size_in_perspective() {
     let (distance, back) = (h.app.cam.distance, h.app.cam.back());
     h.app.cam.target -= back * (distance * 0.5);
     assert_ne!(crate::viewport::highlight_key(&h.app), before, "the origin is deeper: the squares change");
+}
+
+/// A construction plane 20 above XY and a construction axis beside it, seen from the top.
+fn construction_geometry() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Above"})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [-30, 15, 0]}, "b": {"point": [-30, 15, 20]}, "name": "Post"})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [30, -25, 0]}, "name": "Peg"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.animate_fit_all();
+    h.frames(30);
+    h
+}
+
+/// Double-clicking a construction plane, axis or point in the view opens its editor, as its
+/// History row does; a single click only selects it, and a double-click with Shift is left to
+/// the selection.
+#[test]
+fn double_clicking_a_construction_plane_axis_or_point_edits_it() {
+    let mut h = construction_geometry();
+    let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+    let on_plane = json!({"world": [10, 6, 20]});
+    h.step(&json!({"click": on_plane})).unwrap();
+    h.frames(30);
+    assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none());
+    let above = id(&h, "Above");
+    assert!(
+        h.app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::Plane { feature: Some(f), .. } if *f == above)),
+        "a click selects the plane: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"click": on_plane, "double": true, "shift": true})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none(), "a double-click with a modifier is left to the selection");
+
+    h.step(&json!({"click": on_plane, "double": true})).unwrap();
+    h.frames(8);
+    assert_eq!(editing(&h), Some(above), "the offset plane's editor opens");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none());
+
+    h.step(&json!({"click": {"world": [-30, 15, 10]}, "double": true})).unwrap();
+    h.frames(8);
+    assert_eq!(editing(&h), Some(id(&h, "Post")), "the axis's editor opens");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none());
+
+    h.step(&json!({"click": {"world": [30, -25, 0]}, "double": true})).unwrap();
+    h.frames(8);
+    assert_eq!(editing(&h), Some(id(&h, "Peg")), "the point's editor opens");
+}
+
+/// The origin planes have no editor, and with a sketch open, in this view or another, a
+/// double-click on a construction plane does what it did: nothing opens.
+#[test]
+fn double_clicking_an_origin_plane_or_in_a_sketch_opens_nothing() {
+    let mut h = construction_geometry();
+    h.step(&json!({"click": {"plane": "XY"}, "double": true})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "an origin plane has no editor");
+    h.app.run("sketch.create", json!({"plane": "YZ"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.animate_fit_all();
+    h.frames(30);
+    h.step(&json!({"click": {"world": [10, 6, 20]}, "double": true})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "the sketch stays open");
+    assert!(h.app.session.active_sketch.is_some());
+    // The sketch open in another view: a double-click here still leaves it open.
+    h.app.session.sketching_view = Some(u64::MAX);
+    h.step(&json!({"click": {"world": [10, 6, 20]}, "double": true})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "a sketch open in another view stays open");
+    assert!(h.app.session.active_sketch.is_some());
 }

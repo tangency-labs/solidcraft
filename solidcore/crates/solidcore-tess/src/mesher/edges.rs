@@ -486,7 +486,7 @@ mod tests {
                 for (t, p) in n.params.iter().zip(&n.points) {
                     let Some(q) = solidcore_convert::curve2(&oe.pcurve).eval(*t) else { panic!("pcurve at {t}") };
                     let q = map.to_eval(q);
-                    let Some((at, _, _)) = s.derivs(q[0], q[1]) else { panic!("evaluates") };
+                    let Some((at, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) else { panic!("evaluates") };
                     assert!(at.dist(*p) < 1e-6 + e.tolerance, "{at:?} vs {p:?}");
                     checked += 1;
                 }

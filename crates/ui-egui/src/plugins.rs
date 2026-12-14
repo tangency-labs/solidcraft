@@ -13,6 +13,11 @@ use serde::Deserialize;
 use crate::SolveApp;
 use crate::ui_kit::BackingTooltipExt as _;
 
+#[cfg(test)]
+#[path = "plugins_policy_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod policy_tests;
+
 /// Route namespaced entries through the existing approval gate and dedicated transaction worker.
 pub(crate) fn normalize_request(session: &solidcraft_engine::Session, method: &str, params: &mut serde_json::Value) -> Result<(), String> {
     fn normalize(session: &solidcraft_engine::Session, step: &mut serde_json::Value) -> Result<(), String> {
@@ -245,7 +250,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let path = dir.join("plugin.json");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "no plugin.json".to_string())?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err("plugin.json is missing or larger than 64 KiB".into());
+        return Err("plugin.json is missing or larger than 128 KiB".into());
     }
     let (parsed, approval) = read_package_listed(dir, folder)?;
     let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {
@@ -449,10 +454,32 @@ pub(crate) fn sync_policy(app: &mut SolveApp) {
 }
 /// Give `session` the plugin policy the preferences hold: the plugins turned off, the resource
 /// ceilings and the approvals. Unlike [`sync_policy`], it reads and writes no grant store.
+///
+/// It runs every frame, and on most frames the session already holds all of it: each copy is made
+/// only when it would change something. Ids compare byte for byte; grants too ([`same_grants`]).
 pub(crate) fn apply_policy(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs) {
-    session.disabled_plugins.clone_from(&preferences.disabled_plugins);
+    if session.disabled_plugins != preferences.disabled_plugins {
+        #[cfg(test)]
+        policy_tests::count(preferences.disabled_plugins.len());
+        session.disabled_plugins.clone_from(&preferences.disabled_plugins);
+    }
     session.plugin_limits = host_limits(preferences);
-    session.plugin_state.grants.clone_from(&preferences.plugin_grants);
+    if !same_grants(&session.plugin_state.grants, &preferences.plugin_grants) {
+        #[cfg(test)]
+        policy_tests::count(preferences.plugin_grants.len());
+        session.plugin_state.grants.clone_from(&preferences.plugin_grants);
+    }
+}
+
+/// Whether `a` is a byte-for-byte copy of `b`. `==` on the maps compares their ids and every
+/// field of their grants exactly, except each folder: `Path` compares components, so `/a/b/`
+/// equals `/a/b`. Those are compared as bytes too, so a folder spelt another way is still copied.
+fn same_grants(
+    a: &std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
+    b: &std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
+) -> bool {
+    // Equal maps hold equal grants in the same order, each with as many folders in the same order.
+    a == b && a.values().zip(b.values()).all(|(x, y)| x.folders.iter().zip(&y.folders).all(|(f, g)| f.folder.as_os_str() == g.folder.as_os_str()))
 }
 /// Mirror successful install/remove command security state into persisted user preferences.
 /// This also covers commands from the control channel, without opening Preferences.

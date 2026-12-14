@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 #[cfg(not(target_arch = "wasm32"))]
 use image::ImageEncoder;
 use solidcraft_derive::json;
@@ -107,7 +108,7 @@ fn imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resour
     assert!(captured.bindings()[0].roughness.as_ref().unwrap().gpu_mip_filtering());
     assert_eq!(map.dimensions(), [2, 2]);
     let pixels = map.decode(&solidcraft_render::job::CancelToken::default()).unwrap();
-    let expected = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let expected = ((128.0_f64 / 255.0 + 0.055) / 1.055).det_powf(2.4);
     assert!((f64::from(pixels[0]) - expected).abs() < 1e-7);
     assert_eq!(captured.bindings()[0].frame.u, [20.0, 0.0, 0.0]);
     assert_eq!(captured.bindings()[0].frame.v, [0.0, 40.0, 0.0]);
