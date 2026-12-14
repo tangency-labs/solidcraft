@@ -62,8 +62,7 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     d.add_centre_lines([Arc::new(CentreLine {
         id: line,
         view: d.views[0].id,
-        a: point("rim-a"),
-        b: point("rim-b"),
+        runs: crate::drawing::centre_line::LineEnds::Points { a: point("rim-a"), b: point("rim-b") },
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
@@ -193,15 +192,14 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     d.add_centre_lines([Arc::new(CentreLine {
         id,
         view: d.views[0].id,
-        a: point("rim-a"),
-        b: point("rim-b"),
+        runs: crate::drawing::centre_line::LineEnds::Points { a: point("rim-a"), b: point("rim-b") },
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
     d.validate().unwrap();
     let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     assert_eq!(reopened, d);
-    assert_eq!(reopened.centre_line(id).unwrap().a.references()[0].path(), [7]);
+    assert_eq!(reopened.centre_line(id).unwrap().runs.references()[0].path(), [7]);
     let sheet = d.sheets[0].id;
     assert_eq!(d.on_sheet(sheet).centre_lines, [id]);
     let mut invalid = d.clone();
@@ -211,7 +209,7 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     Arc::make_mut(&mut invalid.centre_lines[0]).view = 999;
     assert!(invalid.validate().is_err());
     let mut invalid = d.clone();
-    if let ModelPoint::Body(bp) = &mut Arc::make_mut(&mut invalid.centre_lines[0]).a {
+    if let crate::drawing::centre_line::LineEnds::Points { a: ModelPoint::Body(bp), .. } = &mut Arc::make_mut(&mut invalid.centre_lines[0]).runs {
         bp.edges.clear();
     }
     let error = invalid.validate().unwrap_err().to_string();
@@ -322,4 +320,88 @@ fn each_end_runs_its_own_length_and_saves_only_when_the_ends_differ() {
             assert!(error.contains("overshoot"), "end {end} at {bad}: {error}");
         }
     }
+}
+
+/// A centre line between two straight edges (#32487) saves its edges as `between` and reads back as
+/// it was. A line through points saves exactly the text the last release (v0.64.0) wrote, byte for
+/// byte, and that release's record still reads it; it can't read a line between edges, so it sets
+/// that line aside and keeps it, as `a_newer_centre_annotation_is_set_aside_and_kept` shows of this
+/// build. A saved line with both shapes, or neither, is refused, and so is one naming an edge twice.
+/// Renaming a body renames it in the line's edges.
+#[test]
+fn a_centre_line_between_edges_round_trips_and_old_lines_save_as_before() {
+    use crate::drawing::centre_line::{CentreLine, LineEnds};
+    use crate::drawing::dimension::{ModelEdge, ModelPoint};
+    use serde_json::{Value, json};
+
+    /// A centre line as v0.64.0 reads one.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ReleasedLine {
+        id: String,
+        view: String,
+        a: ModelPoint,
+        b: ModelPoint,
+        overshoot_mm: f64,
+    }
+
+    let (mut d, [_, line, _]) = with_symbols_and_centres();
+    let saved = serde_json::to_string(d.centre_line(line).unwrap()).unwrap();
+    let rim = |name: &str| format!(r#"{{"body":"Part","origin_feature":1,"edges":["{name}"],"centre":true,"path":[7]}}"#);
+    let released = format!(
+        r#"{{"id":"{}","view":"{}","a":{},"b":{},"overshoot_mm":2.0}}"#,
+        ids::encode(line),
+        ids::encode(d.views[0].id),
+        rim("rim-a"),
+        rim("rim-b")
+    );
+    assert_eq!(saved, released, "a line through points saves as v0.64.0 wrote it");
+    assert!(serde_json::from_str::<ReleasedLine>(&saved).is_ok());
+
+    let edge = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let mut ids = IdSource::seeded(32487);
+    let between = d.allocate_id(&mut ids).unwrap();
+    let runs = LineEnds::Between { a: edge("left"), b: edge("right") };
+    d.add_centre_lines([Arc::new(CentreLine { id: between, view: d.views[0].id, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    d.validate().unwrap();
+    let text = d.to_json().unwrap();
+    let reopened = Drawing::from_json(&text).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.centre_line(between).unwrap().runs.references().len(), 2);
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let at = file["centre_lines"].as_array().unwrap().iter().position(|l| l["id"] == json!(ids::encode(between))).unwrap();
+    let record = file["centre_lines"][at].clone();
+    let saved_edge = |name: &str| json!({"body": "Part", "origin_feature": 1, "name": name, "path": [7]});
+    assert_eq!(record["between"], json!([saved_edge("left"), saved_edge("right")]));
+    assert!(record.get("a").is_none() && record.get("b").is_none(), "{record}");
+    assert!(serde_json::from_value::<ReleasedLine>(record.clone()).is_err(), "v0.64.0 can't read it, so it sets it aside");
+
+    let point: Value = serde_json::from_str(&rim("rim-a")).unwrap();
+    let mut both = record.clone();
+    both["a"] = point.clone();
+    both["b"] = point.clone();
+    let mut neither = record.clone();
+    neither.as_object_mut().unwrap().remove("between");
+    let mut half = record.clone();
+    half["a"] = point;
+    for broken in [both, neither, half] {
+        assert!(serde_json::from_value::<CentreLine>(broken.clone()).is_err(), "{broken}");
+        let mut broken_file = file.clone();
+        broken_file["centre_lines"][at] = broken;
+        assert!(Drawing::from_value(broken_file).is_err());
+    }
+
+    let index = d.centre_line_index(between).unwrap();
+    let mut twice = d.clone();
+    Arc::make_mut(&mut twice.centre_lines[index]).runs = LineEnds::Between { a: edge("left"), b: edge("left") };
+    let error = twice.validate().unwrap_err().to_string();
+    assert!(error.contains("one edge twice"), "{error}");
+    let mut unnamed = d.clone();
+    Arc::make_mut(&mut unnamed.centre_lines[index]).runs = LineEnds::Between { a: edge("left"), b: edge("") };
+    assert!(unnamed.validate().is_err());
+
+    d.rename_body("Part", "Plate");
+    let LineEnds::Between { a, b } = &d.centre_line(between).unwrap().runs else { panic!("still a line between edges") };
+    assert_eq!((a.body.as_str(), b.body.as_str()), ("Plate", "Plate"));
 }

@@ -280,7 +280,13 @@ fn a_template_drops_centre_annotations_with_their_views() {
         })
     };
     let line = d.allocate_id(&mut ids).unwrap();
-    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    d.add_centre_lines([Arc::new(CentreLine {
+        id: line,
+        view,
+        runs: crate::drawing::centre_line::LineEnds::Points { a: point("a"), b: point("b") },
+        overshoot_mm: 2.0,
+        end_overshoot_mm: None,
+    })]);
     d.validate().unwrap();
     let refusal = check(&d).unwrap_err().to_string();
     assert!(refusal.contains("centre marks") && refusal.contains("centre lines"), "{refusal}");

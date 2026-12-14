@@ -881,3 +881,47 @@ fn one_end_of_a_mark_or_line_edits_in_one_undo_step() {
         refused_without_change(&mut s, cmd, params, why);
     }
 }
+
+/// A centre line between two straight edges (#32487). The box's bottom and top edges, parallel, give
+/// the line midway between them from end to end; its bottom and left edges, an L corner, give the 45
+/// degree line out of the corner as far as the shorter edge reaches along it. Each is one undo step,
+/// saves its two edges and reads back like any centre line. A pair with no centre line is refused,
+/// saying why, with nothing changed: a round edge, an edge seen end on, two edges on one line in the
+/// view, one edge twice.
+#[test]
+fn between_adds_in_one_undo_step_and_refuses_bad_pairs() {
+    const BETWEEN: &str = "drawing.center_line.between";
+    let (mut s, view, rim) = fixture();
+    let v = ids::encode(view);
+    let pair = |a: Value, b: Value| json!({"view": v, "a": a, "b": b, "overshoot_mm": 2.0});
+    // Each end's x and z, in order: the front view sees the box's x and z as they are.
+    let ends = |reply: &Value| {
+        let mut ends: Vec<[f64; 2]> = (0..2).map(|i| [reply["points"][i][0].as_f64().unwrap(), reply["points"][i][2].as_f64().unwrap()]).collect();
+        ends.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        ends
+    };
+    let near = |got: Vec<[f64; 2]>, want: [[f64; 2]; 2]| got.iter().zip(want).all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6);
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+
+    let midline = run(&mut s, BETWEEN, pair(json!([40, 0, 0]), json!([40, 0, 30])));
+    assert_eq!((midline["status"].clone(), s.undo.len()), (json!("ok"), steps + 1), "one undo step: {midline}");
+    assert!(near(ends(&midline), [[0.0, 15.0], [80.0, 15.0]]), "{midline}");
+    assert_eq!(midline["record"]["between"].as_array().map(Vec::len), Some(2), "{midline}");
+    assert!(midline["record"].get("a").is_none(), "{midline}");
+    assert_eq!(run(&mut s, "drawing.center_line.inspect", json!({"line": midline["line"]}))["points"], midline["points"]);
+
+    let corner = run(&mut s, BETWEEN, pair(json!([40, 0, 0]), json!([0, 0, 15])));
+    assert_eq!(corner["status"], "ok", "{corner}");
+    assert!(near(ends(&corner), [[0.0, 0.0], [15.0, 15.0]]), "{corner}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    let bottom = json!([40, 0, 0]);
+    refused_without_change(&mut s, BETWEEN, pair(json!({"body": "Box", "index": rim}), bottom.clone()), "isn't straight");
+    refused_without_change(&mut s, BETWEEN, pair(json!([0, 20, 0]), bottom.clone()), "is seen end on");
+    refused_without_change(&mut s, BETWEEN, pair(json!([40, 0, 30]), json!([40, 40, 30])), "lie on one line");
+    refused_without_change(&mut s, BETWEEN, pair(bottom.clone(), bottom.clone()), "one edge twice");
+    refused_without_change(&mut s, BETWEEN, json!({"view": v, "a": bottom.clone(), "b": [40, 0, 30], "overshoot_mm": -1.0}), "overshoot");
+}
