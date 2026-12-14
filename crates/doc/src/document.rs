@@ -6922,6 +6922,10 @@ pub struct Document {
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// Features that keep taking the first body whose box holds a pick that names no body
+    /// (`format/pending/box-pick-first-body.rs`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub first_box_picks: std::collections::BTreeSet<u64>,
     /// The names of deleted features, by id, as they were when deleted (#28953). A reference
     /// keeps a feature's id, and ids are never used again, so a reference to a deleted feature
     /// finds nothing; its error names the feature from here rather than by a bare id.
@@ -7474,6 +7478,7 @@ impl Document {
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
+            first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
             components: Vec::new(),
             next_component_color_index: 0,
