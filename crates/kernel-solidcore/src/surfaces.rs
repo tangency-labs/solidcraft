@@ -1421,9 +1421,29 @@ fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option
 
 /// [`sheet_of`]'s sewn pieces as one piece again, to be joined with others unsewn.
 pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, None)
+}
+
+/// [`sewn`], each piece's edges first split at every vertex of another piece that lies on them
+/// within `tol` ([`without_t_junctions`], as [`stitch`] splits them): a face extended past a
+/// corner of the face it was sewn to (its side running on free past the corner), or two faces
+/// cut where they meet whose edges along the meeting end at different points, sew again where
+/// their edges coincide.
+pub(crate) fn sewn_split_within(pieces: Vec<(Brep, Vec<FaceProv>)>, tol: f64) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, Some(tol))
+}
+
+/// The pieces joined in canonical order, with each piece's edges split first at the vertices of
+/// the others within `split` when given ([`without_t_junctions`]), stitched, each face the face
+/// its piece says ([`sewn`], [`sewn_split_within`]).
+fn sewn_pieces(pieces: Vec<(Brep, Vec<FaceProv>)>, split: Option<f64>) -> Result<(Brep, Vec<FaceProv>)> {
     let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = parts.canonical()?;
+    let c = match split {
+        Some(tol) => without_t_junctions(c, &offsets, tol)?,
+        None => c,
+    };
     let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
     let (body, faces) = stitch_joined(&c.brep, faces)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
@@ -2818,12 +2838,45 @@ mod imp {
         crate::offset_backend::thicken(body, thickness, symmetric)
     }
 
+    /// SMLib's refusal of a face's offset by `d`, in the feature's words where the kernel says why
+    /// (#32051): a distance past the face's radius of curvature on that side, where the offset
+    /// folds over itself, or equal to it, where it collapses to a line. Each names the limit the
+    /// kernel found. Anything else stays SMLib's own error.
+    fn offset_refused(d: f64, e: solidcraft_smlib::Error) -> KernelError {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let mm = crate::blend::trimmed_mm;
+        let words = match &e {
+            Sm::WallFolds { largest: Some(largest), .. } if largest.is_finite() && *largest > 0.0 => Some(format!(
+                "offset: the distance {} mm is more than the face's smallest radius of curvature on that side, so the offset would fold over itself; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(d.abs()),
+                mm(*largest)
+            )),
+            Sm::WallFolds { .. } => Some(format!(
+                "offset: the distance {} mm is more than the face curves on that side, so the offset would fold over itself; use a smaller distance",
+                mm(d.abs())
+            )),
+            Sm::Refused(Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. })
+            | Sm::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. }, .. } => Some(format!(
+                "offset: the distance reaches the face's radius of curvature on that side, where the offset collapses to a line; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(*radius)
+            )),
+            _ => None,
+        };
+        match words {
+            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
+            None => sm("offset")(e),
+        }
+    }
+
     /// The face `f` of `r` alone, offset by `d` along its normal (`smlib_offset_sheet`), checked
     /// unless the evaluation's validation mode is off (`crate::validation`).
     pub(super) fn offset_face(r: &Brep, f: usize, d: f64) -> Result<Brep> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
-        let moved = sheet.offset_sheet(d).map_err(sm("offset"))?;
+        let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
     }
 

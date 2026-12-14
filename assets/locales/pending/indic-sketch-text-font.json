@@ -5,7 +5,7 @@
   },
   "de": {
     "sketch_text.fallback_font": "Fehlende Zeichen verwenden {families}",
-    "sketch_text.missing_script_font": "Dieser Schriftart fehlen {scripts}-Zeichen und es wurde keine Ersatzschriftart gefunden; wähle eine Schriftdatei"
+    "sketch_text.missing_script_font": "Dieser Schriftart fehlen {scripts}-Zeichen und es wurde keine Ersatzschriftart gefunden; wählen Sie eine Schriftdatei"
   },
   "en": {
     "sketch_text.fallback_font": "Missing glyphs use {families}",

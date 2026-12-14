@@ -349,9 +349,10 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
-    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
-    /// `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane or a construction point,
+    /// followed when it moves. A plane that does not hold the axis, or a planar face
+    /// (`{face: [x, y, z]}`), ends the solid in its plane. Takes the place of `angle`, `angle2`
+    /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -2040,6 +2041,17 @@ impl JsonSchema for PathOrientationParam {
     }
 }
 
+/// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
+/// neighbours' starts on it, as a chain's links sit on their pins.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSpacingMeasured {
+    /// Along the path (the default).
+    AlongPath,
+    /// In a straight line from each copy's start on the path to the next one's.
+    Straight,
+}
+
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
@@ -2118,6 +2130,9 @@ pub struct PatternPathParams {
     /// How each copy is turned. Default: identical.
     #[serde(default)]
     pub orientation: Option<PathOrientationParam>,
+    /// How the spacing is measured. Default: along_path.
+    #[serde(default)]
+    pub spacing_measured: Option<PathSpacingMeasured>,
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,

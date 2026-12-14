@@ -170,9 +170,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
             let Some(&first) = idx.first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
-            let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
-            let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            // The result is kept in the first body's frame, so each other body is sewn where it is
+            // shown from there, as Trim's cutting body is (a body is kept in its own frame, and
+            // placed by its offset when it has one). A result made from another component is kept
+            // as transferred, without an offset of its own: the first body's offset is then taken
+            // into the result as the others' are.
+            let transferred = mb.transferred || mb.component != f.component;
+            let baked = transferred && doc.model_body_offset(&mb).is_some();
+            let sewn = {
+                let placed: Vec<Option<kernel::Body>> = idx
+                    .iter()
+                    .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
+                        Some(b) => shown_from(doc, &mb, b, baked)?.map(|m| kernel::transform_matrix(&b.body, m)).transpose().map_err(Into::into),
+                        None => Ok(None),
+                    })
+                    .collect::<Result<_>>()?;
+                let refs: Vec<&kernel::Body> =
+                    idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
+                kernel::stitch(&refs, tol)?
+            };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
                 if let Some(flag) = consumed.get_mut(i) {
@@ -206,7 +223,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut out = ModelBody::new(name, sewn, creator);
             out.component = mb.component;
-            out.transferred = mb.transferred || mb.component != f.component;
+            out.transferred = transferred;
             out.source_name = mb.source_name;
             out.source_transform = mb.source_transform.clone();
             if let Some(slot) = st.bodies.get_mut(first) {
@@ -307,7 +324,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // As Fillet builds it, so the round's face is named after the two faces it replaces.
             let round = |body: &kernel::Body, seams: &[Vec3]| Ok(kernel::fillet_removing(body, seams, r, kernel::FilletTurn::Mitre)?.0);
-            round_seam(st, f, [a, b], *trim, *extend, &round)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -315,7 +332,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
             let bevel = |body: &kernel::Body, seams: &[Vec3]| super::chamfer_with(vals, body, seams, d, distance2, angle, *flip);
-            round_seam(st, f, [a, b], *trim, *extend, &bevel)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
         }
         FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -323,8 +340,38 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let picks: Vec<Vec3> = std::iter::once(keep.0).chain(keep_more.iter().map(|p| p.0)).collect();
             let keeps = if keep_more.is_empty() { kernel::TrimKeep::Side(keep.0) } else { kernel::TrimKeep::Regions(&picks) };
             if let Some(other) = with {
-                return mutual_trim(st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
+                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
             }
+            // A tool face, a cutting sheet and curves are read where they are shown from this
+            // feature's component, so the sheet is cut there too (with its points to keep), and
+            // its piece goes back to the frame it is kept in. A cutting plane is already in the
+            // sheet's own frame.
+            let placed = if tool_body.is_some() || tool.is_some() || curves.is_some() {
+                let frame = doc.component_transform(f.component);
+                let inv =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let m = crate::eval::body_frame_in(doc, f.component, &frame, &inv, &[], &mb);
+                (!crate::is_identity(&m)).then_some(m)
+            } else {
+                None
+            };
+            let shown_picks: Vec<Vec3> = match placed {
+                Some(m) => picks.iter().map(|p| crate::apply_point(&m, *p)).collect(),
+                None => picks.clone(),
+            };
+            let keeps = match (placed, keeps) {
+                (Some(_), _) if keep_more.is_empty() => kernel::TrimKeep::Side(shown_picks.first().copied().unwrap_or(keep.0)),
+                (Some(_), _) => kernel::TrimKeep::Regions(&shown_picks),
+                (None, keeps) => keeps,
+            };
+            let shown_sheet;
+            let sheet: &kernel::Body = match placed {
+                Some(m) => {
+                    shown_sheet = kernel::transform_matrix(&mb.body, m)?;
+                    &shown_sheet
+                }
+                None => &mb.body,
+            };
             // A cutting body or tool face is used where it is shown: the model as seen from this
             // feature's component, as Revolve's To does (a body is kept in its own component's frame).
             let tst = if tool_body.is_some() || tool.is_some() {
@@ -338,7 +385,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid("the cutting sheet must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-                    kernel::trim_sheet_keep(&mb.body, &tb.body, keeps)?
+                    kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
                 }
                 (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
@@ -348,7 +395,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .nearest_face(t.point.0)
                         .filter(|(distance, _)| *distance <= crate::appearance::pick_tolerance(tb))
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
-                    kernel::trim_keep(&mb.body, &kernel::SplitTool::Face { body: &tb.body, face }, keeps)?
+                    kernel::trim_keep(sheet, &kernel::SplitTool::Face { body: &tb.body, face }, keeps)?
                 }
                 (None, None, Some(c)) => {
                     let ss = super::require_sketch(doc, st, c.sketch.0, "sketch")?;
@@ -363,20 +410,29 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
                     }
                     if c.face_normal {
-                        kernel::trim_dropped_keep(&mb.body, &ss.plane, &chains, keeps)?
+                        kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
                     } else {
                         kernel::trim_keep(
-                            &mb.body,
+                            sheet,
                             &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0) },
                             keeps,
                         )?
                     }
                 }
                 (None, None, None) => {
-                    kernel::trim_keep(&mb.body, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
+                    kernel::trim_keep(sheet, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
                 }
             };
             let made = Traced::step(trimmed, &[&mb.traced()]);
+            // The move back is a step of its own: it records the faces against the trim's, not
+            // against the sheet's.
+            let made = match placed {
+                Some(m) => {
+                    let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{body}`'s placement cannot be inverted")))?;
+                    Traced::step(kernel::transform_matrix(&made.body, back)?, &[&made])
+                }
+                None => made,
+            };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(made);
             }
@@ -421,6 +477,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let out = match up_to {
                 None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
                 Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
+                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
                     let tool = kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?);
                     kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
@@ -470,8 +527,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceBlend { from, to, continuity, bulge, align, seam, stitch } => {
-            let a = st.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
-            let b = st.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+            // Each rim is found where its body is shown, as Trim's cutting body is: the model as
+            // seen from this feature's component (a body is kept in its own frame).
+            let (a, b) = {
+                let tst = crate::eval::state_in_frame(doc, st, f.component)?;
+                let a = tst.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
+                let b = tst.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+                (a, b)
+            };
             if from.edges.is_empty() || to.edges.is_empty() {
                 return Err(DocError::Invalid("a blend needs a chain of edges at each end".into()));
             }
@@ -1650,6 +1713,7 @@ fn boundary_frames(
 /// for the second surface and the solid is left as it was ([`round_to_solid_face`]); two solids
 /// are refused.
 fn round_seam(
+    doc: &Document,
     st: &mut ModelState,
     f: &Feature,
     [a, b]: [&FaceAt; 2],
@@ -1678,13 +1742,13 @@ fn round_seam(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(st, f, b, a, trim, extend, round),
-        (false, true) => return round_to_solid_face(st, f, a, b, trim, extend, round),
+        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round),
+        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round),
         (false, false) => {}
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend)?;
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -1861,6 +1925,7 @@ fn seam_that_does_not_fit(
 /// for this pair: the solid is never cut) the surface's body is the cut-back surface sewn to every
 /// round; with `none` the surface is as it was and each round alone is a new surface body.
 fn round_to_solid_face(
+    doc: &Document,
     st: &mut ModelState,
     f: &Feature,
     sheet: &FaceAt,
@@ -1874,8 +1939,13 @@ fn round_to_solid_face(
     let Some(solid_body) = st.bodies.iter().find(|x| x.name == solid.body.0).cloned() else {
         return Err(DocError::Unknown(format!("body `{}`", solid.body)));
     };
-    let face = kernel::copy_faces(&solid_body.body, &[solid.point.0])?;
-    let face = Traced::step(face, &[&solid_body.traced()]);
+    // The solid's face is taken where it is shown from the surface's body (see `mutual_trim`).
+    let solid_shown = match shown_from(doc, &sb, &solid_body, false)? {
+        Some(m) => Traced::step(kernel::transform_matrix(&solid_body.body, m)?, &[&solid_body.traced()]),
+        None => solid_body.traced(),
+    };
+    let face = kernel::copy_faces(&solid_shown.body, &[solid.point.0])?;
+    let face = Traced::step(face, &[&solid_shown]);
     let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
@@ -1909,7 +1979,16 @@ fn round_to_solid_face(
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of.
-fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKeep, keep_with: &[Vec3], stitch: bool, extend: bool) -> Result<()> {
+fn mutual_trim(
+    doc: &Document,
+    st: &mut ModelState,
+    i: usize,
+    other: &str,
+    keeps: kernel::TrimKeep,
+    keep_with: &[Vec3],
+    stitch: bool,
+    extend: bool,
+) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
     if i == j {
         return Err(DocError::Invalid("a surface can't trim itself: pick another surface".into()));
@@ -1920,8 +1999,15 @@ fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKe
         [p] => kernel::TrimKeep::Side(*p),
         ps => kernel::TrimKeep::Regions(ps),
     };
-    let (ta, tb) = kernel::mutual_trim(&a.body, &b.body, keeps, keeps_with, extend)?;
-    let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&b.traced()]));
+    // The other surface is cut where it is shown from the first's body, whose geometry is kept in
+    // its component's frame and placed by its own offset; its kept piece goes back where it was.
+    let placed = shown_from(doc, &a, &b, false)?;
+    let shown = match placed {
+        Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
+        None => b.traced(),
+    };
+    let (ta, tb) = kernel::mutual_trim(&a.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
         if sewn.edge_count() >= ta.body.edge_count() + tb.body.edge_count() {
@@ -1933,6 +2019,13 @@ fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKe
         }
         st.bodies.retain(|x| x.name != other);
     } else {
+        let tb = match placed {
+            Some(m) => {
+                let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{other}`'s placement cannot be inverted")))?;
+                Traced::step(kernel::transform_matrix(&tb.body, back)?, &[&tb])
+            }
+            None => tb,
+        };
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = ModelBody::traced_new(a.name, ta, a.feature);
         }
@@ -1941,6 +2034,30 @@ fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKe
         }
     }
     Ok(())
+}
+
+/// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
+/// relative to `first`'s, then its own offset, with `first`'s offset taken back out (as
+/// [`crate::eval::state_in_frame`] places each body, from where `first` is kept). Two bodies
+/// with the same offset in one component are where they are kept. With `component_frame`, from
+/// `first`'s component's frame instead, `first`'s offset left in. `None` where it is shown as it
+/// is kept.
+pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, component_frame: bool) -> Result<Option<crate::Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    let comp = doc.model_body_component(first);
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let shown = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], body);
+    let m = if component_frame {
+        shown
+    } else {
+        let own = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], first);
+        let back = crate::mat_inverse(&own).ok_or_else(|| DocError::Invalid(format!("body `{}`'s offset cannot be inverted", first.name)))?;
+        crate::mat_mul(&back, &shown)
+    };
+    Ok((!crate::is_identity(&m)).then_some(m))
 }
 
 /// What a surface builder sweeps: the boundary loops of the picked profiles, then the picked
@@ -2088,8 +2205,8 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
-/// A multi-section blend: every section as frames, the body ones read off the face their edge
-/// chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
+/// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
+/// edge chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
 fn loft_blend(
     st: &mut ModelState,
     f: &Feature,
@@ -2150,7 +2267,20 @@ fn loft_blend(
                 // model as seen from this feature's component (a body is kept in its own frame).
                 let shown = crate::eval::state_in_frame(doc, st, f.component)?;
                 let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
-                frames.push(kernel::loft_blend::section_frames(&b, edges, leave, stations)?);
+                // Only an end held past G0 leaves through the body's face; the others are held by
+                // position alone.
+                let end = if i == 0 {
+                    continuity.first()
+                } else if i == last {
+                    continuity.last()
+                } else {
+                    None
+                };
+                frames.push(if end.is_some_and(|g| *g != kernel::Continuity::G0) {
+                    kernel::loft_blend::section_frames(&b, edges, leave, stations)?
+                } else {
+                    kernel::loft_blend::section_positions(&b, edges, leave, stations)?
+                });
             }
             Piece::Points(pts) => frames.push(point_frames(pts, leave, stations)?),
         }

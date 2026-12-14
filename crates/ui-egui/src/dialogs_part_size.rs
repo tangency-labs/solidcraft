@@ -629,7 +629,7 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size);
+            assert_eq!(app.session.doc.parts[&id].size, size.trim());
         }
     }
 
