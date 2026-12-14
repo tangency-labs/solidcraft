@@ -17,8 +17,8 @@
 //!   and `Curve::global_point_solve`).
 //! - Never falls back to arbitrary point projection, `orig_point`, or mean-of-triples on
 //!   missing intersections or degenerate `k >= 4` arrangements; returns typed refusals
-//!   ([`OffsetFailure::VertexNotGiven`], [`OffsetFailure::NotCertified`], or
-//!   [`OffsetFailure::Defect`]) cleanly.
+//!   ([`OffsetFailure::VertexNotGiven`], [`OffsetFailure::FacesApart`],
+//!   [`OffsetFailure::NotCertified`], or [`OffsetFailure::Defect`]) cleanly.
 //! - Every minted `k >= 4` [`LocalGraphEdge`] is proved on both incident sheets via
 //!   [`crate::offset::curve_on_surfaces::curve_on_surfaces`] before returning.
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
@@ -30,26 +30,28 @@ use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR};
+use solidcore_kernel::geom::datum;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::{EFF_ZERO, EFF_ZERO_SQRT};
+use solidcore_kernel::math::EFF_ZERO;
 use solidcore_kernel::surface::surface::p2::SurfaceKind;
 use solidcore_kernel::surface::surface::p4::NoObject;
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
 use super::edges::{
-    plane_plane_line, select_curve_for_endpoints, sharp_mitre_curves, solve_three_planes,
-    trim_curve_between_points,
+    datum_tolerances, plane_plane_line, select_curve_for_endpoints, sharp_mitre_curves,
+    solve_three_planes, trim_curve_between_points,
 };
 use super::sheets::{sheet_displacement_normal_at, sheet_plane, PreparedSheet};
 use super::verify::surface_for_incidence_proof;
 use super::{MitreOptions, SheetId};
 
 const OP: &str = "offset::construction::mitres::vertices";
+const MAX_ARRANGEMENT_TRIPLES: usize = 8_192;
 
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
@@ -227,7 +229,8 @@ fn local_offset_plane(
 /// surface nearest `guess`.
 ///
 /// - Fast exact line-plane solve when `curve` is a [`CurveKind::Line`] and `sheet` is planar
-///   (returns `Ok(None)` when parallel).
+///   (validates the normalized hit parameter lies within `ivl` plus endpoint tolerance, and
+///   returns `Ok(None)` when parallel or outside `ivl`).
 /// - General surfaces propagate [`Surface::global_curve_intersect_in`] errors, select the
 ///   intersection point closest to `guess`, and verify that point lies on `sheet` within
 ///   `sheet.tolerance + tol * 10.0`. Never falls back to point projection onto the curve.
@@ -250,12 +253,16 @@ pub fn intersect_curve_with_sheet(
         let p0 = curve.evaluate_point(k, ivl.min())?;
         let p1 = curve.evaluate_point(k, ivl.max())?;
         let v = p1 - p0;
+        let len = v.length();
         let denom = n_pl.dot(v);
-        if denom.abs() > EFF_ZERO * v.length().max(1.0) {
+        if len > EFF_ZERO && denom.abs() > EFF_ZERO * len.max(1.0) {
             let s = n_pl.dot(p_pl - p0) / denom;
-            let p = p0 + v * s;
-            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
-                return Ok(Some(p));
+            let s_tol = (sheet.tolerance + tol) / len;
+            if s.is_finite() && s >= -s_tol && s <= 1.0 + s_tol {
+                let p = p0 + v * s;
+                if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                    return Ok(Some(p));
+                }
             }
         }
         return Ok(None);
@@ -438,10 +445,18 @@ fn solve_rank2_vertex(
         all_ids.insert(s.id);
     }
 
+    let Some(first_sheet) = incident_sheets.first().copied() else {
+        return Err(failed(OffsetFailure::VertexNotGiven));
+    };
+
     let line = plane_plane_line(
         k, lp0.point, lp0.normal, lp1.point, lp1.normal, orig_point, 1.0, tol,
     )?
-    .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
+    .ok_or_else(|| {
+        failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        })
+    })?;
     let line_c = Curve::from(line);
     let (_, guess, _) = super::edges::closest_param_on_curve(
         k,
@@ -611,7 +626,77 @@ fn solve_rank2_vertex(
         }
     }
 
-    Err(failed(OffsetFailure::VertexNotGiven))
+    Err(failed(OffsetFailure::NotCertified {
+        face: first_sheet.source_face,
+        distance: first_sheet.displacement,
+    }))
+}
+
+fn certify_single_corner_vertex(
+    k: &Kernel,
+    incident_sheets: &[&PreparedSheet],
+    incident_curves: &[(SheetId, SheetId, &Curve, Extent1d)],
+    first_sheet: &PreparedSheet,
+    all_ids: BTreeSet<SheetId>,
+    guess: Point3,
+    tol: f64,
+) -> Result<VertexSolution> {
+    let all_planar = incident_sheets
+        .iter()
+        .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
+    let (point, pt_tol) = if all_planar {
+        let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, guess, tol)?;
+        if max_d > max_surf_tol + tol * 20.0 {
+            return Err(failed(OffsetFailure::NotCertified {
+                face: first_sheet.source_face,
+                distance: first_sheet.displacement,
+            }));
+        }
+        (guess, max_d.max(max_surf_tol).max(tol))
+    } else {
+        let Some((refined, max_d)) =
+            refine_corner_on_sheets(k, incident_sheets, incident_curves, guess, tol)?
+        else {
+            return Err(failed(OffsetFailure::NotCertified {
+                face: first_sheet.source_face,
+                distance: first_sheet.displacement,
+            }));
+        };
+        let max_surf_tol = incident_sheets
+            .iter()
+            .map(|s| s.tolerance)
+            .fold(0.0_f64, f64::max);
+        (refined, max_d.max(max_surf_tol).max(tol))
+    };
+    Ok(VertexSolution {
+        vertices: vec![LocalCornerVertex {
+            point,
+            sheets: all_ids,
+            tolerance: pt_tol,
+        }],
+        graph_edges: Vec::new(),
+    })
+}
+
+fn merge_arrangement_candidate(
+    candidates: &mut Vec<LocalCornerVertex>,
+    x: Point3,
+    on_sheets: &BTreeSet<SheetId>,
+    merge_tol: f64,
+    cand_tol: f64,
+) {
+    for existing in candidates.iter_mut() {
+        if existing.point.distance(x) <= merge_tol {
+            existing.sheets.extend(on_sheets.iter().copied());
+            existing.tolerance = existing.tolerance.max(cand_tol);
+            return;
+        }
+    }
+    candidates.push(LocalCornerVertex {
+        point: x,
+        sheets: on_sheets.clone(),
+        tolerance: cand_tol,
+    });
 }
 
 /// Solves a vertex mitre as a pure function of its original point, incident sheets, already-adjacent
@@ -627,7 +712,8 @@ fn solve_rank2_vertex(
 ///
 /// # Errors
 ///
-/// Returns [`OffsetFailure::VertexNotGiven`], [`OffsetFailure::NotCertified`], or
+/// Returns [`OffsetFailure::VertexNotGiven`] (when `incident_sheets` is empty),
+/// [`OffsetFailure::FacesApart`], [`OffsetFailure::NotCertified`], or
 /// [`OffsetFailure::Defect`] when incident sheets cannot form a valid certified vertex/graph,
 /// or propagates kernel cancellation and solver errors.
 pub fn solve_vertex_mitre(
@@ -670,13 +756,18 @@ pub fn solve_vertex_mitre(
         planes.push(local_offset_plane(k, s, orig_point, tol)?);
     }
 
-    // Group tangent-coincident local offset planes so rank-1 and rank-2 corners are solved
-    // cleanly rather than failing a 3-plane triple solve.
+    // Group tangent-coincident local offset planes using the kernel's datum parallelism check
+    // over their local extent so rank-1 and rank-2 corners are solved cleanly without
+    // collapsing distinct slightly tilted halfspace constraints.
+    let dtol = datum_tolerances(k, tol);
     let mut distinct_planes: Vec<(LocalPlane, BTreeSet<SheetId>)> = Vec::new();
     for &lp in &planes {
+        k.check_cancelled(OP)?;
         let mut matched = false;
         for (rep, group) in &mut distinct_planes {
-            let aligned = lp.normal.dot(rep.normal) > 1.0 - EFF_ZERO_SQRT;
+            let ext = datum::extent(&[lp.point, rep.point], &dtol);
+            let aligned = lp.normal.dot(rep.normal) > 0.0
+                && datum::tilt_within(lp.normal.cross(rep.normal).length(), ext, &dtol);
             let same_offset = (lp.point - rep.point).dot(rep.normal).abs()
                 <= lp.sheet_tol + rep.sheet_tol + tol * 2.0;
             if aligned && same_offset {
@@ -746,167 +837,182 @@ pub fn solve_vertex_mitre(
         }
     }
 
-    // Rank >= 3: solve all independent plane triples via geom::datum::three_planes.
-    let mut triple_pts: Vec<(Point3, [SheetId; 3])> = Vec::new();
-    let count = planes.len();
-    for i in 0..count {
-        for j in (i + 1)..count {
-            for m in (j + 1)..count {
-                k.check_cancelled(OP)?;
-                let (Some(pi), Some(pj), Some(pm)) = (planes.get(i), planes.get(j), planes.get(m))
-                else {
-                    continue;
-                };
-                if let Some(x) = solve_three_planes(
-                    k, pi.point, pi.normal, pj.point, pj.normal, pm.point, pm.normal, tol,
-                )? {
-                    triple_pts.push((x, [pi.sheet, pj.sheet, pm.sheet]));
-                }
-            }
+    // Rank >= 3: first select one well-conditioned independent plane triple in O(d) to handle
+    // k = 3 and test k >= 4 concurrence without enumerating O(k^3) triples.
+    let Some((p0, _)) = distinct_planes.first() else {
+        return Err(failed(OffsetFailure::VertexNotGiven));
+    };
+    let mut best_p1: Option<(f64, LocalPlane)> = None;
+    for (lp, _) in distinct_planes.iter().skip(1) {
+        k.check_cancelled(OP)?;
+        let cross_len = p0.normal.cross(lp.normal).length();
+        if best_p1.is_none_or(|(bl, _)| cross_len > bl) {
+            best_p1 = Some((cross_len, *lp));
         }
     }
+    let Some((_, p1)) = best_p1 else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    let mut best_p2: Option<(f64, LocalPlane)> = None;
+    for (lp, _) in &distinct_planes {
+        k.check_cancelled(OP)?;
+        let d = lp.normal.dot(axis).abs();
+        if best_p2.is_none_or(|(bd, _)| d > bd) {
+            best_p2 = Some((d, *lp));
+        }
+    }
+    let Some((_, p2)) = best_p2 else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    let Some(first_x) = solve_three_planes(
+        k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
+    )?
+    else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
 
     // k == 3 (generic corner).
-    if count == 3 {
-        let Some(&(guess, _)) = triple_pts.first() else {
-            return Err(failed(OffsetFailure::VertexNotGiven));
-        };
-        let all_planar = incident_sheets
-            .iter()
-            .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
-        let (point, pt_tol) = if all_planar {
-            let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, guess, tol)?;
-            if max_d > max_surf_tol + tol * 20.0 {
-                return Err(failed(OffsetFailure::VertexNotGiven));
-            }
-            (guess, max_d.max(max_surf_tol).max(tol))
-        } else {
-            let Some((refined, max_d)) =
-                refine_corner_on_sheets(k, incident_sheets, incident_curves, guess, tol)?
-            else {
-                return Err(failed(OffsetFailure::NotCertified {
-                    face: first_sheet.source_face,
-                    distance: first_sheet.displacement,
-                }));
-            };
-            let max_surf_tol = incident_sheets
-                .iter()
-                .map(|s| s.tolerance)
-                .fold(0.0_f64, f64::max);
-            (refined, max_d.max(max_surf_tol).max(tol))
-        };
-        return Ok(VertexSolution {
-            vertices: vec![LocalCornerVertex {
-                point,
-                sheets: all_ids,
-                tolerance: pt_tol,
-            }],
-            graph_edges: Vec::new(),
-        });
+    if planes.len() == 3 {
+        return certify_single_corner_vertex(
+            k,
+            incident_sheets,
+            incident_curves,
+            first_sheet,
+            all_ids,
+            first_x,
+            tol,
+        );
     }
 
-    // k >= 4: check whether all incident planes concur at a single common point.
-    if let Some(&(first_x, _)) = triple_pts.first() {
-        let all_agree = planes.iter().all(|lp| {
-            let budget = lp.sheet_tol + tol * 20.0;
-            (lp.normal.dot(first_x - lp.point)).abs() <= budget
-        });
-        if all_agree {
-            let all_planar = incident_sheets
-                .iter()
-                .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
-            let (final_pt, pt_tol) = if all_planar {
-                let (max_d, max_surf_tol) =
-                    max_residual_on_sheets(k, incident_sheets, first_x, tol)?;
-                (first_x, max_d.max(max_surf_tol).max(tol))
-            } else {
-                let Some((refined, max_d)) =
-                    refine_corner_on_sheets(k, incident_sheets, incident_curves, first_x, tol)?
-                else {
+    // k >= 4: check whether all incident planes concur at `first_x` before enumerating triples.
+    let all_agree = planes.iter().all(|lp| {
+        let budget = lp.sheet_tol + tol * 20.0;
+        (lp.normal.dot(first_x - lp.point)).abs() <= budget
+    });
+    if all_agree {
+        return certify_single_corner_vertex(
+            k,
+            incident_sheets,
+            incident_curves,
+            first_sheet,
+            all_ids,
+            first_x,
+            tol,
+        );
+    }
+
+    // k >= 4 non-concurring vertex: stream halfspace arrangement triples under a bounded budget
+    // and check cancellation on every candidate triple without retaining `triple_pts`.
+    let find_sheet = |id: SheetId| -> Option<&PreparedSheet> {
+        incident_sheets.iter().copied().find(|s| s.id == id)
+    };
+    let mut candidates_neg: Vec<LocalCornerVertex> = Vec::new();
+    let mut candidates_pos: Vec<LocalCornerVertex> = Vec::new();
+    let p_count = planes.len();
+    let mut triple_attempts: usize = 0;
+
+    for i in 0..p_count {
+        let Some(pi) = planes.get(i) else {
+            continue;
+        };
+        for j in (i + 1)..p_count {
+            let Some(pj) = planes.get(j) else {
+                continue;
+            };
+            for m in (j + 1)..p_count {
+                k.check_cancelled(OP)?;
+                triple_attempts = triple_attempts.saturating_add(1);
+                if triple_attempts > MAX_ARRANGEMENT_TRIPLES {
                     return Err(failed(OffsetFailure::NotCertified {
                         face: first_sheet.source_face,
                         distance: first_sheet.displacement,
                     }));
+                }
+                let Some(pm) = planes.get(m) else {
+                    continue;
                 };
-                let max_surf_tol = incident_sheets
-                    .iter()
-                    .map(|s| s.tolerance)
-                    .fold(0.0_f64, f64::max);
-                (refined, max_d.max(max_surf_tol).max(tol))
-            };
-            return Ok(VertexSolution {
-                vertices: vec![LocalCornerVertex {
-                    point: final_pt,
-                    sheets: all_ids,
-                    tolerance: pt_tol,
-                }],
-                graph_edges: Vec::new(),
-            });
+                let Some(x) = solve_three_planes(
+                    k, pi.point, pi.normal, pj.point, pj.normal, pm.point, pm.normal, tol,
+                )?
+                else {
+                    continue;
+                };
+
+                let mut feasible_neg = true;
+                let mut feasible_pos = true;
+                for lp in &planes {
+                    let signed_dist = lp.normal.dot(x - lp.point);
+                    let budget = lp.sheet_tol + tol * 20.0;
+                    if signed_dist > budget {
+                        feasible_neg = false;
+                    }
+                    if signed_dist < -budget {
+                        feasible_pos = false;
+                    }
+                    if !feasible_neg && !feasible_pos {
+                        break;
+                    }
+                }
+                if !feasible_neg && !feasible_pos {
+                    continue;
+                }
+
+                let mut on_sheets = BTreeSet::new();
+                let mut max_surf_tol = 0.0_f64;
+                for lp in &planes {
+                    let budget = lp.sheet_tol + tol * 20.0;
+                    if lp.normal.dot(x - lp.point).abs() <= budget {
+                        on_sheets.insert(lp.sheet);
+                        max_surf_tol = max_surf_tol.max(lp.sheet_tol);
+                    }
+                }
+                if on_sheets.len() < 3 {
+                    continue;
+                }
+                let merge_tol = max_surf_tol + tol * 20.0;
+                let cand_tol = max_surf_tol.max(tol);
+                if feasible_neg {
+                    merge_arrangement_candidate(
+                        &mut candidates_neg,
+                        x,
+                        &on_sheets,
+                        merge_tol,
+                        cand_tol,
+                    );
+                }
+                if feasible_pos {
+                    merge_arrangement_candidate(
+                        &mut candidates_pos,
+                        x,
+                        &on_sheets,
+                        merge_tol,
+                        cand_tol,
+                    );
+                }
+            }
         }
     }
 
-    // k >= 4 non-concurring vertex: compute the local halfspace arrangement graph (§1.2).
-    let find_sheet = |id: SheetId| -> Option<&PreparedSheet> {
-        incident_sheets.iter().copied().find(|s| s.id == id)
-    };
-    let mut kept_vertices: Vec<LocalCornerVertex> = Vec::new();
-    for sign in [-1.0_f64, 1.0_f64] {
-        k.check_cancelled(OP)?;
-        let mut candidates: Vec<LocalCornerVertex> = Vec::new();
-        for &(x, trio) in &triple_pts {
-            let mut feasible = true;
-            for lp in &planes {
-                let signed_dist = lp.normal.dot(x - lp.point);
-                let budget = lp.sheet_tol + tol * 20.0;
-                if sign * signed_dist < -budget {
-                    feasible = false;
-                    break;
-                }
-            }
-            if !feasible {
-                continue;
-            }
-            let mut on_sheets = BTreeSet::new();
-            for s in trio {
-                on_sheets.insert(s);
-            }
-            let mut max_surf_tol = 0.0_f64;
-            for lp in &planes {
-                let budget = lp.sheet_tol + tol * 20.0;
-                if lp.normal.dot(x - lp.point).abs() <= budget {
-                    on_sheets.insert(lp.sheet);
-                    max_surf_tol = max_surf_tol.max(lp.sheet_tol);
-                }
-            }
-            let merge_tol = max_surf_tol + tol * 20.0;
-            let mut merged = false;
-            for existing in &mut candidates {
-                if existing.point.distance(x) <= merge_tol {
-                    existing.sheets.extend(on_sheets.iter().copied());
-                    existing.tolerance = existing.tolerance.max(max_surf_tol).max(tol);
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged {
-                candidates.push(LocalCornerVertex {
-                    point: x,
-                    sheets: on_sheets,
-                    tolerance: max_surf_tol.max(tol),
-                });
-            }
-        }
-        if candidates.len() >= 2 {
-            kept_vertices = candidates;
-            break;
-        }
-    }
-
-    if kept_vertices.len() < 2 {
+    let mut kept_vertices = if candidates_neg.len() >= 2 {
+        candidates_neg
+    } else if candidates_pos.len() >= 2 {
+        candidates_pos
+    } else {
         return Err(failed(OffsetFailure::Defect {
             why: "k >= 4 offset sheets neither concur nor form a valid local vertex graph",
         }));
-    }
+    };
 
     // Refine any split vertex touching curved sheets onto those sheets.
     for v in &mut kept_vertices {
@@ -976,7 +1082,9 @@ pub fn solve_vertex_mitre(
             continue;
         }
         let (Some(sa), Some(sb)) = (find_sheet(sa_id), find_sheet(sb_id)) else {
-            return Err(failed(OffsetFailure::VertexNotGiven));
+            return Err(failed(OffsetFailure::Defect {
+                why: "missing incident sheet when building local vertex graph edge",
+            }));
         };
         graph_edges.push(build_certified_graph_edge(
             k, sa, sb, v0, v1, p0, p1, tol, options,
