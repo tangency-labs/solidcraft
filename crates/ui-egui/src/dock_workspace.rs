@@ -287,15 +287,15 @@ mod desktop {
 
     impl Hosted {
         /// Move the app into a window of its own, where its panel was, or back into this window
-        /// (feature `undock`). Its answer comes as an event.
-        fn place(&mut self, docked: bool) -> Result<(), String> {
+        /// (feature `undock`). Returns the request, whose answer comes as an event.
+        fn place(&mut self, docked: bool) -> Result<u64, String> {
             let label = self.known.label;
             let moved = if docked {
                 self.host.dock()
             } else {
                 self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()]))
             };
-            moved.map(|_| ()).map_err(|e| format!("{label}: {e}"))
+            moved.map_err(|e| format!("{label}: {e}"))
         }
     }
 
@@ -372,10 +372,7 @@ mod desktop {
             }
             "app.dock.undock" | "app.dock.dock" => {
                 let docked = command == "app.dock.dock";
-                let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
-                    return Err(format!("{command}: no app is open inside SolidCraft (app.dock.open first)"));
-                };
-                hosted.place(docked).map_err(|e| format!("{command}: {e}"))?;
+                move_inside(app, docked).map_err(|e| format!("{command}: {e}"))?;
                 Ok(v)
             }
             // Answered when the app answers, so the window does not wait for it
@@ -604,6 +601,24 @@ mod desktop {
                 log::warn!("dock: the answer to {}'s run of {name} was not sent: {e}", hosted.known.label);
             }
         }
+    }
+
+    /// Move the app into a window of its own or back (feature `undock`) and wait for its answer: it
+    /// answers once it has drawn in the new place, or refuses (no window can open here).
+    fn move_inside(app: &mut SolveApp, docked: bool) -> Result<(), String> {
+        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
+            return Err("no app is open inside SolidCraft (app.dock.open first)".to_owned());
+        };
+        let req = hosted.place(docked)?;
+        let mut said = Vec::new();
+        let result = loop {
+            if let Some(result) = take_events_until(hosted, &mut said, Some(req)) {
+                break result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        tell(app, said);
+        result.map(|_| ())
     }
 
     /// How long a frame waits for the app's layer drawn from a moved camera (lock-step) before it
@@ -846,14 +861,17 @@ mod desktop {
                 HostEvent::Copied(text) => hosted.copied = Some(text),
                 // The user's ask from inside the app, or its own window closed: SolidCraft agrees.
                 HostEvent::UndockWanted { docked } => {
-                    if let Err(reason) = hosted.place(docked) {
+                    if let Err(reason) = hosted.place(docked).map(|_| ()) {
                         said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
                     }
                 }
                 HostEvent::UndockClosed => {
-                    if let Err(reason) = hosted.place(true) {
+                    if let Err(reason) = hosted.place(true).map(|_| ()) {
                         said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
                     }
+                }
+                HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } if Some(req) == awaited => {
+                    answer = Some(result.map(|()| Value::Null).map_err(|failure| failure.to_string()));
                 }
                 HostEvent::Undocked { result: Err(failure), .. } | HostEvent::Docked { result: Err(failure), .. } => {
                     log::warn!("dock: {label} did not move: {failure}");
@@ -1051,7 +1069,12 @@ mod desktop {
                 return;
             }
             let window = ui.ctx().input(|input| input.viewport().inner_rect);
-            hosted.panel_at = window.map(|window| rect.translate(window.min.to_vec2()));
+            // The window system places windows in its own points, egui's times the zoom.
+            let zoom = ui.ctx().zoom_factor();
+            hosted.panel_at = window.map(|window| {
+                let at = rect.translate(window.min.to_vec2());
+                egui::Rect::from_min_max((at.min.to_vec2() * zoom).to_pos2(), (at.max.to_vec2() * zoom).to_pos2())
+            });
             if hosted.host.panel_current() {
                 hosted.panel.show(ui, &mut hosted.host, render_state);
             } else {

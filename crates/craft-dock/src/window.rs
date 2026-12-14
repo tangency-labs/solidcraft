@@ -39,10 +39,10 @@ pub(crate) struct Gpu<'a> {
     pub device: &'a wgpu::Device,
 }
 
-/// The window's next texture to draw into, or why there is none this time.
-pub(crate) enum Acquired {
+/// The window's next texture to draw into (`F`), or why there is none this time.
+pub(crate) enum Acquired<F = wgpu::SurfaceTexture> {
     Frame {
-        frame: wgpu::SurfaceTexture,
+        frame: F,
         size: [u32; 2],
     },
     /// The window is hidden or busy: nothing to draw until something changes.
@@ -97,6 +97,10 @@ impl OwnWindow {
         if self.event_loop.is_some() {
             return Ok(None);
         }
+        // winit makes the loop on the main thread only (macOS requires it): elsewhere it panics.
+        if std::thread::current().name() != Some("main") {
+            return Err(Error("a window's event loop is made on the main thread, which this runner is not on".into()));
+        }
         let event_loop = new_event_loop()?;
         let proxy: Mutex<EventLoopProxy<()>> = Mutex::new(event_loop.create_proxy());
         self.event_loop = Some(event_loop);
@@ -146,7 +150,7 @@ impl OwnWindow {
         let config = wgpu::SurfaceConfiguration { format, present_mode: wgpu::PresentMode::AutoVsync, view_formats: Vec::new(), ..default };
         surface.configure(gpu.device, &config);
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
-        let input = egui_winit::State::new(
+        let mut input = egui_winit::State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
             &*window,
@@ -154,6 +158,8 @@ impl OwnWindow {
             window.theme(),
             Some(max_texture_side),
         );
+        // Its first events (its focus) came before it was handed to the loop's handler.
+        input.egui_input_mut().focused = window.has_focus();
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, ctx, &window, true);
         self.handler.open = Some(Open { window, surface, config, reconfigure: false, input, info });
@@ -215,7 +221,11 @@ impl OwnWindow {
     pub fn acquire(&mut self, gpu: &Gpu<'_>) -> Result<Acquired> {
         let Some(open) = &mut self.handler.open else { return Ok(Acquired::Skipped) };
         let inner = open.window.inner_size();
-        let size = [inner.width.max(1), inner.height.max(1)];
+        // A minimized window has no pixels to draw.
+        if inner.width == 0 || inner.height == 0 {
+            return Ok(Acquired::Skipped);
+        }
+        let size = [inner.width, inner.height];
         if std::mem::take(&mut open.reconfigure) || size != [open.config.width, open.config.height] {
             [open.config.width, open.config.height] = size;
             open.surface.configure(gpu.device, &open.config);

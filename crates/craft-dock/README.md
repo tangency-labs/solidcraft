@@ -29,7 +29,9 @@ onto version 2's methods and notes.
 | `commands` | feature `commands` for an `eframe_guest` app: the host runs the app's control-channel methods through the docking channel |
 | `design` | feature `design` for an `eframe_guest` app: the host's design file is its geometry |
 | `locate` | finding another Craft app's program: an environment variable, beside this one, the installed app, `PATH` |
-| `ui` | egui on both sides: `OffscreenUi` draws a guest with no window, `GuestPanel` shows one in a host |
+| `ui` | egui on both sides: `OffscreenUi` draws a guest with no window (or, undocked, into its own), `GuestPanel` shows one in a host |
+| `window` | the guest's own top-level window while the host has undocked it: one winit event loop, made on the first undock, the guest's device and renderer |
+| `undock` | feature `undock` for the app: whether it shows in its own window, and the user's ask to move |
 | `app` | a ready-made shell: one `ui` function runs standalone, hosts its partner, or is hosted |
 | `stats` | frame rates in the log: `RUST_LOG=craft_dock::fps=info` |
 
@@ -53,6 +55,11 @@ host egui pass, frame pacing (one guest frame per host frame, none while hidden 
 a guest (also by an `eframe::App` whose panel is hidden) and refused to a guest without `document`,
 a guest crash, a clean close and a refused protocol version. They pass on Linux (Vulkan, AMD
 RADV); the twelve before `document` also on macOS (Metal, Apple M4 Max).
+
+`tests/undock.rs` (its own harness: the guest runs on the main thread, as a window's event loop
+needs): a guest moved into its own window and back with its state, which needs a display
+(`--ignored`; passes on Linux, AMD RADV, under Wayland and under X11 through Xwayland), and `undock.out` refused where
+there is no display.
 
 In use: SolidCraft's FieldCraft workspace (`crates/ui-egui/src/dock_workspace.rs`) and both apps'
 guest modes.

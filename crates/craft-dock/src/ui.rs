@@ -75,6 +75,19 @@ pub struct FrameOutput {
     pub commands: Vec<egui::ViewportCommand>,
     /// Text the app copied or cut.
     pub copied: Option<String>,
+    /// What became of a pass drawn into the window ([`Target::Window`]).
+    pub window: Option<WindowFrame>,
+}
+
+/// What became of a pass drawn into the guest's own window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowFrame {
+    /// It shows.
+    Presented,
+    /// The window showed nothing this time (hidden, minimized, or its surface just remade).
+    Skipped,
+    /// The window failed, and the interface went back into the host's surfaces by itself.
+    Failed(String),
 }
 
 impl OffscreenUi {
@@ -118,6 +131,8 @@ impl OffscreenUi {
         // What the host forwarded was for a panel it no longer shows.
         self.events.clear();
         self.moved = true;
+        // The host's uncovered rectangle is its panel's; the window is all the app's.
+        crate::surfaces::give_clear(&self.ctx, None);
         crate::undock::set_undocked(&self.ctx, true);
         Ok(())
     }
@@ -179,9 +194,8 @@ impl OffscreenUi {
 
     /// Run the interface once and draw it into `target` (a pool texture is then handed to the
     /// host). Returns how soon egui wants to be run again (animations ask for "at once").
-    pub fn frame(&mut self, guest: &mut Guest, target: Target, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
-        let output = self.frame_with(guest, target, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))?;
-        Ok(output.repaint_delay)
+    pub fn frame(&mut self, guest: &mut Guest, target: Target, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<FrameOutput> {
+        self.frame_with(guest, target, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))
     }
 
     /// [`OffscreenUi::frame`] for a caller that runs the pass itself: `run` gets the context and
@@ -258,21 +272,29 @@ impl OffscreenUi {
         }
 
         let shapes = std::mem::take(&mut output.shapes);
+        let mut window = None;
         let drawn = match target {
-            Target::Window => match self.draw_window(guest, shapes, output.pixels_per_point, clear) {
-                Ok(again) => {
-                    if again {
+            Target::Window => {
+                window = Some(match self.draw_window(guest, shapes, output.pixels_per_point, clear) {
+                    Ok(Acquired::Again) => {
                         repaint_delay = Duration::ZERO;
+                        WindowFrame::Skipped
                     }
-                    Ok(())
-                }
-                // The window's failure is not the session's: the guest goes back into the host.
-                Err(e) => {
-                    log::warn!("the window failed, docking: {e}");
-                    self.dock();
-                    Ok(())
-                }
-            },
+                    // Nothing to draw into until the window changes, which its events say.
+                    Ok(Acquired::Skipped) => {
+                        repaint_delay = Duration::MAX;
+                        WindowFrame::Skipped
+                    }
+                    Ok(Acquired::Frame { .. }) => WindowFrame::Presented,
+                    // The window's failure is not the session's: the guest goes back into the host.
+                    Err(e) => {
+                        log::warn!("the window failed, docking: {e}");
+                        self.dock();
+                        WindowFrame::Failed(e.to_string())
+                    }
+                });
+                Ok(())
+            }
             Target::Panel(index) => self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear, camera),
             Target::Nothing | Target::Parts => Ok(()),
         };
@@ -319,7 +341,7 @@ impl OffscreenUi {
         }
         drop(renderer);
         drawn?;
-        Ok(FrameOutput { repaint_delay, commands, copied })
+        Ok(FrameOutput { repaint_delay, commands, copied, window })
     }
 
     /// The input of each part the host placed on its own, laid out in its room.
@@ -391,13 +413,19 @@ impl OffscreenUi {
         }
     }
 
-    /// Draw `shapes` into the window and show them; a hidden window skips the frame. Returns
-    /// whether to draw again at once (the window's surface was just configured afresh).
-    fn draw_window(&mut self, guest: &Guest, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32, clear: [f32; 4]) -> Result<bool> {
+    /// Draw `shapes` into the window and show them. Returns what the window gave to draw into, its
+    /// texture spent: a frame, or why there was none.
+    fn draw_window(
+        &mut self,
+        guest: &Guest,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        clear: [f32; 4],
+    ) -> Result<Acquired<()>> {
         let (frame, size) = match self.window.acquire(&gpu(guest))? {
             Acquired::Frame { frame, size } => (frame, size),
-            Acquired::Skipped => return Ok(false),
-            Acquired::Again => return Ok(true),
+            Acquired::Skipped => return Ok(Acquired::Skipped),
+            Acquired::Again => return Ok(Acquired::Again),
         };
         if self.window_targets.as_ref().is_none_or(|targets| targets.size != (size[0], size[1])) {
             self.window_targets = Some(Targets::new(&guest.device, &self.options, (size[0], size[1])));
@@ -405,7 +433,7 @@ impl OffscreenUi {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render(guest, self.window_targets.as_ref(), &view, shapes, pixels_per_point, size, clear);
         self.window.present(&guest.queue, frame);
-        Ok(false)
+        Ok(Acquired::Frame { frame: (), size })
     }
 
     /// Encode and submit one pass of `shapes` ending in `output` (`size` pixels of it), through

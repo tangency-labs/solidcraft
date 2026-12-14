@@ -20,6 +20,7 @@ type Test = (&'static str, fn(), bool);
 const TESTS: &[Test] = &[
     // Opens a window: run with --ignored under a desktop or Xvfb.
     ("undock_and_dock_keep_the_guests_state", undock_and_dock_keep_the_guests_state, true),
+    ("an_undocked_guest_closes_with_its_host", an_undocked_guest_closes_with_its_host, true),
     // Where a display is a variable of the environment.
     ("undock_is_refused_without_a_display", undock_is_refused_without_a_display, !cfg!(all(unix, not(target_vendor = "apple")))),
 ];
@@ -117,4 +118,16 @@ fn undock_is_refused_without_a_display() {
     host.set_tool_sets(vec!["blue".into()]);
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "a frame in the panel after the refusal");
     close(&mut host);
+}
+
+/// A guest in its own window ends with its session: the host's `session.close` closes it, window
+/// and all.
+fn an_undocked_guest_closes_with_its_host() {
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "an_undocked_guest_closes_with_its_host", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let out = host.undock(None).expect("undock.out");
+    until_moved(&mut host, out, false).expect("the guest's window shows");
+    close(&mut host);
+    assert!(!host.is_undocked(), "a guest that has gone is nowhere");
 }

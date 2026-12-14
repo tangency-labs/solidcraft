@@ -35,7 +35,8 @@
 //! - feature `commands`: the catalogues and runs both ways, refusals
 //!   ([`the_host_lists_and_runs_the_apps_commands`], [`a_guest_lists_and_runs_the_hosts_commands`]),
 //!   and a long command's progress and cancel, the host's frames going on
-//!   ([`a_long_command_reports_progress_and_stops_on_cancel`]).
+//!   ([`a_long_command_reports_progress_and_stops_on_cancel`]);
+//! - the host following only its latest move of the guest ([`the_host_follows_its_latest_move`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
 // backend) and which GPU ran it; the allowance for tests covers only the test functions.
@@ -49,7 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft_dock::app::{AppEnv, DockableApp};
-use craft_dock::envelope::{Class, Envelope, Request, Response};
+use craft_dock::envelope::{Class, Envelope, Failure, Request, Response};
 use craft_dock::protocol::{
     COMMANDS, DESIGN, DOCUMENT, Grid, GridPlane, LOOK, Part, Role, SURFACES, SaveOutcome, Surface, UpAxis, VIEW, ViewState, VisualStyle,
 };
@@ -1706,4 +1707,62 @@ fn the_host_answers_and_refuses_by_the_envelope() {
         })
     });
     assert!(reason.contains("nothing.happened"), "the reason names the note: {reason}");
+}
+
+/// The host follows its latest move only (feature `undock`): an `undock.out` refused after the host
+/// had moved the guest in and out again leaves the guest where the newest move put it.
+#[test]
+fn the_host_follows_its_latest_move() {
+    if craft_dock::is_docked() {
+        let (mut tx, rx) = raw_guest();
+        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1, "undock": 1}});
+        tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
+        assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
+        let mut moves = Vec::new();
+        while moves.len() < 3 {
+            match rx.recv_timeout(TIMEOUT).expect("the host's moves") {
+                Received::Message(Envelope::Request(Request { req, method, .. }), _) => moves.push((req, method)),
+                Received::Message(..) => {}
+                other => panic!("the channel ended before the moves: {other:?}"),
+            }
+        }
+        let methods: Vec<&str> = moves.iter().map(|(_, method)| method.as_str()).collect();
+        assert_eq!(methods, ["undock.out", "undock.in", "undock.out"]);
+        // The newer two answered first; the oldest refused last.
+        for (req, _) in &moves[1..] {
+            tx.send(&Envelope::response(*req, Ok(serde_json::json!({}))), Vec::new()).expect("answer a move");
+        }
+        let refused = Failure::refused(craft_dock::protocol::codes::UNDOCK_REFUSED, "refused late");
+        tx.send(&Envelope::response(moves[0].0, Err(refused)), Vec::new()).expect("refuse the first move");
+        loop {
+            match rx.recv_timeout(TIMEOUT).expect("the host's session.close") {
+                Received::Message(Envelope::Request(Request { req, method, .. }), _) if method == "session.close" => {
+                    tx.send(&Envelope::response(req, Ok(serde_json::json!({}))), Vec::new()).expect("answer session.close");
+                    return;
+                }
+                Received::Message(..) => {}
+                other => panic!("the channel ended before session.close: {other:?}"),
+            }
+        }
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_host_follows_its_latest_move", config(SIZE.0, SIZE.1, Vec::new()));
+    until("Connected", || pump(&mut host).into_iter().any(|event| matches!(event, HostEvent::Connected { .. })).then_some(()));
+    let first = host.undock(None).expect("undock.out");
+    let back = host.dock().expect("undock.in");
+    let last = host.undock(None).expect("undock.out again");
+    let mut answers = Vec::new();
+    until("the three answers", || {
+        for event in pump(&mut host) {
+            match event {
+                HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } => answers.push((req, result.is_ok())),
+                HostEvent::Exited(reason) => panic!("guest exited: {reason}"),
+                _ => {}
+            }
+        }
+        (answers.len() == 3).then_some(())
+    });
+    assert_eq!(answers, [(back, true), (last, true), (first, false)]);
+    assert!(host.is_undocked(), "the newest move put the guest out");
+    close(&mut host);
 }

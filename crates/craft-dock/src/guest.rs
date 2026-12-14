@@ -95,6 +95,11 @@ pub enum GuestEvent {
     },
 }
 
+/// The device a guest asks for when its app needs nothing beyond wgpu's defaults.
+pub fn default_device(_: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() }
+}
+
 /// What device to ask the GPU for, given the adapter: the same function eframe's
 /// `WgpuSetupCreateNew::device_descriptor` holds, so an app passes its window's own.
 pub type DeviceDescriptor = std::sync::Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>;
@@ -225,7 +230,7 @@ pub struct Guest {
 impl Guest {
     /// Connect to the host that started this process and complete the handshake.
     pub fn connect(app: &AppInfo, tool_sets: Vec<ToolSet>) -> Result<Guest> {
-        Self::connect_with_device(app, tool_sets, &|_| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() })
+        Self::connect_with_device(app, tool_sets, &default_device)
     }
 
     /// [`Guest::connect`], opening the device `device` describes: an app whose drawing needs GPU
