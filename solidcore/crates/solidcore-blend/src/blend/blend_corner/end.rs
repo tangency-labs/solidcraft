@@ -750,7 +750,10 @@ pub fn continuing_edges(
             // chain's approximation angle or the kernel's angular tolerance.
             && leave0.dot(leave1) < 0.0
             && leave0.cross(leave1).length_squared() <= EFF_ZERO * EFF_ZERO
-            && same_convexity_edges_round_vertex(k, target, fil_eu, other)?
+            // Compare the sectors meeting at this vertex. A region can contain
+            // both sectors of the candidate edge; its first arena use does not
+            // identify the sector on the shared face.
+            && same_convexity_edges(k, target, fil_eu, eu, vertex)?
             && !(run_out && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0)?)
         {
             found.push(other);
