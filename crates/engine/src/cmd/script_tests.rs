@@ -1322,3 +1322,22 @@ fn timeline_add_captures_persistent_face_and_edge_picks_when_omitted() {
     let round_id = r4["feature"].as_u64().unwrap();
     assert!(shorter.doc.feature(round_id).unwrap().edge_refs.is_empty());
 }
+
+/// A rule saved in a millimetre design holds bare millimetres. After a switch to inches, the script
+/// must still replay them as millimetres: the rule commands read a bare length in the design's unit.
+#[test]
+fn rule_lengths_keep_their_size_through_a_script_export_after_a_units_switch() {
+    let mut s = Session::default();
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "0.1", "draft": 2}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "0.05", "bend_radius": "0.05", "active": true}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(s.doc.plastic.rules[0].thickness, "0.1", "the rule text is still bare millimetres");
+    let t = replay(&script(&mut s));
+    let mm = |t: &Session, text: &str| t.doc.eval(text, solidcraft_doc::expr::Kind::Length).unwrap_or(f64::NAN);
+    let (plastic, sheet) = (&t.doc.plastic.rules[0], &t.doc.sheet.rules[0]);
+    assert!((mm(&t, &plastic.thickness) - 0.1).abs() < 1e-9, "plastic thickness {:?}", plastic.thickness);
+    assert!((mm(&t, &sheet.thickness) - 0.05).abs() < 1e-9, "sheet thickness {:?}", sheet.thickness);
+    assert!((mm(&t, &sheet.bend_radius) - 0.05).abs() < 1e-9, "sheet bend radius {:?}", sheet.bend_radius);
+    assert_eq!(t.doc.plastic.rules[0].draft, s.doc.plastic.rules[0].draft, "an angle is left as stored");
+    assert_eq!(sheet.k_factor, s.doc.sheet.rules[0].k_factor, "a unitless field is left as stored");
+}

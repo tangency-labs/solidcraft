@@ -1,0 +1,1 @@
+offset: Surface Extend grows two strips at each other until they meet, and an end edge past the base's corner (#31078)

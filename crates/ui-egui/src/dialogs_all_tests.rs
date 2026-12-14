@@ -305,6 +305,48 @@ fn point_at_edge_and_plane_accepts_preselected_axes() {
     }
 }
 
+/// The origin picked in Axis Through Two Points is the origin (#31991). It went as a vertex at
+/// (0, 0, 0), which reads as the nearest body corner: on a 60 mm cube centred on the origin, one
+/// of its eight corners, so an axis to the corner (-30, 30, 30) was refused ("the two points
+/// coincide") or ran from another corner.
+#[test]
+fn axis_through_two_points_takes_the_picked_origin_as_the_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 60, "center": [0, 0, 0]})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    let corner = Vec3::new(-30.0, 30.0, 30.0);
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    assert_eq!(construct_ref(&h.app, &origin).unwrap(), json!({"type": "origin"}));
+    // A snap woken at the origin keeps its own reference, which follows what it was woken on:
+    // the middle of a sketch line from (-10, 0) to (10, 0) on XY is the line's middle, not the
+    // origin. The origin is only the pick that nothing was woken at.
+    {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let line = Sel::ExternalSketchCurve { sketch, id: "l".into() };
+        h.app.viewport.snapped = vec![(line, SnapPoint { at: Vec3::ZERO, kind: SnapKind::Middle, body: String::new() })];
+        let woken = construct_ref(&h.app, &origin).unwrap();
+        assert_eq!(woken["type"], "snap", "{woken}");
+        assert_eq!(woken["kind"], "middle", "{woken}");
+        assert_eq!(woken["of"], json!({"type": "sketch_curve", "sketch": sketch, "curve": "l"}), "{woken}");
+        h.app.viewport.snapped.clear();
+    }
+    h.app.session.selection = vec![origin, Sel::Vertex { body, point: corner }];
+    let d = Dialog::for_command(&h.app, "construct.axis.two_points").unwrap();
+    for (command, mut params) in apply_commands(&h.app, &d).unwrap() {
+        params["name"] = json!("Diagonal");
+        h.app.run(&command, params).unwrap();
+    }
+    let (_, _, at, dir) = solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.1 == "Diagonal").expect("Diagonal");
+    // Through the origin and the corner: the corner lies on the line, and so does the origin.
+    for p in [Vec3::ZERO, corner] {
+        let off = (p - at) - dir * (p - at).dot(dir);
+        assert!(off.len() < 1e-9, "{p:?} is {} mm off the axis ({at:?}, {dir:?})", off.len());
+    }
+}
+
 #[test]
 fn point_at_edge_and_plane_picks_a_construction_axis() {
     for browser in [true, false] {
@@ -1718,6 +1760,58 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     d.inputs[0].items = picks;
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
+
+/// A cell grid, sweep or sheet made from every profile of its sketch (a command with no
+/// `profiles`) stays so through Edit Feature and an unchanged OK, as an extrude does: an area
+/// drawn in the sketch afterwards is used too, as it is when the feature was never edited.
+#[test]
+fn an_unchanged_edit_keeps_every_profile_of_a_cell_grid_sweep_and_sheet() {
+    use solidcraft_engine::doc::FeatureKind;
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let plate = vec![("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}))];
+    let path = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "Path"})),
+        ("sketch.line", json!({"points": [[0, 0], [0, 30]]})),
+        ("sketch.finish", json!({})),
+    ];
+    let grid = json!({"sketch": "Field", "shape": "square", "size": 10, "web": 2, "clip": "whole", "anchor": [6, 6, 0], "depth": 1.5});
+    let cases = [
+        (plate, "solid.cell_grid", grid),
+        (path, "solid.sweep", json!({"sketch": "Field", "path_sketch": "Path", "path": ["l1"]})),
+        (Vec::new(), "sheet.flange", json!({"sketch": "Field"})),
+    ];
+    for (setup, command, params) in cases {
+        let mut volumes = Vec::new();
+        for edit in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            for (id, p) in &setup {
+                h.app.run(id, p.clone()).unwrap();
+            }
+            let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            if edit {
+                h.app.edit_feature(id);
+                let d = h.app.dialog.take().expect("an editor");
+                crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+                let kind = &h.app.session.doc.feature(id).unwrap().kind;
+                let all = matches!(
+                    kind,
+                    FeatureKind::CellGrid { profiles: ProfileSel::All, .. }
+                        | FeatureKind::Sweep { profiles: ProfileSel::All, .. }
+                        | FeatureKind::SheetBase { profiles: ProfileSel::All, .. }
+                );
+                assert!(all, "{command}: {kind:?}");
+            }
+            h.app.run("sketch.edit", json!({"sketch": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [32, 0], "p1": [62, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            volumes.push(volume(&mut h));
+        }
+        assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{command}: {volumes:?}");
+    }
+}
 /// The anchor takes a construction point as well as a vertex: the command gets its point; a
 /// pick that names no point in the model is refused.
 #[test]
@@ -2610,6 +2704,49 @@ fn dogbone_editor_reads_bare_lengths_in_the_design_unit() {
         let text = params[key].as_str().unwrap_or_default();
         let got = h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
         assert!(text.ends_with(" in") && (got - mm).abs() < 1e-9, "{key}: {text} is {got} mm");
+    }
+}
+
+/// Features made in a millimetre design keep their bare numbers, which are millimetres. After the
+/// design is switched to inches, Edit Feature and OK with nothing changed must keep every size:
+/// a perforation's holes, a stock's per-side margins and a tapped hole's thread depth were sent
+/// back as bare numbers and read as inches (3 mm holes became 3 in).
+#[test]
+fn an_unchanged_edit_after_switching_to_inches_keeps_saved_millimetres() {
+    let plate = [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ];
+    let block = [("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Block"}))];
+    let cases: [(&[(&str, Value)], &str, Value); 3] = [
+        (&plate, "sheet.perforate", json!({"diameter": 3, "pitch": 6, "margin": 4, "pattern": "square", "cut": "model"})),
+        (&block, "solid.bounding_solid", json!({"bodies": ["Block"], "margins": [1, 2, 3, 4, 5, 6]})),
+        (&block, "solid.hole", json!({"position": [30, 20, 20], "thread": "M6", "depth": 12, "thread_depth": 8})),
+    ];
+    for (setup, command, params) in cases {
+        let mut h = Harness::new();
+        for (id, p) in setup {
+            h.app.run(id, p.clone()).unwrap();
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let sizes = |h: &Harness| {
+            let doc = &h.app.session.doc;
+            let inputs = doc.feature(id).unwrap().kind.inputs();
+            inputs.into_iter().map(|(label, e, kind)| (label, doc.eval(&e, kind).unwrap())).collect::<Vec<_>>()
+        };
+        let volume = |h: &Harness| -> f64 {
+            let state = h.app.session.world_state().unwrap();
+            state.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
+        };
+        let (before, volume_before) = (sizes(&h), volume(&h));
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().expect("an editor");
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(sizes(&h), before, "{command}");
+        assert!((volume(&h) - volume_before).abs() < 1e-6, "{command}: {} became {}", volume_before, volume(&h));
     }
 }
 
