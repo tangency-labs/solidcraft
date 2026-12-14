@@ -493,12 +493,12 @@ pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
 /// a probe box around a point on the net's edge reaches past it (by 2e-12 on `wr698`'s chamfer)
 /// into definition that is not the face: there, the chamfer's net ends on an inner knot of its
 /// leader where the leader is only `C^0`, and the uncut box crossed it and was refused. The cut
-/// box holds every point of the face the whole box does. A side wholly past the knots is left as
-/// it is, for the knots' check to refuse.
+/// box holds every point of the face the whole box does. A side wholly past the knots, or with an
+/// end that is not finite, is left as it is, for the later checks to refuse.
 pub(crate) fn onto_net(net: &Nurbs, [ua, ub, va, vb]: [f64; 4]) -> [f64; 4] {
     let cut = |lo: f64, hi: f64, knots: &[f64], p: usize, n: usize| {
         let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
-        if hi < first || lo > last {
+        if !(lo.is_finite() && hi.is_finite()) || hi < first || lo > last {
             (lo, hi)
         } else {
             (lo.max(first), hi.min(last))
@@ -1382,6 +1382,31 @@ pub mod rows;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`onto_net`] cuts a finite box to the net's knots, and leaves a side with a NaN or an
+    /// infinite end as it is, so that the box is still refused later: `f64::max` and `min` drop
+    /// a NaN, which turned `[NaN, 0.75]` into the finite `[0, 0.75]`.
+    #[test]
+    fn a_box_end_that_is_not_finite_is_not_cut_onto_the_net() {
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0; 16],
+        };
+        assert_eq!(
+            onto_net(&net, [-0.25, 0.75, 0.5, 1.5]),
+            [0.0, 0.75, 0.5, 1.0]
+        );
+        let [ua, ub, va, vb] = onto_net(&net, [f64::NAN, 0.75, 0.25, 0.5]);
+        assert!(ua.is_nan(), "{ua}");
+        assert_eq!([ub, va, vb], [0.75, 0.25, 0.5]);
+        let cut = onto_net(&net, [0.25, 0.5, f64::NEG_INFINITY, f64::INFINITY]);
+        assert_eq!(cut, [0.25, 0.5, f64::NEG_INFINITY, f64::INFINITY]);
+    }
 
     /// A cancel or the work budget spent is found in a failure's chain of causes and comes out
     /// as it was raised, so [`reseeded`] passes it through rather than reading it as "not

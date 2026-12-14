@@ -365,10 +365,11 @@ pub fn leader_series_over(
 /// 7.1e-15 on the 1 mm shell of #20432's coil), and [`knot_cuts`] refused it as a box past the
 /// knots, which left the offset's gap without a bound at the ends. The definition has no point
 /// past its leader's ends, so the cut box holds every point of the definition the whole box
-/// does. A box wholly past the knots is left as it is, for `knot_cuts` to refuse.
+/// does. A box wholly past the knots, or with an end that is not finite, is left as it is, for
+/// `knot_cuts` to refuse.
 pub(crate) fn onto_leader_ends(l: &NurbsCurve, s: Ivl) -> Ivl {
     let (first, last) = (knot(&l.u, l.p as isize), knot(&l.u, l.n as isize));
-    if s.hi < first || s.lo > last {
+    if !(s.lo.is_finite() && s.hi.is_finite()) || s.hi < first || s.lo > last {
         return s;
     }
     Ivl::new(s.lo.max(first), s.hi.min(last))
