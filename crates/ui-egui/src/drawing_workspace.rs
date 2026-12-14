@@ -24,6 +24,7 @@ pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod insert_image;
+pub(crate) mod kinds;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod parts_list;
@@ -896,55 +897,20 @@ pub(crate) fn title_cell_at(
 
 /// Where object `object` of `drawing` is edited, by what it is, as [`edit_object`] names it: a page
 /// of the right panel or a tool card (a parts list's included), or for a revision table the table
-/// window. The one rule a double-click, a Browser row's Open, the sheet menu's Edit and the
-/// selection follow.
+/// window ([`kinds::editor`]). The one rule a double-click, a Browser row's Open, the sheet menu's
+/// Edit and the selection follow.
 pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
-    use solidcraft_engine::doc::drawing::table::Kind;
-    if drawing.view(object).is_some() {
-        Some("view")
-    } else if drawing.dimension(object).is_some() {
-        Some("dimension")
-    } else if drawing.notes.by_id(object).is_some() {
-        Some("note")
-    } else if drawing.balloons.by_id(object).is_some() {
-        Some("balloon")
-    } else if let Some(table) = drawing.tables.by_id(object) {
-        Some(match table.kind {
-            Kind::PartsList(_) => "parts_list",
-            Kind::Revision => "revision_table",
-        })
-    } else if drawing.revision_tag(object).is_some() {
-        Some("revision_tag")
-    } else if drawing.feature_frame(object).is_some() {
-        Some("feature_frame")
-    } else if drawing.datum_feature(object).is_some() {
-        Some("datum_feature")
-    } else {
-        None
-    }
+    kinds::editor(drawing, object).map(|editor| editor.page)
 }
 
 pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
-    let (command, receiver) = match kind {
-        "view" => ("drawing.view.edit", "view"),
-        "dimension" => ("drawing.dimension.edit", "dimension"),
-        "note" => ("drawing.note.edit", "note"),
-        "balloon" => ("drawing.balloon.edit", "balloon"),
-        "parts_list" | "revision_table" => ("drawing.table.edit", "table"),
-        "revision_tag" => ("drawing.revision.tag.edit", "tag"),
-        "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
-        "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
-        _ => return,
-    };
-    let Ok(drawing) = app.session.drawing(command) else { return };
-    if page_for(drawing, object) != Some(kind) {
-        return;
-    }
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
+    let Some(editor) = kinds::editor(drawing, object).filter(|editor| editor.page == kind) else { return };
     let params = serde_json::Value::Object(serde_json::Map::from_iter([
-        (receiver.into(), serde_json::json!(solidcraft_engine::doc::ids::encode(object))),
+        (editor.receiver.into(), serde_json::json!(solidcraft_engine::doc::ids::encode(object))),
         ("set".into(), serde_json::json!({})),
     ]));
-    if !prepare_editor_with(app, command, &params) {
+    if !prepare_editor_with(app, editor.command, &params) {
         return;
     }
     let tool = match kind {
