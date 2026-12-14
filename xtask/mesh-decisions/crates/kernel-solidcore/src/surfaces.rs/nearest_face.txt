@@ -1,1 +1,1 @@
-picks the face nearest a point by mesh triangles where solidcore cannot measure the body
+picks the face nearest a point by mesh triangles
