@@ -2,7 +2,6 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
 use cad_values::Vec3;
 use solidcraft_doc::kernel::{Body, EdgeInfo};
@@ -2946,6 +2945,51 @@ fn a_loft_to_a_point_takes_a_tangent_tip() {
 /// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
 /// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:
 /// `Low` 14 high leaves 16 between them, 16/3 · 700.
+/// #32220: a loft redefined to end at a point of a sketch made after it is refused for the order,
+/// in the words a profile section from that sketch is, and not as a point the sketch lacks (the
+/// point is there; the sketch is not built yet where the loft stands). A point the sketch does
+/// lack is still named, and the same redefine with the sketch made before the loft builds.
+#[test]
+fn a_loft_redefined_to_a_point_of_a_later_sketch_says_the_sketch_must_come_earlier() {
+    let build = |apex_first: bool| {
+        let mut s = Session::default();
+        let apex = |s: &mut Session| {
+            run(s, "sketch.create", json!({"name": "S3", "plane": "XY", "offset": 50}));
+            run(s, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+            run(s, "sketch.finish", json!({}));
+        };
+        run(&mut s, "sketch.create", json!({"name": "S1", "plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 30}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        if apex_first {
+            apex(&mut s);
+        }
+        run(&mut s, "solid.loft", json!({"name": "L1", "sections": [{"sketch": "S1"}, {"sketch": "S2"}]}));
+        if !apex_first {
+            apex(&mut s);
+        }
+        s
+    };
+    let redefine = |s: &mut Session, point: &str| {
+        let to = json!({"name": "L1", "sections": [{"sketch": "S1"}, {"sketch": "S3", "point": point, "tip": "tangent"}]});
+        s.execute("timeline.redefine", &json!({"feature": "L1", "command": "solid.loft", "params": to}))
+    };
+    let mut later = build(false);
+    let before = later.doc.to_json();
+    let e = redefine(&mut later, "p1").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("unknown sketch `S3` (it must come earlier in the timeline)"), "{e}");
+    assert!(!e.contains("no point"), "{e}");
+    assert_eq!(later.doc.to_json(), before, "the refusal leaves the design as it was");
+
+    let mut earlier = build(true);
+    let e = redefine(&mut earlier, "nope").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("no point `nope` in the section's sketch"), "{e}");
+    redefine(&mut earlier, "p1").unwrap();
+}
+
 #[test]
 fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
     let mut s = Session::default();
@@ -4295,7 +4339,12 @@ fn planned(s: &Session) -> f64 {
         .state()
         .bodies
         .iter()
-        .map(|b| b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap().evaluate_mesh().measure().volume)
+        .map(|b| {
+            solidcraft_kernel::evaluate::plan_mesh(&b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap())
+                .unwrap()
+                .measure()
+                .volume
+        })
         .sum()
 }
 
