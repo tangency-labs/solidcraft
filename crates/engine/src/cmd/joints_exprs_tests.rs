@@ -146,6 +146,31 @@ fn a_joint_value_typed_as_an_expression_follows_it_until_it_is_driven() {
 }
 
 #[test]
+fn reaching_a_part_whose_value_is_a_parameter_sets_the_parameter() {
+    let mut s = cubes();
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": ["gap"], "limits": [[0, 20]], "name": "Rail"}),
+    );
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let gap = |s: &Session| s.doc.param("gap").map(|p| p.expr.clone()).unwrap_or_default();
+    // The joint keeps following `gap`: the reach moves B by setting it (a drag of a cable
+    // chain's carriage then moves the chain's path, which reads the same parameter).
+    let b = occ(&s, "B");
+    let r = run(&mut s, "joint.reach", json!({"occurrence": b, "at": [25, 5, 15], "point": [25, 5, 22]}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!((z(&s) - 22.0).abs() < 1e-4, "{}", z(&s));
+    let set: f64 = gap(&s).trim_end_matches(" mm").parse().unwrap_or(f64::NAN);
+    assert!((set - 12.0).abs() < 1e-4, "{}", gap(&s));
+    assert_eq!(s.doc.assembly.joints.first().and_then(|j| j.exprs.value(0)), Some("gap"));
+    // One undo step puts both back.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(gap(&s), "5 mm");
+    assert!((z(&s) - 15.0).abs() < 1e-6, "{}", z(&s));
+}
+
+#[test]
 fn renaming_a_parameter_carries_into_joints_and_deleting_it_is_refused() {
     let mut s = cubes();
     run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "gap + 1", "name": "Seat"}));
