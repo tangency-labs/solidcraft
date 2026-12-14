@@ -1403,6 +1403,8 @@ pub enum FeatureKind {
         to: Option<FacePick>,
         /// To Object on a construction plane through the axis or a construction point (#8527),
         /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
+        /// A plane that does not hold the axis, or a planar face (a face plane picked by a point
+        /// on it), ends the solid in that plane: each point of the profile turns until it meets it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
     },
@@ -3139,6 +3141,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "End extension")]
         end_extension: Option<Expr>,
+        /// These flanges' bends unfold by a K-factor of their own, in place of the sheet's rule's
+        /// (#32315): `k_factor`, from 0 to 1, or `bend_allowance`, the flat length of each bend at
+        /// its own angle, which gives the bend the K-factor `(BA / θ − R) / T` (outside 0 to 1
+        /// where a shop's measured allowance is). One of them at most; none follows the rule.
+        /// Walked last, so the inputs before them keep their names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "K-factor")]
+        k_factor: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend allowance")]
+        bend_allowance: Option<Expr>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -4424,6 +4437,10 @@ pub enum ExtendTo {
     Body(BodyName),
     /// The surface's own bounds (natural only): a trim undone.
     Bounds,
+    /// Each other: the two picked edges are the end edges of two faces at a corner they share,
+    /// each face continued until it reaches the other's surface, both cut where they meet and
+    /// sewn there (saved as `"each_other"`; natural, tangent or curvature).
+    EachOther,
 }
 
 /// How a fillet's size is given.
@@ -5412,6 +5429,11 @@ pub enum PatternKind {
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip_members: Vec<PatternMember>,
+        /// `spacing` is the straight distance from each copy's start to the next one's, both on
+        /// the path, instead of the distance along it: a chain's links on their pins. With
+        /// `orient` each copy also lies along the line to the next one's start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        straight_spacing: bool,
     },
 }
 
@@ -6913,6 +6935,10 @@ pub struct Document {
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// Features that keep taking the first body whose box holds a pick that names no body
+    /// (`format/pending/box-pick-first-body.rs`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub first_box_picks: std::collections::BTreeSet<u64>,
     /// The names of deleted features, by id, as they were when deleted (#28953). A reference
     /// keeps a feature's id, and ids are never used again, so a reference to a deleted feature
     /// finds nothing; its error names the feature from here rather than by a bare id.
@@ -7414,8 +7440,35 @@ impl Document {
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
     pub fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_item_id()?;
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let floor = self.next_item_id()?;
+        Self::take_id(&mut self.next_id, floor)
+    }
+
+    /// A new design object's id: the one function that makes one. Today it is the numbered id
+    /// [`Self::allocate_id`] reserves, so files and replies stay as they were; stage 4 of #1017
+    /// makes it random.
+    pub fn new_object_id(&mut self) -> Result<crate::ids::ObjectId> {
+        Ok(crate::ids::ObjectId::numbered(self.allocate_id()?))
+    }
+
+    /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
+    pub fn next_model_id(&self) -> u64 {
+        self.next_id.max(1)
+    }
+
+    /// Reserve an identity for a feature, a component or an occurrence. These kinds take the
+    /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
+    /// ids, which gives the same id in a healthy design, where the counter is past every id.
+    pub fn allocate_model_id(&mut self) -> Result<u64> {
+        Self::take_id(&mut self.next_id, 1)
+    }
+
+    /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
+    /// and the counter moves past it. Used directly only where the counter is borrowed apart
+    /// from the rest of the design.
+    pub(crate) fn take_id(counter: &mut u64, floor: u64) -> Result<u64> {
+        let id = (*counter).max(floor);
+        *counter = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(id)
     }
 
@@ -7438,6 +7491,7 @@ impl Document {
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
+            first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
             components: Vec::new(),
             next_component_color_index: 0,
@@ -8401,8 +8455,7 @@ impl Document {
         self.normalise_component_color_indices()?;
         let color_index = self.next_component_color_index;
         let next_color_index = color_index.checked_add(1).ok_or_else(|| DocError::Invalid("component colour sequence exhausted".into()))?;
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let name = match name.map(str::trim) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
@@ -8763,8 +8816,7 @@ impl Document {
         if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let f = Feature {
             id,
             name,
@@ -8814,7 +8866,8 @@ impl Document {
         self.check_form_pattern_order(&f.kind)?;
         crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
-            f.id = self.next_id.max(1);
+            // Reserved below, with a kept id, once nothing refuses the feature.
+            f.id = self.next_model_id();
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() {
@@ -9287,6 +9340,9 @@ impl Document {
         if depth > 32 {
             return Err(DocError::Invalid("plane offsets nested too deeply".into()));
         }
+        // A length as a feature reads it: a bare number beside a parameter (`1 - w`) is in the
+        // design's unit when `vals` carries it (#9015), as a box's corner or an extrude's distance.
+        let length = |e: &str| crate::eval::val(vals, e, Kind::Length);
         match p {
             PlaneRef::Origin { name } => Plane::named(name).ok_or_else(|| DocError::Unknown(format!("plane `{name}`"))),
             PlaneRef::Custom { plane } | PlaneRef::Face { plane, .. } => {
@@ -9294,8 +9350,7 @@ impl Document {
             }
             PlaneRef::Placed { origin, x_dir, y_dir } => {
                 let [x, y, z] = origin;
-                let o =
-                    Vec3::new(Self::eval_in(vals, x, Kind::Length)?, Self::eval_in(vals, y, Kind::Length)?, Self::eval_in(vals, z, Kind::Length)?);
+                let o = Vec3::new(length(x)?, length(y)?, length(z)?);
                 if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
                     return Err(DocError::Invalid("the plane's origin is out of range".into()));
                 }
@@ -9307,7 +9362,7 @@ impl Document {
             },
             PlaneRef::Offset { base, distance } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
-                Ok(b.offset(Self::eval_in(vals, distance, Kind::Length)?))
+                Ok(b.offset(length(distance)?))
             }
             PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
@@ -9319,11 +9374,7 @@ impl Document {
                     }
                     None => {
                         let [x, y, z] = axis_origin;
-                        let o = Vec3::new(
-                            Self::eval_in(vals, x, Kind::Length)?,
-                            Self::eval_in(vals, y, Kind::Length)?,
-                            Self::eval_in(vals, z, Kind::Length)?,
-                        );
+                        let o = Vec3::new(length(x)?, length(y)?, length(z)?);
                         // Up to and including 1e9 mm, the largest number a design file holds: an
                         // origin saved at exactly that distance rebuilt before this check existed.
                         if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() <= 1e9) {
@@ -9633,6 +9684,7 @@ impl Document {
             }
             if let Some(e) = &exprs.text {
                 let words = self.eval_words(e, vals).map_err(|error| DocError::Expr(format!("text: {error}")))?;
+                let words = solidcraft_sketch::clean_text(&words);
                 if words.trim().is_empty() || words.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS {
                     return Err(DocError::Invalid(format!("text: `{e}` gives no words, or too many")));
                 }
@@ -9903,6 +9955,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 

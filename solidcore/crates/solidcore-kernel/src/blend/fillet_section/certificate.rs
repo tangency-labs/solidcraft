@@ -182,9 +182,9 @@ use super::station::{
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
-    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayScalar, TAY,
+    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
 };
-use super::taylor_model::Tm;
+use super::taylor_model::{Tm, TmN};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
@@ -2723,7 +2723,7 @@ pub fn gn_row_terms_over(
 }
 
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
-pub type ArcRows<S> = ([[Tay<S>; 3]; 3], [Tay<S>; 3]);
+pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
 
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
@@ -2733,15 +2733,15 @@ pub type ArcRows<S> = ([[Tay<S>; 3]; 3], [Tay<S>; 3]);
 /// over a ring S (`f64`, or intervals). `None` where a radius is not positive or the arc
 /// is a half turn or more (no single arc).
 #[must_use]
-pub fn arc_rows<S: TayScalar + GnScalar>(
-    rho1: &[Tay<S>; 3],
-    rho2: &[Tay<S>; 3],
-    m: &[Tay<S>; 3],
+pub fn arc_rows<S: TayScalar + GnScalar, const N: usize>(
+    rho1: &[TayN<S, N>; 3],
+    rho2: &[TayN<S, N>; 3],
+    m: &[TayN<S, N>; 3],
     o: [f64; 3],
-) -> Option<ArcRows<S>> {
-    let mut b11 = Tay::<S>::zero();
-    let mut b22 = Tay::<S>::zero();
-    let mut b12 = Tay::<S>::zero();
+) -> Option<ArcRows<S, N>> {
+    let mut b11 = TayN::<S, N>::zero();
+    let mut b22 = TayN::<S, N>::zero();
+    let mut b12 = TayN::<S, N>::zero();
     for ((&r1, &r2), &mq) in rho1.iter().zip(rho2).zip(m) {
         let b1 = r1 - mq;
         let b2 = r2 - mq;
@@ -2753,17 +2753,17 @@ pub fn arc_rows<S: TayScalar + GnScalar>(
         return None;
     }
     // cos^2(theta / 2) = (1 + cos theta) / 2
-    let half = (Tay::<S>::lift(1.0) + b12 / tay_sqrt(&(b11 * b22))) * Tay::<S>::lift(0.5);
+    let half = (TayN::<S, N>::lift(1.0) + b12 / tay_sqrt(&(b11 * b22))) * TayN::<S, N>::lift(0.5);
     if !half.at(0).is_positive() {
         return None; // a half turn or more: no single arc
     }
     let w = tay_sqrt(&half);
-    let inv = Tay::<S>::lift(1.0) / half;
-    let ws = [Tay::<S>::lift(1.0), w, Tay::<S>::lift(1.0)];
-    let mut h = [[Tay::<S>::zero(); 3]; 3];
+    let inv = TayN::<S, N>::lift(1.0) / half;
+    let ws = [TayN::<S, N>::lift(1.0), w, TayN::<S, N>::lift(1.0)];
+    let mut h = [[TayN::<S, N>::zero(); 3]; 3];
     for (q, (((&r1, &r2), &mq), &oq)) in rho1.iter().zip(rho2).zip(m).zip(&o).enumerate() {
-        let so = Tay::<S>::lift(oq);
-        let p1 = mq + ((r1 + r2) * Tay::<S>::lift(0.5) - mq) * inv;
+        let so = TayN::<S, N>::lift(oq);
+        let p1 = mq + ((r1 + r2) * TayN::<S, N>::lift(0.5) - mq) * inv;
         let [h0, h1, h2] = &mut h;
         if let (Some(a), Some(b), Some(c)) = (h0.get_mut(q), h1.get_mut(q), h2.get_mut(q)) {
             *a = r1 - so;
@@ -2948,10 +2948,37 @@ fn arc_terms_of<S: OverPiece>(
 /// over `[-1, 1]` term by term.
 #[must_use]
 pub fn centred_tm(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> Tay<Tm> {
-    let mut r = Tay::<Tm>::zero();
+    centred_tm_n(mid, top, kk, delta)
+}
+
+/// [`centred_tm`] with `N` coefficients, the caller's (those past `kk` are zero), each a
+/// Taylor model of `D` coefficients (the powers past them bounded into its remainder).
+#[must_use]
+pub fn centred_tm_n<const N: usize, const D: usize>(
+    mid: &[Ivl],
+    top: Ivl,
+    kk: usize,
+    delta: f64,
+) -> TayN<TmN<D>, N> {
+    let mut r = TayN::<TmN<D>, N>::zero();
     let dl = Ivl::from(delta);
     let mut coeffs = [IZ; MAX_S + 2];
-    for i in 0..=TAY {
+    for i in 0..N.min(kk.saturating_add(1)) {
+        if i == kk {
+            r.set(i, TmN::constant(top));
+            continue;
+        }
+        // a term past the scratch (an order above `MAX_S + 1`) goes into the remainder,
+        // bounded over `[-1, 1]` (`|t^j| <= 1`), never dropped
+        let mut rem = IZ;
+        let mut put = |j: usize, x: Ivl| {
+            if let Some(c) = coeffs.get_mut(j) {
+                *c = x;
+            } else {
+                let m = x.mag();
+                rem = rem + Ivl::checked(-m, m);
+            }
+        };
         let mut pow = Ivl::from(1.0);
         let mut j = 0;
         while i + j < kk {
@@ -2959,16 +2986,13 @@ pub fn centred_tm(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> Tay<Tm> {
                 pow = pow * dl;
             }
             let m = mid.get(i + j).copied().unwrap_or(IZ);
-            if let Some(c) = coeffs.get_mut(j) {
-                *c = Ivl::from(binom(i + j, i)) * m * pow;
-            }
+            put(j, Ivl::from(binom(i + j, i)) * m * pow);
             j += 1;
         }
         pow = pow * dl;
-        if let Some(c) = coeffs.get_mut(j) {
-            *c = Ivl::from(binom(kk, i)) * top * pow;
-        }
-        r.set(i, Tm::from_poly(coeffs.get(..=j).unwrap_or(&[]), IZ));
+        put(j, Ivl::from(binom(kk, i)) * top * pow);
+        let n = (j + 1).min(coeffs.len());
+        r.set(i, TmN::from_poly(coeffs.get(..n).unwrap_or(&[]), rem));
     }
     r
 }
@@ -8344,6 +8368,23 @@ mod tests {
                     "outward={outward} n={n} bound={bound:e}"
                 );
             }
+        }
+    }
+
+    /// A centred Taylor model whose order passes the coefficient scratch keeps its top
+    /// term: order 9, the middle's coefficients zero, the top 1 and delta 1, so
+    /// coefficient 0 is `t^9`, which is 1 at `t = 1`.
+    #[test]
+    fn a_centred_model_past_its_scratch_keeps_its_top_term() {
+        let mid = [Ivl::from(0.0); 9];
+        let r = centred_tm_n::<10, 3>(&mid, Ivl::from(1.0), 9, 1.0);
+        for t in [-1.0, 1.0] {
+            let e = r.at(0).at(t);
+            let want = if t > 0.0 { 1.0 } else { -1.0 };
+            assert!(
+                e.lo <= want && want <= e.hi,
+                "coefficient 0 at t {t}: {e:?} misses {want}"
+            );
         }
     }
 }

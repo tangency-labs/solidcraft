@@ -14,7 +14,9 @@
 //!   defines can use it too). A field holding a 64-bit id says `#[serde(with = "crate::ids")]`.
 //! - A design object's id is moving to 128 bits, unique across all designs: [`ObjectId`]. A
 //!   session takes a new one from [`new_object_id`], tests and replays from
-//!   [`IdSource::next_object`].
+//!   [`IdSource::next_object`]. Until a design's ids move over, a new design object's id comes
+//!   from [`crate::Document::new_object_id`], a numbered id from the design's counter. A map
+//!   keyed by one says `#[serde(with = "crate::ids::map_keys")]`.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -26,6 +28,7 @@ pub use solidcraft_geom::ids::{ID_CHARS, decode, deserialize, encode, serialize}
 
 use crate::{DocError, Result};
 
+pub mod map_keys;
 mod object;
 pub use object::{NotAnId, ObjectId};
 
@@ -246,6 +249,20 @@ mod tests {
         let ids: BTreeSet<ObjectId> = (0..1_000).map(|_| new_object_id().unwrap()).collect();
         assert_eq!(ids.len(), 1_000);
         assert!(ids.iter().all(|id| (id.bits() >> 76) & 0xf == 4 && (id.bits() >> 62) & 0x3 == 2 && id.number().is_none()));
+    }
+
+    /// Until stage 4, a design's new object id is the numbered id its counter reserves, the same
+    /// one `allocate_id` would give, and the counter moves past it.
+    #[test]
+    fn a_designs_new_object_id_is_its_counters_next_number() {
+        let mut doc = crate::Document::new("Ids");
+        let expected = doc.next_item_id().unwrap();
+        assert_eq!(doc.new_object_id().unwrap(), ObjectId::numbered(expected));
+        assert_eq!(doc.allocate_id().unwrap(), expected + 1);
+        assert_eq!(doc.new_object_id().unwrap().number(), Some(expected + 2));
+        assert_eq!(doc.next_id, expected + 3);
+        doc.next_id = u64::MAX;
+        assert!(doc.new_object_id().is_err());
     }
 
     /// Two sources made together still give different ids.
