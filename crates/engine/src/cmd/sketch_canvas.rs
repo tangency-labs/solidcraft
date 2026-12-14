@@ -945,6 +945,17 @@ mod tests {
         assert_eq!(names(&s), ["Plan"]);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        // Selected together with their component, in the Browser or by a box.
+        let id = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().id;
+        for picked in [json!([id(&s, "Label"), "Locked"]), json!([id(&s, "Label"), id(&s, "Plan")])] {
+            let with_plan = picked[1] != "Locked";
+            s.execute("selection.delete", &json!({"components": [part], "canvases": picked})).unwrap();
+            assert_eq!(names(&s), if with_plan { vec![] } else { vec!["Plan".to_string()] });
+            assert!(s.doc.components.iter().all(|c| c.id != part));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+        }
     }
 
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
