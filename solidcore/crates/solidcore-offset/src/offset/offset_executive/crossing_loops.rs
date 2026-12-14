@@ -77,6 +77,7 @@ use std::collections::BTreeMap;
 
 use super::p1::{OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
+use crate::curve::curve::p3::local_curve_intersect;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_ASSERT_FAILURE, SM_ERR_NULL_POINTER};
@@ -479,11 +480,19 @@ fn cut_at_crossings_refusing_touch(
                     }
                     return Err(walls_touch(WallContact::RunAlong));
                 }
+                let (mut t_a, mut t_b) = (solution.start.param(0)?, solution.start.param(1)?);
+                if inp.shallow_crossings {
+                    let edges = [
+                        edge_of(b, *at(edgeuses, aa)?)?,
+                        edge_of(b, *at(edgeuses, bb)?)?,
+                    ];
+                    (t_a, t_b) = polished_contact(kernel, b, edges, [t_a, t_b], tol_3d)?;
+                }
                 contacts.push(LoopContact {
                     a: aa,
                     b: bb,
-                    t_a: solution.start.param(0)?,
-                    t_b: solution.start.param(1)?,
+                    t_a,
+                    t_b,
                 });
             }
         }
@@ -559,6 +568,43 @@ fn cut_at_crossings_refusing_touch(
         num_crossings += 1;
     }
     Ok(num_crossings)
+}
+
+/// (not upstream, solidcraft#32075) Contact `t` of `edges` (their parameters,
+/// found in UV space within the UV tolerance) where the two edge curves meet in 3D: a
+/// crossing at a small angle is found within the tolerance across the curves, but along them
+/// its error grows as the angle shrinks (a bore's wall moved to cross a side face at 3.6°
+/// leaves it 1.5e-5 along the side). A local operation's walls cut where they pass through
+/// each other meet the face in one point within the body's tolerance (`cut_passing_walls`),
+/// so the contact is the curves' intersection near it (Newton's method,
+/// [`local_curve_intersect`]), kept where it is closer than the contact found and no farther
+/// than `tol_3d` from it; otherwise the contact found.
+fn polished_contact(
+    kernel: &Kernel,
+    b: &Brep,
+    edges: [EdgeId; 2],
+    t: [f64; 2],
+    tol_3d: f64,
+) -> Result<(f64, f64)> {
+    let (curve_a, curve_b) = (edge_curve(b, edges[0])?, edge_curve(b, edges[1])?);
+    let p = curve_a.evaluate_point(kernel, t[0])?;
+    let gap = p.distance(curve_b.evaluate_point(kernel, t[1])?);
+    let found = local_curve_intersect(
+        kernel,
+        curve_a,
+        &curve_a.natural_interval(),
+        curve_b,
+        &curve_b.natural_interval(),
+        tol_3d,
+        t[0],
+        t[1],
+    )?;
+    if let Some(x) = found {
+        if x.deviation < gap && curve_a.evaluate_point(kernel, x.my_param)?.distance(p) <= tol_3d {
+            return Ok((x.my_param, x.other_param));
+        }
+    }
+    Ok((t[0], t[1]))
 }
 
 /// (not upstream, solidcraft#16983) The points of the vertices edge uses `a` and `b`

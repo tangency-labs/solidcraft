@@ -634,6 +634,10 @@ meeting (`cut_passing_walls`) then leaves both walls at a crossing of the other 
 meeting from the top's second crossing leaves them at that face's other crossing. Each wall is cut
 along both lines and its part between them beyond the other wall goes, as for a lens; the lens on
 the bottom, whose crossings are the two far ends, finds its walls cut already and is only rebuilt.
+A rim that only just breaks through crosses the side's edge at a small angle (3.6° for a rim 0.01
+past the side), where the crossing found in UV space within the UV tolerance lies up to 1.5e-5
+along the edge from the meeting's end. In a local operation each crossing is therefore polished
+to the two edge curves' intersection near it, so that the walk starts within the body's tolerance.
 
 **A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
 drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
