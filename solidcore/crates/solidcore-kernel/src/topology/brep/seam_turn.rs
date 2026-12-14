@@ -21,7 +21,7 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
@@ -112,7 +112,10 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
         // extrusion's seam; an analytic surface's seam is a line or a conic already)
         for e in face4::edges(b, f, None, false, None)? {
             let on_surface = matches!(
-                b.edge(e)?.curve.as_ref().map(Curve::kind),
+                b.edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(crate::curve::curve::Curve::kind),
                 Some(CurveKind::CrvOnSurf(_))
             );
             if on_surface && edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
@@ -477,7 +480,7 @@ pub fn ruling_split(
     if f == g || open.contains(&f) || open.contains(&g) {
         return Ok(None);
     }
-    let straight = edge::curve(b, e)?.map(Curve::kind);
+    let straight = edge::curve(b, e)?.map(crate::curve::curve::Curve::kind);
     if !matches!(straight, Some(CurveKind::Line(_))) {
         return Ok(None);
     }
