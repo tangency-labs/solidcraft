@@ -11538,6 +11538,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "solidcore")]
     /// #10198: a design opened a feature at a time ([`OpenSteps`]) is the design `doc.open`
     /// opens: the same features, results, bodies and history marker, with its file and name. Its
     /// import is offered before the step that evaluates it, and other files are left to `doc.open`.
@@ -11691,6 +11692,7 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A design holding a STEP file that kept no model cache (a report's copy, one saved while the
     /// import's check still ran) opens from the import this build kept when it opened the file
     /// before, instead of reading, healing and converting it again: the same bodies, number for
@@ -11778,6 +11780,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Issue #22667: a STEP file's decoded bodies, exact bounds, mass properties and warnings are
     /// cached by STEP text SHA-256 on disk and reused across fresh sessions, second designs,
     /// different file paths/names, and linked STEP components; corrupt entries safely fall back
@@ -11932,6 +11935,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A+B benchmark for Issue #22667: cold vs warm open + exact_bounds + measure_mass on the
     /// multi-face `plate_100_holes.step` fixture.
     #[test]
