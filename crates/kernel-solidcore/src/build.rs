@@ -623,7 +623,80 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             .collect::<Result<Vec<_>>>()?;
         return arc_corners(lp, moved).map(|arcs| arcs.into_iter().map(Some).collect());
     }
-    offset_segments(lp, d)
+    offset_segments(lp, d, false)
+}
+
+/// A loop's section where its walls have moved `d` (to the right), for checks of where the walls
+/// are, not for building them: as [`offset_loop`], and where an arc meets a neighbour at a corner,
+/// the corner goes to where the moved circle crosses the neighbour's moved line or circle, nearest
+/// the old corner, and the arc is cut there. At one height a cone's wall is that circle and a
+/// plane's that line, so the section is exact there; the wall between them is a conic, which is
+/// why [`offset_loop`] refuses such corners for the walls themselves (#32786).
+pub(crate) fn section_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
+    if d == 0.0 || lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. })) {
+        return offset_loop(lp, d);
+    }
+    offset_segments(lp, d, true)
+}
+
+/// Where the moved carriers of two segments meeting at `corner` cross, nearest `corner`: each is
+/// the circle of its moved arc, or its line moved `d` to its right. `None` for a free curve, or
+/// where they don't cross.
+fn moved_corner(prev: &Seg2, prev_moved: Option<&Seg2>, next: &Seg2, next_moved: Option<&Seg2>, corner: Vec2, d: f64) -> Option<Vec2> {
+    enum Carrier {
+        Circle(Vec2, f64),
+        Line(Vec2, Vec2),
+    }
+    let carrier = |s: &Seg2, m: Option<&Seg2>| match (s, m) {
+        (_, Some(Seg2::Arc { center, radius, .. })) => Some(Carrier::Circle(*center, *radius)),
+        (Seg2::Line { a, b }, None) => {
+            let t = (*b - *a) * (1.0 / a.dist(*b));
+            Some(Carrier::Line(*a + Vec2::new(t.y, -t.x) * d, t))
+        }
+        _ => None,
+    };
+    let nearest = |p: [Vec2; 2]| if p[0].dist(corner) <= p[1].dist(corner) { p[0] } else { p[1] };
+    let line_circle = |p: Vec2, t: Vec2, c: Vec2, r: f64| {
+        let w = p - c;
+        let b = w.dot(t);
+        let disc = b * b - (w.dot(w) - r * r);
+        (disc >= 0.0 && t.dot(t) > 0.5).then(|| nearest([p + t * (-b - disc.sqrt()), p + t * (-b + disc.sqrt())]))
+    };
+    match (carrier(prev, prev_moved)?, carrier(next, next_moved)?) {
+        (Carrier::Circle(c, r), Carrier::Line(p, t)) | (Carrier::Line(p, t), Carrier::Circle(c, r)) => line_circle(p, t, c, r),
+        (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
+            let l = c0.dist(c1);
+            if !(l > 1e-12) {
+                return None;
+            }
+            let u = (c1 - c0) * (1.0 / l);
+            let x = (l * l + r0 * r0 - r1 * r1) / (2.0 * l);
+            let h2 = r0 * r0 - x * x;
+            (h2 >= 0.0).then(|| {
+                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * h2.sqrt());
+                nearest([m + n, m - n])
+            })
+        }
+        (Carrier::Line(..), Carrier::Line(..)) => None,
+    }
+}
+
+/// `arc` cut to run from `a` to `b` on its circle, turning the same way.
+fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
+    let Seg2::Arc { center, radius, sweep, .. } = *arc else { return None };
+    let (s0, s1) = ((a.y - center.y).det_atan2(a.x - center.x), (b.y - center.y).det_atan2(b.x - center.x));
+    let turn = std::f64::consts::TAU;
+    let mut sw = (s1 - s0).rem_euclid(turn);
+    if sweep < 0.0 {
+        sw -= turn;
+    }
+    // A cut that keeps no arc, or turns it round, is no section of this loop.
+    (sw.abs() > 1e-9 && sw.abs() < turn && (sw.abs() - sweep.abs()).abs() < std::f64::consts::PI).then_some(Seg2::Arc {
+        center,
+        radius,
+        start: s0,
+        sweep: sw,
+    })
 }
 
 /// The moved arcs of an all-arc loop made to meet again: where two arcs of different circles meet
@@ -862,7 +935,7 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
 /// moved neighbours (the flat tip of a letter's stroke): it goes, and its neighbours meet. An arc
 /// has to meet its neighbours tangentially: at a corner its side would meet the next one along a
 /// conic, not a straight ruling.
-fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
+fn offset_segments(lp: &Loop2, d: f64, arc_corners: bool) -> Result<Vec<Option<Seg2>>> {
     let closes = || KernelError::Invalid("the taper closes the profile".into());
     let at_corner = || KernelError::Failed("not supported yet: tapered profiles where an arc meets another edge at a corner".into());
     let bad = || KernelError::Failed("taper: profile loop".into());
@@ -919,6 +992,10 @@ fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
                     let m = mitre(prev.end(), tin, s.start(), tout, d);
                     (m, m)
                 }
+                _ if arc_corners => {
+                    let m = moved_corner(prev, prev_moved.as_ref(), s, this_moved.as_ref(), s.start(), d).ok_or_else(at_corner)?;
+                    (m, m)
+                }
                 _ => return Err(at_corner()),
             };
             if let (Some(e), Some(st)) = (ends.get_mut(k), starts.get_mut(i)) {
@@ -930,10 +1007,13 @@ fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             let (Some(s), Some(m), Some(&a), Some(&b)) = (lp.segs.get(i), moved.get(i), starts.get(i), ends.get(i)) else { return Err(bad()) };
             let piece = match (m, *s) {
                 (Some(arc), _) => {
-                    if arc.start().dist(a) > 1e-6 || arc.end().dist(b) > 1e-6 {
+                    if arc.start().dist(a) <= 1e-6 && arc.end().dist(b) <= 1e-6 {
+                        *arc
+                    } else if arc_corners {
+                        arc_between(arc, a, b).ok_or_else(at_corner)?
+                    } else {
                         return Err(at_corner());
                     }
-                    *arc
                 }
                 (None, Seg2::Line { .. }) => Seg2::Line { a, b },
                 (None, Seg2::Arc { .. }) => return Err(bad()),
@@ -1143,7 +1223,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
+        let segs: Vec<Seg2> = section_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     // The sections where the walls are farthest moved, the two ends: each hole stays inside the

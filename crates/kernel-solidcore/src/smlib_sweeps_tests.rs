@@ -409,6 +409,52 @@ fn a_drafted_extrusion_with_a_hole_names_each_side_on_its_foot_and_its_slope() {
     }
 }
 
+/// A half disc: the arc of radius 10 round the origin over the top, closed by the diameter.
+fn half_disc() -> Loop2 {
+    Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+        ],
+    }
+}
+
+/// The section of a loop whose arc meets a line at a corner (#32786) has its corner where the
+/// moved circle crosses the moved line: moved 1 out, the half disc's arc of radius 11 meets the
+/// line y = -1 at x = -sqrt(11^2 - 1) and x = sqrt(11^2 - 1), and both pieces end there. The
+/// walls themselves are still refused at such a corner (their meeting is a conic).
+#[test]
+fn a_section_of_an_arc_meeting_a_line_at_a_corner_meets_where_circle_and_line_cross() {
+    let segs: Vec<Seg2> = crate::build::section_loop(&half_disc(), 1.0).unwrap().into_iter().flatten().collect();
+    let x = (121.0f64 - 1.0).sqrt();
+    let (left, right) = (Vec2::new(-x, -1.0), Vec2::new(x, -1.0));
+    let [arc, line] = segs.as_slice() else { panic!("{segs:?}") };
+    assert!(arc.start().dist(right) < 1e-12 && arc.end().dist(left) < 1e-12, "{arc:?}");
+    assert!(line.start().dist(left) < 1e-12 && line.end().dist(right) < 1e-12, "{line:?}");
+    assert!(matches!(arc, Seg2::Arc { radius, .. } if (radius - 11.0).abs() < 1e-12), "{arc:?}");
+    let refused = crate::offset_loop(&half_disc(), 1.0).unwrap_err();
+    assert!(refused.to_string().contains("an arc meets another edge at a corner"), "{refused}");
+}
+
+/// A face with a hole whose outline has arc-line corners tapers (#32786): the half disc round a
+/// 4 x 4 square hole, sloping 4 degrees up to 10. The hole's walls are planes apart from the
+/// outer ones, so the body is the half disc tapered on its own less the hole's frustum
+/// (4 - 2 x 10 tan 4 at the top): the outer wall comes from the same builder either way, and
+/// the hole's from the frustum formula.
+#[test]
+fn a_tapered_face_with_a_hole_and_arc_line_corners_is_the_outline_less_the_hole() {
+    let taper = 4f64.to_radians();
+    let build = |holes: Vec<Loop2>| {
+        crate::extrude_tapered_between(&Plane::XY, &Region2 { outer: half_disc(), holes }, 0.0, 10.0, 0.0, 1.0, taper, crate::DraftCorner::default())
+    };
+    let plain = volume(&build(Vec::new()).unwrap());
+    let hole = Loop2::polygon(&[Vec2::new(-2.0, 3.0), Vec2::new(-2.0, 7.0), Vec2::new(2.0, 7.0), Vec2::new(2.0, 3.0)]);
+    let holed = volume(&build(vec![hole]).unwrap());
+    let (s1, s2) = (4.0, 4.0 - 2.0 * 10.0 * taper.det_tan());
+    let frustum = 10.0 / 3.0 * (s1 * s1 + s2 * s2 + s1 * s2);
+    close(holed, plain - frustum, 1e-9, "half disc less the hole");
+}
+
 #[test]
 fn a_twisted_sweep_round_a_closed_path_joins_its_ends() {
     // An 8 x 8 square round a circle of radius 30, a quarter turn of twist (onto itself): Pappus.
