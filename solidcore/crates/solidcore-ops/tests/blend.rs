@@ -23256,6 +23256,525 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
     );
 }
 
+/// The pocket of [`ring_with_step_and_pocket`] beside the step's floor edge.
+#[derive(Clone, Copy, Debug)]
+enum RingPocket {
+    /// None: the step's floor edge runs on to the outer wall.
+    None,
+    /// A round pocket about (0, 11) of this radius.
+    Circle(f64),
+    /// An arch about (0, 11): an outer arc about the axis closed by three arcs of radius 2.5,
+    /// each tangent to the next (the middle one about (0, 11), the side ones about (+-4.6,
+    /// 9.04041), meeting the middle one at x = +-2.3), the side ones internally tangent to the
+    /// outer arc.
+    Arch,
+}
+
+/// The closed polygon `pts` of (r, z) points turned about z: drawn in the YZ plane at y > 0, as
+/// a sketch on that plane is turned, so the seam lies in the half-plane x = 0, y > 0.
+fn ring_turned(pts: &[[f64; 2]]) -> Body {
+    use solidcore_ops::sweep::revolve;
+    let n = pts.len();
+    let profile: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            Curve::Line {
+                start: [0.0, p[0], p[1]],
+                end: [0.0, q[0], q[1]],
+            }
+        })
+        .collect();
+    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+}
+
+/// What lies above the cone r + z = `c`, up to z = 5 (turned as [`ring_turned`]).
+fn ring_above(c: f64) -> Body {
+    ring_turned(&[[0.0, 5.0], [40.0, 5.0], [40.0, c - 40.0], [0.0, c]])
+}
+
+/// A made-up ring (tangency-labs/solidcraft#20515's shape): the profile (r, z) = (5, 0), (5,
+/// -20), (12, -20), (12, -6), (6, 0) turned about z (bore r 5, outer wall r 12, top cone r + z
+/// = 6), less a step for x > 2 above the cone r + z = 2 (its wall the plane x = 2, material at
+/// x < 2; its floor that cone) and less `pocket` above the cone r + z = -2.5. The step's floor
+/// edge (the plane x = 2 meets the cone r + z = 2) runs from the bore to the pocket's wall at y
+/// about 9.5 (to the outer wall at y about 11.83 with no pocket). Returns the body and that edge.
+fn ring_with_step_and_pocket(pocket: RingPocket) -> (Body, usize) {
+    ring_with_bowed_step(pocket, 0.0)
+}
+
+/// [`ring_with_step_and_pocket`] with the step's wall bowed `bow` off the plane x = 2 at its
+/// middle (y 10): a quadratic B-spline from (2, -20) through the control point (2 + `bow`, 10)
+/// to (2, 40), extruded along z; with `bow` 0 the step is the box.
+fn ring_with_bowed_step(pocket: RingPocket, bow: f64) -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let disc = ring_turned(&[
+        [5.0, 0.0],
+        [5.0, -20.0],
+        [12.0, -20.0],
+        [12.0, -6.0],
+        [6.0, 0.0],
+    ]);
+    let step = if bow == 0.0 {
+        make_box([2.0, -20.0, -30.0], [20.0, 40.0, 30.0]).unwrap()
+    } else {
+        let z = -30.0;
+        let line = |p: [f64; 3], q: [f64; 3]| Curve::Line { start: p, end: q };
+        let wall = Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [2.0, -20.0, z, 1.0],
+                [2.0 + bow, 10.0, z, 1.0],
+                [2.0, 40.0, z, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            wall,
+            line([2.0, 40.0, z], [22.0, 40.0, z]),
+            line([22.0, 40.0, z], [22.0, -20.0, z]),
+            line([22.0, -20.0, z], [2.0, -20.0, z]),
+        ];
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let step = boolean(step, ring_above(2.0), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let mut b = boolean(disc, step, BooleanOp::Subtract).unwrap().unwrap();
+    let column = match pocket {
+        RingPocket::None => None,
+        RingPocket::Circle(r) => Some(make_cylinder([0.0, 11.0, -30.0], r, 30.0).unwrap()),
+        RingPocket::Arch => {
+            let (mr, tx, cy) = (2.5_f64, 2.3_f64, 11.0_f64);
+            let h = ((2.0 * mr).powi(2) - (2.0 * tx).powi(2)).sqrt();
+            let (sx, sy) = (2.0 * tx, cy - h);
+            let ty = (cy + sy) / 2.0;
+            let d = sx.hypot(sy);
+            let ro = d + mr;
+            let ang = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+            let cusp = [sx * ro / d, sy * ro / d];
+            let z0 = -30.0;
+            let up = |c: [f64; 2], r: f64, a: f64, b: f64| Curve::Arc {
+                center: [c[0], c[1], z0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: a,
+                end: b,
+            };
+            // about -z: angle t at c + r (cos t, -sin t)
+            let down = |c: [f64; 2], r: f64, a: f64, b: f64| Curve::Arc {
+                center: [c[0], c[1], z0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: -a,
+                end: -b,
+            };
+            let (o, l, m, rr) = ([0.0, 0.0], [-sx, sy], [0.0, cy], [sx, sy]);
+            let (cu_r, cu_l) = (cusp, [-cusp[0], cusp[1]]);
+            let (tp_r, tp_l) = ([tx, ty], [-tx, ty]);
+            let profile = [
+                // the outer arc, right cusp to left cusp, anticlockwise
+                up(o, ro, ang(o, cu_r), ang(o, cu_l)),
+                // the left side arc, left cusp down to its tangent point, clockwise
+                down(l, mr, ang(l, cu_l), ang(l, tp_l)),
+                // the middle arc, under its centre, anticlockwise
+                up(m, mr, ang(m, tp_l), ang(m, tp_r)),
+                // the right side arc, its tangent point up to the right cusp, clockwise
+                down(rr, mr, ang(rr, tp_r), ang(rr, cu_r)),
+            ];
+            Some(
+                extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    30.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap(),
+            )
+        }
+    };
+    if let Some(column) = column {
+        let tool = boolean(column, ring_above(-2.5), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let edge = nearest_edge(&b, [2.0, 6.848, -5.165]);
+    (b, edge)
+}
+
+/// The round on the step's floor edge of [`ring_with_step_and_pocket`], `radius`, its run-on
+/// picked as [`tangent_chain`] picks it; the result checked closed, valid and one solid.
+fn round_ring_step(pocket: RingPocket, radius: f64) -> Result<Body, Error> {
+    let (b, e) = ring_with_step_and_pocket(pocket);
+    let chain = tangent_chain(&b, None, &[e], &[], 10.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&b, Blend::Round, &chain, &[radius], &[], Corners::Filled)?;
+    b.check_solid().unwrap();
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{pocket:?} {radius}"
+    );
+    assert_eq!(b.solid_count().unwrap(), 1, "{pocket:?} {radius}");
+    Ok(b)
+}
+
+/// tangency-labs/solidcraft#20515: a concave round whose end lies on the wall of a pocket cut
+/// beside it builds as if the pocket were cut after the round (main refused the 1 mm ones,
+/// `TooLarge` with `EndOverflowsSideEdge`).
+///
+/// Expected volumes (mm^3) are the hand construction, built separately from the fix: the 1 mm
+/// round on the ring with no pocket (5719.196306276), then the pocket's column (the circle or
+/// arch, above the cone r + z = -2.5) subtracted with one boolean. For circle 2.5 a second
+/// derivation: the pocketed body before the round is 5599.690802516; the round adds, inside
+/// the column, the fillet's cross-section (1 - pi/4) r^2 = 0.214602 mm^2 integrated along the
+/// run-on of the edge across the column (the plane x = 2 meets the cone r + z = 2, from y =
+/// 9.113 at the column's wall to the column's far wall, the swept area clipped where the
+/// outer wall r = 12 cuts it), which a Simpson sum over the run-on extrapolates to 0.870339,
+/// so 5599.690802516 + 0.870339 = 5600.561142, 8e-6 from the construction (the sum's own
+/// error); and outside the column the round is the no-pocket one, checked below. The
+/// tolerance, 1e-6 mm^3 (2e-10 relative), is well above the volume integral's error at 1e-8
+/// and a thousand times below the 0.0008 mm^3 a 0.1 % change of the round's section inside
+/// the column would make.
+#[test]
+fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket() {
+    for (pocket, expected) in [
+        (RingPocket::Circle(2.5), 5600.561134245321),
+        (RingPocket::Circle(2.75), 5582.369631252544),
+        (RingPocket::Arch, 5590.54245650455),
+    ] {
+        let b = round_ring_step(pocket, 1.0).unwrap_or_else(|e| panic!("{pocket:?}: {e:?}"));
+        let v = volume(&b);
+        assert!((v - expected).abs() < 1e-6, "{pocket:?}: {v} vs {expected}");
+    }
+    // the second derivation for circle 2.5 (see above), to the Simpson sum's own error
+    let v = volume(&round_ring_step(RingPocket::Circle(2.5), 1.0).unwrap());
+    assert!((v - (5599.690802516 + 0.870339)).abs() < 2e-5, "{v}");
+    // controls, built on main too and unchanged: no pocket, and a round small enough to end
+    // on the pocket's wall
+    let v = volume(&round_ring_step(RingPocket::None, 1.0).unwrap());
+    assert!((v - 5719.196306276).abs() < 1e-6, "{v}");
+    let v = volume(&round_ring_step(RingPocket::Circle(2.5), 0.3).unwrap());
+    assert!((v - 5599.770285748).abs() < 1e-6, "{v}");
+    let v = volume(&round_ring_step(RingPocket::Arch, 0.3).unwrap());
+    assert!((v - 5589.769027206).abs() < 1e-6, "{v}");
+}
+
+/// tangency-labs/solidcraft#20515: the pocket's circle reaches past the ring's outer wall (r
+/// 12); the fill that carries the round across the pocket stays within the part's own
+/// outline there: nothing of the result lies outside r 12, and outside the pocket's column
+/// the result is the round on the part with no pocket, its end at the outer wall unchanged.
+#[test]
+fn a_round_run_on_across_a_pocket_stays_inside_the_outer_wall() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let unpocketed = round_ring_step(RingPocket::None, 1.0).unwrap();
+    for r in [2.5, 2.75] {
+        assert!(11.0 + r > 12.0);
+        let b = round_ring_step(RingPocket::Circle(r), 1.0).unwrap();
+        let outline = make_cylinder([0.0, 0.0, -30.0], 12.0, 40.0).unwrap();
+        let within = boolean(b.copy().unwrap(), outline, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        assert!((volume(&within) - volume(&b)).abs() < 1e-6, "r {r}");
+        let column = || make_cylinder([0.0, 11.0, -30.0], r, 30.0).unwrap();
+        let outside = boolean(b.copy().unwrap(), column(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let expected = boolean(unpocketed.copy().unwrap(), column(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (v, e) = (volume(&outside), volume(&expected));
+        assert!((v - e).abs() < 1e-6, "r {r}: {v} vs {e}");
+    }
+}
+
+/// The ring of [`ring_with_step_and_pocket`] with a rib joined across the step's floor edge
+/// between the bore and the pocket (x 1 to 4, y 7 to 7.5, z -10 to -3: into the step's wall
+/// and floor, standing 3 or more above the floor): the edge is cut in two spans between the
+/// same wall and floor, each face still one face.
+fn ring_with_rib(pocket: RingPocket) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let (b, _) = ring_with_step_and_pocket(pocket);
+    let rib = make_box([1.0, 7.0, -10.0], [3.0, 0.5, 7.0]).unwrap();
+    boolean(b, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The point of the step's floor edge (x = 2 on the cone r + z = 2) at `y`.
+fn step_edge_at(y: f64) -> [f64; 3] {
+    [2.0, y, 2.0 - y.hypot(2.0)]
+}
+
+/// tangency-labs/solidcraft#20515: a rib across the step's floor edge leaves two spans of it
+/// between the same two faces; the round picked on the span ending on the pocket's wall runs
+/// on across the pocket, and the other span, not picked, stays a sharp edge. Expected: the
+/// hand construction, as in [`a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`]:
+/// the ribbed ring with no pocket rounded on the same span (from the rib to the outer wall),
+/// then the pocket's column subtracted.
+#[test]
+fn a_round_run_on_across_a_pocket_rounds_only_the_span_picked() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let (picked_at, other_at) = (step_edge_at(8.3), step_edge_at(6.0));
+    let distance_to_edge = |b: &Body, p: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        let e = brep.edge_list()[nearest_edge(b, p)];
+        edge_closest_point(&k, &brep, e, Vec3::new(p[0], p[1], p[2]))
+            .unwrap()
+            .closest
+            .distance
+    };
+    let round = |b: &Body| {
+        let picked = nearest_edge(b, picked_at);
+        assert_ne!(picked, nearest_edge(b, other_at), "two spans");
+        blend(b, Blend::Round, &[picked], &[1.0], &[], Corners::Filled)
+    };
+    let b = ring_with_rib(RingPocket::Circle(2.5));
+    let d = distance_to_edge(&b, other_at);
+    assert!(d < 1e-6, "the span not picked is an edge: {d}");
+    round(&b).unwrap_or_else(|e| panic!("{e:?}"));
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert!(
+        distance_to_edge(&b, other_at) < 1e-6,
+        "the span not picked was rounded"
+    );
+    // by hand: no pocket, the same span rounded, then the pocket cut
+    let hand = ring_with_rib(RingPocket::None);
+    round(&hand).unwrap();
+    let column = make_cylinder([0.0, 11.0, -30.0], 2.5, 30.0).unwrap();
+    let tool = boolean(column, ring_above(-2.5), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let expected = boolean(hand, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let (v, e) = (volume(&b), volume(&expected));
+    assert!((v - e).abs() < 1e-6, "{v} vs {e}");
+}
+
+/// The pocket of [`round_split_step_edge`]: a column of radius 1.3 about (1, 9.5), above the
+/// cone r + z = -2.5 as [`ring_with_step_and_pocket`]'s pocket, cut across the step's floor
+/// edge (the plane x = 2 lies 1 from its axis).
+fn split_step_pocket() -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let column = make_cylinder([1.0, 9.5, -30.0], 1.3, 30.0).unwrap();
+    boolean(column, ring_above(-2.5), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// The ring of [`ring_with_step_and_pocket`] with no pocket, less [`split_step_pocket`], which
+/// cuts the step's floor edge in two spans (from the bore to y about 8.67, and from y about
+/// 10.33 to the outer wall), both rounded `radius`; the result checked valid and one solid.
+fn round_split_step_edge(radius: f64) -> Result<Body, Error> {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let (b, _) = ring_with_step_and_pocket(RingPocket::None);
+    let b = boolean(b, split_step_pocket(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let spans = [
+        nearest_edge(&b, step_edge_at(7.9)),
+        nearest_edge(&b, step_edge_at(11.2)),
+    ];
+    assert_ne!(spans[0], spans[1], "two spans");
+    blend(&b, Blend::Round, &spans, &[radius], &[], Corners::Filled)?;
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radius}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{radius}");
+    Ok(b)
+}
+
+/// tangency-labs/solidcraft#20515 with #24996: the two spans of the step's floor edge either side
+/// of a pocket cut across it ([`round_split_step_edge`]) lie on one round's surface, so the
+/// kernel notes them as rounds to build in turns (run-ons along each other's rails), and above
+/// R0.3599 (the largest radius it names) it refuses them with `EndOverflowsSideEdge`, where an
+/// end on the pocket's wall overflows. That refusal reaches the rounds in turns first, as on
+/// main, where they were its only answer; each turn alone meets the same end refusal, so they
+/// do not build, and the round is run on across the pocket. Main (2979eefe29, measured) refused
+/// R0.6 and R1 with `TooLarge` (size 0.35989638, `why: None`) and built R0.3 at
+/// 5674.269312593932, unchanged here.
+///
+/// Expected (mm^3): the hand construction, as in
+/// [`a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`]: the ring with no pocket with
+/// its whole step floor edge rounded (the spans and the run-on between them), then the pocket's
+/// column subtracted with one boolean.
+#[test]
+fn rounds_either_side_of_a_pocket_across_their_edge_run_on_across_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    for radius in [0.6, 1.0] {
+        let b = round_split_step_edge(radius).unwrap_or_else(|e| panic!("{radius}: {e:?}"));
+        let hand = round_ring_step(RingPocket::None, radius).unwrap();
+        let expected = boolean(hand, split_step_pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (v, e) = (volume(&b), volume(&expected));
+        assert!((v - e).abs() < 1e-6, "{radius}: {v} vs {e}");
+    }
+    // the control main built: R0.3 ends on the pocket's wall
+    let v = volume(&round_split_step_edge(0.3).unwrap());
+    assert!((v - 5674.269312593932).abs() < 1e-6, "{v}");
+}
+
+/// tangency-labs/solidcraft#20515: a caller's judge ([`BlendOptions::judge`]) of a round run on
+/// across a pocket is asked once, of the body the caller keeps (the pocket cut again), not of
+/// the filled part the round is built on first.
+#[test]
+fn a_round_run_on_across_a_pocket_is_judged_once_on_the_body_kept() {
+    use solidcore_ops::body::FinishJudge;
+    use std::sync::Mutex;
+
+    /// The faces of each copy the judge got.
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn passes(copy: Body) -> Option<bool> {
+        SEEN.lock().unwrap().push(copy.counts().unwrap()[0]);
+        Some(true)
+    }
+    let (b, e) = ring_with_step_and_pocket(RingPocket::Circle(2.5));
+    let chain = tangent_chain(&b, None, &[e], &[], 10.0_f64.to_radians())
+        .unwrap()
+        .members;
+    let options = BlendOptions {
+        judge: Some(FinishJudge(passes)),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &b,
+        Blend::Round,
+        &chain,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+    assert_eq!(seen, vec![b.counts().unwrap()[0]]);
+    let v = volume(&b);
+    assert!((v - 5600.561134245321).abs() < 1e-6, "{v}");
+}
+
+/// tangency-labs/solidcraft#20515: a round run on across a pocket stopped as it finishes (its
+/// judge stops the blend's token, as a user's cancel landing then would) answers `Cancelled`
+/// and leaves the body as it was, as any blend stopped then does
+/// ([`a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result`]).
+#[test]
+fn a_round_run_on_across_a_pocket_stopped_as_it_finishes_leaves_the_body() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::cancel::{self, CancelToken};
+
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn stops(_copy: Body) -> Option<bool> {
+        cancel::current().unwrap().cancel();
+        Some(true)
+    }
+    let (b, e) = ring_with_step_and_pocket(RingPocket::Circle(2.5));
+    let chain = tangent_chain(&b, None, &[e], &[], 10.0_f64.to_radians())
+        .unwrap()
+        .members;
+    let (faces, before) = (b.counts().unwrap()[0], volume(&b));
+    let options = BlendOptions {
+        judge: Some(FinishJudge(stops)),
+        ..BlendOptions::default()
+    };
+    let token = CancelToken::new();
+    let made = cancel::within(&token, || {
+        blend_with(
+            &b,
+            Blend::Round,
+            &chain,
+            &[1.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+    });
+    assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
+    assert_eq!(b.counts().unwrap()[0], faces, "the body as it was");
+    assert!((volume(&b) - before).abs() < 1e-9);
+}
+
+/// tangency-labs/solidcraft#20515: the run-on across a pocket is decided on the faces' exact
+/// kinds. A step wall that is a B-spline bowed 1e-6 off the plane x = 2 is within its face's
+/// tolerance of that plane at every sample, but is not the plane: the round is not carried on
+/// across the pocket from it, and stays refused as before the run-on (its end overflows the
+/// edge where the wall meets the pocket's wall).
+#[test]
+fn a_round_past_a_pocket_beside_a_wall_only_near_a_plane_stays_refused() {
+    use solidcore_ops::RoomReason;
+    let (b, e) = ring_with_bowed_step(RingPocket::Circle(2.5), 1e-6);
+    let chain = tangent_chain(&b, None, &[e], &[], 10.0_f64.to_radians())
+        .unwrap()
+        .members;
+    let made = blend(&b, Blend::Round, &chain, &[1.0], &[], Corners::Filled);
+    assert!(
+        matches!(
+            made,
+            Err(Error::TooLarge {
+                why: Some(RoomReason::EndOverflowsSideEdge),
+                ..
+            })
+        ),
+        "{made:?}"
+    );
+}
+
+/// tangency-labs/solidcraft#20515: the pocket's rim stepped, the part's top over it lowered
+/// to the cone r + z = 4.5 for x < 1, y > 8 (a step down across the pocket's rim): the fill is
+/// capped by both tops, and the round run on across the pocket is still the hand construction
+/// (the stepped part with no pocket rounded, then the pocket's column cut), to 1e-6 mm^3.
+#[test]
+fn a_round_run_on_across_a_pocket_under_a_stepped_rim_is_the_round_before_the_cut() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let lowered = |b: Body| {
+        let region = make_box([-20.0, 8.0, -30.0], [21.0, 20.0, 60.0]).unwrap();
+        let cut = boolean(region, ring_above(4.5), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        boolean(b, cut, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let round = |b: &Body| {
+        let e = nearest_edge(b, [2.0, 6.848, -5.165]);
+        let chain = tangent_chain(b, None, &[e], &[], 10.0_f64.to_radians())
+            .unwrap()
+            .members;
+        blend(b, Blend::Round, &chain, &[1.0], &[], Corners::Filled)
+    };
+    let b = lowered(ring_with_step_and_pocket(RingPocket::Circle(2.5)).0);
+    round(&b).unwrap_or_else(|e| panic!("{e:?}"));
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let hand = lowered(ring_with_step_and_pocket(RingPocket::None).0);
+    round(&hand).unwrap();
+    let column = make_cylinder([0.0, 11.0, -30.0], 2.5, 30.0).unwrap();
+    let tool = boolean(column, ring_above(-2.5), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let expected = boolean(hand, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let (v, e) = (volume(&b), volume(&expected));
+    assert!((v - e).abs() < 1e-6, "{v} vs {e}");
+}
+
 /// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut
 /// in from above, from x -20 to its end wall x 20: its floor z 3 turns up into the end wall
 /// through a quarter-circle cove of radius `cove` (centre x 20 - `cove`, z 3 + `cove`), so on

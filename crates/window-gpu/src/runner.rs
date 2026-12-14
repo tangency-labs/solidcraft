@@ -36,7 +36,7 @@ use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
 use crate::recovery::{DeviceReset, Request};
-use egui_wgpu::{RenderState, WgpuConfiguration, WgpuError};
+use egui_wgpu::{RenderState, WgpuConfiguration};
 
 /// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
 /// the same interval for invisible windows: long enough not to busy-loop, short enough that a
@@ -154,7 +154,7 @@ pub enum RunError {
     #[error(transparent)]
     Os(#[from] winit::error::OsError),
     #[error(transparent)]
-    Gpu(#[from] WgpuError),
+    Gpu(#[from] crate::painter::OpenError),
 }
 
 /// What the loop is woken with from other threads.
