@@ -7,7 +7,7 @@
 //! column order, a new column only at the end.
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported, WeldStatusEntry};
+use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported, WeldStatusEntry, WeldStatusKind};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde::Serialize;
@@ -49,7 +49,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its size and spans. ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
         "is null in JSON and empty in CSV (execution_class and joint_length_mm always in this version; status and status_reason ",
-        "unless with_status or statuses is given). Nothing is changed; nothing is built unless the status is asked for.",
+        "unless with_status or statuses is given — except a suppressed weld, which says suppressed and why from its record, ",
+        "without building anything). Nothing is changed; nothing is built unless the status is asked for.",
     ))];
 
 /// The list as its JSON file holds it.
@@ -263,7 +264,26 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         doc.welds = chosen.iter().map(|weld| (*weld).clone()).collect();
         Some(super::weld::statuses_of(s, doc, CMD)?)
     } else {
-        None
+        // A suppressed weld says suppressed from its record, without building anything (#29599):
+        // the shop's default list must not show a weld that is not on the part as standing.
+        let cheap: Vec<WeldStatusEntry> = s
+            .doc
+            .welds
+            .iter()
+            .filter(|weld| weld.suppressed)
+            .map(|weld| WeldStatusEntry {
+                id: weld.id,
+                number: format!("W{}", weld.number),
+                status: WeldStatusKind::Suppressed,
+                why: Some(format!("{} is suppressed", weld.label.clone().unwrap_or_else(|| format!("W{}", weld.number)))),
+                size: None,
+                fits_mm: None,
+                part: None,
+                faces: Vec::new(),
+                notes: Vec::new(),
+            })
+            .collect();
+        Some(cheap)
     };
     let status_of = |weld: &WeldRecord| statuses.as_ref().and_then(|all| all.iter().find(|status| status.id == weld.id));
     let entries: Vec<Entry> = chosen

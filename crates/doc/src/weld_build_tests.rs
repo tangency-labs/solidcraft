@@ -1317,7 +1317,7 @@ fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
     let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
     let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])])], |s| s.spot_look = "marks_pin".into());
     let doc = crate::Document {
-        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false }],
         ..crate::Document::default()
     };
     let state = |upper: &str| {
