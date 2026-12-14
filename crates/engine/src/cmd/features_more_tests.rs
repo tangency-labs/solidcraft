@@ -9101,7 +9101,8 @@ mod dome_emboss {
         let one_a = emboss_mark(&mut slotted(), top(), &a, "Loft", at).unwrap();
         let one_b = emboss_mark(&mut slotted(), top(), &b, "Loft", at).unwrap();
         let mut s = slotted();
-        let far = [-5.0, 0.5].map(|x| nearest_on(&s, "Loft", Vec3::new(x, 0.0, -40.0)));
+        // The side slopes, so the point nearest from below lies some 1.5 toward -x: 2.5 lands clear of the slot.
+        let far = [-5.0, 2.5].map(|x| nearest_on(&s, "Loft", Vec3::new(x, 0.0, -40.0)));
         let both = emboss_mark(&mut s, top(), &[a[0], a[1], b[0], b[1]], "Loft", at).unwrap();
         assert!((both - (one_a + one_b)).abs() < 1e-3, "{both} {one_a} {one_b}");
         let state = s.model.state();
