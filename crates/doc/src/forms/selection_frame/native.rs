@@ -17,8 +17,9 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     if definition.profile.is_none() || definition.placement.validate().is_err() || native.edges.len() > MAX_GUIDES {
         return out;
     }
+    let Ok(native_record) = native.body.try_record() else { return out };
     let mut remaining = WORK;
-    let Some(mut eval) = Eval::new(native.body.record(), &mut remaining) else { return out };
+    let Some(mut eval) = Eval::new(native_record, &mut remaining) else { return out };
     let local = |axes: [Vec3; 3]| axes.map(|axis| definition.placement.local_vector(axis));
     let mut routes = BTreeMap::new();
     for route in &native.edges {
@@ -28,7 +29,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     let mut points = BTreeMap::<_, PointFrame>::new();
     for (&edge, guide) in &routes {
-        let segments = segments(native.body.record(), guide, &mut remaining);
+        let segments = segments(native_record, guide, &mut remaining);
         if let Some(frame) = segments.as_deref().and_then(|segments| eval.mid_axes(segments, &mut remaining)) {
             out.edges.insert(edge, local(frame));
         }
@@ -71,9 +72,10 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
 }
 
 fn agrees(normals: &BTreeMap<usize, Vec3>) -> bool {
-    normals.values().next().is_some_and(|first| {
-        normals.values().all(|other| solidcraft_kernel::services::form_curves::component_along(*first, *other) >= SAME_DIRECTION)
-    })
+    normals
+        .values()
+        .next()
+        .is_some_and(|first| normals.values().all(|other| solidcraft_kernel::form_maths::component_along(*first, *other) >= SAME_DIRECTION))
 }
 fn agreed_axes(samples: &[EdgeSample]) -> Option<[Vec3; 3]> {
     let (x, normals) = edge_samples(samples)?;
@@ -267,7 +269,7 @@ impl<'a> Eval<'a> {
             let chart = use_.face as usize;
             let uv = self.station_uv(chart, DisplayGuidePoint::Edge { edge: id, parameter }, false, remaining)?;
             let (on, _, _, normal) = self.surface_jet(chart, uv, remaining)?;
-            if on.dist(station) > tolerance || solidcraft_kernel::services::form_curves::component_along(tangent, normal).abs() > 1e-4 {
+            if on.dist(station) > tolerance || solidcraft_kernel::form_maths::component_along(tangent, normal).abs() > 1e-4 {
                 return None;
             }
             samples.push(EdgeSample { chart, point: station, tangent, normal });
@@ -299,7 +301,7 @@ impl<'a> Eval<'a> {
             // the guide's directional derivative, not the trim tangent.
             let mut samples = self.intrinsic(segment.face, edge, parameter, 1.0, remaining)?;
             for sample in &mut samples {
-                if solidcraft_kernel::services::form_curves::component_along(tangent, sample.normal).abs() > 1e-4 {
+                if solidcraft_kernel::form_maths::component_along(tangent, sample.normal).abs() > 1e-4 {
                     return None;
                 }
                 sample.tangent = tangent;

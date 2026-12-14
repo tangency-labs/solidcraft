@@ -1,0 +1,113 @@
+{
+  "ar": {
+    "joint.capture_position": "تثبيت الموضع"
+  },
+  "bg": {
+    "joint.capture_position": "Записване на позицията"
+  },
+  "bs": {
+    "joint.capture_position": "Zabilježi položaj"
+  },
+  "ca": {
+    "joint.capture_position": "Capturar la posició"
+  },
+  "cs": {
+    "joint.capture_position": "Zachytit polohu"
+  },
+  "da": {
+    "joint.capture_position": "Registrér position"
+  },
+  "de": {
+    "joint.capture_position": "Position erfassen"
+  },
+  "en": {
+    "joint.capture_position": "Capture position"
+  },
+  "es": {
+    "joint.capture_position": "Capturar posición"
+  },
+  "fi": {
+    "joint.capture_position": "Tallenna sijainti"
+  },
+  "fr": {
+    "joint.capture_position": "Capturer la position"
+  },
+  "gl": {
+    "joint.capture_position": "Capturar a posición"
+  },
+  "he": {
+    "joint.capture_position": "לכידת מיקום"
+  },
+  "hr": {
+    "joint.capture_position": "Zabilježi položaj"
+  },
+  "hu": {
+    "joint.capture_position": "Pozíció rögzítése"
+  },
+  "id": {
+    "joint.capture_position": "Tangkap Posisi"
+  },
+  "it": {
+    "joint.capture_position": "Acquisisci posizione"
+  },
+  "ja": {
+    "joint.capture_position": "位置をキャプチャ"
+  },
+  "ka": {
+    "joint.capture_position": "პოზიციის დაფიქსირება"
+  },
+  "ko": {
+    "joint.capture_position": "위치 캡처"
+  },
+  "lo": {
+    "joint.capture_position": "ບັນທຶກຕຳແໜ່ງ"
+  },
+  "lv": {
+    "joint.capture_position": "Saglabāt pozīciju"
+  },
+  "ms": {
+    "joint.capture_position": "Rakam Kedudukan"
+  },
+  "nb": {
+    "joint.capture_position": "Registrer posisjon"
+  },
+  "nl": {
+    "joint.capture_position": "Positie vastleggen"
+  },
+  "pl": {
+    "joint.capture_position": "Zapamiętaj położenie"
+  },
+  "pt-BR": {
+    "joint.capture_position": "Capturar posição"
+  },
+  "pt-PT": {
+    "joint.capture_position": "Capturar posição"
+  },
+  "ro": {
+    "joint.capture_position": "Capturează poziția"
+  },
+  "ru": {
+    "joint.capture_position": "Зафиксировать положение"
+  },
+  "sr": {
+    "joint.capture_position": "Забележи положај"
+  },
+  "sv": {
+    "joint.capture_position": "Fånga läge"
+  },
+  "tr": {
+    "joint.capture_position": "Konumu yakala"
+  },
+  "uk": {
+    "joint.capture_position": "Зафіксувати положення"
+  },
+  "vi": {
+    "joint.capture_position": "Lưu vị trí cụm chi tiết"
+  },
+  "zh": {
+    "joint.capture_position": "捕获位置"
+  },
+  "zh-TW": {
+    "joint.capture_position": "捕獲位置"
+  }
+}

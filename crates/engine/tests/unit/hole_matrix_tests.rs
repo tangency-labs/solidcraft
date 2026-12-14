@@ -13,6 +13,7 @@
 //! case that passes fails the test (take it off the list), and so does an unlisted one that fails.
 //! `HOLE_MATRIX_BLESS=1 cargo test -p solidcraft-engine hole_matrix` rewrites the list.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -151,7 +152,7 @@ fn cyl(r: f64, h: f64) -> f64 {
 
 /// The drill point of a 118° drill on a hole of radius r.
 fn tip(r: f64) -> f64 {
-    let h = r / (59.0f64.to_radians()).tan();
+    let h = r / (59.0f64.to_radians()).det_tan();
     PI * r * r * h / 3.0
 }
 
@@ -163,7 +164,7 @@ fn csink(rc: f64, r: f64) -> (f64, f64) {
 
 /// The part of a disc of radius r whose centre is `a` inside a straight edge.
 fn disc_inside(r: f64, a: f64) -> f64 {
-    PI * r * r - (r * r * (a / r).acos() - a * (r * r - a * a).sqrt())
+    PI * r * r - (r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt())
 }
 
 /// A radial hole of radius r, `depth` deep, drilled into a cylinder of radius `rr` from its
@@ -185,7 +186,7 @@ fn radial(rr: f64, r: f64, depth: f64) -> f64 {
 /// hole, each less the bore's disc.
 fn bridges(rc: f64, r: f64) -> f64 {
     let q = r + 0.01;
-    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).asin());
+    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).det_asin());
     0.2 * (slot - PI * r * r) + 0.2 * (4.0 * q * q - PI * r * r)
 }
 
@@ -400,7 +401,7 @@ fn cases() -> Vec<Case> {
             hole(json!({"position": [20, 15, 20], "depth": 10, "type": "drilled"})),
             blind + tip(r),
             r,
-            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().tan()))],
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().det_tan()))],
         )
         .faces(2),
         Case::new(
@@ -436,7 +437,7 @@ fn cases() -> Vec<Case> {
             hole(json!({"position": [20, 15, 20], "depth": 10, "type": "counterbore", "cb_diameter": 12, "cb_depth": 3, "tip_angle": "118 deg", "bridge": "0.2 mm"})),
             cyl(6.0, 3.0) + cyl(r, 7.0) + tip(r) + bridges(6.0, r),
             r,
-            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().tan()))],
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0 + r / 59f64.to_radians().det_tan()))],
         )
         .faces(12),
         Case::new(
@@ -741,11 +742,11 @@ fn check(case: &Case) -> Result<(), String> {
         Some(file) => {
             let text = old_design(file).ok_or("no such design")?;
             let doc = solidcraft_doc::Document::from_json(text).map_err(|e| format!("open: {e}"))?;
-            let s = Session::new(doc);
+            let s = crate::session_new(doc);
             (s, case.start.unwrap_or_default(), None)
         }
         None => {
-            let mut s = Session::default();
+            let mut s = crate::session();
             for (id, p) in &case.setup {
                 run(&mut s, id, p.clone())?;
             }
@@ -824,7 +825,7 @@ fn check(case: &Case) -> Result<(), String> {
         }
         // Saved and opened again, it rebuilds the same.
         let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).map_err(|e| format!("reopen: {e}"))?;
-        let mut again = Session::new(doc);
+        let mut again = crate::session_new(doc);
         let (v2, _) = measure(&mut again)?;
         if !close(start - v2, after, start) {
             return Err(format!("reopened: removed {:.2} mm³, expected {after:.2}", start - v2));
@@ -872,7 +873,7 @@ fn hole_matrix() {
 /// just past its rim keeps its face.
 #[test]
 fn a_countersink_next_to_a_wall_leaves_the_wall_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 30, "corner": [0, 30, 8], "operation": "join", "name": "Wall"})).unwrap();
     let (before, _) = measure(&mut s).unwrap();
@@ -893,7 +894,7 @@ fn a_countersink_next_to_a_wall_leaves_the_wall_whole() {
 #[test]
 fn recessed_drill_point_geometry_roundtrip_preview_and_undo() {
     for kind in ["counterbore", "countersink"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         let mut p = json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":6,"depth":8,"type":kind,"cb_diameter":12,"cb_depth":3,"cs_diameter":12,"cs_angle":"90 deg"});
         let hole = run(&mut s, "solid.hole", p.clone()).unwrap()["feature"].as_u64().unwrap();
@@ -902,14 +903,14 @@ fn recessed_drill_point_geometry_roundtrip_preview_and_undo() {
         let mut legacy: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         legacy["format"] = json!("solidcraft/30");
         legacy.as_object_mut().unwrap().remove("format_pending");
-        let old = Session::new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
+        let old = crate::session_new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
         assert!(solid_at(&old, probe), "format-30 recessed holes keep their flat bottom");
         p["tip_angle"] = json!("118 deg");
         run(&mut s, "timeline.redefine", json!({"feature":hole,"command":"solid.hole","params":p})).unwrap();
         assert!(!solid_at(&s, probe), "{kind}: drill point must remove the axis below the shoulder");
         assert!(solid_at(&s, Vec3::new(23.1, 15.0, 11.5)), "point must not widen the cylindrical bore");
         let saved = s.doc.to_json();
-        let loaded = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let loaded = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(!solid_at(&loaded, probe), "chosen bottom must survive reopen");
         p.as_object_mut().unwrap().remove("tip_angle");
         let redefine = json!({"feature":hole,"command":"solid.hole","params":p});
@@ -929,7 +930,7 @@ fn recessed_drill_point_geometry_roundtrip_preview_and_undo() {
 fn recessed_drill_point_through_and_exact_shoulder_keep_the_existing_exit() {
     for kind in ["counterbore", "countersink"] {
         for exact in [false, true] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
             let mut p = json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":6,"type":kind,"cb_diameter":12,"cb_depth":3,"cs_diameter":12,"cs_angle":"90 deg"});
             if exact {
@@ -949,7 +950,7 @@ fn recessed_drill_point_through_and_exact_shoulder_keep_the_existing_exit() {
 /// the nearest mesh facet's, which leaned it up to 2.6° sideways (#10698).
 #[test]
 fn a_hole_on_a_cones_side_drills_along_its_normal() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cone", json!({"radius": 15, "height": 20, "body_name": "Cone"})).unwrap();
     // The side is r = 15 (1 - z / 20): at (7.5, 0, 10) the outward normal is (0.8, 0, 0.6).
     run(&mut s, "solid.hole", json!({"position": [7.5, 0, 10], "diameter": 4, "depth": 4, "name": "H"})).unwrap();
@@ -962,7 +963,7 @@ fn a_hole_on_a_cones_side_drills_along_its_normal() {
 #[test]
 fn bridged_counterbore_layers_along_x_save_and_refuse_bad_values() {
     let block = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         s
     };
@@ -979,7 +980,7 @@ fn bridged_counterbore_layers_along_x_save_and_refuse_bad_values() {
     assert!(solid_at(&s, Vec3::new(22.9, 17.9, 16.5)), "the bore is round below the layers");
     let saved = s.doc.to_json();
     assert!(saved.contains("\"bridge\""), "the design saves the layer");
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!(!solid_at(&reopened, Vec3::new(22.9, 17.9, 16.7)), "the layers survive reopening");
     // A thicker layer moves the square down with it.
     let mut thick = block();
@@ -1039,7 +1040,7 @@ fn bridged_counterbore_layers_along_x_save_and_refuse_bad_values() {
 #[test]
 fn a_refused_hole_names_the_value_at_fault() {
     let refused = |extra: Value| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
         let mut p = json!({"position": [0, 0, 10]});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1086,7 +1087,7 @@ fn a_refused_hole_names_the_value_at_fault() {
     let e = refused(json!({"diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": 1e9}));
     assert!(e.contains("`cs_angle` must be a number between -1e9 and 1e9"), "{e}");
     // A blank angle field still means the 90° default, as an omitted one does.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
     let blank = json!({"position": [0, 0, 10], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": " "});
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
@@ -1111,7 +1112,7 @@ fn body_volume(s: &mut Session, name: &str) -> f64 {
 /// used to pocket the bracket from below.
 #[test]
 fn a_hole_leaves_a_body_floating_above_its_face_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 500, "width": 500, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "center": [0, 0, 15.5], "operation": "new", "body_name": "Bracket"}))
         .unwrap();
@@ -1130,7 +1131,7 @@ fn a_hole_leaves_a_body_floating_above_its_face_whole() {
 /// whole and drills the plate.
 #[test]
 fn a_hole_from_under_a_stacked_body_leaves_it_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 15], "operation": "new", "body_name": "Block"}))
         .unwrap();
@@ -1148,7 +1149,7 @@ fn a_hole_from_under_a_stacked_body_leaves_it_whole() {
 /// upper step's wall, leaves the wall whole: only the hole below the step's face is taken.
 #[test]
 fn a_hole_beside_a_wall_of_its_own_body_leaves_the_wall_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "center": [10, 0, 15], "operation": "join", "targets": ["Block"]}))
         .unwrap();
@@ -1164,7 +1165,7 @@ fn a_hole_beside_a_wall_of_its_own_body_leaves_the_wall_whole() {
 /// the bore's wall above it stays as it was.
 #[test]
 fn a_counterbore_on_a_bore_floor_stops_at_the_floor() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "body_name": "Block"})).unwrap();
     run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 5, "depth": 10})).unwrap();
     let hole =
@@ -1181,7 +1182,7 @@ fn a_counterbore_on_a_bore_floor_stops_at_the_floor() {
 /// floor: the bore's wall above it is not stepped out.
 #[test]
 fn a_countersink_on_a_bore_floor_keeps_its_rim_on_the_floor() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
     run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 5, "depth": 5})).unwrap();
     run(&mut s, "solid.hole", json!({"position": [5, 5, 5], "diameter": 2, "depth": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": 90}))
@@ -1195,7 +1196,7 @@ fn a_countersink_on_a_bore_floor_keeps_its_rim_on_the_floor() {
 /// drilled, cut as before, not material standing over the face.
 #[test]
 fn a_counterbore_on_a_round_bar_drills_its_whole_rim() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 40, "name": "Bar"})).unwrap();
     let hole = json!({"position": [100, 0, 20], "diameter": 3, "depth": 4, "type": "counterbore", "cb_diameter": 5, "cb_depth": 1});
     run(&mut s, "solid.hole", hole).unwrap();
@@ -1217,7 +1218,7 @@ fn a_counterbore_on_a_round_bar_drills_its_whole_rim() {
 #[test]
 fn a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut() {
     let outline = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
         let points = json!([[2, 0], [1.51, 1.14], [0, 1.35], [-1.51, 1.14], [-2, 0], [-1.31, -0.986], [0, -1.65], [1.31, -0.986]]);
         run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true})).unwrap();
@@ -1254,7 +1255,7 @@ fn a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut() {
 /// far one cut back into the plate from the face the hole comes out of.
 #[test]
 fn a_through_hole_takes_a_countersink_on_the_far_side() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
     let (before, _) = measure(&mut s).unwrap();
     let p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.4, "type": "countersink", "cs_diameter": 13, "cs_angle": 90, "far": "same"});
@@ -1278,7 +1279,7 @@ fn a_through_hole_takes_a_countersink_on_the_far_side() {
 #[test]
 fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
     for to in [None, Some(json!([20, 20, 0]))] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
         let (before, _) = measure(&mut s).unwrap();
         let mut p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 3}});
@@ -1298,7 +1299,7 @@ fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
 /// plates with a gap between them, on the lower plate's underside, not the upper plate's.
 #[test]
 fn a_far_seat_goes_on_the_last_face_the_hole_comes_out_of() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
         .unwrap();
@@ -1314,7 +1315,7 @@ fn a_far_seat_goes_on_the_last_face_the_hole_comes_out_of() {
 /// first hole's.
 #[test]
 fn patterned_far_seats_follow_each_copys_own_exit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "name": "Thin"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [30, 0, -10], "operation": "join", "name": "Step"})).unwrap();
     let p = json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 3}, "name": "H"});
@@ -1329,7 +1330,7 @@ fn patterned_far_seats_follow_each_copys_own_exit() {
 /// can't read.
 #[test]
 fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
     let blind = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 5, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 2}});
     let e = run(&mut s, "solid.hole", blind).unwrap_err();
@@ -1345,12 +1346,54 @@ fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
     }
 }
 
+/// #17908: an entry seat and a far seat that meet in the plate would cut the bore away and leave
+/// a hole as wide as the seats: refused, naming both depths and the hole's length. Seats that leave
+/// some bore between them still build.
+#[test]
+fn seats_at_both_ends_that_meet_are_refused() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = |kind: Value, far: Value| {
+        let mut p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.4, "far": far});
+        if let (Some(p), Some(kind)) = (p.as_object_mut(), kind.as_object()) {
+            p.extend(kind.clone());
+        }
+        p
+    };
+    let cbore = |depth: f64| json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": depth});
+    // A 90° countersink 20 mm across on a 6.4 mm hole is 6.8 mm deep; one 13 mm across, 3.3 mm.
+    let csink = |d: f64| json!({"type": "countersink", "cs_diameter": d});
+    for (near, far, depths) in [
+        (cbore(6.0), json!("same"), "6 mm deep at its entry and 6 mm"),
+        // Seats that only touch leave no bore either.
+        (cbore(5.0), json!("same"), "5 mm deep at its entry and 5 mm"),
+        (csink(20.0), json!("same"), "6.8 mm deep at its entry and 6.8 mm"),
+        (cbore(7.0), csink(13.0), "7 mm deep at its entry and 3.3 mm"),
+        (json!({}), cbore(4.0), ""),
+    ] {
+        let p = hole(near.clone(), far.clone());
+        match run(&mut s, "solid.hole", p) {
+            Ok(_) if depths.is_empty() => {}
+            Ok(_) => panic!("{near} with far {far} built: its seats meet in the 10 mm plate"),
+            Err(e) => assert!(
+                !depths.is_empty() && e.contains("two seats meet") && e.contains(depths) && e.contains("10 mm long"),
+                "{near}, far {far}: {e}"
+            ),
+        }
+    }
+    // Seats that leave bore between them build: 4 + 3.3 mm of the 10.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    run(&mut s, "solid.hole", hole(cbore(4.0), csink(13.0))).unwrap();
+    assert!(solid_at(&s, Vec3::new(20.0 + 3.5, 20.0, 5.0)), "the plate beside the bore");
+}
+
 /// #17908: a far seat comes out of the bodies the hole cuts. A hole aimed at the upper of two
 /// plates seats on the upper plate's underside; the lower plate, further along its axis but not
 /// cut, gives it no far face and stays whole.
 #[test]
 fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
         .unwrap();
@@ -1365,7 +1408,7 @@ fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
 /// without a seat: the pattern builds, and the copy that does reach the plate has its seat.
 #[test]
 fn a_pattern_copy_with_a_far_seat_that_misses_the_part_is_only_a_miss() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
     let p = json!({"position": [5, 10, 10], "direction": [0, 0, -1], "diameter": 3, "far": {"type": "counterbore", "cb_diameter": 6, "cb_depth": 2}, "name": "H"});
     run(&mut s, "solid.hole", p).unwrap();
@@ -1377,7 +1420,7 @@ fn a_pattern_copy_with_a_far_seat_that_misses_the_part_is_only_a_miss() {
 #[test]
 fn countersink_head_clearance_geometry_validation_edit_undo_and_roundtrip() {
     let make_block = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         s
     };
@@ -1413,7 +1456,7 @@ fn countersink_head_clearance_geometry_validation_edit_undo_and_roundtrip() {
     // Round-trip serialization preserves head_clearance and rebuilt geometry.
     let saved = s.doc.to_json();
     assert!(saved.contains("\"head_clearance\""), "design saves head_clearance");
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     let (v_reopened, _) = measure(&mut reopened).unwrap();
     assert!(close(v0 - v_reopened, blind_want(2.0), v0), "reopened volume mismatch");
     assert!(!solid_at(&reopened, Vec3::new(25.5, 15.0, 19.0)), "reopened keeps head clearance pocket");

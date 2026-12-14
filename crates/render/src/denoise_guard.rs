@@ -62,10 +62,12 @@ pub fn protect(
     }
     let mut levels = vec![3u8; n];
     for i in 0..n {
-        if associated_alpha.is_some_and(|a| a[i] < 1.) {
+        let g = guide[i];
+        // Sampled coverage and the center-ray guide can disagree. With alpha
+        // present, protect both incomplete coverage and a covered center miss.
+        if associated_alpha.is_some_and(|a| a[i] < 1. || g.surface == 0) {
             levels[i] = 0;
         }
-        let g = guide[i];
         let near = [if i % width + 1 < width { Some(i + 1) } else { None }, if i / width + 1 < height { Some(i + width) } else { None }];
         for j in near.into_iter().flatten() {
             let h = guide[j];
@@ -126,6 +128,15 @@ mod tests {
         let alpha = [0., 0., 0., 0.2, 0.2, 1.];
         assert_eq!(protect([6, 1], &raw, &[[1.; 3]; 6], Some(&alpha), Some(&[g(1); 6])).unwrap(), raw);
         assert_eq!(protect([6, 1], &raw, &[[1.; 3]; 6], None, None).unwrap(), raw);
+    }
+    #[test]
+    fn covered_center_miss_keeps_raw_color_but_a_valid_surface_does_not() {
+        let raw = [[8., -0., 0.125]];
+        let filter = [[2., 3., 4.]];
+        let covered_miss = protect([1, 1], &raw, &filter, Some(&[1.]), Some(&[g(0)])).unwrap();
+        assert_eq!(covered_miss[0].map(f32::to_bits), raw[0].map(f32::to_bits));
+        assert_eq!(protect([1, 1], &raw, &filter, Some(&[1.]), Some(&[g(1)])).unwrap(), filter);
+        assert_eq!(protect([1, 1], &raw, &filter, None, Some(&[g(0)])).unwrap(), filter);
     }
     #[test]
     fn preserves_opaque_hdr_and_rejects_leaked_alpha() {

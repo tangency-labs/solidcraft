@@ -5,6 +5,7 @@
 //! measurement. Also the certificates of the chords: the enclosures of `bound`, the proved
 //! sampling of curves, arcs and splines, and the old sampling kept as the oracle that the proved
 //! one is never coarser.
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use super::common::{Dice, check_outline, lift, not_proved, out_of_range, typed_why, why};
@@ -69,7 +70,7 @@ fn old_arc_steps(radius: f64, sweep: f64, tolerance: f64) -> usize {
     }
     let ratio = (tolerance / radius).clamp(1e-15, 1.0);
     // The angle of a chord that is this far from its arc in the middle
-    let step = 2.0 * (1.0 - ratio).acos();
+    let step = 2.0 * (1.0 - ratio).det_acos();
     let steps = if step > 0.0 { (sweep.abs() / step).ceil() } else { f64::INFINITY };
     // A count in range, so the cast loses nothing.
     if steps >= (MAX_CURVE_POINTS + 1) as f64 {
@@ -83,7 +84,7 @@ fn old_arc_steps(radius: f64, sweep: f64, tolerance: f64) -> usize {
 
 /// The circle of `radius` about the origin, `P(t) = radius (cos t, sin t)`.
 fn circle_at(radius: f64) -> impl Fn(f64) -> Point {
-    move |t: f64| [radius * t.cos(), radius * t.sin()]
+    move |t: f64| [radius * t.det_cos(), radius * t.det_sin()]
 }
 
 /// What [`circle_at`] does over a stretch: its derivatives enclosed through `bound::sin_cos`.
@@ -167,7 +168,7 @@ fn circle(centre: f64, radius: f64, sides: usize) -> Vec<Point> {
     (0..sides)
         .map(|i| {
             let a = TAU * i as f64 / sides as f64;
-            [centre + radius * a.cos(), radius * a.sin()]
+            [centre + radius * a.det_cos(), radius * a.det_sin()]
         })
         .collect()
 }
@@ -237,7 +238,7 @@ fn outlines_of_lines_arcs_and_splines() -> crate::Result<()> {
 fn arc_like() -> (usize, Vec<f64>, Vec<Point>) {
     let k = 0.2652; // places the inner control points so that the curve stays near the unit circle
     let quarter = FRAC_PI_2 / 2.0;
-    let (c, s) = (quarter.cos(), quarter.sin());
+    let (c, s) = (quarter.det_cos(), quarter.det_sin());
     let control = vec![[1.0, 0.0], [1.0, k], [c + k * s, s - k * c], [c - k * s, s + k * c], [k, 1.0], [0.0, 1.0]];
     (3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], control)
 }
@@ -252,7 +253,7 @@ fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> crate::Re
     assert_eq!(bspline::point(degree, &knots, &control, 7.0)?, [0.0, 1.0]); // taken into the range
     for i in 0..=100 {
         let [x, y] = bspline::point(degree, &knots, &control, f64::from(i) / 100.0)?;
-        assert!((x.hypot(y) - 1.0).abs() < 2e-4, "at {i}: {}", x.hypot(y));
+        assert!((x.det_hypot(y) - 1.0).abs() < 2e-4, "at {i}: {}", x.det_hypot(y));
     }
     // A straight spline of degree 1 is its control polygon.
     let line = bspline::point(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0, 0.0], [2.0, 4.0]], 0.25)?;
@@ -268,7 +269,7 @@ fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> crate::Re
             let middle = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
             // The chord's middle is inside the curve by at most the tolerance (the curve itself is
             // within 2e-4 of the circle).
-            assert!(1.0 - middle[0].hypot(middle[1]) < tolerance + 2e-4, "{tolerance}");
+            assert!(1.0 - middle[0].det_hypot(middle[1]) < tolerance + 2e-4, "{tolerance}");
         }
         assert!(points.len() >= 8, "{}", points.len());
     }
@@ -356,7 +357,7 @@ fn a_long_spline_is_cut_into_chords_without_checking_it_at_every_point() -> crat
     let control: Vec<Point> = (0..=spans)
         .map(|i| {
             let a = -FRAC_PI_4 + FRAC_PI_2 * i as f64 / spans as f64;
-            [a.cos(), a.sin()]
+            [a.det_cos(), a.det_sin()]
         })
         .collect();
     let knots: Vec<f64> = (0..spans + 3).map(|j| j.saturating_sub(1).min(spans) as f64).collect();
@@ -490,7 +491,8 @@ fn parts_that_are_not_at_a_finite_place_are_refused_by_the_measurement() -> crat
 
 #[test]
 fn a_pentagram_a_bow_tie_and_a_clockwise_square_are_refused() {
-    let star: Vec<Point> = (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).sin()]).collect();
+    let star: Vec<Point> =
+        (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).det_cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).det_sin()]).collect();
     let lines =
         |p: &[Point]| -> Vec<Piece> { (0..p.len()).map(|k| Piece::Line { from: p[k], to: p[(k + 1) % p.len()], role: Role::Flank }).collect() };
     assert!(crossing_refusal(&Outline::new(1, lines(&star), 0.01)));
@@ -598,14 +600,14 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     let mut looked = 0_usize;
     for _ in 0..2000 {
         let centre = -1e4 + 2e4 * unit();
-        let width = (10f64).powf(-12.0 + 12.3 * unit());
+        let width = (10f64).det_powf(-12.0 + 12.3 * unit());
         let (lo, hi) = (centre - 0.5 * width, centre + 0.5 * width);
         let (s, c) = bound::sin_cos(Ivl::new(lo, hi));
         for k in 0..100 {
             let t = (lo + (hi - lo) * f64::from(k) / 99.0).max(lo).min(hi);
             // The enclosure is proved; the platform's value is only good in practice, so it is
             // looked for within a few units in the last place of the enclosure.
-            let (sine, cosine) = t.sin_cos();
+            let (sine, cosine) = t.det_sin_cos();
             assert!(beside(s, sine) && beside(c, cosine), "at {t} in [{lo}, {hi}]: sin {sine} in {s:?}, cos {cosine} in {c:?}");
             looked += 1;
         }
@@ -616,14 +618,14 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     for x in [0.0, -0.0, 1e-300, f64::MIN_POSITIVE, -3.7e-5, 0.5, -1.0, PI, 1e300] {
         let (s, c) = bound::sin_cos_at(x);
         if x.abs() <= 1e6 {
-            let (sine, cosine) = x.sin_cos();
+            let (sine, cosine) = x.det_sin_cos();
             assert!(beside(s, sine) && beside(c, cosine), "{x:e}: sin {sine:e} in {s:?}, cos {cosine:e} in {c:?}");
             assert!(s.hi - s.lo < 1e-9 && c.hi - c.lo < 1e-9, "{x:e}: {s:?} {c:?}");
         } else {
             assert_eq!((s.lo, s.hi, c.lo, c.hi), (-1.0, 1.0, -1.0, 1.0), "{x:e}");
         }
         let a = bound::atan_at(x);
-        assert!(beside(a, x.atan()), "atan {x:e}: {} in {a:?}", x.atan());
+        assert!(beside(a, x.det_atan()), "atan {x:e}: {} in {a:?}", x.det_atan());
         assert!(a.hi - a.lo < 1e-14, "atan {x:e}: {a:?}");
     }
     // Exact cases: the sine and cosine of 0, the arc tangent of 1 (a quarter of pi) and of what
@@ -665,7 +667,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
         let a = bound::atan_over(Ivl::new(lo, hi));
         for k in 0..=50 {
             let x = lo + (hi - lo) * f64::from(k) / 50.0;
-            assert!(holds(a, x.atan()), "{x}: {a:?}");
+            assert!(holds(a, x.det_atan()), "{x}: {a:?}");
         }
     }
     let ray = bound::atan_over(Ivl::new(f64::NEG_INFINITY, 0.0));
@@ -707,7 +709,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
             let width = next_up((t1 - t0).abs());
             let (p0, p1, bend) = (at(t0), at(t1), bend_of(t0, t1));
             let e = off_of(t0, p0).max(off_of(t1, p1));
-            let sagitta = 2.0 * radius * ((0.25 * (t1 - t0)).sin()).powi(2);
+            let sagitta = 2.0 * radius * ((0.25 * (t1 - t0)).det_sin()).det_powi(2);
             let by_size = width * width / 8.0 * bend.second_size + e;
             let proved = bound::chord_bound(width, p0, p1, e, &bend);
             let swapped = bound::chord_bound(width, p1, p0, e, &bend);
@@ -759,7 +761,7 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
         let spans = 1 + dice.roll() % 4;
         let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 1.0);
         let point = |t: f64| bspline::point(degree, &knots, &control, t);
-        let (h1, h2) = ((2f64).powi(-12), if degree <= 5 { (2f64).powi(-7) } else { (2f64).powi(-9) });
+        let (h1, h2) = ((2f64).det_powi(-12), if degree <= 5 { (2f64).det_powi(-7) } else { (2f64).det_powi(-9) });
         for span in degree..control.len() {
             let (a, b) = (knots[span], knots[span + 1]);
             if !(a < b) {
@@ -820,7 +822,7 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
                             looked += 1;
                         }
                     }
-                    let size = second[0].hypot(second[1]);
+                    let size = second[0].det_hypot(second[1]);
                     assert!(
                         size <= part.second_size * (1.0 + 1e-7) + 1e-9,
                         "degree {degree}, span {span}, [{lo}, {hi}] at {t}: {size} above {}",
@@ -856,7 +858,7 @@ fn a_bump_between_probes_is_caught() -> crate::Result<()> {
     let peak = (0..=80_000).map(|i| g(f64::from(i) / 640_000.0).abs()).fold(0.0, f64::max);
     let c = BUMP * tolerance / peak;
     // g in powers of t, from t^0 to t^5, then in Bernstein form on [0, 1]; x(t) = t.
-    let power = [0.0, 24.0 * a.powi(4), -50.0 * a.powi(3), 35.0 * a * a, -10.0 * a, 1.0];
+    let power = [0.0, 24.0 * a.det_powi(4), -50.0 * a.det_powi(3), 35.0 * a * a, -10.0 * a, 1.0];
     let choose = |n: usize, k: usize| (0..k).fold(1.0, |product, i| product * (n - i) as f64 / (i + 1) as f64);
     let control: Vec<Point> = (0..=5)
         .map(|j| {
@@ -1031,7 +1033,7 @@ fn arc_counts_against_the_old_rule() {
                 proved += 1;
                 assert!(n + 1 >= old, "{label}: {n} against {old}");
                 let ratio = tolerance / radius;
-                let step = 2.0 * (1.0 - ratio.clamp(1e-15, 1.0)).acos();
+                let step = 2.0 * (1.0 - ratio.clamp(1e-15, 1.0)).det_acos();
                 let quotient = sweep / step;
                 if ratio >= 1e-6 && (quotient - quotient.round()).abs() >= 1e-9 && n < old {
                     fewer.push(format!("{label}: {n} against {old}"));
@@ -1084,7 +1086,7 @@ fn hostile_bends_refuse() {
     }
     // Nor does a platform whose sine is wrong by more than the tolerance pass for right: its
     // points are measured, and the curve is refused.
-    let wrong = |t: f64| [t.cos(), t.sin() + 2e-3];
+    let wrong = |t: f64| [t.det_cos(), t.det_sin() + 2e-3];
     let refused = sampled(&wrong, &off, &bend, 0.0, 1.0, 1e-3);
     assert!(chord_unproved(&refused), "{refused:?}");
     let lost = |t: f64| if t > 0.5 { [f64::NAN, 0.0] } else { unit(t) };
@@ -1211,7 +1213,7 @@ fn a_curve_keeps_room_for_the_gap_its_closing_chord_bridges() -> crate::Result<(
     for k in 0..=200 {
         let s = f64::from(k) / 200.0;
         let c = [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])];
-        let angle = c[1].atan2(c[0]).min(to);
+        let angle = c[1].det_atan2(c[0]).min(to);
         let far = distance(c, at(angle));
         assert!(far <= tolerance, "{far:e} at {s} of the closing chord");
     }

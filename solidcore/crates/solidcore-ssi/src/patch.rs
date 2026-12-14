@@ -86,29 +86,87 @@ fn nurb(k: &Kernel, surface: &Surface) -> Result<NurbSurface, Error> {
     made.ok_or(Error::Unsupported("a surface without its NURB"))
 }
 
-/// The net cut down to `domain` (clamped to the net's own domain) by knot insertion.
-fn restrict(net: NurbSurface, domain: &Extent2d) -> Result<NurbSurface, Error> {
-    let natural = net.parameter_bounds();
+/// Untouched original rational B-spline control net and exact domain clip captured prior to
+/// floating-point `split_srf` or `c / w` Cartesian projection (used for exact `ExactRat`
+/// coincidence certification with zero floating-point round-trip).
+#[derive(Clone, Debug)]
+pub(crate) struct ExactPatchSource {
+    pub u_degree: usize,
+    pub v_degree: usize,
+    pub u_count: usize,
+    pub v_count: usize,
+    pub u_knots: Vec<f64>,
+    pub v_knots: Vec<f64>,
+    pub hom_poles: Vec<[f64; 4]>,
+    pub clip_domain: Option<[f64; 4]>,
+}
+
+/// Captures the untouched homogeneous control net of `net` plus its exact applied clip domain.
+fn exact_source_of(net: &NurbSurface, clip_domain: Option<[f64; 4]>) -> Option<ExactPatchSource> {
+    let rational = net.is_rational();
+    let (u_degree, v_degree) = net.degrees();
+    let u_count = net.n() + 1;
+    let v_count = net.m() + 1;
+    let mut hom_poles = Vec::with_capacity(u_count * v_count);
+    for row in net.rows() {
+        for c in row {
+            let w = if rational && c.w != NOW { c.w } else { 1.0 };
+            if !(w.is_finite() && w > 0.0 && c.x.is_finite() && c.y.is_finite() && c.z.is_finite())
+            {
+                return None;
+            }
+            hom_poles.push([c.x, c.y, c.z, w]);
+        }
+    }
+    Some(ExactPatchSource {
+        u_degree,
+        v_degree,
+        u_count,
+        v_count,
+        u_knots: net.u_knots().to_vec(),
+        v_knots: net.v_knots().to_vec(),
+        hom_poles,
+        clip_domain,
+    })
+}
+
+/// The net cut down to `domain` (clamped to the net's own domain) by knot insertion, returning
+/// both the cut net and the exact clip rectangle applied (or `None` when no cut was made).
+fn restrict_with_clip(
+    raw: &NurbSurface,
+    domain: &Extent2d,
+) -> Result<(NurbSurface, Option<[f64; 4]>), Error> {
+    let natural = raw.parameter_bounds();
     let (lo, hi) = (domain.min(), domain.max());
     let u = [lo.x.max(natural.ul), hi.x.min(natural.ur)];
     let v = [lo.y.max(natural.vb), hi.y.min(natural.vt)];
     if !(u[0] < u[1] && v[0] < v[1]) {
         return Err(Error::Unsupported("a domain outside its surface"));
     }
-    let mut net = net;
-    for (dir, [a, b], [n0, n1]) in [
-        (Direction::U, u, [natural.ul, natural.ur]),
-        (Direction::V, v, [natural.vb, natural.vt]),
+    let mut net = raw.clone();
+    let mut applied = [natural.ul, natural.ur, natural.vb, natural.vt];
+    let mut clipped = false;
+    for (dir, [a, b], [n0, n1], slot_lo, slot_hi) in [
+        (Direction::U, u, [natural.ul, natural.ur], 0usize, 1usize),
+        (Direction::V, v, [natural.vb, natural.vt], 2usize, 3usize),
     ] {
         let eps = SAME_EDGE * (n1 - n0);
         if a > n0 + eps {
             net = split_srf(&net, a, dir)?.1;
+            if let Some(slot) = applied.get_mut(slot_lo) {
+                *slot = a;
+            }
+            clipped = true;
         }
         if b < n1 - eps {
             net = split_srf(&net, b, dir)?.0;
+            if let Some(slot) = applied.get_mut(slot_hi) {
+                *slot = b;
+            }
+            clipped = true;
         }
     }
-    Ok(net)
+    Ok((net, clipped.then_some(applied)))
 }
 
 /// The net as an `ssi` patch: Cartesian poles, weights when rational, full knots.
@@ -225,6 +283,21 @@ fn lies_on(patch: &Patch, surf: &Surf) -> bool {
     })
 }
 
+/// `surface` over `domain` as an `ssi` patch, plus its untouched exact rational B-spline source
+/// prior to `split_srf` and Cartesian `c / w` projection.
+pub(crate) fn patch_with_exact(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+) -> Result<(Patch, Option<ExactPatchSource>), Error> {
+    let raw_net = nurb(k, surface)?;
+    let (net, clip_domain) = restrict_with_clip(&raw_net, domain)?;
+    let exact = exact_source_of(&raw_net, clip_domain);
+    let mut patch = patch_of(&net)?;
+    patch.analytic = analytic(surface).filter(|surf| lies_on(&patch, surf));
+    Ok((patch, exact))
+}
+
 /// `surface` over `domain` as an `ssi` patch whose (u, v) are the surface's own: its
 /// NURB's net cut down to the domain, with the analytic surface when it has one.
 ///
@@ -234,10 +307,7 @@ fn lies_on(patch: &Patch, surf: &Surf) -> bool {
 /// offset, in a volume) or a domain outside the surface; [`Error::Kernel`] when
 /// making the NURB or cutting the net fails.
 pub fn patch(k: &Kernel, surface: &Surface, domain: &Extent2d) -> Result<Patch, Error> {
-    let net = restrict(nurb(k, surface)?, domain)?;
-    let mut patch = patch_of(&net)?;
-    patch.analytic = analytic(surface).filter(|surf| lies_on(&patch, surf));
-    Ok(patch)
+    patch_with_exact(k, surface, domain).map(|(p, _)| p)
 }
 
 #[cfg(test)]

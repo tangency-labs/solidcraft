@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -9,6 +10,9 @@ use solidcraft_geom::mesh_distance::box_gap;
 
 use super::nearest_lists;
 use crate::Session;
+
+#[path = "clearance_reuse_tests.rs"]
+pub(super) mod reuse;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -248,7 +252,7 @@ fn bad_parameters_are_refused() {
 /// wherever the plate stands, as on a plate of 100 mm (the boolean of the whole plate gave 0.31).
 #[test]
 fn a_thin_overlap_with_a_large_plate_is_measured_in_full() {
-    let ring = std::f64::consts::PI * (4.43f64.powi(2) - 2.5f64.powi(2)) * 0.01;
+    let ring = std::f64::consts::PI * (4.43f64.det_powi(2) - 2.5f64.det_powi(2)) * 0.01;
     for (length, far) in [(100.0, false), (1700.0, false), (1700.0, true)] {
         let mut s = Session::default();
         let corner = [-length / 2.0, -length / 4.0, 0.0];
@@ -422,7 +426,7 @@ fn a_body_that_changed_shape_is_measured_again() {
 /// is not read: what is under test is the result (#2999 dropped it from the sibling tests).
 #[test]
 fn a_pin_seated_line_to_line_in_its_bushing_is_measured() {
-    let ring = std::f64::consts::PI * (7.0f64.powi(2) - 4.0f64.powi(2)) * 0.2;
+    let ring = std::f64::consts::PI * (7.0f64.det_powi(2) - 4.0f64.det_powi(2)) * 0.2;
     for (sunk, fillet) in [(0.0, false), (0.2, false), (0.0, true)] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [100, 0, 0], "operation": "new", "body_name": "Bush"}));
@@ -456,7 +460,8 @@ fn a_pin_seated_line_to_line_in_its_bushing_is_measured() {
 /// against the lens of two circles.
 #[test]
 fn a_pin_a_hair_off_its_hole_shares_its_crescent() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     for offset in [5.9e-4, 1e-2] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
@@ -506,7 +511,7 @@ fn a_roller_pressed_into_a_large_plate_is_reported() {
     let overlaps = res["overlaps"].as_array().cloned().unwrap_or_default();
     assert_eq!(overlaps.len(), 1, "{res}");
     assert_eq!(pair(&overlaps[0]), ["Plate", "Roller"]);
-    let want = (r * r * ((r - depth) / r).acos() - (r - depth) * (r * r - (r - depth) * (r - depth)).sqrt()) * length;
+    let want = (r * r * ((r - depth) / r).det_acos() - (r - depth) * (r * r - (r - depth) * (r - depth)).sqrt()) * length;
     assert!((f(&overlaps[0]["volume_mm3"]) - want).abs() < 0.01 * want, "{want} {res}");
 }
 
@@ -603,7 +608,7 @@ fn a_pin_through_a_d_bore_of_its_size_overlaps_the_flat() {
     run(&mut s, "solid.box", json!({"length": 1, "width": 2, "height": length, "corner": [flat, -1, 0], "operation": "join", "targets": ["Tube"]}));
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": length + 6.0, "base": [0, 0, -3], "operation": "new", "body_name": "Pin"}));
     let res = run(&mut s, "inspect.clearance", json!({"bodies": ["Pin"], "against": ["Tube"], "clearance": 1e-6}));
-    let want = (r * r * (flat / r).acos() - flat * (r * r - flat * flat).sqrt()) * length;
+    let want = (r * r * (flat / r).det_acos() - flat * (r * r - flat * flat).sqrt()) * length;
     let overlaps = res["overlaps"].as_array().cloned().unwrap_or_default();
     assert!(res["near"].as_array().is_none_or(|n| n.is_empty()), "{res}");
     assert_eq!(res["unchecked"].as_array().map(Vec::len), Some(0), "{res}");
@@ -1185,6 +1190,7 @@ fn memory_policy_scales_concurrency_chunks_and_refuses_below_headroom_floor() {
     assert!(err.contains("not enough available memory") && err.contains("42 of 200 pairs remaining"), "{err}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Placed component occurrences checked by `inspect.clearance` share their definition's display
 /// mesh (never caching deep-cloned moved meshes on each occurrence), keep lazy B-rep records
 /// unmaterialized for bodies pruned before exact checks, and release transient SMLib/ops kernel
@@ -1280,6 +1286,7 @@ fn chunked_clearance_across_many_close_pairs_matches_exact_results() {
     assert!((f(&r["nearest"]["M2"][0]["distance_mm"]) - 1.0).abs() < 1e-6, "{r}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Under severe host memory pressure, `inspect.clearance` returns a structured error instead of
 /// proceeding into an allocation abort, leaving the session intact for subsequent calls.
 #[test]
@@ -1883,7 +1890,7 @@ fn rotated_spacer_flush_against_side_plates_and_dowel_pin() {
         assert_eq!(r["unchecked"], json!([]), "{r}");
         let overlaps = r["overlaps"].as_array().cloned().unwrap_or_default();
         assert_eq!(overlaps.len(), 1, "{r}");
-        let want = std::f64::consts::PI * (3.05_f64.powi(2) - 3.0_f64.powi(2)) * 6.0;
+        let want = std::f64::consts::PI * (3.05_f64.det_powi(2) - 3.0_f64.det_powi(2)) * 6.0;
         assert!((f(&overlaps[0]["volume_mm3"]) - want).abs() < 0.02 * want, "want {want}: {r}");
     }
 }
@@ -1969,306 +1976,6 @@ fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
     let unchecked = r["unchecked"].as_array().cloned().unwrap_or_default();
     assert!(unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|x| x.starts_with("open body")) && u["b"].is_string()), "{r}");
     assert_ne!(r["unchecked_count"], json!(0), "{r}");
-}
-
-/// The triangle sets a sweep's `inspect.clearance` calls keep (`SetCache`, #28214): a body that
-/// stays put while another moves, step after step, is indexed once, and every reply is the one
-/// the code before (each set built anew at each call) gives, bit for bit. The session's cache
-/// keeps none.
-mod set_cache {
-    use std::sync::{Arc, Mutex};
-
-    use cad_values::Vec3;
-    use serde_json::{Value, json};
-    use solidcraft_geom::Mesh;
-    use solidcraft_geom::mesh_distance::TriangleSet;
-
-    use super::super::{MAX_CLEARANCE, PairCache, SetCache};
-    use super::run;
-    use crate::Session;
-
-    /// The code before #28214, the reference: each body of a chunk without a shape had its set built
-    /// anew from its shared mesh and placement (`clearance.rs`, the chunk's missing shapes).
-    fn old_set(m: &Mesh, mat: Option<&solidcraft_doc::Mat>) -> TriangleSet {
-        TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat).unwrap()
-    }
-
-    /// Every field of a set, its hierarchy's included, written out: two sets print the same when
-    /// they hold the same values (an `f64` prints the shortest text that reads back to its bits).
-    fn fields(set: &TriangleSet) -> String {
-        format!("{set:?}")
-    }
-
-    /// The sets a sweep's cache keeps.
-    fn sets(cache: &mut PairCache) -> &mut SetCache {
-        cache.1.as_mut().unwrap()
-    }
-
-    fn occurrence(s: &Session, name: &str) -> u64 {
-        s.doc.occurrence_of(s.doc.find_component(name).unwrap()).unwrap().id
-    }
-
-    /// A component holding one box `body` of sides `size`, its corner at `corner`.
-    fn block(s: &mut Session, component: &str, body: &str, size: f64, corner: [f64; 3]) {
-        run(s, "component.activate", json!({"component": 0}));
-        run(s, "component.create", json!({"name": component}));
-        run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "body_name": body}));
-    }
-
-    /// Fixed-seed numbers in [0, 1).
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn unit(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            (self.0 >> 11) as f64 / (1u64 << 53) as f64
-        }
-    }
-
-    /// A moving 10 mm cube `M` and `fixed` cubes of random sizes along its path, some of which it
-    /// passes through.
-    fn scene(seed: u64, fixed: usize) -> (Session, Vec<String>) {
-        let mut rng = Lcg(seed);
-        let mut s = Session::default();
-        block(&mut s, "Moving", "M", 10.0, [0.0, 0.0, 0.0]);
-        let mut names = Vec::new();
-        for k in 0..fixed {
-            let size = 4.0 + 8.0 * rng.unit();
-            let corner = [-120.0 + 240.0 * rng.unit(), -6.0 + 12.0 * rng.unit(), -6.0 + 12.0 * rng.unit()];
-            let name = format!("F{k}");
-            block(&mut s, &format!("Fixed{k}"), &name, size, corner);
-            names.push(name);
-        }
-        (s, names)
-    }
-
-    /// A copy of `s` with `Moving` slid by `x` along X, its clearance pairs kept in `cache`, as a
-    /// sweep poses its copies.
-    fn at(s: &Session, x: f64, cache: &Arc<Mutex<PairCache>>) -> Session {
-        let mut t = s.scratch();
-        t.clearance_cache = cache.clone();
-        let moving = occurrence(&t, "Moving");
-        run(&mut t, "occurrence.move", json!({"occurrence": moving, "translate": [x, 0, 0], "space": "world", "move_grounded": true}));
-        t
-    }
-
-    /// `inspect.clearance` of `M` against each fixed body, as a sweep step asks it, without the
-    /// times, written out (`-0.0` and `0.0` differ).
-    fn step(t: &mut Session, fixed: &[String]) -> String {
-        let pairs: Vec<Value> = fixed.iter().map(|f| json!(["M", f])).collect();
-        let mut reply = super::super::clearance(t, &json!({"pairs": pairs, "clearance": MAX_CLEARANCE})).unwrap();
-        if let Some(o) = reply.as_object_mut() {
-            o.remove("ms");
-            o.remove("elapsed_ms");
-        }
-        reply.to_string()
-    }
-
-    /// What a sweep of `steps` positions comes to with the sets kept between its calls and with
-    /// every set built anew at each call (the code before), and the sets each built.
-    struct Sweep {
-        kept: Vec<String>,
-        anew: Vec<String>,
-        built_kept: usize,
-        reused_kept: usize,
-        built_anew: usize,
-        cache: Arc<Mutex<PairCache>>,
-    }
-
-    fn sweep(s: &Session, fixed: &[String], steps: usize) -> Sweep {
-        let kept_cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
-        let anew_cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
-        let (mut kept, mut anew, mut built_anew) = (Vec::new(), Vec::new(), 0);
-        for k in 0..steps {
-            // Never 0: each position is a move.
-            let x = -97.5 + 25.0 * k as f64;
-            kept.push(step(&mut at(s, x, &kept_cache), fixed));
-            *sets(&mut anew_cache.lock().unwrap()) = SetCache::default();
-            anew.push(step(&mut at(s, x, &anew_cache), fixed));
-            built_anew += sets(&mut anew_cache.lock().unwrap()).built;
-        }
-        let (built_kept, reused_kept) = {
-            let mut c = kept_cache.lock().unwrap();
-            (sets(&mut c).built, sets(&mut c).reused)
-        };
-        Sweep { kept, anew, built_kept, reused_kept, built_anew, cache: kept_cache }
-    }
-
-    /// Fixed-seed scenes: the replies are those of the code before at every position, and the fixed
-    /// bodies are indexed once instead of at every position.
-    #[test]
-    fn a_sweep_indexes_the_fixed_bodies_once_with_the_same_replies() {
-        for seed in [1, 7, 42] {
-            let fixed = 3;
-            let steps = 6;
-            let (s, names) = scene(seed, fixed);
-            let r = sweep(&s, &names, steps);
-            for (k, (kept, anew)) in r.kept.iter().zip(&r.anew).enumerate() {
-                assert_eq!(kept, anew, "seed {seed}, position {k}");
-            }
-            // Before: every body at every position. Now: the moving body at each, the fixed ones once.
-            assert_eq!(r.built_anew, steps * (fixed + 1), "seed {seed}");
-            assert_eq!(r.built_kept, steps + fixed, "seed {seed}");
-            assert_eq!(r.reused_kept, fixed * (steps - 1), "seed {seed}");
-            assert!(r.built_anew >= 2 * r.built_kept, "seed {seed}: {} builds before, {} now", r.built_anew, r.built_kept);
-        }
-    }
-
-    /// Each set kept is, field for field, the set the code before builds from its mesh and placement.
-    #[test]
-    fn every_kept_set_is_the_set_a_new_build_makes() {
-        let (s, names) = scene(3, 3);
-        let r = sweep(&s, &names, 4);
-        let mut cache = r.cache.lock().unwrap();
-        let mut checked = 0;
-        for ((_, bits), (held, set)) in &sets(&mut cache).sets {
-            let Some(mesh) = held.upgrade() else { continue };
-            let mat = bits.map(|m| m.map(|column| column.map(f64::from_bits)));
-            assert_eq!(fields(set), fields(&old_set(&mesh, mat.as_ref())));
-            checked += 1;
-        }
-        assert!(checked >= names.len(), "{checked} sets checked");
-    }
-
-    /// One triangle, as a body's shared mesh.
-    fn triangle(z: f64) -> Arc<Mesh> {
-        Arc::new(Mesh {
-            positions: vec![Vec3::new(0.0, 0.0, z), Vec3::new(1.0, 0.0, z), Vec3::new(0.0, 1.0, z)],
-            triangles: vec![[0, 1, 2]],
-            tri_face: vec![0],
-            ..Mesh::default()
-        })
-    }
-
-    /// A placement moving by `(x, 0, 0)`.
-    fn moved(x: f64) -> solidcraft_doc::Mat {
-        let mut m = solidcraft_doc::IDENTITY;
-        m[3][0] = x;
-        m
-    }
-
-    fn keep_one(cache: &mut SetCache, mesh: &Arc<Mesh>, mat: Option<&solidcraft_doc::Mat>) {
-        cache.keep([(mesh, mat, Arc::new(old_set(mesh, mat)))]);
-    }
-
-    /// Placements are told apart by their bits: no placement and the identity, `0.0` and `-0.0`, are
-    /// different keys, and a NaN placement finds its own set again. Each set is its own build's.
-    #[test]
-    fn placements_are_told_apart_by_their_bits() {
-        let mesh = triangle(0.0);
-        let placements = [None, Some(solidcraft_doc::IDENTITY), Some(moved(0.0)), Some(moved(-0.0)), Some(moved(f64::NAN)), Some(moved(1e300))];
-        let mut cache = SetCache::default();
-        // Only the unmoved one kept: the others are not found.
-        keep_one(&mut cache, &mesh, None);
-        for p in placements.iter().skip(1) {
-            assert!(cache.get(&mesh, p.as_ref()).is_none(), "{p:?}");
-        }
-        for p in &placements {
-            keep_one(&mut cache, &mesh, p.as_ref());
-        }
-        // Identity and `moved(0.0)` are the same bits: one entry.
-        assert_eq!(cache.sets.len(), placements.len() - 1);
-        for p in &placements {
-            let set = cache.get(&mesh, p.as_ref()).unwrap();
-            assert_eq!(fields(&set), fields(&old_set(&mesh, p.as_ref())), "{p:?}");
-        }
-        // A NaN placement leaves no finite triangle: an empty set, as built.
-        assert!(cache.get(&mesh, Some(&moved(f64::NAN))).unwrap().is_empty());
-    }
-
-    /// An empty mesh's set is kept and found as built.
-    #[test]
-    fn an_empty_mesh_has_its_set_kept_as_built() {
-        let mesh = Arc::new(Mesh::default());
-        let mut cache = SetCache::default();
-        keep_one(&mut cache, &mesh, None);
-        let set = cache.get(&mesh, None).unwrap();
-        assert!(set.is_empty());
-        assert_eq!(fields(&set), fields(&old_set(&mesh, None)));
-    }
-
-    /// Another mesh is never taken for one that is gone, even with the same points; the set of a
-    /// mesh that is gone is dropped at the next trim.
-    #[test]
-    fn a_mesh_that_is_gone_is_never_matched() {
-        let mut cache = SetCache::default();
-        let first = triangle(0.0);
-        keep_one(&mut cache, &first, None);
-        drop(first);
-        let second = triangle(0.0);
-        assert!(cache.get(&second, None).is_none());
-        keep_one(&mut cache, &second, None);
-        cache.trim(usize::MAX);
-        assert_eq!(cache.sets.len(), 1);
-        assert!(cache.get(&second, None).is_some());
-    }
-
-    /// The sets only the cache holds stay within the room the live shapes leave, and go when they
-    /// do not fit; a set a live shape holds too is counted with that shape, not again.
-    #[test]
-    fn the_kept_sets_share_the_shapes_budget() {
-        let (a, b) = (triangle(0.0), triangle(1.0));
-        let (size_a, size_b) = (old_set(&a, None).estimated_bytes(), old_set(&b, None).estimated_bytes());
-        let mut cache = SetCache::default();
-        keep_one(&mut cache, &a, None);
-        keep_one(&mut cache, &b, None);
-        cache.trim(size_a + size_b);
-        assert_eq!(cache.sets.len(), 2);
-        cache.trim(size_a + size_b - 1);
-        assert!(cache.sets.is_empty());
-        keep_one(&mut cache, &a, None);
-        keep_one(&mut cache, &b, None);
-        // A live shape holds `a`'s set: only `b`'s counts.
-        let live = cache.get(&a, None).unwrap();
-        cache.trim(size_b);
-        assert_eq!(cache.sets.len(), 2);
-        cache.trim(size_b - 1);
-        assert!(cache.get(&a, None).is_some());
-        assert!(cache.get(&b, None).is_none());
-        drop(live);
-        cache.trim(size_a - 1);
-        assert!(cache.sets.is_empty());
-    }
-
-    /// `timeline.compute_all` forgets the sets with the pairs.
-    #[test]
-    fn clearing_the_pairs_forgets_the_sets() {
-        let mesh = triangle(0.0);
-        let mut cache = PairCache::keeping_sets();
-        keep_one(sets(&mut cache), &mesh, None);
-        cache.clear();
-        assert!(sets(&mut cache).sets.is_empty());
-    }
-
-    /// A plain `inspect.clearance` and a sweep leave no triangle set in the session's cache, only
-    /// pairs: the sets live in the sweep's own cache and go with it.
-    #[test]
-    fn the_session_keeps_no_sets() {
-        let (mut s, names) = scene(5, 3);
-        let pairs: Vec<Value> = names.iter().map(|f| json!(["M", f])).collect();
-        run(&mut s, "inspect.clearance", json!({"pairs": pairs, "clearance": MAX_CLEARANCE}));
-        let moving = occurrence(&s, "Moving");
-        run(&mut s, "inspect.sweep_clearance", json!({"occurrence": moving, "direction": [1, 0, 0], "from": -100, "to": 100, "step": 25}));
-        let cache = s.clearance_cache.lock().unwrap();
-        assert!(!cache.0.is_empty());
-        assert!(cache.1.is_none());
-    }
-
-    /// Sets built over a sweep, before and after (`cargo test -p solidcraft-engine --lib
-    /// cmd::clearance::tests::set_cache -- --ignored --nocapture`).
-    #[test]
-    #[ignore]
-    fn bench_sets_built_over_a_sweep() {
-        println!("| Scenario | Before | After | Speedup |");
-        println!("|---|---|---|---|");
-        for (fixed, steps) in [(4, 10), (8, 20)] {
-            let (s, names) = scene(11, fixed);
-            let r = sweep(&s, &names, steps);
-            assert_eq!(r.kept, r.anew);
-            let speedup = r.built_anew as f64 / r.built_kept.max(1) as f64;
-            println!("| 1 moving, {fixed} fixed, {steps} positions: sets built | {} | {} | {speedup:.1}x |", r.built_anew, r.built_kept);
-        }
-    }
 }
 
 // `nearest_lists` meeting each subject's candidates from a best-first walk of the boxes' `Bvh`,
@@ -2676,4 +2383,125 @@ fn nearest_lists_bench() {
             println!("| {name}: {what} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
         }
     }
+}
+
+/// #31908: the checked boolean misreads one operand order of a pair (it hands back a shared part
+/// bigger than either body). `inspect.clearance` tries the other order, which reads the pair
+/// right, instead of leaving the pair not checked.
+#[test]
+fn clearance_tries_the_other_order_after_a_misread() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [5.0, 0.0, 0.0]);
+    let st = s.world_state().unwrap();
+    let (a, b) = (st.body("A").unwrap(), st.body("B").unwrap());
+    let (ma, mb) = (a.mesh(), b.mesh());
+    let sa = solidcraft_kernel::DistanceShape::new(&a.body, &ma, a.display_tol());
+    let sb = solidcraft_kernel::DistanceShape::new(&b.body, &mb, b.display_tol());
+    let calls = Cell::new(0usize);
+    // (A, B) gives a 1 000 000 mm³ part for two 1 000 mm³ cubes; (B, A) runs the real boolean.
+    let boolean = |x: &solidcraft_kernel::Body, y: &solidcraft_kernel::Body| {
+        calls.set(calls.get() + 1);
+        if std::ptr::eq(x, &a.body) {
+            solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 100.0)).map(Some)
+        } else {
+            super::run_intersect(x, y)
+        }
+    };
+    let mut out = super::PairResult::default();
+    super::intersect_pair_with(boolean, (0, &a.body, &sa), (1, &b.body, &sb), 0.01, 1e-6, false, &[], &mut out);
+    assert_eq!(calls.get(), 2, "the other order must be tried after the misread");
+    assert_eq!(out.unchecked, None);
+    let volume = out.overlap.map(|o| o.0);
+    assert!(volume.is_some_and(|v| (v - 500.0).abs() < 1e-3), "the 5 x 10 x 10 mm shared part: {volume:?}");
+}
+
+/// A bushing (bore 4, flange on top) and a pin seated in it line to line, its head on the flange,
+/// along the z axis through `(x, y)`: they touch and share nothing.
+fn seated_pin(s: &mut Session, tag: &str, x: f64, y: f64) {
+    let (bush, pin) = (format!("Bush{tag}"), format!("Pin{tag}"));
+    run(s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [x, y, 0], "operation": "new", "body_name": &bush}));
+    run(s, "solid.cylinder", json!({"radius": 7.5, "height": 1, "base": [x, y, 12], "operation": "join", "targets": [&bush]}));
+    run(s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [x, y, -3], "operation": "cut", "targets": [&bush]}));
+    run(s, "solid.cylinder", json!({"radius": 4, "height": 15, "base": [x, y, -2], "operation": "new", "body_name": &pin}));
+    run(s, "solid.cylinder", json!({"radius": 7, "height": 1.5, "base": [x, y, 13], "operation": "join", "targets": [&pin]}));
+}
+
+/// Each near pair measured on the exact faces has, to the bit, the distance and points
+/// `body_distance` gives its two bodies for the same clearance: faces, edges, a cylinder's side,
+/// a sphere, and contact (distance 0), where the nearest mesh pair is at 0.
+#[test]
+fn near_pairs_are_body_distances_answer_to_the_bit() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [10.5, 2.0, 3.0]);
+    cube(&mut s, "C", 10.0, [12.0, 13.0, 0.0]);
+    cube(&mut s, "D", 10.0, [0.0, -10.0, 0.0]);
+    run(&mut s, "solid.cylinder", json!({"base": [-5.3, 5, 0], "radius": 5, "height": 10, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "solid.sphere", json!({"radius": 6, "center": [5, 5, 16.7], "operation": "new", "body_name": "Ball"}));
+    seated_pin(&mut s, "", 100.0, 0.0);
+    let gap = 4.0;
+    let r = run(&mut s, "inspect.clearance", json!({"clearance": gap}));
+    let st = s.world_state().unwrap();
+    let (mut compared, mut contact) = (0, 0);
+    for n in r["near"].as_array().cloned().unwrap_or_default() {
+        if n.get("overlap_mm3").is_some() {
+            // Contact with a sliver of shared volume: placed by the intersection, not measured.
+            continue;
+        }
+        let (Some(a), Some(b)) = (n["a"].as_str(), n["b"].as_str()) else { panic!("{n}") };
+        let (ba, bb) = (st.body(a).unwrap(), st.body(b).unwrap());
+        let (ma, mb) = (ba.mesh(), bb.mesh());
+        let sa = solidcraft_kernel::DistanceShape::new(&ba.body, &ma, ba.display_tol());
+        let sb = solidcraft_kernel::DistanceShape::new(&bb.body, &mb, bb.display_tol());
+        let mut want = solidcraft_kernel::body_distance(&sa, &sb, gap).unwrap().unwrap();
+        if want.distance < 1e-6 {
+            want.distance = 0.0;
+            contact += 1;
+        }
+        let point = |v: &Value| [0, 1, 2].map(|k| f(&v[k]).to_bits());
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        assert_eq!(f(&n["distance_mm"]).to_bits(), want.distance.to_bits(), "{a} {b}: {n}");
+        assert_eq!(point(&n["from"]), bits(want.from), "{a} {b}: {n}");
+        assert_eq!(point(&n["to"]), bits(want.to), "{a} {b}: {n}");
+        assert_eq!(n.get("exact").is_none(), want.exact, "{a} {b}: {n}");
+        compared += 1;
+    }
+    assert!(compared >= 5 && contact >= 1, "{compared} pairs compared, {contact} in contact: {r}");
+}
+
+/// FNV-1a of `text`.
+fn fingerprint(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Bench: `inspect.clearance` on pins seated line to line in their bushings (contact) and on
+/// spheres 0.3 mm apart (near), the pair cache emptied before each call. Prints the time per call
+/// and a fingerprint of the answer (overlaps, near, unchecked), which must not change.
+#[test]
+#[ignore = "bench: prints the clearance time and the answer's fingerprint"]
+fn clearance_mesh_walks_bench() {
+    let mut s = Session::default();
+    for k in 0..6 {
+        let x = 40.0 * f64::from(k);
+        seated_pin(&mut s, &k.to_string(), x, 0.0);
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [x, 60, 0], "operation": "new", "body_name": format!("S{k}")}));
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [x + 16.3, 60, 0], "operation": "new", "body_name": format!("T{k}")}));
+    }
+    let p = json!({"clearance": 0.5});
+    let mut r = run(&mut s, "inspect.clearance", p.clone());
+    let reps = 5;
+    let started = web_time::Instant::now();
+    for _ in 0..reps {
+        if let Ok(mut cache) = s.clearance_cache.lock() {
+            cache.clear();
+        }
+        r = run(&mut s, "inspect.clearance", p.clone());
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
+    let answer = json!([r["overlaps"], r["near"], r["unchecked"]]).to_string();
+    let near = r["near"].as_array().map_or(0, Vec::len);
+    println!("CLEARANCE_MESH_WALKS pairs={} near={near} reps={reps} ms_per_call={ms:.2} answer={:016x}", r["pairs_checked"], fingerprint(&answer));
+    assert_eq!(r["pairs_reused"], 0, "{r}");
+    assert_eq!(near, 12, "{r}");
 }

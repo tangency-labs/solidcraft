@@ -3296,6 +3296,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             &mut Probe {
                 fill: true,
                 certify_only: true,
+                lower_beside: true,
                 ..Probe::default()
             },
             stats,

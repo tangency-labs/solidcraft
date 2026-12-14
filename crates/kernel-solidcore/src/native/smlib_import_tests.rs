@@ -1,5 +1,6 @@
 //! Bodies into SMLib through their schema 4 records: the kernel's primitives keep their analytic
 //! volume.
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::Vec3;
@@ -166,7 +167,7 @@ fn a_revolved_annulus_goes_with_its_flat_faces() {
 fn a_cone_apex_comes_back_measuring_as_it_went() {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let r = 3.4;
-    let h = r / (59f64.to_radians()).tan();
+    let h = r / (59f64.to_radians()).det_tan();
     let profile =
         Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 3.0 - h), Vec2::new(r, 3.0), Vec2::new(r, 16.0), Vec2::new(0.0, 16.0)]), holes: vec![] };
     let plane = Plane { origin: v(20.0, 15.0, 0.0), x: v(1., 0., 0.), y: v(0., 0., 1.) };
@@ -185,7 +186,7 @@ fn a_cone_apex_comes_back_measuring_as_it_went() {
 #[test]
 fn a_hole_in_a_dome_by_its_seam_measures_as_smlib_cuts_it() {
     use solidcraft_smlib::sweeps::Curve;
-    let a0 = 6.9f64.atan2(26.0);
+    let a0 = 6.9f64.det_atan2(26.0);
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
     let profile = [
         line([0., 0.], [7., 0.]),
@@ -202,8 +203,8 @@ fn a_hole_in_a_dome_by_its_seam_measures_as_smlib_cuts_it() {
     let cut = cap.tagged(0).unwrap().boolean(&ball.tagged(1).unwrap(), solidcraft_smlib::BooleanOp::Subtract).unwrap().unwrap();
     // The cap less the lens of two spheres, radii 4 and 26.9 at 26.9 apart.
     let (big, small) = (26.9f64, 4.0f64);
-    let cap_volume = PI * (49.0 * 20.0 + (26f64.powi(3) - 343.0) / 3.0 + big * big * 20.0 - (big.powi(3) - 6.9f64.powi(3)) / 3.0);
-    let lens = PI * small.powi(2) * (8.0 * big * small - 3.0 * small * small) / (12.0 * big);
+    let cap_volume = PI * (49.0 * 20.0 + (26f64.det_powi(3) - 343.0) / 3.0 + big * big * 20.0 - (big.det_powi(3) - 6.9f64.det_powi(3)) / 3.0);
+    let lens = PI * small.det_powi(2) * (8.0 * big * small - 3.0 * small * small) / (12.0 * big);
     let exact = cap_volume - lens;
     let got = cut.volume(1e-7).unwrap();
     assert!((got - exact).abs() <= 1e-6 * exact, "SMLib volume {got}, exact {exact}");

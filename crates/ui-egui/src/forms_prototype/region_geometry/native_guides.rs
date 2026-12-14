@@ -64,7 +64,8 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                 return Err("native Form guide station count exceeds its budget".into());
             }
             spend(remaining, route.points.len())?;
-            let face = native.body.record().faces.get(route.face as usize).ok_or("native Form guide lost its exact face")?;
+            let face =
+                native.body.try_record().map_err(|e| e.to_string())?.faces.get(route.face as usize).ok_or("native Form guide lost its exact face")?;
             if face.loops.len() > 4096 {
                 return Err("native Form guide face exceeds its loop budget".into());
             }
@@ -181,8 +182,9 @@ fn station_uv(body: &Body, face: usize, station: &DisplayGuidePoint, remaining: 
             Ok(point)
         }
         DisplayGuidePoint::Edge { edge, parameter } => {
-            let source = body.record().faces.get(face).ok_or("missing native Form guide face")?;
-            let native_edge = body.record().edges.get(edge as usize).ok_or("missing intrinsic Form guide edge")?;
+            let record = body.try_record().map_err(|e| e.to_string())?;
+            let source = record.faces.get(face).ok_or("missing native Form guide face")?;
+            let native_edge = record.edges.get(edge as usize).ok_or("missing intrinsic Form guide edge")?;
             if !parameter.is_finite() || parameter < native_edge.interval[0] || parameter > native_edge.interval[1] {
                 return Err("native Form guide station escaped its edge interval".into());
             }
@@ -260,7 +262,7 @@ fn surface_line(surface: &GuideSurface, a: [f64; 2], b: [f64; 2], remaining: &mu
     }
 }
 fn intrinsic_edge_pieces(body: &Body, edge: usize, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<HPoint>>> {
-    let edge = body.record().edges.get(edge).ok_or("missing native Form intrinsic curve")?;
+    let edge = body.try_record().map_err(|e| e.to_string())?.edges.get(edge).ok_or("missing native Form intrinsic curve")?;
     if range.iter().any(|value| !value.is_finite() || *value < edge.interval[0] || *value > edge.interval[1]) || range[0] == range[1] {
         return Err("native Form curve restriction has no valid intrinsic interval".into());
     }
@@ -276,7 +278,7 @@ fn intrinsic_edge_pieces(body: &Body, edge: usize, range: [f64; 2], remaining: &
     Ok(pieces)
 }
 fn source_curve(source: &Curve, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<HPoint>>> {
-    solidcraft_kernel::services::form_guide_curves::source_curve(source, range, remaining)
+    solidcraft_kernel::form_maths::source_curve(source, range, remaining)
         .map(|pieces| pieces.into_iter().map(|piece| piece.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect()).collect())
 }
 
@@ -288,8 +290,8 @@ mod tests {
         kernel::{self, DisplayGuide},
     };
     use solidcraft_engine::geom::Vec3Geom as _;
+    use solidcraft_kernel::api::eval::CurveEval as _;
     use solidcraft_kernel::api::record::brep::Frame;
-    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
@@ -309,7 +311,7 @@ mod tests {
         for source in [Curve::Circle { frame: frame(), radius: 4.0 }, Curve::Ellipse { frame: frame(), radii: [4.0, 2.0] }] {
             for range in [[0.17, 1.2], [5.8, 6.5], [-0.3, 0.7]] {
                 let pieces = source_curve(&source, range, &mut 1_000_000).unwrap();
-                let expected = CurveEval::new(&source).unwrap();
+                let expected = solidcraft_kernel::record_curve(&source).unwrap();
                 let [a, b] = ends(&pieces);
                 assert!(a.dist(expected.point(range[0]).unwrap()) < 1e-12);
                 assert!(b.dist(expected.point(range[1]).unwrap()) < 1e-12);
@@ -328,7 +330,7 @@ mod tests {
         let (id, edge) = body.record().edges.iter().enumerate().find(|(_, edge)| matches!(edge.curve, Curve::Circle { .. })).unwrap();
         let [a, b] = edge.interval;
         let range = [a * 0.83 + b * 0.17, a * 0.23 + b * 0.77];
-        let expected = CurveEval::new(edge.parameters()).unwrap();
+        let expected = solidcraft_kernel::record_curve(edge.parameters()).unwrap();
         let face = edge.uses.first().unwrap().face;
         for reversed in [false, true] {
             let range = if reversed { [range[1], range[0]] } else { range };
