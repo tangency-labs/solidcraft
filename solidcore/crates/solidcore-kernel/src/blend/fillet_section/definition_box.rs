@@ -514,7 +514,9 @@ pub(crate) fn onto_net(net: &Nurbs, [ua, ub, va, vb]: [f64; 4]) -> [f64; 4] {
 /// and that end is a station on a leader knot, rounded past it (by 2 ulp on `wr698`'s chamfer,
 /// whose net ends at an inner `C^0` knot of its leader), `s` ends on that knot. The face has no
 /// point past its end station, so the box keeps every point of the face; a box that ends
-/// anywhere else is left as `box_st` gives it.
+/// anywhere else is left as `box_st` gives it, and so is one that the cut would leave with no
+/// width (a span within rounding of one knot): it keeps the face's whole span, and the knots'
+/// check refuses it.
 fn net_box_st(
     d: &GnDefFace<'_>,
     net: &Nurbs,
@@ -539,10 +541,10 @@ fn net_box_st(
     };
     let near = |x: f64, k: f64| (x - k).abs() <= 8.0 * f64::EPSILON * (1.0 + k.abs());
     for &k in &d.leader.u {
-        if at_net_end.0 && near(s.lo, k) && s.lo < k && k <= s.hi {
+        if at_net_end.0 && near(s.lo, k) && s.lo < k && k < s.hi {
             s = Ivl::new(k, s.hi);
         }
-        if at_net_end.1 && near(s.hi, k) && s.lo <= k && k < s.hi {
+        if at_net_end.1 && near(s.hi, k) && s.lo < k && k < s.hi {
             s = Ivl::new(s.lo, k);
         }
     }
