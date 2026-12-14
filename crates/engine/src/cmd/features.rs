@@ -3672,7 +3672,7 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
                 FeatureKind::Fillet { radius, .. } => ("radius", radius.clone()),
-                FeatureKind::Chamfer { distance, .. } => ("distance", distance.clone()),
+                FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => ("distance", distance.clone()),
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
@@ -3695,6 +3695,14 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 && !edge_radii.is_empty()
             {
                 set["edge_radii"] = json!(edge_radii.iter().map(|r| grown(s, r)).collect::<Vec<_>>());
+            }
+            // A vertex chamfer's own distances along its other edges: its face moves with all three.
+            if let FeatureKind::VertexChamfer { distance2, distance3, .. } = &f.kind {
+                for (key, old) in [("distance2", distance2), ("distance3", distance3)] {
+                    if let Some(old) = old {
+                        set[key] = json!(grown(s, old));
+                    }
+                }
             }
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
             let out = (r.run)(s, &json!({"feature": f.id, "set": set}))?;

@@ -4613,6 +4613,27 @@ fn press_pull_on_a_fillet_with_a_radius_per_edge_changes_it() {
     assert!(rel(volume(&mut s), left(2.0, 5.0)) < 1e-6, "{}", volume(&mut s));
 }
 
+/// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
+/// fillet's or a chamfer's".
+#[test]
+fn press_pull_on_a_vertex_chamfer_face_changes_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[40, 0, 20]], "distance": 6, "name": "Tip"}));
+    let cut = |a: f64, b: f64, c: f64| 24000.0 - a * b * c / 6.0;
+    assert!(rel(volume(&mut s), cut(6.0, 6.0, 6.0)) < 1e-6, "{}", volume(&mut s));
+    let out = run(&mut s, "solid.press_pull", json!({"face": [38, 2, 18], "distance": 1}));
+    assert_eq!(out["edited"], "Tip", "{out}");
+    assert!(rel(volume(&mut s), cut(7.0, 7.0, 7.0)) < 1e-6, "{}", volume(&mut s));
+    // Its own distance along each edge grows too.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[40, 0, 20]], "distance": 6, "distance2": 3, "distance3": "9 mm"}));
+    let out = run(&mut s, "solid.press_pull", json!({"face": [38, 1, 17], "distance": -1}));
+    assert!(out.get("edited").is_some(), "{out}");
+    assert!(rel(volume(&mut s), cut(5.0, 2.0, 8.0)) < 1e-6, "{}", volume(&mut s));
+}
+
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
 #[test]
 fn extrude_a_body_face() {
