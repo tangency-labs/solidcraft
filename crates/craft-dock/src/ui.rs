@@ -104,6 +104,11 @@ impl OffscreenUi {
         self.focused = focused;
     }
 
+    /// Drop the input queued for `surface`, which is no longer shown (a part taken back).
+    pub fn forget_input(&mut self, surface: Surface) {
+        self.events.retain(|(of, _)| *of != surface);
+    }
+
     /// Run the interface once and draw it into pool texture `index`, then hand that texture to
     /// the host; with no texture, run it without drawing (a last pass before leaving). Returns how
     /// soon egui wants to be run again (animations ask for "at once").

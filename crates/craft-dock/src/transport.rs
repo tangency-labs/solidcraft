@@ -49,3 +49,14 @@ pub trait MessageReceiver: Sized {
         M: DeserializeOwned,
         F: FnMut(Received<M, Self::Handle>) + Send + 'static;
 }
+
+/// One sender shared by several threads (a guest's main loop and its GPU waiter): each message is
+/// written whole under the lock.
+impl<S: MessageSender> MessageSender for std::sync::Arc<std::sync::Mutex<S>> {
+    type Handle = S::Handle;
+
+    fn send<M: Serialize>(&mut self, message: &M, handles: Vec<Self::Handle>) -> io::Result<()> {
+        let mut sender = self.lock().map_err(|_| io::Error::other("the channel's lock was poisoned"))?;
+        sender.send(message, handles)
+    }
+}

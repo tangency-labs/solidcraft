@@ -190,18 +190,24 @@ pub const TIMEOUT: &str = "core.timeout";
 pub const CANCELLED: &str = "core.cancelled";
 pub const NOT_AGREED: &str = "core.not_agreed";
 
-/// `core.cancel`: stop working on request `req` (sent by the side that sent it).
+/// `core.cancel`: stop working on request `req`. Sent by the side that sent the request; the
+/// receiver still answers it once, with its result or a `Cancelled` failure.
 pub const CANCEL: &str = "core.cancel";
-/// `core.progress`: how far the work on request `req` is (sent by the side working on it).
+/// `core.progress`: how far the work on request `req` is. Sent by the side working on it, at
+/// most [`PROGRESS_PER_SECOND`] times a second.
 pub const PROGRESS: &str = "core.progress";
 
+/// The most `core.progress` notes a side sends a second about one request.
+pub const PROGRESS_PER_SECOND: u32 = 10;
+
+/// `core.cancel`'s params.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancel {
     pub req: u64,
 }
 
-/// How far the work on request `req` is, in the request's own unit; without `total` its size is
-/// unknown.
+/// `core.progress`'s params: how far the work on request `req` is, in the request's own unit;
+/// without `total` its size is unknown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub req: u64,
@@ -219,6 +225,8 @@ struct Open<K> {
     method: String,
     /// Past it the request has failed, and the other side is told to stop.
     deadline: Option<(Instant, Duration)>,
+    /// This side sent `core.cancel` for it: its answer is still awaited, and expected.
+    cancelled: bool,
 }
 
 /// The requests this side sent: their ids, rising from 1, and what each was, by a `kind` its
@@ -244,6 +252,14 @@ pub struct Expired<K> {
     pub failure: Failure,
 }
 
+/// The answer to an open request: what it was, and whether this side had cancelled it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answered<K> {
+    pub kind: K,
+    pub method: String,
+    pub cancelled: bool,
+}
+
 impl<K> Outgoing<K> {
     /// A new request of `method`, recorded as open until its answer. `timeout`: how long this side
     /// waits ([`Outgoing::expired`]).
@@ -251,14 +267,15 @@ impl<K> Outgoing<K> {
         self.last += 1;
         let req = self.last;
         let timeout_ms = timeout.map(|after| u32::try_from(after.as_millis()).unwrap_or(u32::MAX));
-        self.open.insert(req, Open { kind, method: method.to_owned(), deadline: timeout.map(|after| (Instant::now() + after, after)) });
+        let deadline = timeout.map(|after| (Instant::now() + after, after));
+        self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false });
         Request { req, method: method.to_owned(), params, timeout_ms }
     }
 
     /// The answer to `res` came: what that request was. `None`: no such request is open, a
     /// protocol error.
-    pub fn answered(&mut self, res: u64) -> Option<(K, String)> {
-        self.open.remove(&res).map(|open| (open.kind, open.method))
+    pub fn answered(&mut self, res: u64) -> Option<Answered<K>> {
+        self.open.remove(&res).map(|open| Answered { kind: open.kind, method: open.method, cancelled: open.cancelled })
     }
 
     /// Whether request `req` is still waiting for its answer.
@@ -266,9 +283,10 @@ impl<K> Outgoing<K> {
         self.open.contains_key(&req)
     }
 
-    /// The method of open request `req`.
-    pub fn method(&self, req: u64) -> Option<&str> {
-        self.open.get(&req).map(|open| open.method.as_str())
+    /// Mark open request `req` cancelled by this side. Returns whether it was open and not
+    /// cancelled already: only then is `core.cancel` sent.
+    pub fn cancel(&mut self, req: u64) -> bool {
+        self.open.get_mut(&req).is_some_and(|open| !std::mem::replace(&mut open.cancelled, true))
     }
 
     /// The requests whose deadline has passed at `now`, no longer open.
@@ -286,11 +304,37 @@ impl<K> Outgoing<K> {
         expired
     }
 
-    /// Forget every open request (the session ended), returning them.
+    /// Forget every open request (the session ended), returning them, oldest first.
     pub fn drain(&mut self) -> Vec<(u64, K)> {
         let mut open: Vec<(u64, K)> = self.open.drain().map(|(req, open)| (req, open.kind)).collect();
         open.sort_by_key(|(req, _)| *req);
         open
+    }
+}
+
+/// The requests the other side sent this side and has no answer to yet: each is answered exactly
+/// once, and a `core.cancel` names one of them or is late.
+#[derive(Debug, Default)]
+pub struct Incoming {
+    open: std::collections::HashSet<u64>,
+}
+
+impl Incoming {
+    /// Request `req` arrived. Returns false when a request of that id is already open: a protocol
+    /// error.
+    pub fn arrived(&mut self, req: u64) -> bool {
+        self.open.insert(req)
+    }
+
+    /// Whether request `req` waits for this side's answer.
+    pub fn is_open(&self, req: u64) -> bool {
+        self.open.contains(&req)
+    }
+
+    /// Answer request `req`: true when it was open, and so is answered now; false when it was
+    /// answered already (or never asked), and nothing may be sent.
+    pub fn answer(&mut self, req: u64) -> bool {
+        self.open.remove(&req)
     }
 }
 
@@ -334,11 +378,28 @@ mod tests {
         let first = outgoing.request('a', "document.save", json!({}), None);
         let second = outgoing.request('b', "design.open", json!({}), Some(Duration::ZERO));
         assert_eq!((first.req, second.req, second.timeout_ms), (1, 2, Some(0)));
-        assert_eq!(outgoing.answered(1), Some(('a', "document.save".to_owned())));
+        assert_eq!(outgoing.answered(1), Some(Answered { kind: 'a', method: "document.save".to_owned(), cancelled: false }));
         assert_eq!(outgoing.answered(1), None);
         let expired = outgoing.expired(Instant::now());
         assert_eq!(expired.len(), 1);
         assert_eq!((expired[0].req, expired[0].kind, expired[0].failure.class), (2, 'b', Class::Timeout));
         assert!(!outgoing.is_open(2));
+    }
+
+    /// A cancel is sent once per open request, and its answer says it was cancelled; an incoming
+    /// request is answered once.
+    #[test]
+    fn a_request_is_cancelled_once_and_answered_once() {
+        let mut outgoing = Outgoing::default();
+        let req = outgoing.request((), "design.change", json!({}), None).req;
+        assert!(outgoing.cancel(req));
+        assert!(!outgoing.cancel(req), "a second cancel is not sent");
+        assert!(outgoing.answered(req).is_some_and(|answered| answered.cancelled));
+        assert!(!outgoing.cancel(req), "an answered request is not cancelled");
+        let mut incoming = Incoming::default();
+        assert!(incoming.arrived(7));
+        assert!(!incoming.arrived(7), "the same id twice is a protocol error");
+        assert!(incoming.answer(7));
+        assert!(!incoming.answer(7), "answered once");
     }
 }

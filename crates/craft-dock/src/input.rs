@@ -5,7 +5,7 @@
 //! Keys travel as the W3C UI Events `KeyboardEvent.code` (the physical key) and
 //! `KeyboardEvent.key` (the logical key) values; egui's [`egui::Key::from_name`] reads both.
 
-use crate::protocol::{Button, HostNote, KeyInput, Modifiers, PointerEvent, PointerInput, ScrollUnit, Surface, TextInput};
+use crate::protocol::{Button, Clipboard, HostNote, KeyInput, Modifiers, PointerEvent, PointerInput, ScrollUnit, Surface, TextInput};
 
 /// Modifiers as the wire has them: `meta` is the Command key on macOS (egui's `mac_cmd`).
 pub fn modifiers_to_wire(modifiers: egui::Modifiers) -> Modifiers {
@@ -31,12 +31,12 @@ fn command_only() -> Modifiers {
 }
 
 /// Host: the note that carries `event` to `surface`, its positions already in the surface's points,
-/// with the `modifiers` held. `None` for an event the protocol does not carry: a paste needs the
-/// `clipboard` feature, a button past the fifth has no name, and egui's own bookkeeping events stay
-/// the host's.
+/// with the `modifiers` held. `None` for an event the protocol does not carry: a button past the
+/// fifth has no name, and egui's own bookkeeping events stay the host's.
 ///
 /// The host's window integration turns the copy and cut shortcuts into `Copy` and `Cut` events
-/// without their key presses; they travel as those key presses, which the guest turns back.
+/// without their key presses; they travel as those key presses, which the guest turns back. A paste
+/// travels as the text pasted (`clipboard.paste`).
 pub fn to_note(surface: Surface, event: &egui::Event, modifiers: egui::Modifiers) -> Option<HostNote> {
     let pointer = |event| HostNote::Pointer(PointerInput { surface, event, modifiers: modifiers_to_wire(modifiers) });
     let shortcut = |key: egui::Key| {
@@ -66,6 +66,7 @@ pub fn to_note(surface: Surface, event: &egui::Event, modifiers: egui::Modifiers
         egui::Event::Text(text) => HostNote::Text(TextInput { text: text.clone() }),
         egui::Event::Copy => shortcut(egui::Key::C),
         egui::Event::Cut => shortcut(egui::Key::X),
+        egui::Event::Paste(text) => HostNote::Paste(Clipboard { text: text.clone() }),
         _ => return None,
     })
 }
@@ -273,6 +274,7 @@ mod tests {
         let Some(HostNote::Key(note)) = to_note(Surface::Panel, &typed, egui::Modifiers::NONE) else { panic!("a key note") };
         assert_eq!((note.code.as_str(), note.key.as_str()), ("KeyY", "z"));
         assert_eq!(translator.key(&note).last(), Some(&typed));
-        assert_eq!(to_note(Surface::Panel, &egui::Event::Paste("x".into()), egui::Modifiers::NONE), None);
+        let paste = to_note(Surface::Panel, &egui::Event::Paste("x".into()), egui::Modifiers::NONE);
+        assert_eq!(paste, Some(HostNote::Paste(Clipboard { text: "x".into() })));
     }
 }
