@@ -1,5 +1,6 @@
 use std::f64::consts::FRAC_PI_4;
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
@@ -174,5 +175,5 @@ fn a_pattern_on_a_regions_edge_is_nudged_clear() {
     let square = cad_values::Region2 { outer, holes: vec![] };
     assert!(dots.marks(&square).is_err());
     assert!(dots.marks_clear(&square).is_ok_and(|marks| !marks.is_empty()));
-    assert!(NUDGES.iter().all(|(x, y)| x.hypot(*y) < 0.03), "a nudge stays far below a line's width");
+    assert!(NUDGES.iter().all(|(x, y)| x.det_hypot(*y) < 0.03), "a nudge stays far below a line's width");
 }
