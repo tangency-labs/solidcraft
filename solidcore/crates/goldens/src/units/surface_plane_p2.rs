@@ -1536,11 +1536,7 @@ mod wr455 {
         // the pieces (degree-1 or conic) that lie more than `tol` off the region, known
         // kernel defects with their issue: exact, so a new one fails and a fixed one must
         // leave the list
-        const UNSOUND: [&str; 1] = [
-            // zero tolerance: no crossing is found and the whole circle is kept, 1.0
-            // outside the domain (tangency-labs/solidcraft#32305)
-            "adv_tc_zero_tol_circle piece 0",
-        ];
+        const UNSOUND: [&str; 0] = [];
         let ctx = CaseContext {
             root: crate::case::repo_root(),
             seeds: 0,
