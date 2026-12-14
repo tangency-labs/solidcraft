@@ -1722,7 +1722,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.resize", json!({"width":1600,"height":1400}));
         let path = h.dir.join("preview-library.json").to_string_lossy().into_owned();
-        let mut source = Session::default();
+        let mut source = solidcraft_engine_app::session();
         source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         source
             .execute(
