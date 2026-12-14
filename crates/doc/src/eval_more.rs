@@ -301,10 +301,18 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
             .map(Some)?,
         None => None,
     };
-    let groups: Vec<Vec<String>> = if *web { curves.iter().map(|c| vec![c.clone()]).collect() } else { vec![curves.clone()] };
-    if groups.is_empty() || curves.is_empty() || curves.len() > 1000 {
+    if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
     }
+    // A rib's curves are one chain in whatever order they were picked: listed end to end they
+    // are read as listed, else along the chain they make (as a sweep's path is).
+    let groups: Vec<Vec<String>> = if *web {
+        curves.iter().map(|c| vec![c.clone()]).collect()
+    } else if chain_points(&ss, curves).is_ok() {
+        vec![curves.clone()]
+    } else {
+        vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
+    };
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
@@ -381,30 +389,36 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
     best.filter(|(d, ..)| *d < tol * 5.0).map(|(_, _, n)| n)
 }
 
-/// The curves of a chain as one polyline in sketch coordinates, in order.
+/// The curves of a chain as one polyline in sketch coordinates, in the order listed, each run
+/// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
+/// the second and each next one on from where the one before ends.
 fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
-    let mut segs: Vec<Seg2> = Vec::new();
+    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
     for id in ids {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
-        segs.extend(ss.sketch.segs(ci));
+        let segs = ss.sketch.segs(ci);
+        if !segs.is_empty() {
+            curves.push(segs);
+        }
     }
-    let Some(first) = segs.first().copied() else { return Err(DocError::Invalid("no curves".into())) };
-    // Orient the first segment toward the second, then chain.
-    let mut chain = vec![first];
-    if let Some(n) = segs.get(1)
-        && (first.start().dist(n.start()) < 1e-6 || first.start().dist(n.end()) < 1e-6)
-    {
-        chain[0] = first.reversed();
-    }
-    for s in segs.iter().skip(1) {
-        let prev = chain.last().map(Seg2::end).unwrap_or_default();
-        let s = if s.end().dist(prev) < s.start().dist(prev) { s.reversed() } else { *s };
-        if s.start().dist(prev) > 1e-5 {
+    let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
+    let mut chain: Vec<Seg2> = Vec::new();
+    for (k, segs) in curves.iter().enumerate() {
+        let Some((start, end)) = ends(segs) else { continue };
+        let back = match chain.last().map(Seg2::end) {
+            Some(at) => end.dist(at) < start.dist(at),
+            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+        };
+        let run: Vec<Seg2> = if back { segs.iter().rev().map(Seg2::reversed).collect() } else { segs.clone() };
+        if let (Some(at), Some(first)) = (chain.last().map(Seg2::end), run.first())
+            && first.start().dist(at) > 1e-5
+        {
             return Err(DocError::Invalid("the rib curves are not connected end to end".into()));
         }
-        chain.push(s);
+        chain.extend(run);
     }
-    let mut pts = vec![chain[0].start()];
+    let Some(first) = chain.first() else { return Err(DocError::Invalid("no curves".into())) };
+    let mut pts = vec![first.start()];
     for s in &chain {
         let n = if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
         for k in 1..=n {
@@ -1691,6 +1705,15 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The rule of the sheet an edge flange on `edges` would stand on, found as its build finds
+    /// the sheet: the named `body`, else the sheet with a free edge at the first pick, in
+    /// `component`. `None` where the build finds no sheet either (it says why).
+    pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
+        let body = body.map(|b| crate::BodyName(b.to_owned()));
+        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -1972,6 +1995,8 @@ pub(super) fn sheet_eval(
             end_setback,
             start_extension,
             end_extension,
+            k_factor,
+            bend_allowance,
         } if surface_flange_sheet(doc, st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
@@ -2165,13 +2190,41 @@ pub(super) fn sheet_eval(
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where
             // it turns away (see `SurfaceSheet::flanges_on`).
             let k = sk.sheet.k_factor;
+            // The K-factor these flanges' bends unfold by in place of the rule's (#32315): the
+            // one given, or the one a bend turning `angle` takes its given allowance from,
+            // BA = θ (R + K T).
+            let own_k = match (k_factor, bend_allowance) {
+                (Some(_), Some(_)) => return Err(DocError::Invalid("give the flange a K-factor or a bend allowance, not both".into())),
+                (Some(e), None) => {
+                    let k = val(vals, e, Kind::Unitless)?;
+                    if !(0.0..=1.0).contains(&k) {
+                        return Err(DocError::Invalid(
+                            "the flange's K-factor must be between 0 and 1 (a bend allowance may give one outside it)".into(),
+                        ));
+                    }
+                    Some((k, false))
+                }
+                (None, Some(e)) => {
+                    let ba = val(vals, e, Kind::Length)?;
+                    if !(ba > 0.0 && ba.is_finite()) {
+                        return Err(DocError::Invalid("the flange's bend allowance must be more than 0".into()));
+                    }
+                    Some((ba, true))
+                }
+                (None, None) => None,
+            };
+            let k_at = move |angle: f64| match own_k {
+                Some((ba, true)) => Some((ba / angle - rr) / t),
+                Some((k, false)) => Some(k),
+                None => None,
+            };
             let spread = picks
                 .iter()
                 .flat_map(|(edge, runs)| {
                     runs.iter().map(move |&(_, _, _, angle, flip)| {
                         let toward = edge.far_face != flip;
                         let setback = if toward { rr + t } else { rr } * (angle / 2.0).det_tan();
-                        angle * (rr + k * t) - 2.0 * setback
+                        angle * (rr + k_at(angle).unwrap_or(k) * t) - 2.0 * setback
                     })
                 })
                 .fold(0.0, f64::max);
@@ -2193,6 +2246,13 @@ pub(super) fn sheet_eval(
                     }
                     _ => sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?,
                 };
+                if own_k.is_some() {
+                    for &joint in &joints {
+                        if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                            bend.k_factor = k_at(bend.angle);
+                        }
+                    }
+                }
                 square.push(sides);
                 if let Some((relief, size)) = own {
                     for &joint in &joints {

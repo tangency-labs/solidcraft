@@ -9,7 +9,10 @@
 //! ends of an obround slot; a countersink or a chamfer that opens out of a wall's end is a
 //! coaxial `Cone` face whose narrow rim is the wall's own circle, and the wall's extent runs on
 //! through it. A cylinder with two whole circular rims gets its axial extent from the
-//! rim planes, even when the face's NURBS swaps U and V. Other extents use the faces'
+//! rim planes, even when the face's NURBS swaps U and V. A wall whose NURBS puts the angle in
+//! `v` (its seam or sides run along `u`) and whose rims are not two whole circles gets its axial
+//! extent from the kernel's cylinder boundary-extent query, refusing a capped result that did not
+//! meet [`SAG`]. Other extents use the faces'
 //! `v` domains held to the `v` their loops' pcurves' control points bound. Axes, radii
 //! and rims come from the faces' analytic data, the rest from
 //! the boundary edges' evaluated ends and middles. Nothing here meshes the body, and no `u`
@@ -31,10 +34,12 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use cad_geom::det::DetMath;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
+use solidcraft_kernel::query::Query;
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
@@ -61,6 +66,9 @@ const KEYWAY_OVER: f64 = 0.1;
 const MAX_CROSSES: u64 = 4_000_000;
 /// Two axes are parallel when their unit vectors' dot is this close to one either way round.
 const PARALLEL: f64 = 1.0 - 1e-5;
+/// Axial-extent tolerance, in mm, requested from the kernel's cylinder boundary-extent query:
+/// a hundredth of the micrometre holes compare at.
+const SAG: f64 = 1e-5;
 
 /// One bore of one body: a round hole, or an obround slot (`slot`).
 #[derive(Clone, Debug, PartialEq)]
@@ -230,12 +238,14 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     }
     let edges: Vec<Option<([Vec3; 2], Vec3)>> = record.edges.iter().map(|e| edge_points(Some(e.parameters()), e.interval)).collect();
     let forward = label_forward(record);
+    // Made the first time a wall's extent needs points of its edges.
+    let query = OnceCell::new();
     let mut walls = Vec::new();
     let mut cones = Vec::new();
     for (face, (f, forward)) in record.faces.iter().zip(forward).enumerate() {
         match &f.surface {
             Surface::Cylinder { frame, radius } if material_outside(forward) => {
-                if let Some(w) = wall(face, f, frame, *radius, &record.edges, &edges) {
+                if let Some(w) = wall(face, f, frame, *radius, record, &query, &edges) {
                     walls.push(w);
                 }
             }
@@ -551,7 +561,15 @@ impl Mates {
 /// one diameter, with an opening between them), or a piece of a hole a keyway or notch
 /// interrupts (any other partial wall; it counts only with its neighbours, see [`KEYWAY_OVER`]).
 /// `None` when its sides or rim cannot be read.
-fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
+fn wall<'a>(
+    face: usize,
+    f: &Face,
+    frame: &Frame,
+    radius: f64,
+    record: &'a Brep,
+    query: &OnceCell<Query<'a>>,
+    edges: &[Option<([Vec3; 2], Vec3)>],
+) -> Option<Wall> {
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
@@ -561,16 +579,15 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
     // The edges of the face's loops, each with how many times this face uses it.
     let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
-    let t = circular_rim_extent(&uses, raw_edges, point, axis, radius).or_else(|| frame_extent(f))?;
     let mut sides = Vec::new();
     let mut rim = None;
     for (e, n) in &uses {
         let ([a, b], mid) = edges.get(*e).and_then(|x| x.as_ref())?;
-        let along = (*b - *a).dot(axis);
-        let perp = (*b - *a) - axis * along;
         if *n >= 2 {
             continue; // the seam, in its two uses
         }
+        let along = (*b - *a).dot(axis);
+        let perp = (*b - *a) - axis * along;
         if perp.len() <= NEAR {
             if along.abs() > NEAR {
                 sides.push(*a); // an edge along the axis: its end carries its angle
@@ -580,6 +597,24 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
             rim = Some(*mid);
         }
     }
+    // A form with the angle in `v` has no height in its `v` domain: reading it would give the
+    // wall's circumference as its extent. Ask the kernel for its boundary extent and do not treat
+    // a capped result as exact.
+    let t = match circular_rim_extent(&uses, &record.edges, point, axis, radius) {
+        Some(t) => t,
+        None => {
+            let q = query.get_or_init(|| Query::new(record));
+            if q.cylinder_angle_in_v(face) == Some(true) {
+                let extent = q.cylinder_axial_extent(face, SAG)?;
+                if !extent.within_tolerance {
+                    return None;
+                }
+                extent.range
+            } else {
+                frame_extent(f)?
+            }
+        }
+    };
     let rims = rim_edges(&uses, axis, edges);
     let whole = |covered: f64, piece: bool, opening: Option<Vec3>| Wall {
         point,

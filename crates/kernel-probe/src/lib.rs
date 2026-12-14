@@ -259,6 +259,12 @@ impl HeldBody for ProbeBox {
         Some(Ok(HeldSurface::Plane { point: origin, normal: axis(a, if s == 1 { 1.0 } else { -1.0 }) }))
     }
 
+    fn face_surface_points(&self, face: u64, points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
+        // A face's plane over its parameter box is the face itself: a rectangle.
+        let Some(f) = index_of(face, 6, face_id) else { return Some(Err(BackendError::Invalid(format!("no face {face}")))) };
+        Some(Ok(points.iter().map(|&p| p.iter().all(|v| v.is_finite()).then(|| self.face_nearest(f, p))).collect()))
+    }
+
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
         Some(index_of(vertex, 8, vertex_id).map(|v| self.corner(v)).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
     }

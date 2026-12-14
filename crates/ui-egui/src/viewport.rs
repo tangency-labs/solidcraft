@@ -591,6 +591,14 @@ pub struct ViewportState {
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The 3D mouse's cap has turned the view since it left rest: a lost view centre is put right only
+    /// as a turn begins, never during one (`navigation::device`, #32316). It belongs to the cap, not to
+    /// a document, so switching documents doesn't park it: the rest that clears it ends the turn in
+    /// every document.
+    pub device_turning: bool,
+    /// The axis view was grabbed and its drag has not turned the view yet: the first step puts a lost
+    /// view centre right (`navigation::axis_orbit_begins`, #32316).
+    pub axis_orbit_begins: bool,
     /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
     /// the orbit center option: the view turns about it after the selection is cleared, until
     /// something else is selected (`navigation::remember_selection_pivot`).
@@ -9154,27 +9162,91 @@ fn seen_edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, nor
 /// ones found at the segment's ends; zero where none is found), so its highlight can be lifted
 /// over a face seen at a grazing angle (`GpuScene::lifted_line`). One pass over the mesh's
 /// vertices: the tessellation shares the edge's points with the faces on either side.
+///
+/// The lookup over all the mesh's edges is built once per drawn mesh ([`edge_normals_of`]) and
+/// kept, so an edge costs its own points: built per call, a thread edge of many pieces paid one
+/// pass over the whole mesh per piece, 7.6 s on the ball screw of #7961.
 fn edge_normals(m: &solidcraft_engine::geom::Mesh, e: &[Vec3]) -> Vec<[[f32; 3]; 2]> {
-    edge_normal_lookup(m, [e])(e)
+    EDGE_NORMALS.with(|kept| {
+        if let Some((_, index)) = kept.borrow().iter().find(|(mesh, _)| std::ptr::eq(mesh.as_ref(), m)) {
+            return index.normals(e);
+        }
+        EdgeNormalIndex::new(m, [e]).normals(e)
+    })
+}
+
+/// Keep the lookup of [`edge_normals`] over every edge of `m`, built in one pass over its vertices
+/// the first time `m` is drawn with a lit edge. The kept `Arc` holds `m`, so no other mesh can sit
+/// at its address while its lookup is kept: a lookup is only ever found for its own mesh.
+fn edge_normals_of(m: &std::sync::Arc<solidcraft_engine::geom::Mesh>) {
+    EDGE_NORMALS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some(i) = kept.iter().position(|(mesh, _)| std::sync::Arc::ptr_eq(mesh, m)) {
+            let hit = kept.remove(i);
+            kept.insert(0, hit);
+            return;
+        }
+        let index = EdgeNormalIndex::new(m, m.edges.iter().map(Vec::as_slice));
+        kept.insert(0, (std::sync::Arc::clone(m), index));
+        kept.truncate(EDGE_NORMALS_KEPT);
+    });
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The passes [`EdgeNormalIndex::new`] made over a mesh's vertices on this thread (a test's).
+    pub(crate) static MESH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many meshes [`edge_normals_of`] keeps a lookup for: the bodies lit at once in a hover and a
+/// selection, without holding every mesh ever drawn.
+const EDGE_NORMALS_KEPT: usize = 8;
+
+thread_local! {
+    /// [`edge_normals_of`]'s lookups, the most recently drawn mesh first.
+    static EDGE_NORMALS: std::cell::RefCell<Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, EdgeNormalIndex)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn edge_normal_lookup<'a>(m: &solidcraft_engine::geom::Mesh, edges: impl IntoIterator<Item = &'a [Vec3]>) -> impl Fn(&[Vec3]) -> Vec<[[f32; 3]; 2]> {
-    let tol = m.bounds().diagonal().max(1.0) * 1e-7;
-    let key = move |p: Vec3| ((p.x / tol).round() as i64, (p.y / tol).round() as i64, (p.z / tol).round() as i64);
-    let mut at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>> = edges.into_iter().flatten().map(|p| (key(*p), Vec::new())).collect();
-    for (p, n) in m.positions.iter().zip(&m.normals) {
-        if let Some(list) = at.get_mut(&key(*p))
-            && list.len() < 8
-        {
-            list.push(*n);
+    let index = EdgeNormalIndex::new(m, edges);
+    move |edge| index.normals(edge)
+}
+
+/// The normals at each point of some edges of a mesh: the first 8 the mesh's vertices at that
+/// position carry, in the mesh's order (so the same for a point whichever edges asked for it).
+struct EdgeNormalIndex {
+    tol: f64,
+    at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>>,
+}
+
+impl EdgeNormalIndex {
+    fn new<'a>(m: &solidcraft_engine::geom::Mesh, edges: impl IntoIterator<Item = &'a [Vec3]>) -> Self {
+        #[cfg(test)]
+        MESH_PASSES.with(|c| c.set(c.get() + 1));
+        let tol = m.bounds().diagonal().max(1.0) * 1e-7;
+        let mut at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>> =
+            edges.into_iter().flatten().map(|p| (Self::key_at(tol, *p), Vec::new())).collect();
+        for (p, n) in m.positions.iter().zip(&m.normals) {
+            if let Some(list) = at.get_mut(&Self::key_at(tol, *p))
+                && list.len() < 8
+            {
+                list.push(*n);
+            }
         }
+        Self { tol, at }
     }
-    move |edge| {
+
+    fn key_at(tol: f64, p: Vec3) -> (i64, i64, i64) {
+        ((p.x / tol).round() as i64, (p.y / tol).round() as i64, (p.z / tol).round() as i64)
+    }
+
+    fn normals(&self, edge: &[Vec3]) -> Vec<[[f32; 3]; 2]> {
         edge.windows(2)
             .map(|w| {
                 let mut found: Vec<Vec3> = Vec::new();
                 for p in w {
-                    found.extend(at.get(&key(*p)).into_iter().flatten().copied());
+                    found.extend(self.at.get(&Self::key_at(self.tol, *p)).into_iter().flatten().copied());
                 }
                 let Some(first) = found.first().copied() else { return [[0.0; 3]; 2] };
                 let other = found.iter().copied().min_by(|a, b| a.dot(first).total_cmp(&b.dot(first))).unwrap_or(first);
@@ -9504,6 +9576,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
     crate::select_other::hovered_profile(app).hash(&mut h);
+    // Shift lights one letter of a text, not the whole text.
+    crate::sketch_text::one_letter().hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
     // The hovered joint lights the geometry it uses (#27919).
@@ -9543,6 +9617,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     (app.dialog.is_some(), app.tool.is_some()).hash(&mut h);
     // Which input is active decides what a round edge or face under the cursor stands for.
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
+    // ...and whether a pick there takes a whole text (`hovered_profiles`).
+    app.dialog.as_ref().map(crate::dialogs::Dialog::picks_whole).hash(&mut h);
     // And whether Measure is open, which lights one piece of an edge a seam splits.
     measuring_mesh_edges(app).hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -10727,6 +10803,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && !moving(body)
                 {
                     let m = drawn(b);
+                    edge_normals_of(&m);
                     let point = if carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
@@ -10822,6 +10899,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Sel::Edge { body, index, point } => {
                 if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
                     let m = drawn(b);
+                    edge_normals_of(&m);
                     if let Some(e) = edge_of(&m, *index, *point) {
                         let cols = EdgeColours::new(&mut feedback, *colour, *colour);
                         edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
@@ -11031,6 +11109,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             && let Some(b) = st.body(body)
         {
             let m = drawn(b);
+            edge_normals_of(&m);
             for i in edge_pieces(b, &m, *index) {
                 let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
                 if !picked && let Some(e) = m.edges.get(i) {
@@ -11124,6 +11203,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
                 };
                 let m = drawn(b);
+                edge_normals_of(&m);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
                 for i in pieces {
@@ -11140,16 +11220,22 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
         // would show over the resized one.
-        Some(Hit::Profile { sketch, index })
-            if !sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && i2 == index))
-                && crate::dim_view::previewed_sketch(app) != Some(*sketch) =>
-        {
-            let picked_row = profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && i == index);
-            let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
-                && app.ui.visual_style != 2
-                && profile_fill_shown(app, *sketch)
-                && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
-            profile_fill_through(&mut feedback, app, *sketch, *index, t.hover_profile, t.hover_profile_edge, through);
+        // A letter of a sketch text lights the whole text, as a click picks it.
+        Some(Hit::Profile { sketch, index }) if crate::dim_view::previewed_sketch(app) != Some(*sketch) => {
+            // A dialog row lights its own item alone, whatever a click in the view would pick.
+            let lit = if list_hover.is_some() { vec![*index] } else { hovered_profiles(app, *sketch, *index) };
+            for index in lit {
+                if sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && *i2 == index)) {
+                    continue;
+                }
+                let picked_row =
+                    profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
+                let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
+                    && app.ui.visual_style != 2
+                    && profile_fill_shown(app, *sketch)
+                    && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
+                profile_fill_through(&mut feedback, app, *sketch, index, t.hover_profile, t.hover_profile_edge, through);
+            }
         }
         _ => {}
     }
@@ -11528,6 +11614,9 @@ impl ViewportState {
         // waiting in it.
         self.mesh_lods.retain(&Default::default());
         self.mesh_lods = Default::default();
+        // The edge highlight's lookups hold their meshes (`Arc`), and behind the start page no
+        // new mesh is lit to push them out.
+        EDGE_NORMALS.with(|kept| kept.borrow_mut().clear());
     }
 }
 
@@ -11622,6 +11711,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
+    // Shift picks and lights one letter of a text; set before the highlight is keyed and built.
+    crate::sketch_text::set_one_letter(mods.shift);
     // Suppress-snap chord and manipulator-free prefs; Shift midpoint targeting while sketching.
     crate::drag_snap::set_suppressed(crate::prefs::suppress_sketch_snap_held(app, mods));
     crate::tool_modifiers::set_manipulator_free(crate::prefs::manipulator_free_held(app, mods));
@@ -12225,7 +12316,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
     let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
-    crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
     // pointer, nothing held or under way. Not `inside`: on that point the pointer is between the
     // new segment's value boxes, which take it from the view (as a shape being dragged out does).
@@ -13022,9 +13112,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
         // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
-        // that starts on a part draws no selection box.
+        // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
+        // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
             && app.session.assembling()
+            && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
@@ -13053,6 +13145,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
+            // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
+            && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
         {
             crate::drag_extrude::press(app, &proj, a);
         }
@@ -13697,19 +13791,26 @@ fn dragged_with(app: &SolveApp, id: &str) -> Vec<String> {
     rest
 }
 
+/// The profiles lit with the hovered profile `index` of `sketch`: the whole text when it is a
+/// letter and a click would pick the whole text ([`picked_selection`]; an open dialog's input
+/// that takes one item at a time picks the letter alone), else the profile itself.
+fn hovered_profiles(app: &SolveApp, sketch: u64, index: usize) -> Vec<usize> {
+    let whole = app.dialog.as_ref().is_none_or(|d| d.picks_whole());
+    whole.then(|| crate::sketch_text::whole_text(&app.session, sketch, index)).flatten().unwrap_or_else(|| vec![index])
+}
+
 /// What a click on `sel` picks: its pieces ([`grouped_selection`]), and for a letter of a sketch
 /// text the whole text, unless Shift is held (Shift picks the one letter).
 pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
     if let Sel::Profile { sketch, index } = sel
-        && !crate::sketch_text::one_letter()
-        && let Some(letters) = crate::sketch_text::text_profiles(s, *sketch, *index)
+        && let Some(letters) = crate::sketch_text::whole_text(s, *sketch, *index)
     {
         return letters.into_iter().map(|index| Sel::Profile { sketch: *sketch, index }).collect();
     }
     grouped_selection(s, sel)
 }
 
-pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, grouped_selection, grouped_selection_in, polyline_mid};
+pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, grouped_selection_in, polyline_mid};
 
 /// Measure keeps one entry per visible item, rather than using its two slots for kernel halves.
 /// A whole circle's pieces are one entry; a piece of an open edge a seam splits stays itself, as
@@ -13860,6 +13961,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             let m = b.mesh();
             if accept & EDGES != 0 {
+                // the body's whole-edge table, read once for this marquee when an edge inside
+                // needs it: a table a held body could not finish is not kept on the body, and
+                // reading it per edge rebuilt it for each one (#30729 review)
+                let mut table = None;
                 for (ei, e) in m.edges.iter().enumerate() {
                     // A window takes an edge when all its pieces are inside: only an edge that is
                     // itself inside is asked for them, so a marquee over a large model does not
@@ -13868,7 +13973,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                     let takes = edge_pickable(app, &m, ei)
                         && bx.takes(&to2(e))
                         && (bx.crossing
-                            || if measuring { m.circular_rim(ei) } else { edge_pieces(b, &m, ei) }
+                            || if measuring { m.circular_rim(ei) } else { edge_pieces_from(table.get_or_insert_with(|| b.running_on()), &m, ei) }
                                 .iter()
                                 .all(|&i| m.edges.get(i).is_some_and(|p| bx.takes(&to2(p)))));
                     if takes {
@@ -14069,9 +14174,19 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     // Measure measures pieces: a box there keeps each edge piece it took alone, as a pick does
     // (Measure still takes a whole circle's pieces as one item).
     let measuring = measuring_mesh_edges(app);
+    // One grouping pass for the whole box, in one world read on the first item that needs it:
+    // a held body's whole-edge table that cannot be finished is not kept on the body, so a pass
+    // per edge would work it out again for every edge in the box (#30729 review).
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    let mut world = None;
     let mut grouped = Vec::new();
     for item in out {
-        let pieces = if measuring && matches!(item, Sel::Edge { .. }) { vec![item] } else { grouped_selection(&app.session, &item) };
+        let pieces = if measuring && matches!(item, Sel::Edge { .. }) {
+            vec![item]
+        } else {
+            let st = world.get_or_insert_with(|| app.session.world_state().unwrap_or_default());
+            grouping.group(st, &item)
+        };
         for piece in pieces {
             if !grouped.iter().any(|x| crate::selection::same_item(x, &piece)) {
                 grouped.push(piece);
@@ -15469,12 +15584,17 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
             app.viewport.orbit_pivot_at = None;
             app.viewport.orbit_mark = None;
         }
+        app.viewport.axis_orbit_begins = orbit.grabbed && !custom_cube;
     }
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
         if custom_cube {
             crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
         } else {
+            // After the animation stops, which would otherwise put a lost target back on a later frame.
+            if std::mem::take(&mut app.viewport.axis_orbit_begins) {
+                crate::navigation::axis_orbit_begins(app, rect);
+            }
             // The widget has no model point under the cursor, but an explicit origin pivot still applies.
             let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
             orbit_drag(app, rect, dx, dy, None, snap, around_origin);
