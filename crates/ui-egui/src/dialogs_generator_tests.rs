@@ -138,3 +138,80 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         assert!(g.reading.as_ref().unwrap().2.is_err());
     });
 }
+
+#[test]
+fn installed_library_generators_are_available_without_restart() {
+    use solidcraft_engine::generator::installed;
+    use std::io::Write;
+    // Environment changes belong to a child process, never to parallel tests.
+    const CHILD: &str = "SOLIDCRAFT_LIBRARY_GENERATOR_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let sandbox = std::env::temp_dir().join(format!("solidcraft-library-generator-{}", std::process::id()));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["installed_library_generators_are_available_without_restart", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", &sandbox)
+            .env("HOME", &sandbox)
+            .env("LOCALAPPDATA", &sandbox)
+            .env("SOLIDCRAFT_GENERATORS_DIR", sandbox.join("generators"))
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(sandbox);
+        assert!(status.success());
+        return;
+    }
+    let (fixture, _) = example();
+    let root = crate::workshop::library::root().unwrap();
+    let zip_path = fixture.join("library.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    for name in ["generator.toml", "tnut.sc"] {
+        zip.start_file(
+            format!("Catalog parts/Generators/metric-t-nut/{}", if name == "tnut.sc" { "metric-t-nut.sc" } else { name }),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let bytes = std::fs::read(fixture.join(name)).unwrap();
+        let bytes =
+            if name == "generator.toml" { String::from_utf8(bytes).unwrap().replace("tnut.sc", "metric-t-nut.sc").into_bytes() } else { bytes };
+        zip.write_all(&bytes).unwrap();
+    }
+    for (name, contents) in [
+        ("Catalog parts/library.toml", "folder = \"Catalog parts/\""),
+        ("Catalog parts/Generators/metric-t-nut/generator.rhai", "// optional sandboxed script"),
+        ("Catalog parts/Generators/metric-t-nut/tables/sizes.csv", "size\n40\n"),
+        ("Catalog parts/Generators/metric-t-nut/PROVENANCE.md", "Synthetic test data"),
+        ("Catalog parts/Generators/metric-t-nut/provenance/data/source.csv", "size\n40\n"),
+        ("Catalog parts/Test vendor/static.sc", "synthetic static part"),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(contents.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let mut session = solidcraft_engine_app::session();
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"], json!([]));
+    let before = installed::fingerprint();
+    crate::workshop::library::install(&zip_path, &root, "test.parts", "1.0.0").unwrap();
+    assert_ne!(before, installed::fingerprint());
+    let listing = session.execute("generator.list", &json!({})).unwrap();
+    assert_eq!(listing["generators"][0]["id"], "metric-t-nut");
+    assert_eq!(listing["generators"][0]["library"], "test.parts");
+    session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).unwrap();
+    assert_eq!(session.model.state().bodies.len(), 1);
+    // The override still supplies standalone packages, which win a duplicate id.
+    let standalone = installed::dir().unwrap().join("metric-t-nut");
+    std::fs::create_dir_all(&standalone).unwrap();
+    for name in ["generator.toml", "tnut.sc"] {
+        std::fs::copy(fixture.join(name), standalone.join(name)).unwrap();
+    }
+    assert_eq!(installed::locate("metric-t-nut").unwrap(), standalone);
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(standalone).unwrap();
+    let old = installed::locate("metric-t-nut").unwrap();
+    crate::workshop::library::install(&zip_path, &root, "test.parts", "2.0.0").unwrap();
+    assert_ne!(old, installed::locate("metric-t-nut").unwrap());
+    std::fs::remove_dir_all(root.join("test.parts")).unwrap();
+    assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"], json!([]));
+    assert!(session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).is_err());
+    let _ = std::fs::remove_dir_all(fixture);
+}

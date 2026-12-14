@@ -19,6 +19,7 @@ use crate::tool_form::{Content, Field};
 pub struct Gen {
     /// The installed packages, read once when the dialog first draws.
     pub packages: Option<Vec<installed::Installed>>,
+    fingerprint: Option<Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>>,
     /// Which of them is chosen.
     pub package: usize,
     /// The ordering code as typed.
@@ -69,10 +70,17 @@ fn options(kind: &FieldKind) -> Option<Vec<String>> {
 }
 
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
+    let fingerprint = installed::fingerprint();
+    if k.fingerprint.as_ref().is_some_and(|old| old != &fingerprint) {
+        k.packages = None;
+        k.reading = None;
+        k.package = 0;
+    }
+    k.fingerprint = Some(fingerprint);
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
         let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.none", folder = &folder))]);
+        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.parts_library", folder = &folder))]);
         return false;
     }
     k.package = k.package.min(packages.len().saturating_sub(1));

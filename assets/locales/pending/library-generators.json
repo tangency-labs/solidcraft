@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.generator.parts_library": "Install a library containing part generators from the Parts Library, or add generator packages to {folder}."
+  }
+}
