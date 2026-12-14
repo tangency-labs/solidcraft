@@ -1,1 +1,1 @@
-groups coplanar picked faces by mesh triangles
+takes a point inside each picked face from its largest mesh triangle (the faces are grouped by their exact planes)

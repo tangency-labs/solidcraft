@@ -1967,3 +1967,27 @@ fn spherical_pocket_offset_and_press_pull_preserve_clearance_volume() {
         assert!((got - want).abs() < 1e-3, "{command}: {got} vs {want}");
     }
 }
+
+/// A gently curved face is refused as a profile up front, with the planar-face message and its
+/// Offset Face hint: the top of the block is a cylinder of radius 10 m, only 0.005 mm proud of
+/// its chord over the block's 20 mm, so its display triangles all face one way. Its exact
+/// surface is still a cylinder. A flat face of the same block still extrudes.
+#[test]
+fn extruding_a_gently_curved_face_is_refused_as_not_planar() {
+    let (r, h) = (10_000.0_f64, 10.0);
+    let sag = r - (r * r - 100.0).sqrt();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, h], [0.0, 0.0], [20.0, 0.0], [20.0, h]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20.0, h], "end": [0.0, h], "through": [10.0, h + sag]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+    let features = s.doc.features.len();
+    let e = s
+        .execute("solid.extrude", &json!({"face": [10.0, h + sag, 10.0], "distance": 5, "operation": "join"}))
+        .expect_err("a curved face is not a profile")
+        .to_string();
+    assert!(e.contains("only planar faces can be extruded; to move a curved face, use Offset Face"), "{e}");
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+    run(&mut s, "solid.extrude", json!({"face": [10.0, 0.0, 10.0], "distance": 5, "operation": "join"}));
+}

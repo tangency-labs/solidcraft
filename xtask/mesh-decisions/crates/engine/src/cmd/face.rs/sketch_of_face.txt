@@ -1,1 +1,1 @@
-finds the planar face a sketch starts on by mesh triangles
+takes a mesh body's facet as planar by its triangles (a B-rep face by its exact surface), and a point inside the face from its largest triangle
