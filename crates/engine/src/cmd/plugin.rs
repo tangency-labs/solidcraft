@@ -88,6 +88,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             plugin::PluginFailure {
                 requested_limits: package.requested_limits.clone(),
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: package.manifest.name.clone(),
                 file: None,
                 exporting: false,

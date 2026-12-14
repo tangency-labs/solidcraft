@@ -58,7 +58,7 @@
   "de": {
     "render.penumbra.title": "Penumbra Render (experimentell)",
     "render.penumbra.help": "Rendert eine szenenlineare EXR-Datei. Nicht unterstützte Einstellungen werden gemeldet und nicht stillschweigend entfernt.",
-    "render.penumbra.method": "Wähle GPU-Raytracing, um Beleuchtung und Materialien der Aufnahme zu verwenden.",
+    "render.penumbra.method": "Wählen Sie GPU-Raytracing, um Beleuchtung und Materialien der Aufnahme zu verwenden.",
     "render.penumbra.start_device": "Penumbra initialisieren",
     "render.penumbra.manual": "Aktuelle erweiterte Sampling-Einstellungen verwenden",
     "render.penumbra.render": "Mit Penumbra rendern"
