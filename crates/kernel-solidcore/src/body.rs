@@ -4474,6 +4474,7 @@ impl Body {
         match body.point_within_face_outline(order, face_index, [point.x, point.y, point.z], tolerance) {
             Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
             Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("point within face outline", e)),
             Err(e) => Err(KernelError::Failed(format!("point within face outline: {e}"))),
         }
     }
@@ -4497,6 +4498,7 @@ impl Body {
         match body.point_on_face(order, face_index, [point.x, point.y, point.z], tolerance) {
             Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
             Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("point on face", e)),
             Err(e) => Err(KernelError::Failed(format!("point on face: {e}"))),
         }
     }
@@ -4992,6 +4994,123 @@ impl Body {
         let form = self.exact_form("face straying")?;
         let (body, order) = &*form;
         body.face_straying(order, face, direction).map_err(|e| ops_failure("face straying", e))
+    }
+
+    /// The walls among record faces `faces`: each pair whose boxes come within the largest
+    /// thickness and that holds a face of `any_of` (any pair, for none), read by the kernel at a grid of points of both faces (the ball that touches both
+    /// faces at each), with whether one face is the other's offset
+    /// ([`solidcore_ops::offset_wall::offset_walls`]).
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, an index past the faces or one listed twice,
+    /// limits the kernel refuses, and the kernel's failure.
+    pub fn offset_walls(
+        &self,
+        faces: &[usize],
+        any_of: &[usize],
+        limits: &solidcraft_kernel_api::WallLimits,
+    ) -> Result<Vec<solidcraft_kernel_api::OffsetWall>> {
+        use solidcore_ops::offset_wall as ow;
+        use solidcraft_kernel_api::{OffsetWall, WallRelation, WallSide};
+        let form = self.exact_form("walls between faces")?;
+        let (body, order) = &*form;
+        let limits = ow::WallLimits {
+            min_thickness: limits.min_thickness,
+            max_thickness: limits.max_thickness,
+            max_draft_degrees: limits.max_draft_degrees,
+            slack: limits.slack,
+            tolerance: limits.tolerance,
+            tolerance_share: limits.tolerance_share,
+        };
+        // under this work's stop, so a cancel reaches the pass
+        let walls =
+            crate::watch::under_stop(|| ow::offset_walls(body, order, faces, any_of, &limits)).map_err(|e| ops_failure("walls between faces", e))?;
+        let side = |s: &ow::WallSide| WallSide {
+            interior: s.interior,
+            met: s.met,
+            missed: s.missed,
+            off: s.off,
+            steep: s.steep,
+            too_thin: s.too_thin,
+            too_thick: s.too_thick,
+            edges: s.edges,
+            edges_met: s.edges_met,
+            draft_degrees: s.draft_degrees,
+        };
+        Ok(walls
+            .into_iter()
+            .map(|w| {
+                let [first, second] = &w.sides;
+                OffsetWall {
+                    faces: w.faces,
+                    sides: [side(first), side(second)],
+                    thickness: w.thickness,
+                    nearest: w.nearest,
+                    blocked: w.blocked,
+                    unproved_balls: w.unproved_balls,
+                    inside: w.inside,
+                    holes: w.holes,
+                    field: w.field,
+                    tolerance: w.tolerance,
+                    relation: match w.relation {
+                        ow::WallRelation::Exact { thickness, bound } => WallRelation::Exact { thickness, bound },
+                        ow::WallRelation::Certified { thickness, bound } => WallRelation::Certified { thickness, bound },
+                        ow::WallRelation::Unproved => WallRelation::Unproved,
+                    },
+                    refused: w.refused,
+                }
+            })
+            .collect())
+    }
+
+    /// How far record face `sheet_face` of `sheet`, made as record face `face` of this body offset
+    /// by `depth` into its material, lies from that exact offset, proved within `budget` (mm):
+    /// `None` where it is not proved ([`solidcore_ops::offset_wall::offset_sheet_bound`]).
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, an index past the faces, a `depth` or `budget`
+    /// that is not finite and positive, and the kernel's failure.
+    pub fn offset_sheet_bound(&self, face: usize, sheet: &Body, sheet_face: usize, depth: f64, budget: f64) -> Result<Option<f64>> {
+        let what = "a sheet's distance from its offset";
+        let (form, made) = (self.exact_form(what)?, sheet.exact_form(what)?);
+        let ((body, order), (sheet, sheet_order)) = (&*form, &*made);
+        crate::watch::under_stop(|| solidcore_ops::offset_wall::offset_sheet_bound(body, order, face, sheet, sheet_order, sheet_face, depth, budget))
+            .map_err(|e| ops_failure(what, e))
+    }
+
+    /// The whole surface halfway through the analytic wall `thickness` thick whose record face
+    /// `face` holds (near) `inside`, as a new surface body, and the point halfway across from
+    /// `inside` ([`solidcore_ops::offset_wall::mid_surface`]): the concentric sphere, the coaxial
+    /// cone of the same half-angle (over the faces `span`, a thickness past them each way), or the
+    /// torus of the same ring. `None` for a face that is not a sphere, cone or torus.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, an index past the faces, a thickness or point the
+    /// kernel refuses, and the kernel's failure; [`KernelError::Stopped`] for work that was
+    /// stopped.
+    pub fn offset_mid_surface(&self, face: usize, span: &[usize], inside: [f64; 3], thickness: f64) -> Result<Option<(Body, [f64; 3])>> {
+        let what = "the surface halfway through a wall";
+        let form = self.exact_form(what)?;
+        let (body, order) = &*form;
+        let made = crate::watch::under_stop(|| solidcore_ops::offset_wall::mid_surface(body, order, face, span, inside, thickness))
+            .map_err(|e| ops_failure(what, e))?;
+        let Some((sheet, mid)) = made else { return Ok(None) };
+        let (record, _) = sheet.to_record().map_err(|e| ops_failure(what, e))?;
+        Ok(Some((Body::from_record(record)?, mid)))
+    }
+
+    /// Whether every one of `points` lies in the wall `thickness` thick between record faces
+    /// `faces`, within `slack`: its distances to the two faces' surfaces add up to no more than
+    /// `thickness + slack` ([`solidcore_ops::offset_wall::offset_wall_holds`]).
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, an index past the faces, a thickness or slack the
+    /// kernel refuses, and the kernel's failure.
+    pub fn offset_wall_holds(&self, faces: [usize; 2], thickness: f64, points: &[[f64; 3]], slack: f64) -> Result<bool> {
+        let form = self.exact_form("points in a wall")?;
+        let (body, order) = &*form;
+        crate::watch::under_stop(|| solidcore_ops::offset_wall::offset_wall_holds(body, order, faces, thickness, points, slack))
+            .map_err(|e| ops_failure("points in a wall", e))
     }
 
     /// The half width of face `face`'s plane band for the zone tolerance `zone`
@@ -6398,10 +6517,22 @@ pub fn open_stretches_among(others: &[&Body], run: [[f64; 3]; 2], gap: [f64; 2],
     solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))
 }
 
+/// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than
+/// an answer about the input. A call made inside another ([`solidcore_ops::Error::Reentered`]) is
+/// no stop of the user's: it stays a failure, which callers may fall back from.
+pub(crate) fn ops_stopped(e: &solidcore_ops::Error) -> bool {
+    matches!(e, solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })
+}
+
+/// solidcore's error `e`, met at `what`, as the application's: a refused argument is
+/// [`KernelError::Invalid`], a caught panic [`KernelError::Internal`], stopped work
+/// ([`ops_stopped`]) [`KernelError::Stopped`], so the caller passes it on rather than reading it
+/// as an answer, and the rest [`KernelError::Failed`]. The words are the same for each.
 pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: {e}")),
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("{what}: {message}")),
+        e if ops_stopped(&e) => KernelError::Stopped(format!("{what}: {e}")),
         e => KernelError::Failed(format!("{what}: {e}")),
     }
 }
@@ -6436,6 +6567,24 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
+    /// a caller tells it from a refusal and passes it on. A re-entered call stays `Failed`, as
+    /// before, so the callers that fall back from a failure still do. The rest keep their kinds.
+    #[test]
+    fn stopped_work_survives_the_adapter_as_stopped() {
+        let what = "walls between faces";
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "offset_walls", spent: 10, limit: 5 }] {
+            let words = format!("{what}: {e}");
+            assert_eq!(ops_failure(what, e), KernelError::Stopped(words));
+        }
+        let e = solidcore_ops::Error::Reentered;
+        assert_eq!(ops_failure(what, e.clone()), KernelError::Failed(format!("{what}: {e}")));
+        assert_eq!(ops_failure(what, solidcore_ops::Error::Cancelled).to_string(), "the operation failed: walls between faces: cancelled");
+        assert!(matches!(ops_failure(what, solidcore_ops::Error::Degenerate), KernelError::Failed(_)));
+        assert!(matches!(ops_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Cancelled), KernelError::Stopped(_)));
     }
 
     /// Two boxes' faces parallel to the section and off it are said not to reach it; a zero or
