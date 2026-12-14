@@ -8,6 +8,16 @@ use objc2_ui_kit::{UIImage, UIImagePNGRepresentation, UIPasteboard};
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PIXELS: f64 = 16_777_216.0;
 
+/// Check whether UIKit's system pasteboard currently holds any string without reading its
+/// contents (avoids triggering the iOS 16+ paste permission prompt merely to enable a menu item).
+pub fn has_text() -> bool {
+    let Some(_main) = MainThreadMarker::new() else {
+        return false;
+    };
+    // SAFETY: UIKit pasteboard access is confined to the main thread.
+    unsafe { UIPasteboard::generalPasteboard().hasStrings() }
+}
+
 /// Read text for an explicit Paste action. UIKit may ask the user for permission.
 pub fn text() -> Option<String> {
     let _main = MainThreadMarker::new()?;

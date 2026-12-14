@@ -145,7 +145,7 @@ pub fn apply(text: &mut dyn TextBuffer, range: Option<CCursorRange>, edit: Edit,
 const LAST: &str = "sc_text_menu_last";
 /// The selection a right press landed in, kept while the button is down.
 const KEPT: &str = "sc_text_menu_kept";
-/// The clipboard's text, read when the menu opened.
+/// The clipboard state recorded when the menu opened.
 const CLIP: &str = "sc_text_menu_clip";
 /// The field whose menu is open, and the pass that drew it.
 const OPEN: &str = "sc_text_menu_open";
@@ -161,6 +161,49 @@ pub fn menu_open(ctx: &egui::Context, field: egui::Id) -> bool {
 thread_local! {
     /// What the tests' clipboard holds: tests never read the system clipboard.
     pub static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clipboard snapshot recorded when the text menu opens.
+/// On iOS, stores only `UIPasteboard.hasStrings` and defers reading `UIPasteboard.string`
+/// until the user explicitly selects Paste so opening the menu for Copy or Select All does
+/// not trigger iOS 16+'s paste-permission prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuClipboard {
+    #[cfg_attr(all(not(test), target_os = "ios"), allow(dead_code))]
+    Text(Option<String>),
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+    Deferred(bool),
+}
+
+impl MenuClipboard {
+    fn snapshot() -> Self {
+        #[cfg(all(not(test), target_os = "ios"))]
+        {
+            Self::Deferred(solidcraft_window_gpu::ios_clipboard_has_text())
+        }
+        #[cfg(not(all(not(test), target_os = "ios")))]
+        {
+            Self::Text(clipboard_text())
+        }
+    }
+
+    fn has_text(&self) -> bool {
+        match self {
+            Self::Text(text) => text.as_ref().is_some_and(|t| !t.is_empty()),
+            Self::Deferred(has) => *has,
+        }
+    }
+
+    fn text_for(&self, edit: Edit, read: impl FnOnce() -> Option<String>) -> Option<String> {
+        if edit != Edit::Paste {
+            return None;
+        }
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Deferred(true) => read(),
+            Self::Deferred(false) => None,
+        }
+    }
 }
 
 /// The system clipboard's text, if it holds any.
@@ -248,15 +291,15 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     }
     let keyboard_open = response.has_focus() && ui.input(|input| input.modifiers.shift && input.key_pressed(egui::Key::F10));
     if !super::Menu::response_is_open(response) || response.secondary_clicked() || keyboard_open {
-        let clip = clipboard_text();
+        let clip = MenuClipboard::snapshot();
         ui.ctx().data_mut(|d| d.insert_temp(id.with(CLIP), clip));
     }
-    let clip = || ui.ctx().data(|d| d.get_temp::<Option<String>>(id.with(CLIP))).flatten();
+    let clip = || ui.ctx().data(|d| d.get_temp::<MenuClipboard>(id.with(CLIP)));
     let state = State {
         editable: text.is_mutable() && ui.is_enabled(),
         selected: range.is_some_and(|r| !r.is_empty()),
         secret: field.secret,
-        pastable: clip().is_some_and(|c| !c.is_empty()),
+        pastable: clip().is_some_and(|c| c.has_text()),
         text: len > 0,
     };
     let entries = Edit::ALL
@@ -283,7 +326,8 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         ui.ctx().memory_mut(|m| m.request_focus(id));
     }
     let Some(edit) = picked else { return };
-    let done = apply(text, range, edit, clip().as_deref(), field);
+    let pasted = clip().and_then(|c| c.text_for(edit, clipboard_text));
+    let done = apply(text, range, edit, pasted.as_deref(), field);
     let ctx = ui.ctx();
     if let Some(copied) = done.copied {
         ctx.copy_text(copied);
@@ -472,5 +516,42 @@ mod mobile_ime_tests {
             output.textures_delta.clear();
             assert_eq!(output.platform_output.ime.is_some(), case == "clipped", "{case}");
         }
+    }
+
+    #[test]
+    fn deferred_ios_clipboard_reads_only_when_paste_is_selected() {
+        use super::{Edit, MenuClipboard};
+        let mut reads = 0;
+        let present = MenuClipboard::Deferred(true);
+        assert!(present.has_text());
+        for edit in [Edit::Copy, Edit::Cut, Edit::SelectAll] {
+            assert_eq!(
+                present.text_for(edit, || {
+                    reads += 1;
+                    Some("secret".to_owned())
+                }),
+                None
+            );
+        }
+        assert_eq!(reads, 0, "non-paste actions must not read UIPasteboard.string");
+        assert_eq!(
+            present.text_for(Edit::Paste, || {
+                reads += 1;
+                Some("pasted".to_owned())
+            }),
+            Some("pasted".to_owned())
+        );
+        assert_eq!(reads, 1, "Paste reads UIPasteboard.string once on demand");
+
+        let empty = MenuClipboard::Deferred(false);
+        assert!(!empty.has_text());
+        assert_eq!(
+            empty.text_for(Edit::Paste, || {
+                reads += 1;
+                Some("unexpected".to_owned())
+            }),
+            None
+        );
+        assert_eq!(reads, 1, "empty pasteboard skips reading UIPasteboard.string");
     }
 }
