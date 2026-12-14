@@ -1,5 +1,9 @@
 {
   "crash.copy_path": "Copy path",
+  "design_info.button": "Design Info",
+  "design_info.count": "{shown} of {total}",
+  "design_info.hover": "Search design properties and parameters to insert at the cursor",
+  "design_info.search": "Search design info",
   "prefs.sketch.state_icons": "State icons",
   "prefs.sketch_state_icons": "Sketch icons in the color of their state",
   "ui.cancel": "Cancel",
