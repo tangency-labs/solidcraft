@@ -222,9 +222,7 @@ fn capture_impl(
             let local_point = apply_point(&inverse, point);
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
             if body.body.is_mesh() {
-                let mesh = body.mesh();
-                work = work.saturating_add(mesh.triangles.len());
-                if requested_body.is_some() || point_on_mesh(&mesh, local_point, tolerance) {
+                if requested_body.is_some() || solidcraft_doc::construct::lies_on_mesh(body, local_point) {
                     mesh_body.get_or_insert_with(|| doc.world_body_name(&state, &body.name, component, &path));
                 }
                 continue;
@@ -454,14 +452,6 @@ pub(in crate::cmd) fn pick_owner(s: &Session, value: &Value, captured: &PlaneRef
         return Ok(state.body(body).map(|body| doc.model_body_component(body)).map(|component| (component, doc.first_path(component))));
     }
     Ok(anchor(captured).map(|anchor| (anchor.component, anchor.path.clone())))
-}
-
-/// Whether `point` (in the mesh's local frame) lies within `tolerance` of any triangle of `mesh`.
-fn point_on_mesh(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3, tolerance: f64) -> bool {
-    if mesh.triangles.is_empty() {
-        return false;
-    }
-    mesh.triangles.iter().filter_map(|t| mesh.tri(t)).any(|[a, b, c]| crate::cmd::face::point_triangle_dist(point, a, b, c) <= tolerance)
 }
 
 #[cfg(test)]

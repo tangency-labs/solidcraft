@@ -12,7 +12,7 @@ use solidcraft_kernel::SketchPlane;
 use crate::params::{bad, str_, vec3};
 use crate::{Result, Session};
 
-pub(in crate::cmd) fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
     let n = (b - a).cross(c - a);
     let Some(nn) = n.normalized() else { return f64::INFINITY };
     let h = (p - a).dot(nn);
