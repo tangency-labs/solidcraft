@@ -32,7 +32,7 @@ use crate::{IoError, Result, design_metadata::replace};
 
 const VERSION: &str = "solidcraft-container/1";
 const LEGACY_VERSION: &str = "solvecraft-container/1";
-const PREVIEW_VERSION: &str = "solidcraft-preview/1";
+const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
@@ -94,7 +94,64 @@ const MAX_RECORD_BODIES: usize = 1_000_000;
 /// Untrusted, display-only evaluated meshes. Never used for editing, picking or measurement.
 #[derive(Default)]
 pub struct DesignPreview {
+    /// One mesh per body, in the design's coordinates. A read preview holds every mesh in full.
     pub meshes: Vec<MeshData>,
+    /// For a writer: `instances[i]` says that `meshes[i]` is an earlier mesh placed again, so the
+    /// file keeps that mesh once and this one's placement (a part placed twenty times, #31607).
+    /// Such a mesh needs only its name and colour here. Shorter than `meshes`, or empty: the rest
+    /// are stored in full. Always empty in a read preview.
+    pub instances: Vec<Option<PreviewInstance>>,
+}
+
+/// A display mesh that is another one of the same [`DesignPreview`], moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewInstance {
+    /// Index of the mesh shown: an earlier one, stored in full.
+    pub of: usize,
+    /// Where it goes: a point `p` of that mesh shows at `[p.x p.y p.z 1] · placement`
+    /// (`solidcraft_doc::Mat`, `cad_geom::affine::Matrix`).
+    pub placement: [[f64; 4]; 4],
+}
+
+/// A preview entry that is an earlier entry placed again: this magic, the entry's index (u64) and
+/// its placement's sixteen numbers, row by row (f64), all little-endian.
+const PLACED_COPY_MAGIC: &[u8; 8] = b"SCCOPY01";
+const PLACED_COPY_LEN: usize = 8 + 8 + 16 * 8;
+
+fn encode_placed_copy(copy: &PreviewInstance) -> Result<Vec<u8>> {
+    if copy.placement.as_flattened().iter().any(|v| !v.is_finite() || v.abs() > 1e9) {
+        return Err(invalid("preview placement"));
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(PLACED_COPY_MAGIC);
+    bytes.extend_from_slice(&u64::try_from(copy.of).map_err(invalid)?.to_le_bytes());
+    for v in copy.placement.as_flattened() {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// The copy `bytes` describe, when they are a placed copy's entry; its numbers are checked, its
+/// index is the caller's to check.
+fn decode_placed_copy(bytes: &[u8]) -> Option<Result<PreviewInstance>> {
+    let rest = bytes.strip_prefix(PLACED_COPY_MAGIC)?;
+    Some((|| {
+        if bytes.len() != PLACED_COPY_LEN {
+            return Err(invalid("preview placement length"));
+        }
+        let mut numbers = rest.as_chunks::<8>().0.iter();
+        let of =
+            numbers.next().map(|b| u64::from_le_bytes(*b)).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview placement index"))?;
+        let mut placement = [[0.0; 4]; 4];
+        for cell in placement.as_flattened_mut() {
+            *cell = numbers
+                .next()
+                .map(|b| f64::from_le_bytes(*b))
+                .filter(|v| v.is_finite() && v.abs() <= 1e9)
+                .ok_or_else(|| invalid("preview placement"))?;
+        }
+        Ok(PreviewInstance { of, placement })
+    })())
 }
 
 /// Fast favors interactive file operations; Compact trades CPU time for space.
@@ -871,19 +928,51 @@ fn encode_preview(preview: &DesignPreview, document: &[u8]) -> Result<(Vec<u8>, 
     let mut data = Vec::new();
     let mut entries = Vec::new();
     let mut triangles = 0usize;
-    for mesh in &preview.meshes {
-        triangles = triangles.saturating_add(mesh.triangles.len() / 3);
-        let size = mesh
+    // The bounds count what a reader gets back: a placed copy as the whole mesh it shows, so the
+    // same designs keep a preview as when every copy was stored in full. `full[i]` is entry i's
+    // length stored in full, `None` for a copy.
+    let mut expanded = 0usize;
+    let mut full: Vec<Option<usize>> = Vec::new();
+    for (index, mesh) in preview.meshes.iter().enumerate() {
+        let copy = preview.instances.get(index).and_then(Option::as_ref);
+        let (shown, shown_len) = match copy {
+            // Only an earlier mesh stored in full can be shown again.
+            Some(copy) => match (preview.meshes.get(copy.of), full.get(copy.of).copied().flatten()) {
+                (Some(shown), Some(len)) => (shown, Some(len)),
+                _ => return Err(invalid("preview placed copy")),
+            },
+            None => (mesh, None),
+        };
+        triangles = triangles.saturating_add(shown.triangles.len() / 3);
+        let size = shown
             .positions
             .len()
             .saturating_mul(8)
-            .saturating_add(mesh.triangles.len().saturating_mul(4))
-            .saturating_add(mesh.corner_normals.len().saturating_mul(8))
+            .saturating_add(shown.triangles.len().saturating_mul(4))
+            .saturating_add(shown.corner_normals.len().saturating_mul(8))
             .saturating_add(32);
-        if data.len().saturating_add(size) > MAX_PREVIEW_BYTES || triangles > MAX_PREVIEW_TRIANGLES || mesh.name.len() > 1024 {
+        if expanded.saturating_add(size) > MAX_PREVIEW_BYTES || triangles > MAX_PREVIEW_TRIANGLES || mesh.name.len() > 1024 {
             return Err(invalid("preview budget"));
         }
-        let bytes = encode_mesh(mesh)?;
+        // A mesh smaller than a placement is written whole where it is placed: the stored bytes
+        // then never pass the bytes a reader gets back.
+        let placement = copy.filter(|_| shown_len.is_some_and(|len| len >= PLACED_COPY_LEN));
+        let bytes = match (placement, copy) {
+            (Some(copy), _) => encode_placed_copy(copy)?,
+            (None, Some(copy)) => {
+                let mut whole = shown.clone();
+                whole.positions = cad_geom::placed_copy::placed_points(&copy.placement, &shown.positions).into();
+                whole.corner_normals = cad_geom::placed_copy::placed_directions(&copy.placement, &shown.corner_normals).into();
+                encode_mesh(&whole)?
+            }
+            (None, None) => encode_mesh(mesh)?,
+        };
+        // The reader refuses a payload past the bound, so a preview it could not read is not written.
+        if data.len().saturating_add(bytes.len()) > MAX_PREVIEW_BYTES {
+            return Err(invalid("preview payload budget"));
+        }
+        expanded = expanded.saturating_add(shown_len.unwrap_or(bytes.len()));
+        full.push(placement.is_none().then_some(bytes.len()));
         entries.push(json!({"name":mesh.name,"color":mesh.color,"offset":data.len(),"length":bytes.len()}));
         data.extend_from_slice(&bytes);
     }
@@ -1004,6 +1093,11 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
     let mut preview = DesignPreview::default();
     let mut end = 0usize;
     let mut triangles = 0usize;
+    // As the writer counts them: a placed copy is the whole mesh it shows, so a small file cannot
+    // unfold into more than a preview may hold. `full[i]` is entry i's length stored in full,
+    // `None` for a copy.
+    let mut expanded = 0usize;
+    let mut full: Vec<Option<usize>> = Vec::new();
     for entry in entries {
         let offset = entry.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview offset"))?;
         let length = entry.get("length").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview length"))?;
@@ -1019,9 +1113,33 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
         };
-        decode_mesh(data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?, &mut mesh)?;
+        let bytes = data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?;
+        let shown_len = match decode_placed_copy(bytes) {
+            // An earlier mesh stored in full, placed again: this body's mesh is that one, moved.
+            Some(copy) => {
+                let copy = copy?;
+                let (Some(shown), Some(len)) = (preview.meshes.get(copy.of), full.get(copy.of).copied().flatten()) else {
+                    return Err(invalid("preview placed copy"));
+                };
+                // The shape is the earlier mesh's; the name and colour are this entry's, read below.
+                mesh = shown.clone();
+                mesh.name = String::new();
+                mesh.color = None;
+                mesh.positions = cad_geom::placed_copy::placed_points(&copy.placement, &shown.positions).into();
+                mesh.corner_normals = cad_geom::placed_copy::placed_directions(&copy.placement, &shown.corner_normals).into();
+                validate_mesh(&mesh)?;
+                full.push(None);
+                len
+            }
+            None => {
+                decode_mesh(bytes, &mut mesh)?;
+                full.push(Some(length));
+                length
+            }
+        };
+        expanded = expanded.saturating_add(shown_len);
         triangles = triangles.saturating_add(mesh.triangles.len() / 3);
-        if triangles > MAX_PREVIEW_TRIANGLES {
+        if triangles > MAX_PREVIEW_TRIANGLES || expanded > MAX_PREVIEW_BYTES {
             return Err(invalid("preview triangles"));
         }
         mesh.name = entry.get("name").and_then(Value::as_str).filter(|n| n.len() <= 1024).ok_or_else(|| invalid("preview name"))?.into();
@@ -1078,6 +1196,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
             let document = self.reader.document(16 << 20).ok()?;
             native_cache::geometry_preview(&document, &self.geometry()?).ok()
         })
+    }
+
+    /// The preview mesh the file holds, `None` when it has none: unlike [`Self::preview`], none is
+    /// made from the model cache.
+    pub fn stored_preview(&mut self) -> Option<DesignPreview> {
+        read_preview(&mut self.reader).ok()
     }
 
     /// Portable PNG picture only; no source blobs or geometry are evaluated.
@@ -3305,7 +3429,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let source = CountingReader { source: Cursor::new(bytes), count: count.clone() };
@@ -3322,7 +3446,7 @@ mod tests {
     #[test]
     fn seekable_reader_validates_required_blobs_after_preview() {
         let doc = document();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let mut bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         // The first part written is the (compressed) STEP source: damage its data.
         let name = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
@@ -4139,7 +4263,7 @@ mod tests {
         // Both imports fit individually. Together the required entries leave at most one
         // byte for optional parts, despite plenty of space in the compressed file.
         crate::limits::test_cap::set(Some(expanded.div_ceil(2)));
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, Some(&preview), Some(&native_geometry())).unwrap();
         let reopened = crate::read_design(&bytes);
         assert!(!DesignContainerReader::from_written_bytes(&bytes).unwrap().exceeds_expanded_open_limit());
@@ -4364,6 +4488,37 @@ mod tests {
             let _ = reader.geometry_before_document();
             assert_eq!(reader.read_document().unwrap_err().to_string(), expected);
         }
+    }
+
+    #[test]
+    fn a_saved_body_past_the_file_item_budget_reopens_from_the_saved_model() -> Result<()> {
+        // A body the kernel built with more items than the fixed cap on a record from outside it,
+        // as Convert Mesh makes of 200 000 triangles: the box with five of its edges polylines
+        // that together hold more points than that cap, each within the file's list budget (as
+        // the converted part's many faces and edges are). The saved model keeps it (its file pays
+        // for its items), so the design opens with it instead of evaluating its history again.
+        use cad_values::Vec3;
+        use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
+
+        let per_edge = MAX_ITEMS / 5 + 1;
+        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.record().clone();
+        for edge in &mut record.edges[..5] {
+            edge.curve = Curve::Polyline { points: (0..per_edge).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
+        }
+        assert!(record.validate().is_err(), "the record must be past the fixed item cap");
+        let body = solidcraft_kernel::Body::from_record(record)?;
+
+        let model = saved_model(vec![body]);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model))?;
+        assert_eq!(native_cache::take_last_cache_refusal(), None);
+        let reopened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the saved model was dropped"))?;
+        assert_eq!(reopened.bodies.len(), 1);
+        let back = reopened.bodies[0].record();
+        assert_eq!(back.faces.len(), 6);
+        for edge in &back.edges[..5] {
+            assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5231,7 +5386,7 @@ mod tests {
             }
         }
         let doc = document();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let offset = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name("document.json").unwrap().data_start().unwrap() as usize;
         let bytes = Rc::new(RefCell::new(bytes));
@@ -6243,7 +6398,7 @@ mod tests {
     #[test]
     fn optional_preview_is_bounded_keyed_and_never_authoritative() {
         let doc = Document::from_json(&document().to_json()).unwrap();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let loaded = read_design_preview(&bytes).unwrap();
         assert_eq!(loaded.meshes, preview.meshes);
@@ -6287,10 +6442,199 @@ mod tests {
         }
         let mut too_large = mesh();
         too_large.triangles = vec![0; (MAX_PREVIEW_TRIANGLES + 1) * 3].into();
-        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![too_large] })).unwrap();
+        let bytes = write_design_container_with_preview(
+            &doc,
+            DesignCompression::Fast,
+            Some(&DesignPreview { meshes: vec![too_large], ..Default::default() }),
+        )
+        .unwrap();
         assert!(read_design_preview(&bytes).is_none());
         assert_eq!(crate::read_design(&bytes).unwrap(), doc);
         assert!(read_design_preview(&crate::write_design(&doc).unwrap()).is_none());
+    }
+
+    /// A quarter turn about Z, then a move: a rigid placement (`cad_geom::affine::Matrix`).
+    fn turned_and_moved(by: [f64; 3]) -> [[f64; 4]; 4] {
+        [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by[0], by[1], by[2], 1.0]]
+    }
+
+    /// A mesh with shading normals, and two placed copies of it around another
+    /// mesh stored in full.
+    fn preview_with_placed_copies() -> DesignPreview {
+        let mut part = mesh();
+        part.corner_normals = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0].into();
+        let named = |name: &str, color| MeshData {
+            name: name.into(),
+            positions: Vec::new().into(),
+            triangles: Vec::new().into(),
+            color,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        DesignPreview {
+            meshes: vec![part, mesh(), named("Second", None), named("Third", Some([1.0, 0.0, 0.0]))],
+            instances: vec![
+                None,
+                None,
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([40.0, 0.0, 0.0]) }),
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([2.0e6, -3.0e6, 5.0]) }),
+            ],
+        }
+    }
+
+    /// #31607: a part placed again is stored as its placement, and read back as its whole mesh.
+    #[test]
+    fn preview_keeps_a_placed_copy_as_its_placement_and_reads_the_whole_mesh() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let preview = preview_with_placed_copies();
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        let entries = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-preview/2");
+        let lengths: Vec<u64> = manifest["meshes"].as_array().unwrap().iter().map(|m| m["length"].as_u64().unwrap()).collect();
+        assert_eq!(lengths[2..], [PLACED_COPY_LEN as u64; 2], "a copy costs its placement, not its mesh: {lengths:?}");
+        let loaded = read_design_preview(&bytes).unwrap();
+        assert!(loaded.instances.is_empty(), "a read preview holds every mesh in full");
+        assert_eq!(loaded.meshes.len(), 4);
+        assert_eq!(loaded.meshes[..2], preview.meshes[..2]);
+        let part = &preview.meshes[0];
+        for (index, by) in [(2, [40.0, 0.0, 0.0]), (3, [2.0e6, -3.0e6, 5.0])] {
+            let copy = &loaded.meshes[index];
+            assert_eq!((&copy.name, copy.color), (&preview.meshes[index].name, preview.meshes[index].color));
+            assert_eq!(copy.triangles, part.triangles);
+            // (x, y, z) turns to (-y, x, z), then moves.
+            for (p, q) in part.positions.as_chunks::<3>().0.iter().zip(copy.positions.as_chunks::<3>().0) {
+                let expected = [by[0] - p[1], by[1] + p[0], by[2] + p[2]];
+                assert!(expected.iter().zip(q).all(|(e, q)| (e - q).abs() <= 1e-12 * e.abs().max(1.0)), "{expected:?} {q:?}");
+            }
+            // Normals turn and do not move.
+            assert_eq!(&*copy.corner_normals, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        }
+        assert_eq!(crate::read_design(&bytes).unwrap(), doc);
+    }
+
+    /// A mesh smaller than a placement's 144 bytes is written whole where it is placed, so what a
+    /// file stores never passes what a reader gets back from it.
+    #[test]
+    fn preview_writes_a_placed_copy_of_a_tiny_mesh_whole() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let mut copy = mesh();
+        copy.name = "Copy".into();
+        copy.positions = Vec::new().into();
+        copy.triangles = Vec::new().into();
+        let placed = Some(PreviewInstance { of: 0, placement: turned_and_moved([40.0, 0.0, 0.0]) });
+        let preview = DesignPreview { meshes: vec![mesh(), copy.clone(), copy], instances: vec![None, placed, placed] };
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        let entries = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let lengths: Vec<u64> = manifest["meshes"].as_array().unwrap().iter().map(|m| m["length"].as_u64().unwrap()).collect();
+        assert!(lengths[0] < PLACED_COPY_LEN as u64, "{lengths:?}");
+        assert_eq!(lengths, [lengths[0]; 3], "each copy as a whole mesh of the same size");
+        let loaded = read_design_preview(&bytes).unwrap();
+        assert_eq!(loaded.meshes.len(), 3);
+        // (x, y, z) turns to (-y, x, z), then moves by 40 along X.
+        for placed in &loaded.meshes[1..] {
+            assert_eq!(placed.name, "Copy");
+            assert_eq!(placed.triangles, loaded.meshes[0].triangles);
+            for (p, q) in loaded.meshes[0].positions.as_chunks::<3>().0.iter().zip(placed.positions.as_chunks::<3>().0) {
+                assert_eq!([40.0 - p[1], p[0], p[2]], *q);
+            }
+        }
+    }
+
+    /// The copy entry `change` rewrites, back in its container with a matching checksum.
+    fn with_changed_copy(bytes: &[u8], change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut entries = parts(bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let offset = manifest["meshes"][2]["offset"].as_u64().unwrap() as usize;
+        let data = entries.get_mut("cache/preview.bin").unwrap();
+        change(&mut data[offset..offset + PLACED_COPY_LEN]);
+        manifest["payload"] = json!(digest(data));
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        package(&entries)
+    }
+
+    #[test]
+    fn a_damaged_placed_copy_is_a_preview_miss_and_never_unfolds_past_the_bounds() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let preview = preview_with_placed_copies();
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        assert!(read_design_preview(&with_changed_copy(&bytes, |_| {})).is_some(), "the unchanged copy reads");
+        // The copy is entry 2 of four: itself, a later entry, one past the end and nothing sensible.
+        for of in [2u64, 3, 4, u64::MAX] {
+            let changed = with_changed_copy(&bytes, |copy| copy[8..16].copy_from_slice(&of.to_le_bytes()));
+            assert!(read_design_preview(&changed).is_none(), "copy of entry {of}");
+            assert_eq!(crate::read_design(&changed).unwrap(), doc);
+        }
+        // A number that is not one, a placement out of reach and, below, one that flattens the normals.
+        for (cell, value) in [(0, f64::NAN), (12, f64::INFINITY), (12, 2.0e9)] {
+            let changed = with_changed_copy(&bytes, |copy| copy[16 + cell * 8..24 + cell * 8].copy_from_slice(&value.to_le_bytes()));
+            assert!(read_design_preview(&changed).is_none(), "placement cell {cell} = {value}");
+        }
+        let flat = with_changed_copy(&bytes, |copy| copy[16..].fill(0));
+        assert!(read_design_preview(&flat).is_none(), "normals of no length");
+        // A copy of a copy is refused by the reader and by the writer.
+        let chained = with_changed_copy(&bytes, |_| {});
+        let mut entries = parts(&chained);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let offset = manifest["meshes"][3]["offset"].as_u64().unwrap() as usize;
+        let data = entries.get_mut("cache/preview.bin").unwrap();
+        data[offset + 8..offset + 16].copy_from_slice(&2u64.to_le_bytes());
+        manifest["payload"] = json!(digest(data));
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        assert!(read_design_preview(&package(&entries)).is_none(), "a copy of a copy");
+        for instances in [
+            vec![
+                None,
+                None,
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) }),
+                Some(PreviewInstance { of: 2, placement: turned_and_moved([0.0; 3]) }),
+            ],
+            vec![Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })],
+            vec![Some(PreviewInstance { of: 1, placement: turned_and_moved([0.0; 3]) })],
+            vec![None, None, Some(PreviewInstance { of: 9, placement: turned_and_moved([0.0; 3]) })],
+            vec![None, None, Some(PreviewInstance { of: 0, placement: turned_and_moved([f64::NAN, 0.0, 0.0]) })],
+        ] {
+            let refused = DesignPreview { meshes: preview_with_placed_copies().meshes, instances };
+            let written = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&refused)).unwrap();
+            assert!(!parts(&written).contains_key("cache/preview.bin"), "a preview that cannot be written is left out");
+        }
+        // The triangle bound counts every copy as the mesh it shows: 60,000 triangles twice are
+        // past it, written or read.
+        let mut large = mesh();
+        large.triangles = vec![0; 60_000 * 3].into();
+        let mut twice = DesignPreview {
+            meshes: vec![large.clone(), mesh()],
+            instances: vec![None, Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })],
+        };
+        let written = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();
+        assert!(!parts(&written).contains_key("cache/preview.bin"));
+        // Read: a file whose two entries are within the bound, the second then pointed at the first.
+        // The small mesh has shading normals, so its copy is kept as a placement.
+        twice.meshes[0] = preview_with_placed_copies().meshes.swap_remove(0);
+        twice.meshes.push(large);
+        twice.instances = vec![None, Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })];
+        let within = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();
+        assert_eq!(read_design_preview(&within).unwrap().meshes.len(), 3);
+        let mut entries = parts(&within);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        // The same three slices in another order: the large mesh, the copy (which now names
+        // it), the small mesh.
+        let (small, copy, big) = (manifest["meshes"][0].clone(), manifest["meshes"][1].clone(), manifest["meshes"][2].clone());
+        let slice = |m: &Value, data: &[u8]| data[m["offset"].as_u64().unwrap() as usize..][..m["length"].as_u64().unwrap() as usize].to_vec();
+        let data = entries["cache/preview.bin"].clone();
+        let (small_bytes, copy_bytes, big_bytes) = (slice(&small, &data), slice(&copy, &data), slice(&big, &data));
+        let mut rebuilt = Vec::new();
+        let mut meshes = Vec::new();
+        for (name, bytes) in [("big", &big_bytes), ("copy", &copy_bytes), ("small", &small_bytes)] {
+            meshes.push(json!({"name": name, "color": null, "offset": rebuilt.len(), "length": bytes.len()}));
+            rebuilt.extend_from_slice(bytes);
+        }
+        manifest["meshes"] = json!(meshes);
+        manifest["payload"] = json!(digest(&rebuilt));
+        entries.insert("cache/preview.bin".into(), rebuilt);
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        assert!(read_design_preview(&package(&entries)).is_none(), "120,000 triangles once unfolded");
     }
 
     #[test]
@@ -6889,7 +7233,7 @@ mod tests {
 
     #[test]
     fn deterministic_archive_mutations_never_panic() {
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&document(), DesignCompression::Fast, Some(&preview)).unwrap();
         assert!(read_design_preview(&bytes).is_some());
         for end in 0..bytes.len() {

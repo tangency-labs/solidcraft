@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.63.0"
+version = "0.64.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -115,6 +115,8 @@ cad-values = { path = "solidcore/crates/cad-values" }
 cad-refusals = { path = "solidcore/crates/cad-refusals" }
 # A failure's plain data (its kinds, code and class), the same for every kernel (RFC 0024 §14.2): neutral, no kernel.
 solidcore-failure = { path = "solidcore/crates/solidcore-failure" }
+# A weld bead operation's plain values (docs/design/kernel-layer.md §3): neutral, no kernel.
+solidcore-weld-values = { path = "solidcore/crates/solidcore-weld-values" }
 cad-mesh = { path = "solidcore/crates/cad-mesh" }
 # The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { path = "solidcore/crates/cad-geom" }

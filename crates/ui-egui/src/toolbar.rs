@@ -3731,7 +3731,17 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 // Select All's key (Ctrl+A by default) works on the drawing's sheet.
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
-                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
+                // unless its chord is bound to a tool the sheet has.
+                _ if !shown
+                    && !(matches!(k, Key::S) && design_shown(app))
+                    && !(drawing_history && matches!(k, Key::Z | Key::Y))
+                    && !(drawing
+                        && design_shown(app)
+                        && matches!(k, Key::W)
+                        && !mods.alt
+                        && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
+                {
                     let key = crate::keymap::key_name(k, mods);
                     if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
@@ -3820,7 +3830,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // the first one has already cancelled whatever was active. A preference turns
                 // this off, so Esc never leaves the sketch (#12069).
                 let now = ctx.input(|i| i.time);
-                let again = app.preferences.escape_twice_finishes_sketch && app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                // Annotate and Assemble modes always finish on a quick double press; only the
+                // sketch follows the preference (off by default since 2026-12-13).
+                let quick_again = app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                let again = app.preferences.escape_twice_finishes_sketch && quick_again;
                 app.last_escape = Some(now);
                 // Not while a tool is still out (its first Esc only ended a chain): this press
                 // puts it down, and the next quick one finishes.
@@ -3847,9 +3860,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     continue;
                 }
-                // Two quick presses in Annotate mode finish it too, keeping what was done in it,
-                // with the same preference as a sketch.
-                if again
+                // Two quick presses in Annotate mode finish it too, keeping what was done in it.
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
@@ -3863,7 +3875,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 // And Assemble mode, as Annotate mode.
-                if again
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
