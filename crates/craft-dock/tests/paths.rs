@@ -26,7 +26,9 @@
 //! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
 //!   pointer and keyboard ([`guest_panel_shows_and_forwards`]);
 //! - a guest that dies, a host that closes, and a guest of another protocol version
-//!   ([`guest_crash_is_reported`], [`host_close_ends_guest_cleanly`], [`protocol_mismatch_is_refused`]).
+//!   ([`guest_crash_is_reported`], [`host_close_ends_guest_cleanly`], [`protocol_mismatch_is_refused`]);
+//! - the envelope on a real host: a ping answered, an unknown method refused, and an unknown note
+//!   ending the session ([`the_host_answers_and_refuses_by_the_envelope`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
 // backend) and which GPU ran it; the allowance for tests covers only the test functions.
@@ -38,7 +40,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft_dock::app::{AppEnv, DockableApp};
-use craft_dock::protocol::{DOCUMENT, Grid, GridPlane, GuestToHost, HostToGuest, Part, Role, SaveOutcome, Surface, UpAxis, ViewState, VisualStyle};
+use craft_dock::envelope::{Class, Envelope, Request, Response};
+use craft_dock::protocol::{DOCUMENT, Grid, GridPlane, Part, Role, SaveOutcome, Surface, UpAxis, ViewState, VisualStyle};
+use craft_dock::session::AppInfo;
+use craft_dock::transport::{MessageReceiver, MessageSender, Received};
 use craft_dock::ui::GuestPanel;
 use craft_dock::{Guest, GuestEvent, Host, HostConfig, HostEvent, ToolSet};
 
@@ -46,7 +51,7 @@ const SIZE: (u32, u32) = (64, 64);
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// egui-wgpu dithers by default, which moves a channel by up to one step.
 const TOLERANCE: u8 = 2;
-/// Where `host_close_ends_guest_cleanly`'s guest writes that it left through `Close`.
+/// Where `host_close_ends_guest_cleanly`'s guest writes that it left through `session.close`.
 const ENV_MARKER: &str = "CRAFT_DOCK_TEST_MARKER";
 
 // ---------------------------------------------------------------------------------------------
@@ -154,8 +159,13 @@ fn guest_command(test: &str) -> Command {
     command
 }
 
+/// Who a test's app is.
+fn app(name: &str) -> AppInfo {
+    AppInfo::new(name, env!("CARGO_PKG_VERSION"))
+}
+
 fn config(width: u32, height: u32, tool_sets: Vec<String>) -> HostConfig {
-    HostConfig { width, height, pixels_per_point: 1.0, dark_mode: true, tool_sets }
+    HostConfig { app: app("TestHost"), width, height, pixels_per_point: 1.0, dark_mode: true, tool_sets }
 }
 
 fn spawn(gpu: &Gpu, test: &str, config: HostConfig) -> Host {
@@ -259,7 +269,7 @@ fn until_frame(gpu: &Gpu, host: &mut Host, size: (u32, u32), want: [u8; 4], what
 /// Ask the guest to close and wait until the host reports that it has.
 fn close(host: &mut Host) {
     host.close();
-    until("the guest to leave after Close", || {
+    until("the guest to leave after session.close", || {
         let exited = pump(host).into_iter().any(|event| matches!(event, HostEvent::Exited(_)));
         exited.then_some(())
     });
@@ -277,7 +287,7 @@ const RAW_FRAMES: u32 = 240;
 #[test]
 fn raw_frames_cycle_the_pool() {
     if craft_dock::is_docked() {
-        let mut guest = Guest::connect("raw", Vec::new()).expect("guest handshake");
+        let mut guest = Guest::connect(&app("raw"), Vec::new()).expect("guest handshake");
         for n in 0..RAW_FRAMES {
             let index = loop {
                 if let Some(index) = guest.acquire() {
@@ -303,7 +313,7 @@ fn raw_frames_cycle_the_pool() {
             guest.present(index, submission).expect("present");
         }
         while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
-        guest.goodbye();
+        guest.closed();
         return;
     }
 
@@ -328,7 +338,7 @@ fn raw_frames_cycle_the_pool() {
         }
         (n == RAW_FRAMES - 1).then_some(())
     });
-    assert!(seen.iter().any(|event| matches!(event, HostEvent::Connected { app, .. } if app == "raw")));
+    assert!(seen.iter().any(|event| matches!(event, HostEvent::Connected { app, .. } if app.name == "raw")));
     eprintln!("raw: the host saw {shown} of {RAW_FRAMES} frames");
     close(&mut host);
 }
@@ -337,24 +347,24 @@ fn raw_frames_cycle_the_pool() {
 // Feature `document`: the host's save
 // ---------------------------------------------------------------------------------------------
 
-/// The path the saving guest says it wrote, for serial `serial`.
-fn saved_path(serial: u32) -> String {
+/// The path the saving guest says it wrote, for request `serial`.
+fn saved_path(serial: u64) -> String {
     format!("simulation-{serial}.fcm")
 }
 
-/// A guest that lists `document` in `Hello` gets the host's `Save`, and its `Saved` answer comes
-/// back to the host with the same serial.
+/// A guest that lists `document` in `session.hello` gets the host's `document.save`, and its answer
+/// comes back to the host for the same request.
 #[test]
 fn save_reaches_the_guest_and_its_answer_the_host() {
     if craft_dock::is_docked() {
         let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
-        let mut guest = Guest::connect_with("saver", Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
+        let mut guest = Guest::connect_with(&app("saver"), Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
         loop {
             for event in guest.wait(Duration::from_secs(1)) {
                 match event {
-                    GuestEvent::Save { serial } => guest.saved(serial, SaveOutcome::Saved { path: saved_path(serial) }).expect("answer"),
+                    GuestEvent::Save { serial } => guest.saved(serial, Ok(SaveOutcome::Saved { path: saved_path(serial) })).expect("answer"),
                     GuestEvent::Close => {
-                        guest.goodbye();
+                        guest.closed();
                         return;
                     }
                     _ => {}
@@ -380,7 +390,7 @@ fn save_reaches_the_guest_and_its_answer_the_host() {
                 _ => None,
             })
         });
-        assert_eq!(outcome, SaveOutcome::Saved { path: saved_path(serial) });
+        assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(serial) }));
     }
     close(&mut host);
 }
@@ -391,19 +401,19 @@ struct SavingApp;
 impl eframe::App for SavingApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         while let Some(request) = craft_dock::document::take_save_request(ui.ctx()) {
-            craft_dock::document::answer_save(ui.ctx(), request.serial, SaveOutcome::Saved { path: saved_path(request.serial) });
+            craft_dock::document::answer_save(ui.ctx(), request.serial, Ok(SaveOutcome::Saved { path: saved_path(request.serial) }));
         }
     }
 }
 
 /// An app run by `eframe_guest::run` with `document` takes the host's save in a pass and its answer
-/// reaches the host, though the host never shows the panel (no `DrawNext`): the runner gives the
+/// reaches the host, though the host never shows the panel (no `frame.next`): the runner gives the
 /// save a pass that draws nothing.
 #[test]
 fn eframe_app_saves_while_hidden() {
     if craft_dock::is_docked() {
         let options = craft_dock::eframe_guest::Options { document: true, ..Default::default() };
-        craft_dock::eframe_guest::run("SavingApp", Vec::new(), options, Box::new(|_| Ok(Box::new(SavingApp)))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("SavingApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(SavingApp)))).expect("eframe guest");
         return;
     }
 
@@ -432,7 +442,7 @@ fn eframe_app_saves_while_hidden() {
             _ => None,
         })
     });
-    assert_eq!(outcome, SaveOutcome::Saved { path: saved_path(serial) });
+    assert_eq!(outcome, Ok(SaveOutcome::Saved { path: saved_path(serial) }));
     close(&mut host);
 }
 
@@ -491,7 +501,7 @@ fn a_placed_part_is_drawn_on_its_own() {
     if craft_dock::is_docked() {
         let parts = vec![Part { role: Role::Ribbon, name: "The app's tools".into() }];
         let options = craft_dock::eframe_guest::Options { parts, ..Default::default() };
-        craft_dock::eframe_guest::run("PartApp", Vec::new(), options, Box::new(|_| Ok(Box::new(PartApp::default())))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("PartApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(PartApp::default())))).expect("eframe guest");
         return;
     }
 
@@ -561,7 +571,7 @@ fn a_parts_menu_reaches_past_it() {
     if craft_dock::is_docked() {
         let parts = vec![Part { role: Role::Ribbon, name: "The app's tools".into() }];
         let options = craft_dock::eframe_guest::Options { parts, ..Default::default() };
-        craft_dock::eframe_guest::run("PopupApp", Vec::new(), options, Box::new(|_| Ok(Box::new(PopupApp)))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("PopupApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(PopupApp)))).expect("eframe guest");
         return;
     }
 
@@ -602,12 +612,12 @@ impl eframe::App for CommandApp {
 }
 
 /// The host runs an eframe app's commands while the panel is hidden: the reply, and an unknown
-/// command's error, come back with their serials.
+/// command's error, come back for their requests.
 #[test]
 fn eframe_app_runs_the_hosts_command() {
     if craft_dock::is_docked() {
         let options = craft_dock::eframe_guest::Options { commands: true, ..Default::default() };
-        craft_dock::eframe_guest::run("CommandApp", Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp)))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("CommandApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp)))).expect("eframe guest");
         return;
     }
 
@@ -628,7 +638,7 @@ fn eframe_app_runs_the_hosts_command() {
     });
     let echo = host.run("echo", serde_json::json!({"mesh": 3})).expect("run");
     let unknown = host.run("nothing", serde_json::json!({})).expect("run");
-    let answer = |seen: &[HostEvent], serial: u32| {
+    let answer = |seen: &[HostEvent], serial: u64| {
         seen.iter().find_map(|event| match event {
             HostEvent::Ran { serial: answered, result } if *answered == serial => Some(result.clone()),
             _ => None,
@@ -639,7 +649,8 @@ fn eframe_app_runs_the_hosts_command() {
         Some((answer(&seen, echo)?, answer(&seen, unknown)?))
     });
     assert_eq!(echoed, Ok(serde_json::json!({"mesh": 3})));
-    assert_eq!(refused, Err("unknown method `nothing`".to_owned()));
+    let refused = refused.expect_err("the unknown command's failure");
+    assert_eq!((refused.class, refused.message.as_str()), (Class::Refused, "unknown method `nothing`"));
     close(&mut host);
 }
 
@@ -661,7 +672,7 @@ impl eframe::App for ViewApp {
 fn the_view_travels_both_ways() {
     if craft_dock::is_docked() {
         let options = craft_dock::eframe_guest::Options { view: true, ..Default::default() };
-        craft_dock::eframe_guest::run("ViewApp", Vec::new(), options, Box::new(|_| Ok(Box::new(ViewApp)))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("ViewApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(ViewApp)))).expect("eframe guest");
         return;
     }
 
@@ -720,8 +731,13 @@ impl eframe::App for ClearApp {
 #[test]
 fn the_uncovered_part_reaches_the_guest() {
     if craft_dock::is_docked() {
-        craft_dock::eframe_guest::run("ClearApp", Vec::new(), craft_dock::eframe_guest::Options::default(), Box::new(|_| Ok(Box::new(ClearApp))))
-            .expect("eframe guest");
+        craft_dock::eframe_guest::run(
+            &app("ClearApp"),
+            Vec::new(),
+            craft_dock::eframe_guest::Options::default(),
+            Box::new(|_| Ok(Box::new(ClearApp))),
+        )
+        .expect("eframe guest");
         return;
     }
 
@@ -764,7 +780,7 @@ impl eframe::App for LookApp {
 fn the_hosts_look_becomes_the_apps() {
     if craft_dock::is_docked() {
         let options = craft_dock::eframe_guest::Options { look: true, ..Default::default() };
-        craft_dock::eframe_guest::run("LookApp", Vec::new(), options, Box::new(|_| Ok(Box::new(LookApp::default())))).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("LookApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(LookApp::default())))).expect("eframe guest");
         return;
     }
 
@@ -797,17 +813,18 @@ fn the_hosts_look_becomes_the_apps() {
             _ => None,
         })
     });
-    assert_eq!(reason, Err("no accent".to_owned()));
+    assert_eq!(reason.map_err(|failure| (failure.class, failure.message)), Err((Class::Refused, "no accent".to_owned())));
     close(&mut host);
 }
 
-/// A guest that does not list `document` is never sent `Save`: the host refuses the save itself.
+/// A guest that does not list `document` is never sent `document.save`: the host refuses the save
+/// itself.
 #[test]
 fn save_is_refused_to_a_guest_that_cannot() {
     if craft_dock::is_docked() {
-        let mut guest = Guest::connect("plain", Vec::new()).expect("guest handshake");
+        let mut guest = Guest::connect(&app("plain"), Vec::new()).expect("guest handshake");
         while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
-        guest.goodbye();
+        guest.closed();
         return;
     }
 
@@ -829,7 +846,7 @@ fn save_is_refused_to_a_guest_that_cannot() {
 // ---------------------------------------------------------------------------------------------
 
 /// egui runs in the guest with no window, through `app::run`; its first frame reaches the host,
-/// whole, in the colour the app painted. The guest offered its tool sets in `Hello`.
+/// whole, in the colour the app painted. The guest offered its tool sets in `session.hello`.
 #[test]
 fn app_frame_reaches_host() {
     if craft_dock::is_docked() {
@@ -842,7 +859,7 @@ fn app_frame_reaches_host() {
         poll(&mut host, &mut seen);
         seen.iter()
             .find_map(|event| match event {
-                HostEvent::Connected { app, tool_sets } => Some((app.clone(), tool_sets.len())),
+                HostEvent::Connected { app, tool_sets } => Some((app.name.clone(), tool_sets.len())),
                 _ => None,
             })
             .map(|(app, sets)| {
@@ -993,17 +1010,17 @@ fn app_takes_input() {
     close(&mut host);
 }
 
-/// The host's choice of tool sets reaches the guest (in `Welcome` and later), and the guest's own
-/// change reaches the host.
+/// The host's choice of tool sets reaches the guest (right after the handshake and later), and the
+/// guest's own change reaches the host.
 #[test]
 fn tool_sets_travel_both_ways() {
     if craft_dock::is_docked() {
         return run_app_guest();
     }
     let Some(gpu) = host_gpu() else { return };
-    // Asked for at Welcome: the guest starts with "blue" on.
+    // Chosen before the handshake: the guest starts with "blue" on.
     let mut host = spawn(&gpu, "tool_sets_travel_both_ways", config(SIZE.0, SIZE.1, vec!["blue".into()]));
-    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the first frame with the blue set from Welcome");
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "a frame with the blue set chosen before the handshake");
 
     // Changed later by the host.
     host.set_tool_sets(vec!["base".into()]);
@@ -1127,7 +1144,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             view: false,
             look: false,
         };
-        craft_dock::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
+        craft_dock::eframe_guest::run(&app("DepthApp"), Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;
     }
     let Some(gpu) = host_gpu() else { return };
@@ -1318,7 +1335,7 @@ fn guest_panel_shows_and_forwards() {
 #[test]
 fn guest_crash_is_reported() {
     if craft_dock::is_docked() {
-        let mut guest = Guest::connect("crasher", Vec::new()).expect("guest handshake");
+        let mut guest = Guest::connect(&app("crasher"), Vec::new()).expect("guest handshake");
         let index = guest.acquire().expect("free texture");
         let encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let submission = guest.queue.submit([encoder.finish()]);
@@ -1338,14 +1355,14 @@ fn guest_crash_is_reported() {
     eprintln!("crash reported as: {reason}");
 }
 
-/// Dropping the host asks the guest to close; the guest leaves through `Close` by itself (it
-/// writes a marker on the way out) within the 500 ms the host gives it before killing it.
+/// Dropping the host asks the guest to close; the guest leaves through `session.close` by itself (it
+/// writes a marker on the way out) within the time the host gives it before killing it.
 #[test]
 fn host_close_ends_guest_cleanly() {
     if craft_dock::is_docked() {
         run_app_guest();
         let marker = std::env::var_os(ENV_MARKER).expect("marker path");
-        std::fs::write(marker, b"left through Close").expect("write marker");
+        std::fs::write(marker, b"left through session.close").expect("write marker");
         return;
     }
     let Some(gpu) = host_gpu() else { return };
@@ -1360,22 +1377,45 @@ fn host_close_ends_guest_cleanly() {
     let took = started.elapsed();
     let written = std::fs::read(&marker);
     let _ = std::fs::remove_file(&marker);
-    assert_eq!(written.expect("the guest wrote its marker, so it left through Close"), b"left through Close");
+    assert_eq!(written.expect("the guest wrote its marker, so it left through session.close"), b"left through session.close");
     eprintln!("the guest left {took:?} after the host was dropped");
 }
 
-/// A guest of another protocol version is refused at `Hello`.
+/// The guest's end of the channel, read on a thread of its own: for tests that speak the protocol
+/// by hand.
+fn raw_guest() -> (craft_dock::transport::desktop::Sender, std::sync::mpsc::Receiver<Received<Envelope, craft_dock::transport::desktop::Fd>>) {
+    let (tx, receiver) = craft_dock::transport::desktop::connect_to_host().expect("channel");
+    let (forward, rx) = std::sync::mpsc::channel();
+    receiver.listen(move |received| drop(forward.send(received))).expect("reader");
+    (tx, rx)
+}
+
+/// A request of the guest's, numbered `req`.
+fn request(req: u64, method: &str, params: serde_json::Value) -> Envelope {
+    Envelope::Request(Request { req, method: method.into(), params, timeout_ms: None })
+}
+
+/// The next response, skipping notes (the host's tool sets after the handshake).
+fn response(rx: &std::sync::mpsc::Receiver<Received<Envelope, craft_dock::transport::desktop::Fd>>) -> Response {
+    loop {
+        match rx.recv_timeout(TIMEOUT).expect("a message from the host") {
+            Received::Message(Envelope::Response(response), _) => return response,
+            Received::Message(..) => {}
+            other => panic!("the channel ended: {other:?}"),
+        }
+    }
+}
+
+/// A guest of another protocol version is refused at `session.hello`, with `session.protocol`.
 #[test]
 fn protocol_mismatch_is_refused() {
     if craft_dock::is_docked() {
-        let (mut tx, mut rx) = craft_dock::channel::connect_to_host().expect("channel");
-        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new(), parts: Vec::new() })
-            .expect("send Hello");
-        // The host never welcomes it: what arrives, if anything, is `Close` from the host's `Drop`,
-        // then the end of the channel.
-        while let Ok((message, _)) = rx.recv_with_fds::<HostToGuest>() {
-            assert!(!matches!(message, HostToGuest::Welcome { .. }), "the host welcomed a guest of another version");
-        }
+        let (mut tx, rx) = raw_guest();
+        let hello = serde_json::json!({"protocol": 999, "app": app("future"), "features": {"core": 2, "frames": 1}});
+        tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
+        let refused = response(&rx);
+        let failure = refused.outcome.expect_err("the host refuses a guest of another protocol");
+        assert_eq!((refused.res, failure.class, failure.code.as_str()), (1, Class::Refused, "session.protocol"));
         return;
     }
     let Some(gpu) = host_gpu() else { return };
@@ -1388,4 +1428,40 @@ fn protocol_mismatch_is_refused() {
         })
     });
     assert!(reason.contains("999"), "the reason names the version: {reason}");
+}
+
+/// A host answers a guest's `session.ping`, refuses a method it does not have with
+/// `core.unknown_method`, and ends the session on a note it does not know, saying why.
+#[test]
+fn the_host_answers_and_refuses_by_the_envelope() {
+    if craft_dock::is_docked() {
+        let (mut tx, rx) = raw_guest();
+        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1}});
+        tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
+        assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
+        tx.send(&request(2, "session.ping", serde_json::json!({})), Vec::new()).expect("send session.ping");
+        assert_eq!(response(&rx), Response { res: 2, outcome: Ok(serde_json::json!({})) });
+        tx.send(&request(3, "nothing.here", serde_json::json!({})), Vec::new()).expect("send an unknown method");
+        let refused = response(&rx);
+        assert_eq!((refused.res, refused.outcome.map_err(|failure| failure.code)), (3, Err("core.unknown_method".to_owned())));
+        tx.send(&Envelope::note("nothing.happened", serde_json::json!({})), Vec::new()).expect("send an unknown note");
+        // The host says what was wrong, then ends the session.
+        loop {
+            match rx.recv_timeout(TIMEOUT).expect("the host's session.error") {
+                Received::Message(Envelope::Note(note), _) if note.note == "session.error" => break,
+                Received::Message(..) => {}
+                other => panic!("the channel ended before session.error: {other:?}"),
+            }
+        }
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_host_answers_and_refuses_by_the_envelope", config(SIZE.0, SIZE.1, Vec::new()));
+    let reason = until("Exited for the unknown note", || {
+        pump(&mut host).into_iter().find_map(|event| match event {
+            HostEvent::Exited(reason) => Some(reason),
+            _ => None,
+        })
+    });
+    assert!(reason.contains("nothing.happened"), "the reason names the note: {reason}");
 }

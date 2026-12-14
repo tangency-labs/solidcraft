@@ -11,18 +11,28 @@
 pub enum DesignRequest {
     /// The design file the app's geometry comes from now, its name, and the bodies the user works
     /// on (empty: all).
-    Opened { serial: u32, path: String, name: String, bodies: Vec<String> },
+    Opened { serial: u64, path: String, name: String, bodies: Vec<String> },
     /// The same design changed: take it again.
-    Changed { serial: u32, path: String, bodies: Vec<String> },
+    Changed { serial: u64, path: String, bodies: Vec<String> },
     /// The design is gone: keep the model, show the geometry is not live.
     Closed,
+}
+
+impl DesignRequest {
+    /// The host's request, which the answer names; `Closed` asks for none.
+    pub fn serial(&self) -> Option<u64> {
+        match self {
+            Self::Opened { serial, .. } | Self::Changed { serial, .. } => Some(*serial),
+            Self::Closed => None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 struct Requests(Vec<DesignRequest>);
 
 #[derive(Clone, Default)]
-struct Answers(Vec<(u32, Result<(), String>)>);
+struct Answers(Vec<(u64, Result<(), String>)>);
 
 fn requests_id() -> egui::Id {
     egui::Id::unique("craft_dock::design::requests")
@@ -38,7 +48,7 @@ pub fn take_requests(ctx: &egui::Context) -> Vec<DesignRequest> {
 }
 
 /// Whether the design of message `serial` was opened (`Err`: why not).
-pub fn answer(ctx: &egui::Context, serial: u32, result: Result<(), String>) {
+pub fn answer(ctx: &egui::Context, serial: u64, result: Result<(), String>) {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Answers>(answers_id()).0.push((serial, result)));
 }
 
@@ -51,7 +61,7 @@ pub(crate) fn give(ctx: &egui::Context, requests: Vec<DesignRequest>) {
 }
 
 /// The runner: the app's answers given since the last call.
-pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u32, Result<(), String>)> {
+pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<(), String>)> {
     ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Answers>(answers_id()).0))
 }
 

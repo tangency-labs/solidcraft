@@ -15,6 +15,7 @@ use std::process::Command;
 use crate::guest::Guest;
 use crate::host::{Host, HostConfig, HostEvent};
 use crate::protocol::ToolSet;
+use crate::session::AppInfo;
 use crate::ui::{GuestPanel, OffscreenUi};
 use crate::{Error, Result};
 
@@ -95,14 +96,14 @@ pub fn run(app: impl DockableApp, partner: Option<Partner>) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 
 fn run_docked(mut app: impl DockableApp) -> Result<()> {
-    let mut guest = Guest::connect(app.name(), app.tool_sets())?;
+    let mut guest = Guest::connect(&shell_app(&app), app.tool_sets())?;
     let mut offscreen = OffscreenUi::new(&guest);
-    let enabled = if guest.requested_tool_sets.is_empty() { app.docked_default() } else { guest.requested_tool_sets.clone() };
-    let mut env = AppEnv { docked: true, enabled_tool_sets: enabled, changed: false };
+    let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
 
     crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
+        // The host's choice; an empty one is the app's own docked default.
         if let Some(enabled) = step.tool_sets {
-            env.enabled_tool_sets = enabled;
+            env.enabled_tool_sets = if enabled.is_empty() { app.docked_default() } else { enabled };
         }
         let repaint_delay = offscreen.frame(guest, index, |ui| app.ui(ui, &mut env))?;
         if std::mem::take(&mut env.changed) {
@@ -110,6 +111,12 @@ fn run_docked(mut app: impl DockableApp) -> Result<()> {
         }
         Ok(crate::eframe_guest::Pass { repaint_delay, close: false })
     })
+}
+
+/// Who an app run by this shell is: its name, at this crate's release (the shell's apps are built
+/// with it).
+fn shell_app(app: &impl DockableApp) -> AppInfo {
+    AppInfo::new(app.name(), env!("CARGO_PKG_VERSION"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -169,6 +176,7 @@ impl<A: DockableApp> Shell<A> {
     fn open_partner(&mut self, ctx: &egui::Context, render_state: &egui_wgpu::RenderState) {
         let Some(partner) = &self.partner else { return };
         let config = HostConfig {
+            app: shell_app(&self.app),
             // A first guess; the panel reports its real size on the first frame it is shown.
             width: 800,
             height: 600,
@@ -201,7 +209,7 @@ impl<A: DockableApp> Shell<A> {
         for event in hosted.host.poll() {
             match event {
                 HostEvent::Connected { app, tool_sets } => {
-                    self.status = format!("{app} is running inside {}", self.app.name());
+                    self.status = format!("{} is running inside {}", app.name, self.app.name());
                     hosted.offered = tool_sets;
                 }
                 HostEvent::Frame => {}
@@ -209,7 +217,13 @@ impl<A: DockableApp> Shell<A> {
                 HostEvent::Warning(message) => log::warn!("{message}"),
                 HostEvent::Exited(reason) => self.status = format!("The docked app stopped: {reason}"),
                 // This shell never asks its partner to save, run anything or share a view.
-                HostEvent::Saved { .. } | HostEvent::Ran { .. } | HostEvent::Design { .. } | HostEvent::View(_) | HostEvent::LookTaken { .. } => {}
+                HostEvent::Saved { .. }
+                | HostEvent::Ran { .. }
+                | HostEvent::Design { .. }
+                | HostEvent::View(_)
+                | HostEvent::LookTaken { .. }
+                | HostEvent::Modified(_)
+                | HostEvent::Progress(_) => {}
             }
         }
     }

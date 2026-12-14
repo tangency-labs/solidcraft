@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
 use crate::protocol::ToolSet;
+use crate::session::{AppInfo, Reason};
 use crate::ui::OffscreenUi;
 use crate::{Error, Result};
 
@@ -25,7 +26,8 @@ pub struct Options {
     /// needs GPU features or limits beyond wgpu's defaults.
     pub device: Option<DeviceDescriptor>,
     /// The app saves when the user saves in the host (feature `document`): it takes the requests
-    /// with [`crate::document::take_save_request`] and answers each.
+    /// with [`crate::document::take_save_request`] and answers each, and says whether it has unsaved
+    /// work with [`crate::document::set_modified`].
     pub document: bool,
     /// The parts of its interface the app can draw on their own for the host to place (feature
     /// `surfaces`), each drawn with [`crate::surfaces::show`].
@@ -48,9 +50,9 @@ pub struct Options {
 pub type Creator<'a> =
     Box<dyn FnOnce(&eframe::CreationContext<'_>) -> std::result::Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> + 'a>;
 
-/// Connect to the host that started this process and run the app in its panel until the host
-/// closes it or the app closes itself.
-pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
+/// Connect to the host that started this process as `app` and run the app in its panel until the
+/// host closes it or the app closes itself.
+pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
     let mut features = Vec::new();
     if options.document {
         features.push(crate::protocol::DOCUMENT);
@@ -77,8 +79,8 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
     let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() };
     let parts = options.parts.clone();
     let mut guest = match &options.device {
-        Some(device) => Guest::connect_with(app_name, tool_sets, &features, parts, device.as_ref())?,
-        None => Guest::connect_with(app_name, tool_sets, &features, parts, &default_device)?,
+        Some(device) => Guest::connect_with(app, tool_sets, &features, parts, device.as_ref())?,
+        None => Guest::connect_with(app, tool_sets, &features, parts, &default_device)?,
     };
     let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
@@ -86,11 +88,17 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
 
     let mut creation = eframe::CreationContext::_new_kittest(offscreen.ctx.clone());
     creation.wgpu_render_state = Some(render_state.clone());
-    let mut app = creator(&creation).map_err(|e| Error(format!("the app could not start: {e}")))?;
+    let mut app = match creator(&creation) {
+        Ok(app) => app,
+        Err(e) => {
+            guest.goodbye(Reason::Crashed);
+            return Err(Error(format!("the app could not start: {e}")));
+        }
+    };
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(render_state);
-    // The host's first choice of tool sets, from its `Welcome`.
-    crate::tool_sets::give(&offscreen.ctx, guest.requested_tool_sets.clone());
+    // The last `document.modified` sent: it is sent when that changes.
+    let mut modified = false;
 
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
         let close = step.closing;
@@ -116,6 +124,12 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         for (serial, outcome) in crate::document::answers(&offscreen.ctx) {
             guest.saved(serial, outcome)?;
         }
+        if let Some(now) = crate::document::modified(&offscreen.ctx)
+            && now != modified
+        {
+            modified = now;
+            guest.modified(now)?;
+        }
         for (serial, result) in crate::commands::answers(&offscreen.ctx) {
             guest.ran(serial, result)?;
         }
@@ -134,6 +148,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close) })
     });
     app.on_exit();
+    if result.is_err() {
+        guest.goodbye(Reason::Crashed);
+    }
     result
 }
 
@@ -143,8 +160,8 @@ pub(crate) struct Step {
     pub closing: bool,
     /// The host's new choice of tool sets, when it changed.
     pub tool_sets: Option<Vec<String>>,
-    /// The saves the host asked for (feature `document`), by serial.
-    pub saves: Vec<u32>,
+    /// The saves the host asked for (feature `document`), by request.
+    pub saves: Vec<u64>,
     /// The commands the host asked the app to run (feature `commands`).
     pub runs: Vec<crate::commands::RunRequest>,
     /// What the host said about its design (feature `design`).
@@ -164,12 +181,13 @@ const TEXTURE_WAIT: Duration = Duration::from_millis(4);
 const IDLE: Duration = Duration::from_millis(250);
 
 /// The guest's frame loop, paced by the host: when something changed, the guest asks for a frame
-/// (`RequestFrame`) and draws when the host answers (`DrawNext`), once per host frame. Only the
+/// (`frame.request`) and draws when the host answers (`frame.next`), once per host frame. Only the
 /// first frame is drawn unasked, so the panel has something to show.
 ///
 /// `draw` draws frame `index` with what the host asked for since the last one ([`Step`]). When the
 /// host closes (or is gone), `draw` runs once more with no texture and `Step::closing`: the app
-/// sees the close request and can keep its work, and nothing is drawn, so no texture is needed.
+/// sees the close request and can keep its work, and nothing is drawn, so no texture is needed;
+/// then the host's `session.close` is answered. The app closing itself says `session.goodbye`.
 pub(crate) fn pace(
     guest: &mut Guest,
     offscreen: &mut OffscreenUi,
@@ -250,8 +268,22 @@ pub(crate) fn pace(
                     changed = true;
                 }
                 GuestEvent::Look { serial, look } => {
-                    crate::look::give(&offscreen.ctx, serial, look);
+                    // A look the app had not taken yet is replaced: the newer one is installed.
+                    if let Some(replaced) = crate::look::give(&offscreen.ctx, serial, look) {
+                        guest.cancelled(replaced)?;
+                    }
                     changed = true;
+                }
+                // Withdrawn before the app took it: answered here. One the app has is its to answer.
+                GuestEvent::Cancel(serial) => {
+                    let before = saves.len() + runs.len() + designs.len();
+                    saves.retain(|save| *save != serial);
+                    runs.retain(|run: &crate::commands::RunRequest| run.serial != serial);
+                    designs.retain(|design: &crate::design::DesignRequest| design.serial() != Some(serial));
+                    let queued = saves.len() + runs.len() + designs.len() != before;
+                    if queued || crate::look::withdraw(&offscreen.ctx, serial) {
+                        guest.cancelled(serial)?;
+                    }
                 }
             }
         }
@@ -264,9 +296,7 @@ pub(crate) fn pace(
                 designs: std::mem::take(&mut designs),
             };
             draw(guest, offscreen, None, step)?;
-            if !guest.host_gone() {
-                guest.goodbye();
-            }
+            guest.closed();
             return Ok(());
         }
         // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
@@ -282,7 +312,7 @@ pub(crate) fn pace(
             };
             let pass = draw(guest, offscreen, None, step)?;
             if pass.close {
-                guest.goodbye();
+                guest.goodbye(Reason::Closed);
                 return Ok(());
             }
         }
@@ -319,7 +349,7 @@ pub(crate) fn pace(
         let pass = draw(guest, offscreen, index, step)?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {
-            guest.goodbye();
+            guest.goodbye(Reason::Closed);
             return Ok(());
         }
         may_draw = false;

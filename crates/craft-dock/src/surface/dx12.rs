@@ -26,8 +26,8 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 
 use super::{ExportedPool, FORMAT, ImportSource, SharedTexture, SurfaceError, descriptor, err, extent};
-use crate::channel::Fd;
-use crate::protocol::SurfaceHandle;
+use crate::protocol::TextureHandle;
+use crate::transport::desktop::Fd;
 
 /// The guest's share handles, kept open until the pool goes away so the host can always
 /// duplicate them. Stored as integers so the pool stays `Send`.
@@ -109,7 +109,7 @@ pub fn export_pool(device: &wgpu::Device, width: u32, height: u32, count: usize)
         // SAFETY: `resource` is live; no security attributes and no name.
         let handle = win_err("CreateSharedHandle", unsafe { d3d.CreateSharedHandle(&resource, None, GENERIC_ALL.0, PCWSTR::null()) })?;
         keep.0.push(handle.0 as usize);
-        handles.push(SurfaceHandle::Dx12SharedHandle { handle: handle.0 as usize as u64 });
+        handles.push(TextureHandle::Dx12Resource { handle: handle.0 as usize as u64 });
         // SAFETY: created just above on this device, with this size and format.
         textures.push(unsafe { wrap(device, resource, width, height) });
     }
@@ -120,7 +120,7 @@ pub fn import_pool(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    handles: &[SurfaceHandle],
+    handles: &[TextureHandle],
     _fds: Vec<Fd>,
     source: &ImportSource<'_>,
 ) -> Result<Vec<SharedTexture>, SurfaceError> {
@@ -128,7 +128,7 @@ pub fn import_pool(
     let guest_process = HANDLE(source.guest.as_raw_handle() as *mut c_void);
     let mut textures = Vec::with_capacity(handles.len());
     for handle in handles {
-        let SurfaceHandle::Dx12SharedHandle { handle } = *handle else {
+        let TextureHandle::Dx12Resource { handle } = *handle else {
             return err("the guest sent a texture handle of another platform");
         };
         let theirs = HANDLE(handle as usize as *mut c_void);
