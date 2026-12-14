@@ -4741,9 +4741,7 @@ fn radians_note(p: &Value) -> Option<String> {
 /// is read as a design.
 pub(super) fn insert_importer(s: &Session, p: &Value, given: &str) -> Result<Option<crate::plugin::Importer>> {
     let format = str_(p, "format");
-    let design =
-        Path::new(given).extension().and_then(|x| x.to_str()).is_some_and(|x| ["sc", "solidcraft", "json"].iter().any(|d| x.eq_ignore_ascii_case(d)));
-    if format.is_none() && design {
+    if format.is_none() && solidcraft_io::is_design_path(given) {
         return Ok(None);
     }
     crate::plugin::importer_for(s, given, format)
