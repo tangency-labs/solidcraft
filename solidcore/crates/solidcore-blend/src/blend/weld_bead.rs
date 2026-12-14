@@ -2814,34 +2814,9 @@ const ANGLE_STATIONS: u32 = 64;
 /// `2^-26` of a station's step, under `1e-9` of the interval.
 const ANGLE_HALVINGS: u32 = 26;
 
-/// Why a fillet weld's bead stops short of its edge's end (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopCause {
-    /// The faces open past the weld's limit (135 degrees round a tube on a tube).
-    Angle,
-    /// A toe at the weld's legs runs off its face, the faces still within the limit.
-    LegOffFace,
-}
-
-/// Where a bead's stretch stops short of its edge's end, and why (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStop {
-    /// The angle (radians) between the faces at the stop, read on the stretch's side of it
-    /// as [`pair_angle`] reads it.
-    pub angle: f64,
-    /// Why the bead stops there.
-    pub cause: StopCause,
-}
-
-/// A stretch of an edge a bead may run on ([`bead_stretches`]), and its stops (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStretch {
-    /// `[from, to]` fractions of the edge's length from the start of its interval, as a
-    /// [`BeadSpan`]'s.
-    pub span: [f64; 2],
-    /// The stop at each end; none at an end of the edge itself.
-    pub stops: [Option<BeadStop>; 2],
-}
+/// Why a bead stops short, where, and a stretch it runs on (#24180 W20): `solidcore-weld-values`'
+/// plain values, so an application's kernel interface names them without naming solidcore.
+pub use solidcore_weld_values::{BeadStop, BeadStretch, StopCause};
 
 /// The stretches of `edge_id` of `target` a fillet weld's bead may run on, in order: where the
 /// angle between the two faces a bead on it lies between (`pair` when given, else the edge's
