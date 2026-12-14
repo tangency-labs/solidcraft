@@ -1986,12 +1986,12 @@ fn a_modelled_tapped_holes_dialog_takes_a_thread_clearance() {
     choose(&mut h, "Hole Tap Type", "Tapped");
 
     type_in(&mut h, "ui.hole_thread_clearance", "0.2");
-    assert_eq!(params(&h)["thread_clearance"], "0.2 mm");
+    assert_eq!(params(&h)["thread_clearance"], "0.2", "a bare number is in the design's unit");
     let d = h.app.dialog.take().unwrap();
     crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
     let id = h.app.session.doc.features.last().unwrap().id;
     let saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
-    assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["thread_clearance"], "0.2 mm");
+    assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["thread_clearance"], "0.2");
     h.app.edit_feature(id);
     h.frames(3);
     assert_eq!(params(&h)["params"]["thread_clearance"], "0.2 mm", "the saved clearance comes back");
