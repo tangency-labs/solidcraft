@@ -9101,9 +9101,17 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     if s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })) {
         return Err(bad("solid.bounding_solid", "the component already has an envelope"));
     }
+    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), margin, contents: true, margins };
+    // A component a link keeps is its linked design's. `Session::execute` refuses a feature put
+    // into one after the command, which made and evaluated the envelope first, then evaluated the
+    // design again without it: refused here before anything is made, in the same words (#32461).
+    let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| s.doc.unique_name(kind.base_name()), str::to_string);
+    if let Some(why) = super::component_link::kept_feature_refusal(s, &name, component) {
+        return Err(bad(UNKNOWN_COMMAND, why));
+    }
     let active = (s.active_component, s.active_occurrence_path.take());
     s.active_component = component;
-    let out = add_feature(s, p, FeatureKind::BoundingSolid { bodies: Vec::new(), margin, contents: true, margins });
+    let out = add_feature(s, p, kind);
     (s.active_component, s.active_occurrence_path) = active;
     out
 }
@@ -9396,6 +9404,7 @@ mod corner_tests {
         assert!(err.contains("not supported yet") && err.contains("(40.000, 20.000, 20.000)") && err.contains("all convex or all concave"), "{err}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// `solid.fillet overflow?: keep_edges|roll_past` (#30466): the top front edge of a 40 x 30 x 10
     /// box (y = 0, z = 10) rounded r 15, bigger than the 10 mm front face. In the section (y, z):
     /// - keep_edges, a new fillet's default: the ball is tangent to the top and passes through
@@ -9505,6 +9514,7 @@ mod corner_tests {
         assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a
     /// 40 x 30 x 10 plate, r 1: at each upright boss edge the two rounds turn round it. Each base
     /// edge gains the spandrel A = (1 - π/4) r² along its 10, and the corners the rounds' part

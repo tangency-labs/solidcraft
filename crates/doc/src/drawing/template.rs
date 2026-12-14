@@ -33,7 +33,7 @@ use super::image::ImageFile;
 use super::note::{Anchor, Note};
 use super::sketch::{Owner, SheetSketch};
 use super::table::Kind;
-use super::{Drawing, FillPaint, OnSheet, SheetComponent};
+use super::{Drawing, FillPaint, OnSheet, PatternSnapshot, SheetComponent, SketchFill};
 use crate::format::DRAWING;
 use crate::ids::{self, IdSource};
 use crate::{DocError, Document, Result};
@@ -279,6 +279,8 @@ pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) ->
         let paper = sheet.sheet != from.sheet;
         let (border, title_block) = (sheet.border != from.border, sheet.title_block != block);
         // A sheet's typed text is always its own block's ([`Drawing::validate`]), so the same block loses none.
+        // A property the template's format notes read comes along whether or not the format changes.
+        restore_properties(&mut d, template, from.id);
         let format = !same_format(&d, sheet_id, template, from.id)?;
         if !(paper || border || title_block || format) {
             continue;
@@ -306,12 +308,42 @@ fn format_of(d: &Drawing, sheet: u64) -> (Vec<&SheetSketch>, Vec<&Note>) {
     (sketches.collect(), notes.collect())
 }
 
-/// Whether sheet `on` of `d` has the format of sheet `from` of `template`, whatever its records' ids.
+/// Whether sheet `on` of `d` has the format of sheet `from` of `template`, whatever its records'
+/// ids and order: the same sketches, each with the same fills (a hatch by its pattern's content,
+/// not its id), and the same notes.
 fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bool> {
     let ((sketches, notes), (new_sketches, new_notes)) = (format_of(d, on), format_of(template, from));
-    let same_sketches =
-        sketches.len() == new_sketches.len() && sketches.iter().zip(&new_sketches).all(|(a, b)| a.name == b.name && a.sketch == b.sketch);
-    if !same_sketches || notes.len() != new_notes.len() {
+    if sketches.len() != new_sketches.len() || notes.len() != new_notes.len() {
+        return Ok(false);
+    }
+    let json = |value: serde_json::Value| value.to_string();
+    // A sketch by its name, its geometry and its fills' boundaries and paint.
+    let sketch_key = |drawing: &Drawing, s: &SheetSketch| -> Result<String> {
+        let mut fills = drawing
+            .fills
+            .iter()
+            .filter(|fill| fill.sketch == s.id)
+            .map(|fill| {
+                let paint = match &fill.paint {
+                    FillPaint::Hatch { pattern, pen_width_mm } => {
+                        let pattern = drawing.patterns.iter().find(|p| p.id == *pattern).map(|p| &p.pattern);
+                        serde_json::json!({"hatch": serde_json::to_value(pattern).ok(), "pen_width_mm": pen_width_mm})
+                    }
+                    paint => serde_json::to_value(paint).unwrap_or_default(),
+                };
+                json(serde_json::json!({"boundary": serde_json::to_value(&fill.boundary).ok(), "paint": paint}))
+            })
+            .collect::<Vec<_>>();
+        fills.sort_unstable();
+        let sketch = serde_json::to_value(&s.sketch).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok(json(serde_json::json!({"name": s.name, "sketch": sketch, "fills": fills})))
+    };
+    let sorted_sketches = |drawing: &Drawing, sketches: &[&SheetSketch]| -> Result<Vec<String>> {
+        let mut all = sketches.iter().map(|s| sketch_key(drawing, s)).collect::<Result<Vec<_>>>()?;
+        all.sort_unstable();
+        Ok(all)
+    };
+    if sorted_sketches(d, &sketches)? != sorted_sketches(template, &new_sketches)? {
         return Ok(false);
     }
     // Notes are listed by id, so the same ones may come in another order: compared sorted.
@@ -322,6 +354,23 @@ fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bo
         Ok(all)
     };
     Ok(sorted(&notes)? == sorted(&new_notes)?)
+}
+
+/// Gives `d` each property the notes of sheet `from`'s format in `template` read and `d` lacks,
+/// as the template has it. One the drawing can't take is left out: its note shows none.
+fn restore_properties(d: &mut Drawing, template: &Drawing, from: u64) {
+    let (_, notes) = format_of(template, from);
+    for note in notes {
+        for part in &note.content.0 {
+            if let Part::Field { source: Source::Drawing, key, .. } = part
+                && let Some(name) = key.strip_prefix("properties.")
+                && let Some(value) = template.properties.get(name)
+                && d.properties.get(name).is_none()
+            {
+                let _ = Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, name, value.clone());
+            }
+        }
+    }
 }
 
 /// Gives sheet `on` of `d` the format of sheet `from` of `template`, with ids of its own, in place of
@@ -336,28 +385,54 @@ fn replace_format(d: &mut Drawing, on: u64, template: &Drawing, from: u64, id_so
     gone.fills.sort_unstable();
     // Ids are taken from before the old ones go, so none of those is given again.
     let mut taken: BTreeSet<u64> = d.object_ids().collect();
-    d.remove_objects(&gone);
+    // Taken out one list at a time, not with `remove_objects`: that drops the images nothing shows,
+    // and a logo the template brought shows only once its sheet's new block is set (`apply`).
+    d.sketches.retain(|s| gone.sketches.binary_search(&s.id).is_err());
+    d.notes.retain(|n| gone.notes.binary_search(&n.id).is_err());
+    d.fills.retain(|fill| gone.fills.binary_search(&fill.id).is_err());
     let mut fresh = || -> Result<u64> {
         let id = id_source.next(&taken)?;
         taken.insert(id);
         Ok(id)
     };
     let (sketches, notes) = format_of(template, from);
+    // Each hatch pattern comes once, however many fills use it, and not at all when the drawing has
+    // one just like it: patterns are the drawing's, so applying again adds none.
+    let mut patterns: BTreeMap<u64, u64> = BTreeMap::new();
     for sketch in sketches {
-        d.sketches.push(Arc::new(SheetSketch { id: fresh()?, owner: Owner::Sheet(on), ..sketch.clone() }));
+        let id = fresh()?;
+        d.sketches.push(Arc::new(SheetSketch { id, owner: Owner::Sheet(on), ..sketch.clone() }));
+        // The fills on it come along, on the copy, each with an id of its own.
+        for fill in template.fills.iter().filter(|fill| fill.sketch == sketch.id) {
+            let mut paint = fill.paint.clone();
+            if let FillPaint::Hatch { pattern, .. } = &mut paint {
+                let copied = match patterns.get(pattern) {
+                    Some(copied) => *copied,
+                    None => {
+                        let snapshot = template
+                            .patterns
+                            .iter()
+                            .find(|p| p.id == *pattern)
+                            .ok_or_else(|| DocError::Invalid(format!("the template has no pattern {}", ids::encode(*pattern))))?;
+                        let copied = match d.patterns.iter().find(|p| p.pattern == snapshot.pattern) {
+                            Some(same) => same.id,
+                            None => {
+                                let id = fresh()?;
+                                d.patterns.push(Arc::new(PatternSnapshot { id, ..(**snapshot).clone() }));
+                                id
+                            }
+                        };
+                        patterns.insert(*pattern, copied);
+                        copied
+                    }
+                };
+                *pattern = copied;
+            }
+            d.fills.push(Arc::new(SketchFill { id: fresh()?, sketch: id, paint, ..(**fill).clone() }));
+        }
     }
     let mut added = Vec::with_capacity(notes.len());
     for note in notes {
-        for part in &note.content.0 {
-            if let Part::Field { source: Source::Drawing, key, .. } = part
-                && let Some(name) = key.strip_prefix("properties.")
-                && let Some(value) = template.properties.get(name)
-                && d.properties.get(name).is_none()
-            {
-                // One the drawing can't take is left out: its note shows none, and the template still applies.
-                let _ = Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, name, value.clone());
-            }
-        }
         added.push(Arc::new(Note { id: fresh()?, anchor: Anchor::Sheet(on), ..note.clone() }));
     }
     d.notes.add(added);

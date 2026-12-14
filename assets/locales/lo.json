@@ -4034,8 +4034,6 @@
   "ui.copy": "ສຳເນົາ",
   "ui.corner": "ມຸມ",
   "ui.corners": "ບັນດາມຸມ",
-  "ui.cosmetic_thread_markings": "ເສັ້ນໝາຍກ້ຽວຫຼອກ",
-  "ui.cosmetic_thread_markings_help": "ສະແດງສັນຍະລັກກ້ຽວເທິງຜິວຮູບທໍ່ກົມ. ປ່ຽນພຽງແຕ່ການສະແດງຜົນເທົ່ານັ້ນ, ບໍ່ມີຜົນຕໍ່ໂມເດວຕົວຈິງ ຫຼື ໄຟລ໌ສົ່ງອອກ.",
   "ui.counterbore": "ຮູເຈາະຜາຍບ່າສາກ",
   "ui.countersink": "ຮູເຈາະຜາຍບ່າຈວຍ",
   "ui.create": "ສ້າງ",

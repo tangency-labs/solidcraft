@@ -373,7 +373,8 @@ pub(crate) struct PartialMergeError<O> {
     pub(crate) merged: Box<MergedTopology<O>>,
 }
 
-fn contained_mid(c: PointClassType) -> bool {
+/// A point class inside an object of the classification (an edge, a face or a region).
+pub(super) fn contained_mid(c: PointClassType) -> bool {
     matches!(
         c,
         PointClassType::Edge | PointClassType::Face | PointClassType::Region

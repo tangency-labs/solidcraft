@@ -1186,6 +1186,7 @@ fn near_whole_overlap_with_protruding_stem_is_measured_not_refused() {
     assert_eq!(super::unchecked_overlap_invalid(&shared_mass, stem_cube, cover), None);
 }
 
+#[cfg(feature = "solidcore")]
 /// A small body with a large tolerance (box diagonal under `1e4 * tol`) must never be silently
 /// accepted when a whole-body overlap is claimed: when a tolerance-sized step still finds material
 /// points, a false whole-body claim against a pocketed housing is refused; when the body is
@@ -1356,11 +1357,13 @@ fn turned_plates(cols: usize, rows: usize) -> Session {
     Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
 }
 
+#[cfg(feature = "solidcore")]
 /// The bodies of the scene that keep a kernel form.
 fn holding_forms(s: &Session) -> Vec<String> {
     s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
 /// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
 /// the forms again.
@@ -1399,6 +1402,7 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+#[cfg(feature = "solidcore")]
 /// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
 /// is over every form is let go, then made again on this thread, and the resident memory that
 /// takes is read (indicative: the allocator does not hand freed memory back, so the release
