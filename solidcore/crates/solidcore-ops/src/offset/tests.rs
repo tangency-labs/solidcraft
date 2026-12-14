@@ -4000,51 +4000,75 @@ fn transform_face_translates_a_bore_without_resizing_it() {
 /// segment past x = 0, 25 acos(d / 5) - d h.
 ///
 /// The bored block is the box's 6 faces, 12 edges and 8 vertices and the wall, its two rims
-/// and its seam with their two ends: [7, 15, 10]. The slot splits the side in two (one face
-/// more); on the top and on the bottom the side's edge is split at the crossing nearer each
-/// end and the rim runs between the crossings through the seam's end (two edges and two
-/// vertices more on each), and the two lines are edges (two more): [8, 21, 14].
+/// and its seam with their two ends: [7, 15, 10]. On the top and on the bottom the side's
+/// edge is split at the crossing nearer each end and the rim runs between the crossings
+/// through the seam's end (two edges and two vertices more on each), and the two lines are
+/// edges (two more): 21 edges, 14 vertices. The slot splits the side in two, and the wall,
+/// cut along both lines away from its seam, keeps the pieces either side of the seam, which
+/// joins them as an edge of two faces: two faces more, every face a disc, so that
+/// V - E + F = 2 for the solid of genus 0 the slot leaves: [9, 21, 14].
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
     all_fixes();
-    for g in [2.0_f64, 0.01] {
-        let d = 5.0 - g;
-        let h = (25.0 - d * d).sqrt();
-        let drill = make_cylinder([30.0, 20.0, 0.0], 5.0, 25.0).unwrap();
-        let b = crate::boolean::boolean(
-            make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap(),
-            drill,
-            crate::BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(b.counts().unwrap(), [7, 15, 10]);
-        let o = order(&b);
-        let wall = through(&b, &o, [35.0, 20.0, 12.5]);
-        let delta = [d - 30.0, 0.0, 0.0];
-        transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
-            .unwrap_or_else(|e| panic!("g {g}: {e:?}"));
-        let disc = 25.0 * PI - (25.0 * det::acos(d / 5.0) - d * h);
-        let want = 60.0 * 40.0 * 25.0 - 25.0 * disc;
-        let got = volume(&b);
-        assert!(rel(got, want) < 1e-9, "g {g}: {got} vs {want}");
-        assert_eq!(b.counts().unwrap(), [8, 21, 14], "g {g}");
-        for (point, wanted) in [
-            // in the slot, just inside the side, and on the bore's axis
-            ([1e-3, 20.0, 12.5], crate::PointClass::Outside),
-            ([d, 20.0, 12.5], crate::PointClass::Outside),
-            // beside the slot, just inside the side, and past the bore
-            ([1e-3, 20.0 + h + 0.5, 12.5], crate::PointClass::Inside),
-            ([d + 6.0, 20.0, 12.5], crate::PointClass::Inside),
-        ] {
-            assert_eq!(b.classify_point(point).unwrap(), wanted, "g {g}: {point:?}");
+    // at the origin, and turned 30 degrees about z and moved far off it (the corpus's poses)
+    for (turn, far) in [(0.0, [0.0; 3]), (PI / 6.0, [1000.0, -700.0, 300.0])] {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        let turned = |[x, y, z]: [f64; 3]| [c * x - s * y, s * x + c * y, z];
+        let placed = |p: [f64; 3]| {
+            let [x, y, z] = turned(p);
+            [x + far[0], y + far[1], z + far[2]]
+        };
+        for g in [2.0_f64, 0.01] {
+            let d = 5.0 - g;
+            let h = (25.0 - d * d).sqrt();
+            let drill = make_cylinder([30.0, 20.0, 0.0], 5.0, 25.0).unwrap();
+            let b = crate::boolean::boolean(
+                make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap(),
+                drill,
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+            b.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [far[0], far[1], far[2], 1.0],
+            ])
+            .unwrap();
+            let o = order(&b);
+            let wall = through(&b, &o, placed([35.0, 20.0, 12.5]));
+            let delta = turned([d - 30.0, 0.0, 0.0]);
+            transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                .unwrap_or_else(|e| panic!("turn {turn} g {g}: {e:?}"));
+            let disc = 25.0 * PI - (25.0 * det::acos(d / 5.0) - d * h);
+            let want = 60.0 * 40.0 * 25.0 - 25.0 * disc;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "turn {turn} g {g}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), [9, 21, 14], "turn {turn} g {g}");
+            for (point, wanted) in [
+                // in the slot, just inside the side, and on the bore's axis
+                ([1e-3, 20.0, 12.5], crate::PointClass::Outside),
+                ([d, 20.0, 12.5], crate::PointClass::Outside),
+                // beside the slot, just inside the side, and past the bore
+                ([1e-3, 20.0 + h + 0.5, 12.5], crate::PointClass::Inside),
+                ([d + 6.0, 20.0, 12.5], crate::PointClass::Inside),
+            ] {
+                let point = placed(point);
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "turn {turn} g {g}: {point:?}"
+                );
+            }
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "turn {turn} g {g}: {}", report.text);
+            b.to_record().unwrap();
         }
-        assert!(b.is_manifold_solid().unwrap());
-        b.check_solid().unwrap();
-        let report = b.check(crate::CheckLevel::All).unwrap();
-        assert_eq!(report.failures, 0, "g {g}: {}", report.text);
-        b.to_record().unwrap();
     }
 }
 
