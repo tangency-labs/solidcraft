@@ -8045,6 +8045,76 @@ mod drafts {
         assert_eq!(b.counts().unwrap()[0], 6);
     }
 
+    /// #32349: a 60 x 40 x 25 block hollowed to walls 3 thick with its top open, then its four
+    /// sides drafted about the bottom, leaning in by `s = (t - w) / c` per unit of height, so
+    /// that at the top they reach `w` short of the inner walls: `w` 0, the walls end in knife
+    /// edges at the top; -0.0001 and -0.01, just past them; -3 (scale 1), from half way down.
+    /// The issue's rows: scales 0.01, 1 and 1000, at the origin and moved to (100000, -200000,
+    /// 50000). The tops of the walls go, and the drafted sides cut the inner walls from the
+    /// height `z* = t / s` up: the block drafted whole, less the cavity where it lies inside it.
+    /// With the section `A(z) = (a - 2 s z)(b - 2 s z)` and `F(p, q)` its integral from `p` to
+    /// `q`, `V = F(0, c) - (a - 2t)(b - 2t)(z* - t) - F(z*, c)`. The draft refused them all: the
+    /// walls as meeting along a line, the top of the walls turned inside out, or the drafted
+    /// face as cutting through the inner wall. Moved far, a coordinate rounds by about
+    /// 1e5 x 2^-52 = 2.2e-11, which over the small block's 1.3 mm2 of faces is 3e-11 mm3, 2.4e-9
+    /// of its volume: the bound is 1e-8 there and 1e-9 elsewhere.
+    #[test]
+    fn a_shelled_blocks_sides_drafted_past_its_walls_cut_them_down() {
+        all_fixes();
+        // (scale, w, atan s): each angle the double nearest atan((t - w) / c)
+        let rows = [
+            (0.01, 0.0, 0.119_428_926_018_338_45),
+            (0.01, -0.0001, 0.119_823_229_106_589_41),
+            (0.01, -0.01, 0.158_655_262_186_401_4),
+            (1.0, 0.0, 0.119_428_926_018_338_45),
+            (1.0, -0.0001, 0.119_432_869_234_138_18),
+            (1.0, -0.01, 0.119_823_229_106_589_41),
+            (1.0, -3.0, 0.235_544_980_720_863_33),
+            (1000.0, 0.0, 0.119_428_926_018_338_45),
+            (1000.0, -0.0001, 0.119_428_929_961_556_13),
+            (1000.0, -0.01, 0.119_429_320_340_086_37),
+        ];
+        for (k, w, angle) in rows {
+            for at in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+                let (a, b, c, t) = (60.0 * k, 40.0 * k, 25.0 * k, 3.0 * k);
+                let s = (t - w) / c;
+                let section = |p: f64, q: f64| {
+                    a * b * (q - p) - (a + b) * s * (q * q - p * p)
+                        + 4.0 / 3.0 * s * s * (q * q * q - p * p * p)
+                };
+                let body = make_box(at, [a, b, c]).unwrap();
+                let o = order(&body);
+                let top = at[2] + c;
+                let open = face(&body, &o, |bx| {
+                    (bx.min().z - top).abs() < 1e-6 && (bx.max().z - top).abs() < 1e-6
+                });
+                crate::offset::shell(&body, &o, &[open], -t).unwrap();
+                let o = order(&body);
+                let sides = [
+                    side(&body, &o, 0, at[0]),
+                    side(&body, &o, 0, at[0] + a),
+                    side(&body, &o, 1, at[1]),
+                    side(&body, &o, 1, at[1] + b),
+                ];
+                let row = format!("scale {k}, w {w}, at {at:?}");
+                draft(&body, &o, &sides, at, Z, Z, angle)
+                    .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                let report = body.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{row}: {}", report.text);
+                assert!(body.is_manifold_solid().unwrap(), "{row}");
+                let z = (t / s).min(c);
+                let want =
+                    section(0.0, c) - (a - 2.0 * t) * (b - 2.0 * t) * (z - t) - section(z, c);
+                let got = volume(&body);
+                let bound = if at[0] == 0.0 { 1e-9 } else { 1e-8 };
+                assert!(
+                    (got - want).abs() <= bound * want,
+                    "{row}: volume {got:.13}, want {want:.13}"
+                );
+            }
+        }
+    }
+
     /// #26520: an 80 x 50 x 8 block, with and without a boss r 9, 5 high, joined on its top,
     /// away from the walls; the front (y = 0) drafted 5 degrees about the bottom, leaning in:
     /// a wedge of a h^2 tan(5 degrees) / 2 comes off and the boss stays. The top is extended
