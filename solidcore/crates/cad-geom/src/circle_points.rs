@@ -1,7 +1,8 @@
 //! Points on one circle in the plane, and lines straight out from a circle's centre: the
 //! plain-number steps a drawing's pitch circle (a centre line circle through hole centres, with a
 //! radial centre line through each hole) is built from. The circle through three points is the
-//! kernel's (`three_point_circle`); these choose the three and check the rest against it.
+//! kernel's (`three_point_circle`); these choose the three and check the rest against it. A
+//! centre mark's arm or a centre line's end, dragged along its own line, is moved here too.
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -66,6 +67,25 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     let unit = out * (1.0 / len);
     let reach = unit * half;
     Some(([at - reach, at + reach], unit.angle()))
+}
+
+/// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
+/// `end`, along the stroke's own way: a move across the stroke takes it nowhere, one back towards
+/// `from` is negative. With [`moved_along`], a centre mark's arm or a centre line's end dragged on
+/// a drawing sheet. `None` when the stroke has no length or a value isn't finite.
+#[must_use]
+pub fn along(from: Vec2, end: Vec2, by: Vec2) -> Option<f64> {
+    let way = (end - from).normalized()?;
+    by.is_finite().then(|| by.dot(way))
+}
+
+/// The end of the straight stroke from `from` out through `end`, moved `by` along the stroke's own
+/// way (back towards `from` when negative). `None` when the stroke has no length or a value isn't
+/// finite.
+#[must_use]
+pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
+    let way = (end - from).normalized()?;
+    by.is_finite().then(|| end + way * by)
 }
 
 #[cfg(test)]
@@ -212,6 +232,36 @@ mod tests {
             assert_eq!(radial_through(centre, Vec2::new(bad, 0.0), 1.0), None);
             assert_eq!(radial_through(Vec2::new(bad, 0.0), Vec2::ZERO, 1.0), None);
             assert_eq!(radial_through(centre, Vec2::ZERO, bad), None);
+        }
+    }
+
+    /// A dragged end follows the pointer only along its own stroke: across it, nowhere; back
+    /// towards the far end, negative. It moves along the stroke by what it is given. A stroke
+    /// with no length, or a value that isn't finite, gives neither.
+    #[test]
+    fn an_end_moves_only_along_its_own_stroke() {
+        // A stroke 5 long, its way (0.6, 0.8).
+        let (from, end) = (Vec2::new(1.0, 1.0), Vec2::new(4.0, 5.0));
+        assert!((along(from, end, Vec2::new(3.0, 4.0)).unwrap() - 5.0).abs() < 1e-12);
+        assert!(
+            along(from, end, Vec2::new(4.0, -3.0)).unwrap().abs() < 1e-12,
+            "across"
+        );
+        assert!(
+            (along(from, end, Vec2::new(-0.6, -0.8)).unwrap() + 1.0).abs() < 1e-12,
+            "back"
+        );
+        let moved = moved_along(from, end, 10.0).unwrap();
+        assert!(moved.dist(Vec2::new(10.0, 13.0)) < 1e-12, "{moved:?}");
+        let back = moved_along(from, end, -5.0).unwrap();
+        assert!(back.dist(from) < 1e-12, "{back:?}");
+        assert_eq!(along(from, from, Vec2::new(1.0, 0.0)), None);
+        assert_eq!(moved_along(from, from, 1.0), None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(along(from, end, Vec2::new(bad, 0.0)), None);
+            assert_eq!(along(Vec2::new(bad, 0.0), end, Vec2::ZERO), None);
+            assert_eq!(moved_along(from, end, bad), None);
+            assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
     }
 }

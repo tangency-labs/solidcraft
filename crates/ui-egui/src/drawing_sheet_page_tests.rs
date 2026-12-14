@@ -6517,3 +6517,89 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
 }
+
+/// Cam (#32422): "drag the ends of the centerline marks to extend the lines to where we want". A
+/// selected centre mark has a grip on each arm's end. A real drag of the +x grip 8 mm out lengthens
+/// that arm alone, in one undo step, and a drag back past the centre stops the arm at the rim. A
+/// Shift-drag sets every arm to the dragged length, saving no ends of their own. A centre line's end
+/// drags the same way.
+#[test]
+fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
+    let (mut h, front) = holed_plate_dimensioning();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_dimension(&h.app), "the Dimension tool is put away");
+    // The 12 mm hole at the plate's middle: on paper (1:2) a circle of radius 3 about (140, 180).
+    let mark = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap()["mark"].clone();
+    // The plate's bottom edge, on paper from (115, 175) to (165, 175).
+    let line =
+        h.app.run("drawing.center_line.add", json!({"view": front, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0})).unwrap()["line"].clone();
+    let decode = |id: &Value| solidcraft_engine::doc::ids::decode(id.as_str().unwrap()).unwrap();
+    let (mark_id, line_id) = (decode(&mark), decode(&line));
+    settle(&mut h);
+    let on_screen = |h: &Harness, p: Vec2| {
+        let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+        let p = at.screen(p);
+        [p.x, p.y]
+    };
+    let mark_ends = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let mark = drawing.centre_mark(mark_id).unwrap();
+        (mark.overshoot_mm, mark.end_overshoot_mm)
+    };
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let end_at = |h: &mut Harness, id: u64, key: &str| {
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let state = view.centres.iter().find(|state| state.object == id).unwrap_or_else(|| panic!("{id} drawn with its ends: {:?}", view.centres));
+        state.ends.iter().find(|end| end.key == key).unwrap().end_mm
+    };
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+
+    let plus_x = end_at(&mut h, mark_id, "+x");
+    assert!((plus_x - Vec2::new(145.0, 180.0)).len() < 1e-6, "{plus_x:?}");
+
+    // A real click on the mark selects it, and its grips show.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 180.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, plus_x + Vec2::new(8.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    let own = own.expect("the +x arm has its own length");
+    assert!(shared == 2.0 && (own[0] - 10.0).abs() < 0.5 && own[1..] == [2.0; 3], "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(mark_ends(&h), (2.0, None), "undo puts the arm back");
+    settle(&mut h);
+
+    // Back past the centre: the arm stops at the rim.
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, Vec2::new(130.0, 180.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(mark_ends(&h), (2.0, Some([0.0, 2.0, 2.0, 2.0])), "past the centre the +x arm ends on the rim");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+
+    // Shift: every arm runs as far as the dragged one, and the record keeps one shared length.
+    let plus_y = end_at(&mut h, mark_id, "+y");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+y"}, on_screen(&h, plus_y + Vec2::new(0.0, 4.0))], "shift": true, "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    assert!(own.is_none() && (shared - 6.0).abs() < 0.5, "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    settle(&mut h);
+
+    // A centre line's end: selected by a click on the line, its b end dragged 5 mm on.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 175.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![line_id], "a click selects the line");
+    let b = end_at(&mut h, line_id, "b");
+    assert!((b - Vec2::new(167.0, 175.0)).len() < 1e-6, "{b:?}");
+    h.step(&json!({"drag": [{"handle": "centre_end_b"}, on_screen(&h, b + Vec2::new(5.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let line = drawing.centre_line(line_id).unwrap();
+    let own = line.end_overshoot_mm.expect("b has its own length");
+    assert!(line.overshoot_mm == 2.0 && own[0] == 2.0 && (own[1] - 7.0).abs() < 0.5, "{line:?}");
+}
