@@ -692,6 +692,12 @@ fn folder_row_id(group: u64) -> egui::Id {
 /// The width a names row keeps for its eye.
 const EYE_COLUMN: f32 = 20.0;
 
+/// What the eye takes from a row's end: its column, and the room the scroll bar is drawn over.
+fn eye_room(ui: &egui::Ui) -> f32 {
+    let scroll = ui.spacing().scroll;
+    EYE_COLUMN + scroll.bar_width + scroll.bar_inner_margin
+}
+
 /// What the eye of a row standing for `features` shows and hides, as `browser.visibility` items,
 /// and whether any of it is shown: a sketch's lines, a construction feature itself, and the
 /// bodies any other feature made, as in the Browser. `None`: nothing to show or hide.
@@ -703,7 +709,8 @@ fn eye_items(app: &SolveApp, features: &[u64]) -> Option<(Vec<serde_json::Value>
             items.push(serde_json::json!(feature.id));
         } else if feature.kind.is_construction() {
             visible |= !app.session.visibility.hidden_origin.contains(&feature.name);
-            items.push(serde_json::json!(feature.name));
+            // By id: a body may share its name (#7206).
+            items.push(serde_json::json!(feature.id));
         } else {
             makers.push(feature.id);
         }
@@ -718,7 +725,8 @@ fn eye_items(app: &SolveApp, features: &[u64]) -> Option<(Vec<serde_json::Value>
 /// The eye at the right of a names row. A click shows or hides all its items in one undo step.
 fn row_eye(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect, key: &str, items: Vec<serde_json::Value>, visible: bool) {
     let t = Tokens::get();
-    let rect = Rect::from_min_max(pos2(row.right() - EYE_COLUMN, row.top()), row.max);
+    let left = row.right() - eye_room(ui);
+    let rect = Rect::from_min_max(pos2(left, row.top()), pos2(left + EYE_COLUMN, row.bottom()));
     let response = ui.interact(rect, ui.scope_id().with(("history_eye", key)), Sense::click());
     let side = t.space_12 + t.space_3;
     let at = Rect::from_center_size(rect.center(), vec2(side, side));
@@ -783,7 +791,7 @@ fn vertical_group_row(
         painter.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
     }
     let eye = (names && app.preferences.timeline_row_eyes && ui.is_rect_visible(rect)).then(|| eye_items(app, contents)).flatten();
-    let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
+    let trailing = if eye.is_some() { eye_room(ui) } else { 0.0 };
     // Folded, it carries the worst mark of its features, as a feature chip marks its own (#8592).
     let (status, tip) = if open {
         (None, None)
@@ -1278,7 +1286,7 @@ fn feature_row_body(
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     // A reference row points at a sketch that has its own row, and its eye, elsewhere.
     let eye = (names && app.preferences.timeline_row_eyes && !reference).then(|| eye_items(app, &[id])).flatten();
-    let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
+    let trailing = if eye.is_some() { eye_room(ui) } else { 0.0 };
     let display_name = crate::i18n::tr_name(name);
     // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
     let display_name = matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.marked(id, &display_name)).flatten().unwrap_or(display_name);
@@ -1497,9 +1505,45 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.visibility.hidden_bodies.is_empty(), "in one undo step");
 
+        // A plane sharing a body's name hides the plane, not the body.
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Block"})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"eye:timeline:Block"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.visibility.hidden_origin.iter().any(|n| n == "Block"), "the plane is hidden");
+        assert!(h.app.session.visibility.hidden_bodies.is_empty());
+
         h.call("ui.prefs", json!({"timeline_row_eyes": false}));
         h.frames(3);
         assert!(h.step(&json!({"click":{"handle":"eye:timeline:First"}})).is_err(), "the preference takes the eyes away");
+    }
+
+    #[test]
+    fn a_history_eye_takes_its_click_from_the_scroll_bar() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":900}));
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for i in 0..40 {
+            h.app.run("sketch.create", json!({"plane":"XY", "name":format!("Sketch{i}")})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.settle();
+        let card = crate::scenario::rect_of("history:vertical").unwrap();
+        let shown: Vec<usize> =
+            (0..40).filter(|i| crate::scenario::rect_of(&format!("history:feature:Sketch{i}")).is_some_and(|r| card.contains_rect(r))).collect();
+        assert!(!shown.is_empty() && shown.len() < 40, "the rows overflow the card: {shown:?}");
+        let name = format!("Sketch{}", shown[shown.len() / 2]);
+        let row = crate::scenario::rect_of(&format!("history:feature:{name}")).unwrap();
+        let eye = handle_at(&format!("eye:timeline:{name}")).unwrap();
+        let bar = h.ctx.global_style().spacing.scroll.bar_width;
+        assert!(eye.x + 10.0 <= row.right() - bar, "the eye at {} is left of the bar along {}", eye.x, row.right());
+        // The bar widens under the pointer before the click.
+        h.step(&json!({"move":[row.right() - 3.0, eye.y]})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click":[eye.x + 9.0, eye.y]})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.visibility.hidden_sketches.len(), 1, "the eye hides its sketch");
+        assert_eq!(crate::scenario::rect_of(&format!("history:feature:{name}")), Some(row), "the list did not scroll");
     }
 
     /// Show origin and bodies at the top (#6490): off by default; on, the vertical history starts
