@@ -1075,6 +1075,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
     ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
+        table.reveal_below(redesign::bar_cover(ui));
         redesign::bulk(app, ui, d, all);
         table.headers_resizable(ui, column_state, |ui, index| {
             if cols.get(index) != Some(&NAME) {
@@ -1137,7 +1138,7 @@ fn band_at(
     let open = d.bands.entry(salt.to_owned()).or_insert(!salt.starts_with("model:") || !d.filter.is_empty());
     let response = table.group(ui, salt, &format!("{}{label}", INDENT.repeat(depth)), rows.len(), open);
     if salt.starts_with("model:") && d.redesign.reveal_group && d.redesign.selected_group.as_deref() == salt.strip_prefix("model:") {
-        table.reveal_row(redesign::clear_of_bar(ui, response.rect));
+        table.reveal_row(response.rect);
         d.redesign.reveal_group = false;
     }
     let section = match salt {
@@ -1786,7 +1787,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         }
     }
     if reveal {
-        table.reveal_row(redesign::clear_of_bar(ui, draft_rect));
+        table.reveal_row(draft_rect);
     }
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     let blank = d.new_expr.trim().is_empty();
@@ -2422,6 +2423,33 @@ mod tests {
         h.call("ui.text", json!({"text":"size_29"}));
         h.frames(6);
         assert_eq!(h.app.params.as_ref().unwrap().filter, "size_29");
+    }
+
+    /// #28574: moving up with the keyboard leaves the focused row clear of the pinned bar.
+    #[test]
+    fn params_keyboard_moves_up_without_hiding_under_the_pinned_bar() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index:02}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        let cell = |index: usize| crate::scenario::rect_of(&format!("dialog:table:parameters:user:size_{index:02}:cell:Value"));
+        let last = cell(29).expect("the last row shows").center();
+        h.step(&json!({"click":[last.x, last.y]})).unwrap();
+        h.frames(3);
+        let start = crate::scenario::count_of("dialog:body:scroll_y").unwrap();
+        for index in (5..29).rev() {
+            h.call("ui.key", json!({"key":"ArrowUp"}));
+            h.frames(20);
+            let bar = crate::scenario::rect_of("dialog:Filter").unwrap();
+            let row = cell(index).expect("the focused row is drawn");
+            assert!(row.top() >= bar.bottom() - 0.5, "size_{index:02}: {row:?} under {bar:?}");
+        }
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() < start, "the list scrolled");
     }
 
     #[test]

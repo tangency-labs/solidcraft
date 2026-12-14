@@ -243,12 +243,9 @@ fn bar_id() -> egui::Id {
     egui::Id::unique("params_pinned_bar")
 }
 
-/// `rect` with the room the pinned bar covers added above it, so that scrolling to a row does not
-/// leave it under the bar.
-pub(super) fn clear_of_bar(ui: &egui::Ui, mut rect: egui::Rect) -> egui::Rect {
-    let (_, covered) = ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default();
-    rect.min.y -= covered;
-    rect
+/// How much of the top of the body the pinned bar covers.
+pub(super) fn bar_cover(ui: &egui::Ui) -> f32 {
+    ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default().1
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
