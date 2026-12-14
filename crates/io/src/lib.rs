@@ -19,6 +19,7 @@ mod design;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;
+mod dxf3d;
 mod dxf_out;
 mod e57;
 mod excellon;
@@ -32,7 +33,6 @@ pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
-pub use design::DesignPreview;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
@@ -101,6 +101,7 @@ pub use design::write_drawing_container;
 pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
+pub use design::{DesignPreview, PreviewInstance};
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
 pub use glb::MAX_GLB_BYTES;
@@ -218,6 +219,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
+pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -887,7 +889,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -941,7 +943,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
 pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
     let _span = solidcraft_profile::span("import", "native_records_import_feature");
     let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }
@@ -1238,11 +1240,21 @@ impl MeshQuality {
 pub struct MeshOptions {
     pub quality: MeshQuality,
     pub planar: solidcraft_kernel::PlanarFaces,
+    /// How the curved faces are meshed: shaped, or to the chord alone (#25950).
+    pub curved: solidcraft_kernel::CurvedFaces,
+}
+
+impl MeshOptions {
+    /// How the mesh meshes each kind of face.
+    #[must_use]
+    pub fn faces(&self) -> solidcraft_kernel::FaceModes {
+        solidcraft_kernel::FaceModes { planar: self.planar, curved: self.curved }
+    }
 }
 
 impl From<MeshQuality> for MeshOptions {
     fn from(quality: MeshQuality) -> Self {
-        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default() }
+        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default(), curved: solidcraft_kernel::CurvedFaces::default() }
     }
 }
 
@@ -1274,7 +1286,7 @@ pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOpt
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
 fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
     let spec = options.quality.spec(size);
-    let (mesh, stats) = b.export_mesh_with(&spec, options.planar)?;
+    let (mesh, stats) = b.export_mesh_with(&spec, options.faces())?;
     Ok((mesh, mesh_notes(&stats, &spec)))
 }
 
@@ -1291,12 +1303,13 @@ fn mesh_notes(stats: &solidcraft_kernel::PlanStats, spec: &solidcraft_kernel::Me
             u.limits.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
         };
         // A bound can stop the shaping (too many points, a side kept whole) after every
-        // triangle already keeps the angle: that face is not short of it.
+        // triangle already keeps the angle: that face is not short of it, and the line says so
+        // first, as information (#31760).
         notes.push(if u.smallest_angle < spec.min_angle {
             format!("face {}: smallest angle {:.2}°, short of the {}° asked (stopped by: {limits})", u.face, u.smallest_angle, spec.min_angle)
         } else {
             format!(
-                "face {}: its shaping stopped at a bound ({limits}) with the {}° asked reached (smallest angle {:.2}°)",
+                "face {}: reaches the {}° asked (smallest angle {:.2}°); its shaping stopped at a bound ({limits}), for information only",
                 u.face, spec.min_angle, u.smallest_angle
             )
         });
@@ -2118,7 +2131,7 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.planar, rel).map_err(named)?,
+        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
@@ -2138,7 +2151,7 @@ type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, s
 /// placements asking for the mesh wait for that one mesh rather than make it too.
 struct PartMesh {
     original: solidcraft_kernel::Body,
-    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, bool), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
+    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, solidcraft_kernel::FaceModes), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
 }
 
 /// Meshes a [`PartMesh`] keeps at most (the oldest goes first).
@@ -2149,16 +2162,17 @@ impl PartMesh {
         PartMesh { original, made: std::sync::Mutex::new(Vec::new()) }
     }
 
-    /// The part's mesh to `spec`, its flat faces as `planar` says
+    /// The part's mesh to `spec`, its faces as `faces` says
     /// ([`solidcraft_kernel::Body::export_mesh_with`]), made now or kept.
     fn mesh(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
     ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
-        let make = || self.original.export_mesh_with(spec, planar).map(std::sync::Arc::new);
+        let faces = faces.into();
+        let make = || self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new);
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
-        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), planar == solidcraft_kernel::PlanarFaces::Compact);
+        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), faces);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
             return Ok(m.clone());
         }
@@ -2175,10 +2189,10 @@ impl PartMesh {
     fn placed(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
         rel: &solidcraft_doc::Mat,
     ) -> Result<Option<(Mesh, Vec<String>)>> {
-        let made = self.mesh(spec, planar)?;
+        let made = self.mesh(spec, faces)?;
         Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
     }
 }
@@ -2458,10 +2472,14 @@ pub fn export_with_parts_as_noted(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh is refused there,
-    // not dropped without a word (#24520). Every other format either writes it or is refused below.
+    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh or a chord-only
+    // curved one is refused there, not dropped without a word (#24520, #25950). Every other
+    // format either writes it or is refused below.
     if quality.planar == solidcraft_kernel::PlanarFaces::Compact && matches!(format, Format::Step | Format::Iges) {
         return Err(IoError::Invalid("`flat_faces: compact` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
+    }
+    if quality.curved == solidcraft_kernel::CurvedFaces::Chord && matches!(format, Format::Step | Format::Iges) {
+        return Err(IoError::Invalid("`curved_faces: chord` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
     }
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
@@ -3929,7 +3947,8 @@ mod tests {
     }
 
     /// A face left short of the angle is said to be short of it; one whose shaping a bound stopped
-    /// after it reached the angle is said to have reached it. A mesh with nothing to report has no notes.
+    /// after it reached the angle is said to reach it, for information. A mesh with nothing to
+    /// report has no notes.
     #[test]
     fn notes_say_short_only_for_a_face_under_the_angle() {
         let spec = solidcraft_kernel::MeshSpec::chord(0.01);
@@ -3944,7 +3963,8 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("face 3: smallest angle 18.50°, short of the 25° asked"), "{}", notes[0]);
         assert!(!notes[1].contains("short"), "{}", notes[1]);
-        assert!(notes[1].contains("face 7") && notes[1].contains("reached") && notes[1].contains("27.25°"), "{}", notes[1]);
+        // #31760: it says first that the face reaches the angle, and that the line is information.
+        assert_eq!(notes[1], "face 7: reaches the 25° asked (smallest angle 27.25°); its shaping stopped at a bound (Rounds), for information only");
     }
 
     /// A closed mesh has no unsealed note; one missing a triangle (a hole) or with a fin on a side

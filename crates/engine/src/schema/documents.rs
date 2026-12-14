@@ -35,6 +35,11 @@ pub struct DocumentListResult {
     pub documents: Vec<OpenDocument>,
     /// The `document_id` of the design every other command acts on now.
     pub active_document_id: String,
+    /// The `document_id` of the design the window shows, when it is not the active one: the
+    /// caller's commands run in a background tab (an Assistant turn working behind the shown
+    /// tab). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_document_id: Option<String>,
     /// Whether the window's File / Start page covers the designs, so the active design is not on
     /// screen whatever the view commands do; `document.activate` with its id shows it (#24254).
     /// Always false on the command line and headless servers, which have no window.
@@ -62,6 +67,14 @@ pub struct DocumentActivateResult {
     pub name: String,
     /// The file it is saved in, or null while it has none.
     pub path: Option<String>,
+    /// True when the window did not bring the design to the front: the in-app Assistant, with
+    /// Follow tabs opened by the Assistant off, goes on with it in its background tab, where
+    /// commands that need the design on screen are refused. Left out when the design is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background`: why the design is not shown and what that means for the next commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
