@@ -478,33 +478,36 @@ impl<'a> ExactSketchCurves<'a> {
         }
     }
 
-    /// [`find`](Self::find), else the one sketch line a generated straight segment runs along
-    /// and overlaps: a profile a feature grew to overlap a flush face (its neighbours lengthened
-    /// past the sketch's corners) still names its sides by the lines they were drawn on. Two
+    /// [`find`](Self::find), else the one sketch line or arc a generated segment runs along and
+    /// overlaps: a profile a feature grew to overlap a flush face (its neighbours lengthened past
+    /// the sketch's corners) still names its sides by the curves they were drawn on. Two
     /// candidates stay ambiguous.
     pub(crate) fn find_along(&self, generated: &Seg2) -> Option<String> {
         if let Some(id) = self.find(generated) {
             return Some(id);
         }
-        let Seg2::Line { a: c, b: d } = *generated else { return None };
         let mut found: Option<Option<&str>> = None;
         for (id, linked, originals) in &self.segments {
             if *linked {
                 continue;
             }
-            let along = originals.iter().any(|original| {
-                let Seg2::Line { a, b } = *original else { return false };
-                let direction = b - a;
-                let scale = direction.len().max((d - c).len()).max(1.);
-                if direction.len() <= 1e-12
-                    || direction.cross(c - a).abs() > 1e-10 * scale * scale
-                    || direction.cross(d - a).abs() > 1e-10 * scale * scale
-                {
-                    return false;
-                }
-                let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
-                tc.min(td).max(0.) < tc.max(td).min(1.) - 1e-9
-            });
+            let along = match *generated {
+                Seg2::Line { a: c, b: d } => originals.iter().any(|original| {
+                    let Seg2::Line { a, b } = *original else { return false };
+                    let direction = b - a;
+                    let scale = direction.len().max((d - c).len()).max(1.);
+                    if direction.len() <= 1e-12
+                        || direction.cross(c - a).abs() > 1e-10 * scale * scale
+                        || direction.cross(d - a).abs() > 1e-10 * scale * scale
+                    {
+                        return false;
+                    }
+                    let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
+                    tc.min(td).max(0.) < tc.max(td).min(1.) - 1e-9
+                }),
+                Seg2::Arc { .. } => originals.iter().any(|original| arc_runs_along(original, generated)),
+                _ => false,
+            };
             if along {
                 found = Some(if found.is_some() { None } else { Some(*id) });
             }
@@ -531,7 +534,7 @@ impl ExactSketchCurves<'_> {
             return vec![id];
         }
         let runs_along = |original: &Seg2| {
-            if exact_segment_contains(original, generated) {
+            if exact_segment_contains(original, generated) || arc_runs_along(original, generated) {
                 return true;
             }
             let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*original, *generated) else { return false };
@@ -657,28 +660,81 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
                 && interval(*d)
         }
         (Seg2::Arc { center: a, radius: ar, start: os, sweep: ow }, Seg2::Arc { center: b, radius: br, start: gs, sweep: gw }) => {
-            let tau = std::f64::consts::TAU;
-            let tolerance = 1e-10;
-            let length = ow.abs();
-            let generated_length = gw.abs();
-            if a.dist(*b) > 1e-10 * ar.max(*br).max(1.)
-                || (ar - br).abs() > 1e-10 * ar.max(*br).max(1.)
-                || length > tau + tolerance
-                || generated_length > length + tolerance
+            if !(ar.is_finite()
+                && br.is_finite()
+                && *ar > 1e-12
+                && *br > 1e-12
+                && os.is_finite()
+                && ow.is_finite()
+                && gs.is_finite()
+                && gw.is_finite())
             {
                 return false;
             }
-            if length >= tau - tolerance {
-                return true;
+            let tau = std::f64::consts::TAU;
+            let r = ar.max(*br);
+            let scale = r.max(1.);
+            let arc_tol = (1e-6 / r).clamp(1e-10, 1e-4);
+            let length = ow.abs();
+            let generated_length = gw.abs();
+            if !(a.dist(*b) <= 1e-10 * scale && (ar - br).abs() <= 1e-10 * scale && length <= tau + arc_tol) {
+                return false;
+            }
+            if length >= tau - arc_tol {
+                return generated_length <= tau + 2. * arc_tol;
+            }
+            if generated_length > length + 2. * arc_tol {
+                return false;
             }
             let original_low = if *ow >= 0. { *os } else { os + ow };
             let generated_low = if *gw >= 0. { *gs } else { gs + gw };
             let offset = (generated_low - original_low).rem_euclid(tau);
-            let offset = if offset > tau - tolerance { 0. } else { offset };
-            offset + generated_length <= length + tolerance
+            let shift = if offset > tau - arc_tol { offset - tau } else { offset };
+            shift + generated_length <= length + arc_tol
         }
         _ => false,
     }
+}
+
+/// Whether two arcs lie on the same circle and overlap along a non-trivial angular span.
+fn arc_runs_along(original: &Seg2, generated: &Seg2) -> bool {
+    let (Seg2::Arc { center: a, radius: ar, start: os, sweep: ow }, Seg2::Arc { center: b, radius: br, start: gs, sweep: gw }) =
+        (*original, *generated)
+    else {
+        return false;
+    };
+    let tau = std::f64::consts::TAU;
+    let r = ar.max(br);
+    let scale = r.max(1.);
+    let length = ow.abs();
+    let generated_length = gw.abs();
+    if !(ar.is_finite()
+        && br.is_finite()
+        && ar > 1e-12
+        && br > 1e-12
+        && os.is_finite()
+        && ow.is_finite()
+        && gs.is_finite()
+        && gw.is_finite()
+        && length > 1e-12
+        && length <= tau + 1e-4
+        && generated_length > 1e-12
+        && generated_length <= tau + 1e-4
+        && a.dist(b) <= 1e-10 * scale
+        && (ar - br).abs() <= 1e-10 * scale)
+    {
+        return false;
+    }
+    if length >= tau - 1e-10 || generated_length >= tau - 1e-10 {
+        return true;
+    }
+    let original_low = if ow >= 0. { os } else { os + ow };
+    let generated_low = if gw >= 0. { gs } else { gs + gw };
+    let d = (generated_low - original_low).rem_euclid(tau);
+    let direct = (length.min(d + generated_length) - d).max(0.);
+    let wrapped = length.min(d + generated_length - tau).max(0.);
+    let min_overlap = (1e-9 / r).max(1e-9).min(length.min(generated_length) * 0.5);
+    direct + wrapped > min_overlap
 }
 
 impl Document {
@@ -1479,5 +1535,53 @@ mod tests {
         // output: the pick point (25, 0, 15) is about 40 units from this plane, not 5.
         let cert = doc.is_current_offset_face(body, idx, picked.origin);
         assert!(cert.is_none(), "non-offset face on same body must not get Lineage: {:?}", cert);
+    }
+
+    #[test]
+    fn arc_containment_handles_corner_closure_and_overlap() {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let center = Vec2::ZERO;
+        // Two half-circle arcs meeting end-to-end at (-3.5, 0), radius 3.5 mm (#32314).
+        let r = 3.5;
+        let a1 = sketch.add_arc(center, Vec2::new(r, 0.), Vec2::new(-r, 0.), [None; 3], Some("a1")).unwrap();
+        let _a2 = sketch.add_arc(center, Vec2::new(-r, 0.), Vec2::new(r, 0.), [None; 3], Some("a2")).unwrap();
+        let _small = sketch.add_arc(Vec2::new(20., 0.), Vec2::new(20.5, 0.), Vec2::new(19.5, 0.), [None; 3], Some("small")).unwrap();
+        let solved = solved(sketch);
+        let curves = ExactSketchCurves::new(&solved);
+
+        // Nudge matching sketch profile corner closure (start shifted -1.21e-10 rad on r = 3.5 mm)
+        // must still resolve uniquely to a1 without colliding with adjacent a2.
+        let nudged_a1 = Seg2::Arc { center, radius: r, start: -1.21e-10, sweep: std::f64::consts::PI + 1.21e-10 };
+        assert_eq!(curves.find(&nudged_a1).as_deref(), Some("a1"));
+        assert_eq!(curves.find_along(&nudged_a1).as_deref(), Some("a1"));
+        assert_eq!(curves.find_all_along(&nudged_a1), vec!["a1"]);
+
+        // Both ends slightly shifted outward within radius-scaled angular tolerance on a small arc.
+        let raw_small = solved.sketch.segs(2)[0];
+        let small_shift = 0.8 * (1e-6 / 0.5);
+        let nudged_small = Seg2::Arc { center: Vec2::new(20., 0.), radius: 0.5, start: -small_shift, sweep: std::f64::consts::PI + 2. * small_shift };
+        assert!(exact_segment_contains(&raw_small, &nudged_small));
+
+        // Macroscopic overhangs, invalid inputs, and wrong circles remain rejected.
+        let raw_a1 = solved.sketch.segs(a1)[0];
+        let overhang = Seg2::Arc { center, radius: r, start: 0., sweep: std::f64::consts::PI + 0.01 };
+        assert!(!exact_segment_contains(&raw_a1, &overhang));
+        assert!(!exact_segment_contains(&raw_a1, &Seg2::Arc { center, radius: 0., start: 0., sweep: 1. }));
+        assert!(!exact_segment_contains(&raw_a1, &Seg2::Arc { center, radius: r, start: 0., sweep: f64::NAN }));
+        assert!(!exact_segment_contains(&raw_a1, &Seg2::Arc { center: Vec2::new(0., 1.), radius: r, start: 0., sweep: 1. }));
+
+        // Adjacent arcs touching only at endpoints do not overlap; an arc extended past a single
+        // sketch arc matches via find_along / find_all_along; spanning two matching arcs is
+        // ambiguous for find_along and returns both for find_all_along.
+        assert!(!arc_runs_along(&raw_a1, &solved.sketch.segs(1)[0]));
+
+        let extended_small = Seg2::Arc { center: Vec2::new(20., 0.), radius: 0.5, start: -0.01, sweep: std::f64::consts::PI + 0.02 };
+        assert_eq!(curves.find(&extended_small), None);
+        assert_eq!(curves.find_along(&extended_small).as_deref(), Some("small"));
+        assert_eq!(curves.find_all_along(&extended_small), vec!["small"]);
+
+        let spans_both = Seg2::Arc { center, radius: r, start: 0.5, sweep: std::f64::consts::PI };
+        assert_eq!(curves.find_along(&spans_both), None);
+        assert_eq!(curves.find_all_along(&spans_both), vec!["a1", "a2"]);
     }
 }

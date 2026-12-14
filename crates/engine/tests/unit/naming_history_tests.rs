@@ -2689,3 +2689,111 @@ fn a_pushed_piece_of_a_split_face_takes_no_name_while_another_piece_has_the_face
     let moved = listed(&mut s, &body);
     assert_eq!(named_at(&moved, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{moved:?}");
 }
+
+/// #32314: changing two sheet parameters (`Width` and `Height`) in one `parameters.change`
+/// nudge-closes a keyhole arc corner by ~4e-10 mm in the sketch profile; `ExactSketchCurves`
+/// still matches that arc to its sketch curve so all hole walls keep exact history and the second
+/// flange sketch finds its attached face just as sequential `parameters.change` calls do.
+#[test]
+fn sketch_on_flange_survives_simultaneous_width_and_height_parameter_change() {
+    let build = || {
+        let mut s = crate::session();
+        let setup: Value = serde_json::from_str(
+            r#"[
+                {"command":"parameters.add","params":{"name":"Width","expression":"470 mm"}},
+                {"command":"parameters.add","params":{"name":"Height","expression":"1850 mm"}},
+                {"command":"sheet.manage_rules","params":{"name":"Sheet","thickness":"2 mm","bend_radius":"0.1 mm","unfold_method":"deduction","unfold_value":"3.325 mm","active":true,"bend_relief_shape":"rectangular","relief_width":"1 mm","relief_depth":"1 mm"}},
+                {"command":"sketch.create","params":{"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Sketch1"}},
+                {"command":"sketch.line","params":{"points":[[-317.002096436,156.263102725],[152.997903564,156.263102725]]}},
+                {"command":"sketch.line","params":{"points":[[-317.002096436,156.263102725],[-317.002096436,-1693.736897275]]}},
+                {"command":"sketch.line","params":{"points":[[-317.002096436,-1693.736897275],[152.997903564,-1693.736897275]]}},
+                {"command":"sketch.line","params":{"points":[[152.997903564,156.263102725],[152.997903564,-1693.736897275]]}},
+                {"command":"sketch.constraint.vertical","params":{"line":"l2"}},
+                {"command":"sketch.constraint.horizontal","params":{"line":"l1"}},
+                {"command":"sketch.constraint.vertical","params":{"line":"l4"}},
+                {"command":"sketch.constraint.horizontal","params":{"line":"l3"}},
+                {"command":"sketch.dimension","params":{"entities":["l1.start","l1.end"],"value":"Width","if_redundant":"driven","type":"horizontal"}},
+                {"command":"sketch.dimension","params":{"entities":["l1.end","l3.end"],"value":"Height","if_redundant":"driven","type":"vertical"}},
+                {"command":"sketch.constraint.fix","params":{"entity":"l1.end","fixed":true}},
+                {"command":"sketch.finish","params":{}},
+                {"command":"sheet.flange","params":{"sketch":"Sketch1","name":"Base-Flange1","flip":true}},
+                {"command":"sheet.flange","params":{"type":"edge","height":"23 mm","position":"inside","height_from":"outer","name":"Edge-Flange1","edges":[[152.997904,-768.736897,-2],[-317.002096,-768.736897,-2]]}},
+                {"command":"sketch.create","params":{"plane":{"face":[-315.002096,-768.736897,-12.55]},"name":"Sketch234"}},
+                {"command":"sketch.circle.center","params":{"center":[-322.677096436,-90.263102725],"diameter":7}},
+                {"command":"sketch.arc.three_point","params":{"start":[-323.175819295,-57.798817011],"through":[-322.677096436,-64.763102725],"end":[-322.178373577,-57.798817011]}},
+                {"command":"sketch.circle.center","params":{"center":[-322.677096436,1557.736897275],"diameter":7}},
+                {"command":"sketch.arc.three_point","params":{"start":[-323.175819295,1590.201182989],"through":[-322.677096436,1583.236897275],"end":[-322.178373577,1590.201182989]}},
+                {"command":"sketch.arc.three_point","params":{"start":[-322.178373577,1590.201182989],"through":[-322.677096436,1590.736897275],"end":[-323.175819295,1590.201182989]}},
+                {"command":"sketch.arc.three_point","params":{"start":[-322.178373577,-57.798817011],"through":[-322.677096436,-57.263102725],"end":[-323.175819295,-57.798817011]}},
+                {"command":"sketch.line","params":{"points":[[-322.677096436,-90.263102725],[-322.677096436,-61.263102725]],"construction":true}},
+                {"command":"sketch.line","params":{"points":[[-322.677096436,1557.736897275],[-322.677096436,1586.736897275]],"construction":true}},
+                {"command":"sketch.constraint.equal","params":{"a":"a1","b":"c1"}},
+                {"command":"sketch.constraint.equal","params":{"a":"a2","b":"c2"}},
+                {"command":"sketch.constraint.coincident","params":{"a":"a3.center","b":"a2"}},
+                {"command":"sketch.constraint.vertical","params":{"points":["a3.center","a2.center"]}},
+                {"command":"sketch.constraint.coincident","params":{"a":"a4.center","b":"a1"}},
+                {"command":"sketch.constraint.vertical","params":{"points":["a4.center","a1.center"]}},
+                {"command":"sketch.constraint.vertical","params":{"points":["c1.center","c2.center"]}},
+                {"command":"sketch.constraint.vertical","params":{"line":"l5"}},
+                {"command":"sketch.constraint.vertical","params":{"line":"l6"}},
+                {"command":"sketch.dimension","params":{"entities":["c1.center","a1.center"],"value":"29 mm","if_redundant":"driven","type":"vertical"}},
+                {"command":"sketch.dimension","params":{"entities":["c2.center","a2.center"],"value":"29 mm","if_redundant":"driven","type":"vertical"}},
+                {"command":"sketch.dimension","params":{"entities":["c1.center",{"edge":[-317.002096,156.263103,-10.05]}],"value":"66 mm","if_redundant":"driven"}},
+                {"command":"sketch.dimension","params":{"entities":["a2.center",{"edge":[-317.002096,-1693.736897,-10.05]}],"value":"107 mm","if_redundant":"driven"}},
+                {"command":"sketch.constraint.parallel","params":{"a":"l5","b":{"edge":[-315.002096,-666.809031,-23]}}},
+                {"command":"sketch.dimension","params":{"entities":["l5",{"edge":[-315.002096,-666.809031,-23]}],"value":"14 mm","if_redundant":"driven"}},
+                {"command":"sketch.dimension","params":{"entities":["c1"],"value":"7 mm","if_redundant":"driven","type":"diameter"}},
+                {"command":"sketch.dimension","params":{"entities":["c2"],"value":"7 mm","if_redundant":"driven","type":"diameter"}},
+                {"command":"sketch.dimension","params":{"entities":["a3"],"value":"0.5 mm","if_redundant":"driven","type":"radius"}},
+                {"command":"sketch.dimension","params":{"entities":["a4"],"value":"0.5 mm","if_redundant":"driven","type":"radius"}},
+                {"command":"sketch.finish","params":{}},
+                {"command":"solid.extrude","params":{"sketch":"Sketch234","operation":"cut","name":"Hinge Holes RHS","distance":2,"direction":"negative"}},
+                {"command":"sketch.create","params":{"plane":{"face":[-315.002096,-768.736897,-12.55]},"name":"Sketch236"}},
+                {"command":"sketch.circle.center","params":{"center":[-322.677096436,754.236897275],"diameter":7}},
+                {"command":"sketch.circle.center","params":{"center":[-322.677096436,783.236897275],"diameter":7}},
+                {"command":"sketch.line","params":{"points":[[-322.677096436,754.236897275],[-322.677096436,783.236897275]],"construction":true}},
+                {"command":"sketch.point","params":{"point":[-322.677096436,768.736897275]}},
+                {"command":"sketch.point","params":{"point":[-336.677096436,768.736897275]}},
+                {"command":"sketch.constraint.equal","params":{"a":"c2","b":"c1"}},
+                {"command":"sketch.constraint.midpoint","params":{"point":"p21","line":"l5"}},
+                {"command":"sketch.constraint.midpoint","params":{"point":"p22","line":{"edge":[-317.002096,-768.736897,-23]}}},
+                {"command":"sketch.constraint.horizontal","params":{"points":["p22","p21"]}},
+                {"command":"sketch.constraint.vertical","params":{"line":"l5"}},
+                {"command":"sketch.dimension","params":{"entities":["c1.center","c2.center"],"value":"29 mm","if_redundant":"driven","type":"vertical"}},
+                {"command":"sketch.constraint.parallel","params":{"a":"l5","b":{"edge":[-315.002096,-666.809031,-23]}}},
+                {"command":"sketch.dimension","params":{"entities":["l5",{"edge":[-315.002096,-666.809031,-23]}],"value":"14 mm","if_redundant":"driven"}},
+                {"command":"sketch.dimension","params":{"entities":["c1"],"value":"7 mm","if_redundant":"driven","type":"diameter"}},
+                {"command":"sketch.finish","params":{}},
+                {"command":"solid.extrude","params":{"sketch":"Sketch236","operation":"cut","name":"Hinge Holes RHS Mid","distance":2,"direction":"negative"}}
+            ]"#,
+        )
+        .unwrap();
+        for step in setup.as_array().unwrap() {
+            run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+        }
+        s
+    };
+
+    let vol = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+
+    let mut together = build();
+    let changed = run(&mut together, "parameters.change", json!({"changes": {"Width": "677.3333333333334 mm", "Height": "1648 mm"}}));
+    assert_eq!(changed["errors"], json!([]), "{changed}");
+
+    let faces = names(&together, "Body1");
+    assert!(!faces.is_empty());
+    assert!(faces.iter().all(|(_, exact)| *exact), "unverified faces after simultaneous parameter change: {faces:?}");
+    let flange_inner_count = faces.iter().filter(|(name, _)| name == "F3:top:F2:side:l2").count();
+    assert_eq!(flange_inner_count, 1, "expected exact unsplit inner flange face name: {faces:?}");
+    assert!(faces.iter().any(|(name, _)| name.starts_with("F5:side:a2")), "{faces:?}");
+
+    let mut sequential = build();
+    let w = run(&mut sequential, "parameters.change", json!({"changes": {"Width": "677.3333333333334 mm"}}));
+    assert_eq!(w["errors"], json!([]), "{w}");
+    let h = run(&mut sequential, "parameters.change", json!({"changes": {"Height": "1648 mm"}}));
+    assert_eq!(h["errors"], json!([]), "{h}");
+
+    let v_together = vol(&mut together);
+    let v_sequential = vol(&mut sequential);
+    assert!((v_together - v_sequential).abs() < 1e-3, "simultaneous {v_together} vs sequential {v_sequential}");
+}
