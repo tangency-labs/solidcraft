@@ -96,7 +96,7 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
     let design = parametric_design(&dir);
     let (design, a, b) = (design.to_str().unwrap(), dir.0.join("a.sc"), dir.0.join("b.sc"));
     let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
-    let cases: [(&[&str], &str); 10] = [
+    let cases: [(&[&str], &str); 16] = [
         (&["run", "--in", design, "--save", a, "--save", b], "run: --save may be given only once"),
         (&["run", "--in", design, "--in", b], "run: --in may be given only once"),
         (&["run", "--in", design, "--json-out", a, "--json-out", b], "run: --json-out may be given only once"),
@@ -107,6 +107,12 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
         (&["script", design, "--out", a, "--out", b], "script: --out may be given only once"),
         (&["export-snapshot", design, "--out", a, "--out", b], "export-snapshot: --out may be given only once"),
         (&["check", design, "--json-out", a, "--json-out", b], "check: --json-out may be given only once"),
+        (&["snapshot", design, "--out", a, "--out", b], "snapshot: --out may be given only once"),
+        (&["snapshot", design, "--out", a, "--view", "top", "--view", "front"], "snapshot: --view may be given only once"),
+        (&["plugin", "test", design, "--out", a, "--out", b], "plugin test: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--out", a, "--out", b], "fuzz: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--count", "1"], "fuzz: --count may be given only once"),
+        (&["fuzz-one", "1", "--steps", "0", "--steps", "1"], "fuzz-one: --steps may be given only once"),
     ];
     for (args, expected) in cases {
         let output = cli().args(args).output().unwrap();
