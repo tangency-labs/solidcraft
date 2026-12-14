@@ -7054,7 +7054,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 struct RelinkRecords {
     /// Each joint: id, name and the occurrences it needs.
     joints: Vec<(u64, String, Vec<u64>)>,
+    /// Each motion link: its joints and the values of theirs it ties.
     links: Vec<(u64, usize, u64, usize)>,
+    /// Each joint's values, by name (`angle`, `distance`), as its kind gives them.
+    values: std::collections::BTreeMap<u64, &'static [&'static str]>,
     occurrences: std::collections::BTreeMap<u64, String>,
 }
 
@@ -7062,8 +7065,9 @@ impl RelinkRecords {
     fn of(s: &Session) -> Self {
         let joints = s.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.a.occurrences().chain(j.b.occurrences()).collect())).collect();
         let links = s.doc.assembly.links.iter().map(|l| (l.a, l.ia, l.b, l.ib)).collect();
+        let values = s.doc.assembly.joints.iter().map(|j| (j.id, j.kind.dofs())).collect();
         let occurrences = s.doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
-        RelinkRecords { joints, links, occurrences }
+        RelinkRecords { joints, links, values, occurrences }
     }
 
     /// The joints and motion links that were there before and are gone now, with why. Each is
@@ -7104,8 +7108,12 @@ impl RelinkRecords {
             } else {
                 format!("it went with joint {}", lost.join(" and "))
             };
-            warnings.push(format!("motion link {a_name} -> {b_name} was removed: {why}"));
-            links.push(RemovedMotionLink { a, a_name, b, b_name, why });
+            // Two links between the same joints tie different values: name the values too.
+            let value =
+                |joint: u64, i: usize| self.values.get(&joint).and_then(|v| v.get(i)).map_or_else(|| format!("value {i}"), |v| (*v).to_string());
+            let (a_value, b_value) = (value(a, ia), value(b, ib));
+            warnings.push(format!("motion link {a_name} ({a_value}) -> {b_name} ({b_value}) was removed: {why}"));
+            links.push(RemovedMotionLink { a, ia, a_name, b, ib, b_name, why });
         }
         (joints, links)
     }

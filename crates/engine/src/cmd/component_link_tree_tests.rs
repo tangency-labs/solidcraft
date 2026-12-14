@@ -3037,9 +3037,11 @@ fn relink_names_the_joints_and_motion_links_it_removes() {
         (json!(keep), json!("Keep"), json!(lift), json!("Lift")),
         "{relinked}"
     );
+    // The values it tied: two links between the same joints differ only there.
+    assert_eq!((links[0]["ia"].clone(), links[0]["ib"].clone()), (json!(0), json!(0)), "{relinked}");
     assert_eq!(links[0]["why"], json!("it went with joint Lift"), "{relinked}");
     let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(warnings.iter().any(|w| w.starts_with("motion link Keep -> Lift was removed")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("motion link Keep (distance) -> Lift (distance) was removed")), "{warnings:?}");
     assert_eq!(warnings.iter().filter(|w| w.starts_with("joint Lift ")).count(), 1, "the joint is named once: {warnings:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -707,14 +707,19 @@ pub struct RelinkResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A motion link a relink removed: the two joints it coupled, by id and name.
+/// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
+/// each it tied (two links between the same joints tie different values).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RemovedMotionLink {
     /// The driving joint, by id.
     pub a: u64,
+    /// The driving value's index, as `joint.list` gives it for the link.
+    pub ia: usize,
     pub a_name: String,
     /// The driven joint, by id.
     pub b: u64,
+    /// The driven value's index, as `joint.list` gives it for the link.
+    pub ib: usize,
     pub b_name: String,
     pub why: String,
 }
