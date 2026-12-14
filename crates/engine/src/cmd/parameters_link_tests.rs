@@ -507,6 +507,8 @@ fn an_exported_script_links_the_same_design_first() {
     standard(&std_file);
     let mut part = linked_part(&std_file);
     run(&mut part, "parameters.add", json!({"name": "Twice", "expression": "Q_InsHole * 2"}));
+    // A sheet-metal rule reads its thickness when it is made: the link has to come before it.
+    run(&mut part, "sheet.manage_rules", json!({"name": "Std", "thickness": "Key_W", "bend_radius": "2 mm", "k_factor": 0.5, "active": true}));
     let script = run(&mut part, "timeline.export_script", json!({}));
     let steps = script["script"]["commands"].as_array().cloned().unwrap_or_default();
     assert_eq!(steps.first().map(|s| &s["command"]), Some(&json!("parameters.link_design")), "{script}");
@@ -517,6 +519,7 @@ fn an_exported_script_links_the_same_design_first() {
     }
     assert!(close(volume(&mut replay), volume(&mut part)));
     assert_eq!(row(&mut replay, "Twice")["value"], json!(16.4));
+    assert!(replay.doc.sheet.rules.iter().any(|r| r.name == "Std" && r.thickness == "Key_W"), "{:?}", replay.doc.sheet.rules);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -543,4 +546,55 @@ fn hostile_link_params_never_panic() {
     }
     assert_eq!(run(&mut s, "parameters.links", json!({})), json!({"designs": []}));
     assert!(s.doc.linked_designs.is_empty() && s.doc.params.is_empty());
+}
+
+#[test]
+fn update_and_relink_switch_the_configuration_rules_that_read_a_linked_value() {
+    let dir = folder("rule-switch");
+    let std_file = dir.join("std").join("standard.sc");
+    let small_file = dir.join("std").join("small.sc");
+    let mut std = standard(&std_file);
+    let mut part = linked_part(&std_file);
+    let peg = run(
+        &mut part,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    // Rules need a configuration table; a linked parameter can't be one of its columns.
+    run(&mut part, "parameters.add", json!({"name": "Variant", "expression": "0", "unit": ""}));
+    run(&mut part, "config.configure", json!({"params": ["Variant"]}));
+    // The peg goes when the insert hole is 8.4 mm or more, and comes back below that.
+    run(
+        &mut part,
+        "config.rule",
+        json!({"rules": [
+            {"id": "off", "name": "No peg for big inserts", "enabled": true,
+             "condition": {"type": "parameter", "parameter": "Q_InsHole", "operator": "ge", "expression": "8.4 mm"},
+             "effect": {"type": "drive_suppression", "feature": peg, "value": true}},
+            {"id": "on", "name": "Peg for small inserts", "enabled": true,
+             "condition": {"type": "parameter", "parameter": "Q_InsHole", "operator": "lt", "expression": "8.4 mm"},
+             "effect": {"type": "drive_suppression", "feature": peg, "value": false}}
+        ]}),
+    );
+    let suppressed = |s: &Session| s.doc.features.iter().find(|f| f.id == peg).map(|f| f.suppressed);
+    assert_eq!(suppressed(&part), Some(false));
+    // Update brings in 8.5 mm: the rule switches the peg off, as an edit here would.
+    run(&mut std, "parameters.change", json!({"name": "Q_InsHole", "expression": "8.5 mm"}));
+    run(&mut std, "file.save", json!({"path": std_file}));
+    let up = run(&mut part, "parameters.update_links", json!({}));
+    assert_eq!(up["switched"], json!([{"feature": peg, "name": "peg", "suppressed": true}]), "{up}");
+    assert_eq!(suppressed(&part), Some(true));
+    assert!(part.model.state().body("peg").is_none());
+    // Relinked to a standard with a small insert, it comes back.
+    run(&mut std, "parameters.change", json!({"name": "Q_InsHole", "expression": "8.0 mm"}));
+    run(&mut std, "file.save", json!({"path": small_file}));
+    let re = run(&mut part, "parameters.relink", json!({"path": small_file}));
+    assert_eq!(re["switched"], json!([{"feature": peg, "name": "peg", "suppressed": false}]), "{re}");
+    assert_eq!(suppressed(&part), Some(false));
+    assert!(part.model.state().body("peg").is_some());
+    // An update that changes nothing switches nothing.
+    assert!(run(&mut part, "parameters.update_links", json!({})).get("switched").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

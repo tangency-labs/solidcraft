@@ -101,11 +101,17 @@ pub fn step(app: &mut SolveApp, ctx: &egui::Context) {
                 w.checked = designs.clone();
                 let list = designs.clone();
                 let own = app.session.path.clone();
+                // The folders of the caller that opened this design (an agent's): the watch
+                // reads no further than that caller could.
+                let scope = app.docs.link_scope.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let wake = ctx.clone();
                 let spawned = std::thread::Builder::new().name("linked-designs".into()).spawn(move || {
-                    let stamps: Vec<Stamp> = list.iter().map(|d| stamp(&d.path)).collect();
-                    let states = (stamps != before).then(|| solidcraft_engine::linked_design_states(&list, own.as_deref()));
+                    let (stamps, states) = solidcraft_engine::io::vfs::scoped(scope, || {
+                        let stamps: Vec<Stamp> = list.iter().map(|d| stamp(&d.path, own.as_deref())).collect();
+                        let states = (stamps != before).then(|| solidcraft_engine::linked_design_states(&list, own.as_deref()));
+                        (stamps, states)
+                    });
                     if tx.send((stamps, states)).is_ok() {
                         wake.request_repaint();
                     }
@@ -125,16 +131,45 @@ pub fn step(app: &mut SolveApp, ctx: &egui::Context) {
     };
 }
 
+/// The linked file's length and modification time, through the same checks as reading it: a
+/// network location that isn't allowed, or a device, is judged from the path's text and never
+/// asked (on Windows, asking can connect to the server and send the user's sign-in), and a file
+/// outside the caller's folders is refused. `None` then: the check of its contents says why.
 #[cfg(not(target_arch = "wasm32"))]
-fn stamp(path: &str) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+fn stamp(path: &str, own: Option<&str>) -> Stamp {
+    solidcraft_engine::io::vfs::check_design_path(path, own).ok()?;
+    let (modified, len) = solidcraft_engine::io::vfs::stamp(path)?;
+    Some((len, modified))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use serde_json::json;
+
+    /// The watch asks a linked file for its length and time only where reading it is allowed:
+    /// a network location nobody allowed and a device are refused from their text, and a file
+    /// outside the folders of the caller that opened the design is refused too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_watch_stamps_only_files_the_link_may_read() {
+        use solidcraft_engine::io::vfs;
+        let dir = std::env::temp_dir().join(format!("solidcraft-linked-watch-stamp-{}", std::process::id()));
+        let (inside, outside) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let (a, b) = (inside.join("std.sc"), outside.join("std.sc"));
+        std::fs::write(&a, b"{}").unwrap();
+        std::fs::write(&b, b"{}").unwrap();
+        let (a, b) = (a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned());
+        assert!(super::stamp(&a, None).is_some());
+        assert!(super::stamp("//watch-test-server/share/std.sc", None).is_none());
+        assert!(super::stamp("//./COM1", None).is_none());
+        let scope = Some(vfs::PathScope::new([inside.clone()]));
+        assert!(vfs::scoped(scope.clone(), || super::stamp(&a, None)).is_some());
+        assert!(vfs::scoped(scope, || super::stamp(&b, None)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Frames until the watch has read and compared the files `reads` times in all.
     fn until_read(h: &mut crate::scenario::Harness, reads: u32) {

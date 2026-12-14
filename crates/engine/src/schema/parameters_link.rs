@@ -15,7 +15,7 @@ use solidcraft_doc::ParamScope;
 use solidcraft_doc::linked::{LinkedChange, ValueChange};
 
 use super::component_link::{path_required, path_schema, require};
-use super::parameters::FailedFeature;
+use super::parameters::{FailedFeature, SwitchedFeature};
 use crate::cmd::LinkState;
 
 /// `path` as the handlers read it, required in the schema and left to the handler's message in
@@ -168,6 +168,9 @@ pub struct UpdateLinksResult {
     pub recomputed: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// The features a configuration rule switched on or off because a linked value changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched: Vec<SwitchedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -204,6 +207,9 @@ pub struct RelinkResult {
     pub recomputed: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// The features a configuration rule switched on or off because a linked value changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched: Vec<SwitchedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -225,7 +231,8 @@ pub struct BreakLinkParams {
 pub struct BreakLinkResult {
     /// The design that was linked, as this design's file kept its path.
     pub design: String,
-    /// The parameters that are ordinary user parameters now.
+    /// The parameters that are ordinary user parameters now. A name this design or an earlier
+    /// linked design already supplied (a clash) is not among them: it keeps its current value.
     pub parameters: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

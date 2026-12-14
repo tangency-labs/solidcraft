@@ -16,7 +16,7 @@ use solidcraft_doc::{Document, LinkedDesign, LinkedParam, ParamScope, expr};
 
 use super::CommandSpec;
 use super::design_link::{LinkProblem, LinkState, absolute, link_presence, read_linked_file, rebase, resolve, same_file};
-use super::parameters::failing;
+use super::parameters::{failing, switch_by_rules};
 use crate::params::{bad, str_};
 use crate::schema::parameters_link::{
     BreakLinkParams, BreakLinkResult, LinkChange, LinkDesignParams, LinkDesignResult, LinkedDesignInfo, LinksParams, LinksResult, RelinkParams,
@@ -282,12 +282,19 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let change = next.set_linked(Some(i), LinkedDesign { params, ..design.clone() }).map_err(|e| bad(cmd, format!("{shown}: {e}")))?;
         updated.push(UpdatedLink { design: kept(s, &design.path), change: LinkChange::from(&change) });
     }
+    let mut switched = Vec::new();
     if !updated.is_empty() {
         let solved = s.solved_sketches();
+        let before = values_now(s);
         *s.doc_mut() = next;
+        // A configuration rule that reads a linked value switches as it would for an edit here.
+        switched = switch_by_rules(s, &before);
         s.settle_value_edit(&solved)?;
     }
-    reply(cmd, UpdateLinksResult { updated, unchanged, recomputed: s.model.last_recomputed, errors: failing(s), param_warnings: Vec::new() })
+    reply(
+        cmd,
+        UpdateLinksResult { updated, unchanged, recomputed: s.model.last_recomputed, errors: failing(s), switched, param_warnings: Vec::new() },
+    )
 }
 
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -298,7 +305,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let (file, params) = read_linked(s, given, design.scope, Some(i), cmd)?;
     let path = file.to_string_lossy().into_owned();
     let solved = s.solved_sketches();
+    let before = values_now(s);
     let change = s.doc_mut().set_linked(Some(i), LinkedDesign { path: path.clone(), scope: design.scope, params })?;
+    let switched = switch_by_rules(s, &before);
     s.settle_value_edit(&solved)?;
     reply(
         cmd,
@@ -309,9 +318,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             change: LinkChange::from(&change),
             recomputed: s.model.last_recomputed,
             errors: failing(s),
+            switched,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Every parameter's value now (driven dimensions as last solved), to compare with after an
+/// update for the configuration rules.
+fn values_now(s: &Session) -> std::collections::BTreeMap<String, expr::Value> {
+    let live = s.model.state().driven_params();
+    s.doc.param_values_with(Some(&live)).0
 }
 
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {

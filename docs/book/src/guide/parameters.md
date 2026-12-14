@@ -177,7 +177,7 @@ only: linked ones belong to the linked design. **List Parameter Links**
 missing, unreadable, or outside the folders an agent may use. **Relink Parameters**
 (`parameters.relink`) reads the parameters from another file instead, such as the linked design
 after it moved; **Break Parameter Link** (`parameters.break_link`) turns the linked parameters
-into ordinary user parameters. A design can't link itself, a design that links it in turn, or
+into ordinary user parameters (a name that clashes keeps the value it has now). A design can't link itself, a design that links it in turn, or
 the same design twice.
 
 A design file keeps each linked design's path relative to its own folder, so a folder of designs

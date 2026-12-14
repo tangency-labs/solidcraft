@@ -141,24 +141,24 @@ impl Document {
         Ok(change)
     }
 
-    /// Break linked design `index`: its parameters become this design's own user parameters
-    /// with the values last read, and the file is forgotten. Returns their names.
+    /// Break linked design `index`: the parameters this design takes from it become this
+    /// design's own user parameters with the values last read, and the file is forgotten.
+    /// Returns their names. A name this design or an earlier linked design already answers for
+    /// (a clash, see [`Document::linked_clashes`]) is not taken over: it keeps the value it
+    /// evaluates to now.
     pub fn break_linked(&mut self, index: usize) -> Result<Vec<String>> {
-        let design = self.linked_designs.get(index).cloned().ok_or_else(|| DocError::Unknown("linked design".into()))?;
-        if self.params.len().saturating_add(design.params.len()) > MAX_PARAMS {
+        let this = self.linked_designs.get(index).ok_or_else(|| DocError::Unknown("linked design".into()))?;
+        let used: std::collections::BTreeSet<&str> =
+            self.linked_params_used().into_iter().filter(|(d, _)| std::ptr::eq(*d, this)).map(|(_, p)| p.name.as_str()).collect();
+        let kept: Vec<LinkedParam> = this.params.iter().filter(|p| used.contains(p.name.as_str())).cloned().collect();
+        if self.params.len().saturating_add(kept.len()) > MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
         if index < self.linked_designs.len() {
             self.linked_designs.remove(index);
         }
-        let names = design.params.iter().map(|p| p.name.clone()).collect();
-        self.params.extend(design.params.into_iter().map(|p| crate::Param {
-            name: p.name,
-            expr: p.expr,
-            unit: p.unit,
-            comment: p.comment,
-            model: false,
-        }));
+        let names = kept.iter().map(|p| p.name.clone()).collect();
+        self.params.extend(kept.into_iter().map(|p| crate::Param { name: p.name, expr: p.expr, unit: p.unit, comment: p.comment, model: false }));
         Ok(names)
     }
 }
@@ -242,5 +242,27 @@ mod tests {
         assert!(d.linked_designs.is_empty());
         assert!(matches!(d.owner("hole"), Some(Owner::User(p)) if p.expr == "8.2 mm"));
         assert!(d.break_linked(0).is_err());
+    }
+
+    #[test]
+    fn break_with_a_clash_keeps_every_value() {
+        // `bore` comes from both linked designs; the first one's 7 mm is the value in use.
+        let mut d = Document::default();
+        d.add_user_param("hole", "5 mm", None, None).unwrap();
+        let mut other = design(vec![p("bore", "9 mm"), p("hole", "6 mm"), p("len", "2 mm")]);
+        other.path = "/std/other.solidcraft".into();
+        d.linked_designs = vec![design(vec![p("bore", "7 mm")]), other];
+        d.add_user_param("twice", "bore * 2", None, None).unwrap();
+        let before = d.eval("twice + hole + len", crate::expr::Kind::Length).unwrap();
+        // Breaking the second link takes over only `len`: `bore` stays the first design's and
+        // `hole` stays this design's own.
+        assert_eq!(d.break_linked(1).unwrap(), ["len"]);
+        assert_eq!(d.eval("twice + hole + len", crate::expr::Kind::Length).unwrap(), before);
+        assert_eq!(d.eval("bore", crate::expr::Kind::Length).unwrap(), 7.0);
+        assert_eq!(d.params.iter().filter(|p| p.name == "bore" || p.name == "hole").count(), 1);
+        // Breaking the first one now takes over `bore` at 7 mm.
+        assert_eq!(d.break_linked(0).unwrap(), ["bore"]);
+        assert_eq!(d.eval("twice + hole + len", crate::expr::Kind::Length).unwrap(), before);
+        assert!(d.linked_designs.is_empty() && d.linked_clashes().is_empty());
     }
 }
