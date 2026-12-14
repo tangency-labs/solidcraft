@@ -29,7 +29,7 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
     let radius = RADIUS_MM.max(text.half.len() + GAP_MM);
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
-    let mut layout = Layout::default();
+    let mut layout = Layout { circle: Some((centre, radius)), ..Layout::default() };
     if let Some(tip) = tip {
         match leader(tip, centre, radius, line_mm) {
             Some((leader_items, rim, dir)) => {
@@ -48,13 +48,20 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
 /// The leader from `tip` to the rim of the circle `radius` round `centre`, along the line to the
 /// centre. None when `tip` is inside the circle or nearer its rim than an arrowhead.
 fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64) -> Option<(Vec<Item>, Vec2, Vec2)> {
+    let (rim, dir) = rim(tip, centre, radius)?;
+    let items = Leader { points: vec![tip, rim], landing_mm: None, terminator: ARROW, width_mm: line_mm }.items().ok()?;
+    Some((items, rim, dir))
+}
+
+/// Where a leader to `tip` leaves the rim of the circle `radius` round `centre`, along the line to
+/// the centre, and the unit way from the centre to `tip`. None when `tip` is inside the circle. The
+/// sheet page previews a tip being dragged with it.
+pub fn rim(tip: Vec2, centre: Vec2, radius: f64) -> Option<(Vec2, Vec2)> {
     if tip.dist(centre) <= radius {
         return None;
     }
     let dir = (tip - centre).normalized()?;
-    let rim = centre + dir * radius;
-    let items = Leader { points: vec![tip, rim], landing_mm: None, terminator: ARROW, width_mm: line_mm }.items().ok()?;
-    Some((items, rim, dir))
+    Some((centre + dir * radius, dir))
 }
 
 #[cfg(test)]

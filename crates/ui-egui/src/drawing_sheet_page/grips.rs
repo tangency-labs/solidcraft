@@ -1,29 +1,36 @@
 //! Grips on a drawing sheet (#32740): the handles of what is selected alone, written once for every
-//! kind that has them. A kind says where its handles are on paper, how a drag of each reshapes it,
-//! and what its release sends or why the drawing would refuse it ([`GripSet`]). This module takes the
-//! press, follows the pointer with nothing sent, previews the shape (in the error colour, with the
-//! rule's words, while the drawing would refuse it) and on release runs the kind's one command: one
-//! undo step, or a status line saying why nothing was sent. Esc, an undo, another selection or the
-//! pan and zoom tools drop the drag with nothing sent. The workspace's table of kinds says which
-//! record shows which grips ([`kinds::grips`]).
+//! kind that has them: a section's cutting line ([`cut_line`]), a detail's region ([`detail_region`])
+//! and a balloon's arrow tip ([`balloon_tip`]). A kind says where its handles are on paper, how a drag
+//! of each reshapes it, and what its release sends or why the drawing would refuse it ([`GripSet`]).
+//! This module takes the press, follows the pointer with nothing sent, previews the shape (in the
+//! error colour, with the rule's words, while the drawing would refuse it) and on release runs the
+//! kind's one command: one undo step, or a status line saying why nothing was sent. Esc, an undo,
+//! another selection or the pan and zoom tools drop the drag with nothing sent. The workspace's table
+//! of kinds says which record shows which grips ([`kinds::grips`]).
 use cad_values::Vec2;
 use egui::{Align2, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::Value;
-use solidcraft_engine::{Sel, doc::drawing::Drawing, drawing_scene::CutState};
+use solidcraft_engine::{
+    Sel,
+    doc::drawing::Drawing,
+    drawing_scene::{BalloonState, CutState, SheetObject},
+};
 use solidcraft_theme::Tokens;
 
-use super::{OnScreen, cut_line};
+use super::{OnScreen, balloon_tip, cut_line, detail_region};
 use crate::{SolveApp, drawing_workspace::kinds};
 
 /// How near the pointer must be to a handle to take it (screen points).
 pub(super) const GRAB_PX: f32 = 8.0;
 
-/// How a handle is drawn: a point of the shape, a slide along a side, or a flip.
+/// How a handle is drawn: a point of the shape, a slide along a side, a flip, or a see-through dot
+/// that leaves what is under it showing (what moves a whole region, a balloon's arrow tip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Look {
     Square,
     Diamond,
     Round,
+    Clear,
 }
 
 /// One handle on paper: what a press on it takes, and its name for scenarios ([`crate::scenario::publish_handle`]).
@@ -45,6 +52,11 @@ pub(super) trait GripSet: Clone + PartialEq {
     fn handles(&self, at: OnScreen) -> Vec<Handle<Self::Grip>>;
     /// What a press at `screen` on no handle takes, if anything: a line, an inside.
     fn off_handle(&self, at: OnScreen, screen: Pos2) -> Option<Self::Grip>;
+    /// Whether a press on `grip` is left to a note, a dimension or a table placed under it, which
+    /// then drags by itself: none but a detail's move.
+    fn yields(&self, _grip: Self::Grip) -> bool {
+        false
+    }
     /// This shape as the pointer, pressed at `press` on `grip`, has moved `by` on paper, with `held` keys.
     fn reshape(&self, grip: Self::Grip, press: Vec2, by: Vec2, held: Modifiers) -> Self;
     /// The parameters of the command that keeps this shape, or why the drawing would refuse it, in its
@@ -52,6 +64,7 @@ pub(super) trait GripSet: Clone + PartialEq {
     fn release(&self) -> Result<Value, String>;
     /// The shape while it is dragged, in `colour`.
     fn paint_live(&self, painter: &egui::Painter, at: OnScreen, colour: egui::Color32);
+    /// The pointer over `grip`; a grab is shown grabbing while it drags.
     fn cursor(grip: Self::Grip) -> CursorIcon;
 }
 
@@ -69,20 +82,26 @@ pub(super) struct Drag<S: GripSet> {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Live {
     Cut(Drag<cut_line::Cut>),
+    Region(Drag<detail_region::Region>),
+    Tip(Drag<balloon_tip::Tip>),
 }
 
 /// The grips shown, of the record selected alone.
 #[derive(Clone, Debug, PartialEq)]
 enum Shown {
     Cut(cut_line::Cut),
+    Region(detail_region::Region),
+    Tip(balloon_tip::Tip),
 }
 
-/// What of the sheet the grips read: the drawing, its sections' cutting lines as drawn, and the views
-/// drawn out of date.
+/// What of the sheet the grips read: the drawing, what the sheet draws (its objects, its sections'
+/// cutting lines and its balloons) and the views drawn out of date.
 #[derive(Clone, Copy)]
 pub(super) struct Sheet<'a> {
     pub drawing: &'a Drawing,
+    pub objects: &'a [SheetObject],
     pub cuts: &'a [CutState],
+    pub balloons: &'a [BalloonState],
     pub stale: &'a [u64],
 }
 
@@ -94,6 +113,8 @@ fn shown(app: &SolveApp, sheet: Sheet) -> Option<Shown> {
     }
     match kinds::grips(sheet.drawing, *object)? {
         kinds::Grips::CuttingLine => cut_line::Cut::of(sheet, *object).map(Shown::Cut),
+        kinds::Grips::DetailRegion => detail_region::Region::of(sheet, *object).map(Shown::Region),
+        kinds::Grips::BalloonTip => balloon_tip::Tip::of(sheet, *object).map(Shown::Tip),
     }
 }
 
@@ -107,19 +128,31 @@ fn drag<S: GripSet>(app: &SolveApp, from: S, grip: S::Grip, pointer: Vec2) -> Dr
     Drag { live: from.clone(), from, grip, pointer, revision: app.session.revision }
 }
 
+/// The drag a press at `screen` (`press` on paper) starts on `set`, unless it is on none of its grips
+/// or `placed_under` takes it ([`GripSet::yields`]).
+fn take<S: GripSet>(app: &SolveApp, set: S, at: OnScreen, screen: Pos2, press: Vec2, placed_under: bool) -> Option<Drag<S>> {
+    let grip = grip_at(&set, at, screen)?;
+    (!(placed_under && set.yields(grip))).then(|| drag(app, set, grip, press))
+}
+
 /// The drag a press at the press origin starts, and the record it selects first, if any: a grip of
 /// the record selected alone, else the line of a section not selected, which takes the section and
-/// moves its whole line (as a detail's outline takes its detail).
-fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet) -> Option<(Option<u64>, Live)> {
+/// moves its whole line (as a detail's outline takes its detail). `placed_under`: something placed on
+/// the sheet that drags by itself is under the press.
+fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, placed_under: bool) -> Option<(Option<u64>, Live)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
     }
     let press = at.paper(screen);
-    if let Some(Shown::Cut(cut)) = shown(app, sheet)
-        && let Some(grip) = grip_at(&cut, at, screen)
-    {
-        return Some((None, Live::Cut(drag(app, cut, grip, press))));
+    let selected = match shown(app, sheet) {
+        Some(Shown::Cut(set)) => take(app, set, at, screen, press, placed_under).map(Live::Cut),
+        Some(Shown::Region(set)) => take(app, set, at, screen, press, placed_under).map(Live::Region),
+        Some(Shown::Tip(set)) => take(app, set, at, screen, press, placed_under).map(Live::Tip),
+        None => None,
+    };
+    if let Some(live) = selected {
+        return Some((None, live));
     }
     let cut = cut_line::unselected_at(sheet, press, super::HOVER_BAND / at.scale)?;
     // One of several selected things: the drag moves them all together, as from anything selected.
@@ -131,13 +164,14 @@ fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet) 
 
 /// Whether a primary drag now starts as a grip's.
 pub(super) fn owns(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet) -> bool {
-    response.dragged_by(PointerButton::Primary) && taken(app, response, at, sheet).is_some()
+    response.dragged_by(PointerButton::Primary) && taken(app, response, at, sheet, false).is_some()
 }
 
 /// A drag that starts on a grip (`None`: it isn't a grip's). A press on the line of a section not
-/// selected selects that section first.
-pub(super) fn start(app: &mut SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet) -> Option<Live> {
-    let (select, live) = taken(app, response, at, sheet)?;
+/// selected selects that section first. `placed_under`: something placed on the sheet that drags by
+/// itself is under the press, and takes a press its grip yields ([`GripSet::yields`]).
+pub(super) fn start(app: &mut SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, placed_under: bool) -> Option<Live> {
+    let (select, live) = taken(app, response, at, sheet, placed_under)?;
     if let Some(object) = select {
         crate::viewport::select(app, Some(Sel::Drawing { drawing: sheet.drawing.id, object }), false, false);
     }
@@ -148,6 +182,8 @@ pub(super) fn start(app: &mut SolveApp, response: &egui::Response, at: OnScreen,
 pub(super) fn follow(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response, at: OnScreen, live: Live) -> Option<Live> {
     match live {
         Live::Cut(drag) => follow_set(app, ui, response, at, drag).map(Live::Cut),
+        Live::Region(drag) => follow_set(app, ui, response, at, drag).map(Live::Region),
+        Live::Tip(drag) => follow_set(app, ui, response, at, drag).map(Live::Tip),
     }
 }
 
@@ -180,16 +216,20 @@ fn follow_set<S: GripSet>(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Re
 /// The grips of the record selected alone, its shape while a grip drags it, and the refusal's words
 /// beside the pointer while the drawing would refuse that shape.
 pub(super) fn paint(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, sheet: Sheet, live: Option<&Live>, hover: Option<Pos2>) {
-    let Some(Shown::Cut(shown)) = shown(app, sheet) else { return };
-    let drag = match live {
-        Some(Live::Cut(drag)) if drag.from.object() == shown.object() => Some(drag),
-        _ => None,
-    };
-    paint_set(ui, painter, at, &shown, drag, hover);
+    let Some(shown) = shown(app, sheet) else { return };
+    match (shown, live) {
+        (Shown::Cut(set), Some(Live::Cut(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
+        (Shown::Region(set), Some(Live::Region(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
+        (Shown::Tip(set), Some(Live::Tip(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
+        (Shown::Cut(set), _) => paint_set(ui, painter, at, &set, None, hover),
+        (Shown::Region(set), _) => paint_set(ui, painter, at, &set, None, hover),
+        (Shown::Tip(set), _) => paint_set(ui, painter, at, &set, None, hover),
+    }
 }
 
 fn paint_set<S: GripSet>(ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, shown: &S, drag: Option<&Drag<S>>, hover: Option<Pos2>) {
     let tk = Tokens::get();
+    let drag = drag.filter(|drag| drag.from.object() == shown.object());
     let set = drag.map_or(shown, |drag| &drag.live);
     if let Some(drag) = drag {
         let refused = drag.live.release().err();
@@ -217,10 +257,17 @@ fn paint_set<S: GripSet>(ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, s
             Look::Round => {
                 painter.circle(p, 4.0, fill, line);
             }
+            Look::Clear => {
+                painter.circle_filled(p, 5.0, tk.accent.gamma_multiply(if under == Some(handle.grip) { 0.7 } else { 0.35 }));
+            }
         }
         crate::scenario::publish_handle(&handle.name, p);
     }
     if let Some(grip) = under {
-        ui.ctx().set_cursor_icon(S::cursor(grip));
+        let cursor = match S::cursor(grip) {
+            CursorIcon::Grab if drag.is_some() => CursorIcon::Grabbing,
+            cursor => cursor,
+        };
+        ui.ctx().set_cursor_icon(cursor);
     }
 }

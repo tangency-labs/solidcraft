@@ -101,6 +101,10 @@ pub(crate) enum Grips {
     /// A section view's cutting line on its parent: its ends, its corners, a slide on each leg, the
     /// whole line and its arrows (#32740).
     CuttingLine,
+    /// A detail view's region on its parent: its radius or its corners and sides, and a move (#25423).
+    DetailRegion,
+    /// A balloon's arrow tip, moved apart from its circle.
+    BalloonTip,
 }
 
 /// The grips record `object` of `drawing` shows when it is selected alone: none for a kind with none
@@ -110,11 +114,11 @@ pub(crate) fn grips(drawing: &Drawing, object: u64) -> Option<Grips> {
         RecordKind::View => match &drawing.view(object)?.kind {
             // A line of a kind the drawing can't cut yet keeps still: no line it could be dragged to is taken.
             ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some(Grips::CuttingLine),
-            // A detail's region keeps its own handles (`detail_region`) until it moves here (#32740).
+            ViewKind::Detail { .. } => Some(Grips::DetailRegion),
             _ => None,
         },
+        RecordKind::Balloon => Some(Grips::BalloonTip),
         RecordKind::Dimension
-        | RecordKind::Balloon
         | RecordKind::Note
         | RecordKind::CentreMark
         | RecordKind::CentreLine
