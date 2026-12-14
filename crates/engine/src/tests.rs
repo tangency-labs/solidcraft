@@ -5614,6 +5614,27 @@ fn obj_export_writes_the_colours_of_the_bodies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The material library is named after the mesh file. Only an `.obj` extension is replaced: the
+/// `.2` of `rev 1.2` is part of the name, and `rev 1.mtl` is another export's library.
+#[test]
+fn obj_export_keeps_a_dot_of_the_name_in_the_material_library_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Red Box"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Red Box"], "color": "#d03030"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-objdotted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rev 1.mtl"), "another export's library").unwrap();
+    for (file, library) in [("rev 1.2", "rev 1.2.mtl"), ("part.OBJ", "part.mtl"), ("looks.mtl", "looks.mtl.mtl")] {
+        let mesh = dir.join(file);
+        run(&mut s, "file.export", json!({"path": mesh.to_string_lossy(), "format": "obj"}));
+        let text = std::fs::read_to_string(&mesh).unwrap();
+        assert!(text.contains(&format!("\nmtllib {library}\n")), "{file}: {text}");
+        assert!(std::fs::read_to_string(dir.join(library)).unwrap().contains("\nnewmtl Red_Box\n"), "{file}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("rev 1.mtl")).unwrap(), "another export's library");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Face appearances and see-through bodies export: STEP styles on the faces with a
 /// transparency, read back as face colours.
 #[test]
