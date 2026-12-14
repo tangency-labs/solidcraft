@@ -2838,6 +2838,22 @@ fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
         drop(st);
         run(&mut s, "sketch.finish", json!({}));
     }
+
+    // A source just outside the wall (y = 20.001, closer to it than the display tolerance) keeps
+    // only the near wall's curve: the line stops at the picked face where it starts, and the far
+    // wall's curve stays behind it.
+    let near = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20.001}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 3, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": near, "curve": "c"}], "face": [0, 20, 20]}));
+    assert_eq!(r["links"][0]["wires"].as_array().unwrap().len(), 1, "{r}");
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1, "{r}");
+    for p in &sk.wires[0].pts {
+        assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y >= 391f64.sqrt() - tol, "{p:?}");
+    }
 }
 
 #[test]
