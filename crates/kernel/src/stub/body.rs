@@ -21,7 +21,7 @@ pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, Fac
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
-pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
+pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
@@ -190,6 +190,12 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
     }
 
+    /// Whether face `index`'s normal is its surface's own; the stub holds no surface to turn.
+    #[must_use]
+    pub fn face_forward(&self, _index: usize) -> bool {
+        true
+    }
+
     /// Its edges, as its kernel counts them.
     #[must_use]
     pub fn edge_count(&self) -> usize {
@@ -221,6 +227,17 @@ impl Body {
     #[must_use]
     pub fn is_surface(&self) -> bool {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
+    }
+
+    /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
+    /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
+    /// rounding).
+    #[must_use]
+    pub fn planar_edges_tolerance(&self) -> f64 {
+        match self.held.planar_edges_tolerance() {
+            Some(Ok(t)) if t.is_finite() && t >= 0.0 => t,
+            _ => unanswered("Body::planar_edges_tolerance", 0.0),
+        }
     }
 
     /// Characteristic size for tolerances: the diagonal of its kernel's box, or 1 where the
@@ -421,6 +438,14 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// A mesh of the body with display paths `guides` laid along its triangles' sides.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh_with_guides(&self, _tolerance: &MeshTolerance, _guides: &[DisplayGuide]) -> Result<GuidedMesh> {
+        refused("a guided display mesh")
     }
 
     /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
@@ -1478,6 +1503,8 @@ mod tests {
         let body = Body::held(std::sync::Arc::new(Held));
         assert_eq!((body.face_count(), body.edge_count(), body.is_surface(), body.is_mesh()), (6, 12, false, false));
         assert_eq!(body.size(), 5.0);
+        // Its kernel gives no planar-edge tolerance: no piece is on an edge past rounding.
+        assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
@@ -1489,6 +1516,42 @@ mod tests {
         );
         assert!(boolean(&body, &body, BoolOp::Union).is_err());
         assert_eq!(body.vertex_point(0), None);
+    }
+
+    /// A body whose kernel gives this planar-edge tolerance answer.
+    #[derive(Debug)]
+    struct Tolerance(fn() -> Option<std::result::Result<f64, BackendError>>);
+
+    impl HeldBody for Tolerance {
+        fn backend(&self) -> BackendId {
+            BackendId("test")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Unsupported("export".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn planar_edges_tolerance(&self) -> Option<std::result::Result<f64, BackendError>> {
+            (self.0)()
+        }
+    }
+
+    /// The planar-edge tolerance is the kernel's own where it gives a finite, non-negative one,
+    /// and 0 (no piece on an edge past rounding) where it gives none, fails, or gives one that is
+    /// not finite or is negative.
+    #[test]
+    fn the_planar_edge_tolerance_is_the_kernels_or_zero() {
+        let of = |answer: fn() -> Option<std::result::Result<f64, BackendError>>| {
+            Body::held(std::sync::Arc::new(Tolerance(answer))).planar_edges_tolerance()
+        };
+        assert_eq!(of(|| Some(Ok(0.25))), 0.25);
+        assert_eq!(of(|| Some(Ok(0.0))), 0.0);
+        assert_eq!(of(|| None), 0.0);
+        assert_eq!(of(|| Some(Err(BackendError::Failed("no tolerance".into())))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::NAN))), 0.0);
+        assert_eq!(of(|| Some(Ok(f64::INFINITY))), 0.0);
+        assert_eq!(of(|| Some(Ok(-1.0))), 0.0);
     }
 
     /// The plastic features' calls: refused in the stub's words, a lone piece passed through, and
