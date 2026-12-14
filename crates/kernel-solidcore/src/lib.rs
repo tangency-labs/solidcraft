@@ -99,6 +99,8 @@ pub mod failure;
 mod fair;
 mod fill;
 #[cfg(test)]
+mod fillet_hole_corner_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod rigor;
@@ -110,6 +112,7 @@ pub mod fuzz;
 mod heal;
 mod held;
 mod held_kernel;
+pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;

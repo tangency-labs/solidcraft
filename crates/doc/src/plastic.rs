@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::expr::{self, Kind, Value};
+use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,6 +24,12 @@ pub struct PlasticRule {
     pub max_thickness: String,
     pub min_thickness: String,
     pub min_draft: String,
+    /// The unit a bare number beside a parameter or `Thickness` is read in (#9015): the design's
+    /// unit when the rule's expressions were typed, so switching the design's units or pasting
+    /// into another design keeps what the rule makes. Saved only when it isn't mm. A rule saved
+    /// before has none and reads such a number in mm, as it was built.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub units: String,
 }
 
 impl PlasticRule {
@@ -42,6 +48,7 @@ impl PlasticRule {
             max_thickness: max.into(),
             min_thickness: min.into(),
             min_draft: "0.5 deg".into(),
+            units: String::new(),
         }
     }
 
@@ -164,13 +171,13 @@ impl Document {
 
     pub fn plastic_values(&self, vals: &BTreeMap<String, Value>, r: &PlasticRule) -> Result<PlasticValues> {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let t = expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?;
+        let t = Document::rule_expr(&r.units, &r.thickness, &look, Kind::Length)?;
         if !(t > 0.0 && t < 1e4) {
             return Err(DocError::Invalid("the plastic thickness must be positive".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            let v = expr::eval_with(e, &f)?.to_kind(k)?;
+            let v = Document::rule_expr(&r.units, e, &f, k)?;
             if !v.is_finite() || v < 0.0 {
                 return Err(DocError::Invalid(format!("plastic rule `{}`: `{e}` must not be negative", r.name)));
             }
