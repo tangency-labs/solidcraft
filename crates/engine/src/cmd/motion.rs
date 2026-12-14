@@ -264,7 +264,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&STUDY_LIST_CONTRACT)
-        .output(output_schema_for::<MotionStudies>),
+        .output(output_schema_for::<MotionStudies>)
+        .params(
+            "no parameters → studies: [{id, name, steps, keys: [{joint, joint_name, index, unit, points: [[step, value]], expressions?, easings?, curves?}], configs?, params?, errors?}], \
+             key values in the units motion.study takes (deg or mm), so a listed study can go back to motion.study unchanged; \
+             traces: [{sketch, motion, samples, error}], the design's associative traces. Read-only",
+        ),
     CommandSpec::new("motion.delete", "Delete Motion Study", crate::checked!("motion.delete", delete_study))
         .icon("delete")
         .contract(&STUDY_DELETE_CONTRACT)
@@ -291,7 +296,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&EXPLODE_LIST_CONTRACT)
-        .output(output_schema_for::<ExplodeViews>),
+        .output(output_schema_for::<ExplodeViews>)
+        .params("no parameters → views: [{id, name, moves: [[occurrence id, [x,y,z] mm]]}], the design's exploded views as the design saves them. Read-only"),
     CommandSpec::new("explode.delete", "Delete Exploded View", crate::checked!("explode.delete", explode_delete))
         .icon("delete")
         .contract(&EXPLODE_DELETE_CONTRACT)

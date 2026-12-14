@@ -153,7 +153,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&VIEW_LIST_CONTRACT)
         .output(output_schema_for::<ViewListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → views: [{name, target, yaw, pitch, distance, fov, roll, up, frame?}] (mm and radians, as view.save takes a camera), \
+             the design's named views in the order they were made",
+        ),
     CommandSpec::new("view.apply", "Restore Named View", crate::checked!("view.apply", view_apply))
         .icon("camera")
         .noundo()

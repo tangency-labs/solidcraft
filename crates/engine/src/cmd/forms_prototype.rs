@@ -43,6 +43,16 @@ const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
+/// The Form editor's state, as `Form::inspect` gives it: the reply of the commands whose notes end
+/// with it.
+macro_rules! form_state_doc {
+    () => {
+        " → the Form editor's state: active: true, repair, placement, tool_preview, points: control points [[x,y,z]] in mm, faces, parameters, \
+         editing_feature, finish_options, parts, consumed_features, imported, hierarchy, pipe, pipe_segments, profile, matching, match_report, \
+         edge_creases, vertex_creases, symmetry, symmetry_plane, levels, triangles, undo and redo (how many Form edits each can step through), revision"
+    };
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.blend.import","Import Blender Forms",crate::checked!("form.blend.import",blend::import)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&BLEND_IMPORT).output(output_schema_for::<params::BlendReply>)
@@ -81,9 +91,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
         .params("Exactly one of topology or project: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
-        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>),
+        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Ends the tool preview form.prototype.tool.begin opened and keeps its result as one action. Refused with no preview open, \
+             or after a repair while the replacement support preview is not refreshed and qualified",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.tool.cancel","Cancel Form Tool",crate::checked!("form.prototype.tool.cancel",tool_cancel)).icon("close")
-        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>),
+        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Ends the tool preview form.prototype.tool.begin opened and puts the Form back as it was then, its undo and redo too. \
+             Refused with no preview open",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.insert_loop","Insert Form Edge Loop",crate::checked!("form.prototype.insert_loop",insert_loop)).icon("edit")
         .noundo().doc_only().contract(&INSERT_LOOP).output(output_schema_for::<params::Reply>)
         .params("Use edge: [a,b] and fraction?: interior 0..1 (0.5), or face: active hierarchical leaf and axis: U=0/V=1 for its midpoint. tolerance?: hierarchical CAD fit tolerance in mm. Insert an edge ring or open strip. Compatible mirrored strips retain source details. Mixed-depth cuts follow exact aligned stations and existing fine seams; arbitrary mixed-depth fractions and conflicting mirror cuts remain unsupported."),
@@ -159,22 +179,34 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Takes back the last edit in the Form editor's own history, not the design's. \
+             Refused with no Form, with a tool preview open, or with nothing to undo",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.redo", "Redo Form Edit", crate::checked!("form.prototype.redo", redo)).icon("redo")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Does again the last Form edit form.prototype.undo took back. \
+             Refused with no Form, with a tool preview open, or with nothing to redo",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.inspect", "Inspect Form", crate::checked!("form.prototype.inspect", inspect)).icon("inspect")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!("No parameters. Changes nothing. With no Form open → active: false; else", form_state_doc!())),
     CommandSpec::new("form.prototype.close", "Cancel Form", crate::checked!("form.prototype.close", close)).icon("close")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params("No parameters. Closes the Form editor and drops what it holds; the design is not changed → active: false"),
 ];
 fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| EngineError::Other(e.to_string()))
