@@ -1,1 +1,0 @@
-offset: an inset wall whose outline runs back along its own edge and falls into separate pieces becomes a face for each piece, so a step whose ceiling comes level with the top of a bottom round shells (#31610)

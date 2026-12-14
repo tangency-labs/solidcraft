@@ -1,1 +1,0 @@
-blend: a trim whose loop crosses a crease of its surface with a curve the loop runs against, or a hole across the crease, keeps its faces instead of leaving them out (#29698)
