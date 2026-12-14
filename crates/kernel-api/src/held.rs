@@ -563,6 +563,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body cut into parts, one per group of `groups`: each group lists lumps by position
+    /// among the material regions of [`HeldBody::topology`] (the regions past the infinite one
+    /// that are not voids, in its order, which is the canonical order's), and its part is those
+    /// lumps with the voids inside them. Each part is held by this kernel, with its history over
+    /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
+    /// every position is a lump before it asks. `None`: the router cuts the record.
+    fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
@@ -578,6 +588,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
     /// reads the record's.
     fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// The points of face `face`'s surface (its id in [`HeldBody::topology`]) nearest each of
+    /// `points`, in order: on the surface as it runs over the face's parameter box, not held to
+    /// the face's trims, each searched from the middle of that box; `None` for a point the kernel
+    /// finds no nearest for. What checking a reopened face against its saved shape at points
+    /// spread over it asks. `None`: the router reads the record's.
+    fn face_surface_points(&self, _face: u64, _points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
         None
     }
 
@@ -1228,6 +1247,26 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `region` on `plane` swept along `path`, a path through 3D sketch curves (each spline
+    /// exactly, each polyline as its lines), as `options` say, held by this kernel, with its
+    /// history over no operands. `None`: the router runs solidcore's.
+    fn sweep_points(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _path: &crate::PointPath,
+        _options: &crate::SweepOptions,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Whether the material of `parts`, bodies this kernel holds placed in one frame, is its own
+    /// mirror image in the plane through `origin` square to `normal`, decided on their faces and
+    /// edges ([`crate::Modelling::mirror_symmetric`]). `None`: the router asks solidcore.
+    fn mirror_symmetric(&self, _parts: &[&dyn HeldBody], _origin: crate::Vec3, _normal: crate::Vec3) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// A loft through closed planar `sections` with holes (each a region on its plane), held by
     /// this kernel, with its history over no operands. `None`: the router runs solidcore's.
     fn loft_regions(&self, _sections: &[(crate::Plane, crate::Region2)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -1454,6 +1493,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _tool: &HeldSplitTool<'_>,
         _keep: crate::TrimKeep<'_>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
+    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
+    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
+    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
+    /// router runs solidcore's.
+    fn mutual_trim(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
         None
     }
 
