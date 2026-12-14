@@ -10831,3 +10831,25 @@ fn offset_face_copies_on_split_sides_saved_by_0_61_0_say_they_came_out_different
     let (rebuilt, closed) = closed_body(&opened, "Block");
     assert!(closed && rel(rebuilt, 16820.0) < 1e-9, "{rebuilt}");
 }
+
+/// `delete-face-copies-split-sides-0.63.0.sc` was saved by SolidCraft 0.63.0, built from its
+/// tag, from [`block_with_split_sides`] (heal off) and a circular pattern of 4 copies of
+/// `DeleteFace1` about Z (`Ring`), when every copy after the second deleted whole sides: 3600 mm^2
+/// in 4 faces. Opened now, the rebuild beside the window says the block came out differently,
+/// keeps it as it was saved, and Undo shows it rebuilt: each side's upper piece deleted, 4000 mm^2
+/// in 6 faces.
+#[test]
+fn delete_face_copies_on_split_sides_saved_by_0_63_0_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-copies-split-sides-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, faces) = area_and_faces(&opened, "Block");
+    assert!(rel(saved, 3600.0) < 1e-9 && faces == 4, "shown as 0.63.0 saved it at first: {saved} in {faces} faces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    let (kept, faces) = area_and_faces(&opened, "Block");
+    assert!(rel(kept, 3600.0) < 1e-9 && faces == 4, "kept as saved: {kept} in {faces} faces");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, faces) = area_and_faces(&opened, "Block");
+    assert!(rel(rebuilt, 4000.0) < 1e-9 && faces == 6, "{rebuilt} in {faces} faces");
+}
