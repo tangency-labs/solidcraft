@@ -600,9 +600,22 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 
 /// Index of the face nearest a point, by the exact distance to each trimmed face, as Trim's keep
 /// picks are read. A display triangle's corners are no measure of how near its face is: a point
-/// on a long face beside its edge lies nearer the corners of the narrow face across that edge.
+/// on a long face beside its edge lies nearer the corners of the narrow face across that edge. A
+/// body solidcore can't measure is still picked over its triangles' corners and middles.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
-    crate::surface_trim::exact_nearest_face(body, p).ok_or_else(|| invalid("no face there"))
+    if let Some(face) = crate::surface_trim::exact_nearest_face(body, p)? {
+        return Ok(face);
+    }
+    let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
+    let mut best: Option<(f64, u32)> = None;
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let Some([a, b, c]) = m.tri(t) else { continue };
+        let d = ((a + b + c) / 3.0).dist(p).min(a.dist(p)).min(b.dist(p)).min(c.dist(p));
+        if best.is_none_or(|(x, _)| d < x) {
+            best = Some((d, *f));
+        }
+    }
+    best.map(|(_, f)| f as usize).ok_or_else(|| invalid("no face there"))
 }
 
 /// One closed free rim selected through exact curve evaluations, in record edge order.
