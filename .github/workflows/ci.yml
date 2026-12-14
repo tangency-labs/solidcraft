@@ -940,12 +940,15 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
           fi
           cargo clippy "${scope[@]}" --all-targets --profile ci --locked -- -D warnings
-      # docs/design/kernel-layer.md §3, the acceptance test: every composition root builds with the
-      # stub kernel and without solidcore, and so do the tests of the crates between them and the
-      # router, the app root and its UI. One more cargo check pass in this job, on the same warm
-      # target/ disk (main's run seals the stub build's artifacts with the rest), so main can't
-      # drift back to naming solidcore outside its adapter. About 2-3 minutes warm; about 9 more on
-      # a cold disk, which the job's timeout (40, was 30) allows for.
+      # docs/design/kernel-layer.md §3, the acceptance test: `cargo xtask kernel-stub` builds every
+      # composition root with the stub kernel and without solidcore. The cargo check after it builds
+      # the tests of the crates between them and the router, the app root and its UI with the stub
+      # features asked for; note that with --tests, engine's dev-dependency on solidcraft-doc's
+      # "mesh-convert" still turns solidcraft-kernel's "solidcore" feature on, so that pass checks
+      # the tests compile, not that they avoid solidcore (the xtask is the gate for that). One more
+      # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
+      # artifacts with the rest). About 2 minutes warm; about 9 more on a cold disk, which the
+      # job's timeout (40, was 30) allows for.
       - name: Stub kernel build
         run: |
           cargo xtask kernel-stub
