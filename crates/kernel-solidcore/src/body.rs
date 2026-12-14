@@ -5756,6 +5756,8 @@ impl Body {
             self.require_brep_query(WHAT)?;
             other.require_brep_query(WHAT)?;
             let scale = (self.size().max(other.size()) * 1e-4).max(1e-6);
+            self.record_failed(WHAT)?;
+            other.record_failed(WHAT)?;
             let reach = 2.0 * scale;
             if let (Some(a), Some(b)) = (self.held_body(), other.held_body())
                 && a.backend() == b.backend()
