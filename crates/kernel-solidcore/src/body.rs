@@ -1541,6 +1541,14 @@ impl Body {
         }
     }
 
+    /// Edge `edge` (canonical index) as a datum ([`solidcraft_kernel_api::EdgeDatum`]), as the
+    /// kernel holding the body reads it ([`solidcraft_kernel_api::HeldBody::edge_datum`]).
+    /// `None` when no other kernel holds it or its kernel gives no answer (an error or a panic is
+    /// logged), or past the body's edges: the record answers then.
+    pub fn held_edge_datum(&self, edge: usize) -> Option<solidcraft_kernel_api::EdgeDatum> {
+        self.held_item_answer("edge datum", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_datum(id)).ok().flatten()
+    }
+
     /// The curve edge `edge` (canonical index) runs on, over the edge ([`EdgeCurve`]); `None`
     /// past the body's edges, or for a curve that does not evaluate. A body another kernel holds
     /// asks its kernel ([`solidcraft_kernel_api::HeldBody::edge_curve`]), finding the edge's id
