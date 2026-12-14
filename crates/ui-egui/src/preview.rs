@@ -197,6 +197,8 @@ pub struct Built {
     pub joints: Vec<solidcraft_engine::schema::joints::ReachedJoint>,
     /// The last view command from a previewed plugin run, applied with its first drawn result.
     pub plugin_view: Option<Value>,
+    /// An Align's move of its bodies in the world: the preview eases them there (#21331).
+    pub align_motion: Option<solidcraft_engine::doc::Mat>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
@@ -260,7 +262,7 @@ const STALE_MOTION_MS: f64 = 500.0;
 const PLUGIN_QUIET_MS: f64 = 300.0;
 
 /// Picking and feedback use the same placed geometry as the joint preview. The inverse
-/// placement maps a primary re-pick back to the unchanged document's coordinates.
+/// placement maps a primary re-pick back to where the part shows without the preview.
 pub struct JointInteraction {
     pub source_revision: u64,
     /// The solver's actual fixed roots, including its implicit root for a floating assembly.
@@ -282,8 +284,25 @@ struct PreviewWork {
     joined: Option<Vec<String>>,
 }
 
+/// Align's eased move (#21331): its bodies shown going from where they were shown (`from`, a
+/// move in the world) to where the preview puts them (`to`), over [`ALIGN_EASE_MS`] from `start`;
+/// `built` is the preview shown once there.
+struct AlignEase {
+    key: u64,
+    start: f64,
+    from: solidcraft_engine::doc::Mat,
+    to: solidcraft_engine::doc::Mat,
+    built: Built,
+}
+
+/// How long Align's eased move takes: quick, never slow.
+const ALIGN_EASE_MS: f64 = 200.0;
+
 #[derive(Default)]
 pub struct PreviewState {
+    /// Align's eased move in progress, and the move its bodies are shown at now.
+    align_ease: Option<AlignEase>,
+    align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
     /// Key of the commands whose result (or error) is shown.
@@ -575,6 +594,8 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.align_ease = None;
+        self.align_pose = None;
         self.retain_joint_pose = false;
         self.straight.clear();
         self.moving.clear();
@@ -674,6 +695,32 @@ impl PreviewState {
 
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
+        // An Align's result is eased to from where its bodies are shown (`step_align`).
+        if let Ok(b) = &job
+            && b.error.is_none()
+            && let Some(to) = b.align_motion
+            && let Ok(built) = job
+        {
+            // From where the same bodies are shown; other bodies start where they stand.
+            let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
+            let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
+            self.shown_key = Some(key);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            return;
+        }
+        // Anything else ends an eased move, and the part is shown where it stands again.
+        self.align_ease = None;
+        self.align_pose = None;
+        self.show(key, job);
+    }
+
+    /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
+    #[cfg(test)]
+    pub(crate) fn align_ease(&self) -> (bool, Option<solidcraft_engine::doc::Mat>) {
+        (self.align_ease.is_some(), self.align_pose)
+    }
+
+    fn show(&mut self, key: u64, job: Job) {
         self.shown_key = Some(key);
         self.dropped_refusal = None;
         self.ms = crate::now_ms() - self.started;
@@ -984,6 +1031,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
             "solid.pattern.rectangular" => &[],
+            // A half-typed value that is in range starts a rebuild of every cell; the next one
+            // typed leaves it behind, so a refusal of the final value shows at once (#31181).
+            "solid.cell_grid" => &[],
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
@@ -1020,7 +1070,8 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.glass_new = true;
     }
     // Scale shows only its result, in the body's own colour: every face of a scaled body is new.
-    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. })) {
+    // Align too: the part itself is shown where it lands, with nothing left where it was.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. } | crate::dialogs::Kind::Align { .. })) {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
@@ -1049,6 +1100,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    step_align(app, ctx);
     // Do not turn a half-typed joint offset into a preview refusal. In particular,
     // drawing the refusal scrolls the form away from the active editor.
     if crate::dialogs_assembly::pending_offset(app, ctx) {
@@ -1216,6 +1268,48 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     crate::dialogs_frame::settle_pick(app);
+}
+
+/// Align's eased move (#21331): while one runs, its bodies are drawn moved part of the way, eased
+/// out over [`ALIGN_EASE_MS`]; then the preview computed for the Align is shown, exactly where the
+/// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
+/// kept.
+fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
+    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+        app.preview.align_ease = None;
+        app.preview.align_pose = None;
+        return;
+    }
+    let Some(ease) = app.preview.align_ease.take() else { return };
+    let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
+    let bodies = ease.built.replaced.clone();
+    let centre = {
+        let st = crate::open_meshing::session_world(&app.session);
+        bodies.iter().filter_map(|n| st.body(n)).fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh().bounds()))
+    };
+    let tiny = crate::dialogs_align::near_pose(&ease.from, &ease.to);
+    let pose = (!centre.is_empty() && t < 1.0 && !tiny).then(|| crate::dialogs_align::eased_pose(&ease.from, &ease.to, centre.center(), t));
+    let Some(pose) = pose else {
+        app.preview.align_pose = Some(ease.to);
+        let AlignEase { key, built, .. } = ease;
+        app.preview.show(key, Ok(built));
+        return;
+    };
+    // Its own look, nothing left where it was.
+    let colors = Colors { cut_tint: false, ..colors(app) };
+    let mut moving = std::mem::take(&mut app.preview.moving);
+    let shown = moving.compute_world(app, &bodies, pose, colors);
+    app.preview.moving = moving;
+    let Some(Ok(shown)) = shown else {
+        app.preview.align_pose = Some(ease.to);
+        let AlignEase { key, built, .. } = ease;
+        app.preview.show(key, Ok(built));
+        return;
+    };
+    app.preview.show(ease.key, Ok(shown));
+    app.preview.align_pose = Some(pose);
+    app.preview.align_ease = Some(ease);
+    ctx.request_repaint();
 }
 
 fn hole_review_model_view(app: &SolveApp) -> bool {
@@ -1436,6 +1530,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
                 | "sketch.chamfer.distance_angle"
                 | "sketch.insert_svg"
                 | "sketch.insert_dxf"
+                | "surface.offset_curve"
         ) || matches!(
             if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
             Some("construct.plane.along_path" | "solid.transform_face")
@@ -1531,6 +1626,7 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
     b.placed = combine_freedom(cmds, &p);
+    b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     if let Some((command, params)) = cmds.first() {
         let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
@@ -1611,6 +1707,9 @@ pub(crate) fn extrusion_target_error(s: &Session, cmds: &[(String, Value)], befo
             for target in targets.iter().filter_map(Value::as_str) {
                 if target == "*" {
                     found |= !before.bodies.is_empty();
+                } else if let Some(component) = target.strip_prefix(solidcraft_engine::doc::PART_SCOPE) {
+                    // Every body of one part (T-6296): there is one to change while the part has a body.
+                    found |= component.parse::<u64>().is_ok_and(|c| before.bodies.iter().any(|b| !b.envelope && b.component == c));
                 } else if before.body(target).is_some() {
                     found = true;
                 } else {
@@ -1745,6 +1844,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -1844,6 +1944,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2279,6 +2380,7 @@ fn build_scene(
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2409,14 +2511,24 @@ pub(crate) fn sketch_changes(
         .enumerate()
         .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
         .collect::<Vec<_>>();
-    // Drawn 3D curves only: a linked one follows the model, which a sketch tool does not change.
+    // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
+    // Curve added or changed, #22414): a link that stays as it was follows the model, which a
+    // sketch tool does not change.
     let old_wires = old.into_iter().flat_map(|s| s.sketch.wires.iter().map(|w| (w.id.as_str(), &w.pts))).collect::<std::collections::HashMap<_, _>>();
+    let relinked = |link: &str| {
+        let source = |s: &solidcraft_engine::doc::SolvedSketch| s.sketch.link(link).map(|l| l.source.clone());
+        old.and_then(source) != source(sketch.as_ref())
+    };
     let wires = sketch
         .sketch
         .wires
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| if w.link.is_some() || old_wires.get(w.id.as_str()) == Some(&&w.pts) { None } else { Some(i) })
+        .filter_map(|(i, w)| {
+            let changed = old_wires.get(w.id.as_str()) != Some(&&w.pts);
+            let shown = changed && w.link.as_deref().is_none_or(relinked);
+            shown.then_some(i)
+        })
         .collect::<Vec<_>>();
     if indices.is_empty() && points.is_empty() && wires.is_empty() {
         None
@@ -2571,9 +2683,16 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     if app.preview.rolled_back {
         return;
     }
+    // Offset Curve's result is a linked 3D curve of the sketch being edited, which only this
+    // sketch preview draws (#22414).
     if !app.dialog.as_ref().is_some_and(|d| {
-        matches!(d.kind, crate::dialogs::Kind::SketchModify(_) | crate::dialogs::Kind::InsertDrawing(_) | crate::dialogs::Kind::InsertAirfoil(_))
-            && d.previews()
+        matches!(
+            d.kind,
+            crate::dialogs::Kind::SketchModify(_)
+                | crate::dialogs::Kind::InsertDrawing(_)
+                | crate::dialogs::Kind::InsertAirfoil(_)
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+        ) && d.previews()
     }) {
         return;
     }
@@ -2883,6 +3002,7 @@ mod tests {
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,

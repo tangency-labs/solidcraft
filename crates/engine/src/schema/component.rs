@@ -325,6 +325,11 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub flip: Option<bool>,
+    /// Line up two round sides (circle_center snaps) on the target's axis only, keeping the place
+    /// along it (default: `false`, the picked rims meet).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub coaxial: Option<bool>,
     /// Capture the aligned position immediately (default: `true`); `false` leaves it pending.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -2163,6 +2168,10 @@ pub struct MoveResult {
     /// With `reverted`: the joint that holds it and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
+    /// degrees, and how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2303,6 +2312,31 @@ pub struct OccurrencePropertiesParams {
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Point3>")]
     pub about: Option<Point3>,
+    /// Other placements measured together with this one (at most 256), each as occurrence ids
+    /// from the top of the design: `bodies` and `total` then cover them all, and `placements`
+    /// has a row for each. A placement inside another of them is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<Vec<OccurrencePath>>,
+}
+
+/// One of the placements `occurrence.properties` measured together (`with`): what its bodies
+/// add to the totals.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacementRow {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its placement, as occurrence ids from the top.
+    pub path: Vec<u64>,
+    /// Its name.
+    pub name: Option<String>,
+    /// How many bodies were measured under it.
+    pub body_count: usize,
+    /// The mass of its closed bodies (g).
+    pub mass_g: f64,
+    /// The volume of its closed bodies (mm³).
+    pub volume_mm3: f64,
+    /// The area of all its bodies (mm²).
+    pub area_mm2: f64,
 }
 
 /// Where an occurrence sits in one frame, in the forms `occurrence.move` takes.
@@ -2340,6 +2374,9 @@ pub struct OccurrencePropertiesResult {
     /// Where it sits, in its parent and in the world, pending moves included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<OccurrencePlacement>,
+    /// With `with`: one row per placement measured, this one first. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementRow>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -875,6 +875,15 @@ pub fn is_windows_device_name(name: &str) -> bool {
     device_name(name)
 }
 
+/// A file name as a disk that ignores case and Unicode form compares it (Windows, and macOS by
+/// default): lower case, then NFC. `Étagère.sc`, `étagère.sc` and the same name with its accents
+/// as separate marks are one file there, so callers that must not write one file twice, or must
+/// not replace a neighbour that differs only so, compare by this key on every system.
+pub fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    name.to_lowercase().nfc().collect()
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]

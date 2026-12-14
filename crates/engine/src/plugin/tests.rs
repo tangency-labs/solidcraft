@@ -278,6 +278,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let failure = PluginFailure {
                 requested_limits: None,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: file.map(String::from),
                 exporting: false,
@@ -298,6 +299,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let failure = PluginFailure {
                 requested_limits: None,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: file.map(String::from),
                 exporting: false,
@@ -1423,6 +1425,7 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
         let failure = PluginFailure {
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
             plugin: "Sample".into(),
             file: None,
             exporting: false,
@@ -1443,6 +1446,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
             let failure = PluginFailure {
                 requested_limits: Some(json!({(limit): requested})),
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1462,6 +1466,7 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
         requested_limits: None,
         fixed_budget: false,
+        messages: Vec::new(),
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1470,6 +1475,76 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     assert_eq!(failure("part{reason}.smp", "no {file} solids").text(), "Sample does not support part{reason}.smp: no {file} solids");
     assert_eq!(failure("part.smp", "no solids").text(), "Sample does not support part.smp: no solids");
 }
+/// An original component whose `function` of `interface` logs one error line, then traps on
+/// `unreachable`: a command (`entry`), a dialog hook (`dialog-provider`), an exporter
+/// (`formats-provider`) or an `importer`.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn log_then_trap(interface: &str, function: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    // The shared types instance and its import, taken from the fixture as they are.
+    let fixture = include_str!("fixture.wat").replace("\r\n", "\n");
+    let types = &fixture[fixture.find("  (type $ty-").unwrap()..fixture.find("  (alias export").unwrap()];
+    let file_info = r#"  (import "__PACKAGE__/source@__VERSION__" (instance $source
+      (type $info (record (field "name" string) (field "size" u64)))
+      (export "file-info" (type (eq $info)))))
+  (alias export $source "file-info" (type $file-info))
+"#;
+    // What the function takes, the same as core values, what it gives back, and the types its
+    // interface names beside `json` and `plugin-error`.
+    let (source, params, core, ok, named) = match function {
+        "execute" => ("", r#"(param "entry" string) (param "params" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "update-fields" => ("", r#"(param "entry" string) (param "values" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "export-file" => ("", r#"(param "slot" string) (param "options" $json)"#, "i32 i32 i32 i32", "$bytes", ""),
+        "import-file" => (
+            file_info,
+            r#"(param "entry" string) (param "file" $file-info) (param "options" $json)"#,
+            "i32 i32 i32 i32 i64 i32 i32",
+            "$json",
+            r#"(export "file-info" (type $file-info))"#,
+        ),
+        _ => panic!("{function}"),
+    };
+    let wat = format!(
+        r#"(component
+{types}{source}  (alias export $__PACKAGE__/types@__VERSION__ "json" (type $json))
+  (alias export $__PACKAGE__/types@__VERSION__ "plugin-error" (type $plugin-error))
+  (type $ty-log (instance
+      (type $level (enum "debug" "info" "warn" "error"))
+      (export "level" (type $level-export (eq $level)))
+      (type $log-type (func (param "level" $level-export) (param "message" string)))
+      (export "log" (func (type $log-type)))))
+  (import "__PACKAGE__/log@__VERSION__" (instance $log (type $ty-log)))
+  (core module $memory-module (memory (export "memory") 1))
+  (core instance $memory-instance (instantiate $memory-module))
+  (alias core export $memory-instance "memory" (core memory $memory))
+  (alias export $log "log" (func $log-func))
+  (core func $log-core (canon lower (func $log-func) (memory $memory) string-encoding=utf8))
+  (core module $main
+    (import "env" "memory" (memory 1))
+    (import "log" "log" (func $log (param i32 i32 i32)))
+    (data (i32.const 64) "LOGGED: about to stop")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "run") (param {core}) (result i32)
+      i32.const 3 i32.const 64 i32.const 21 call $log
+      unreachable))
+  (core instance $main (instantiate $main
+      (with "env" (instance (export "memory" (memory $memory))))
+      (with "log" (instance (export "log" (func $log-core))))))
+  (alias core export $main "cabi_realloc" (core func $realloc))
+  (alias core export $main "run" (core func $run-core))
+  (type $bytes (list u8))
+  (type $result (result {ok} (error $plugin-error)))
+  (type $run-type (func {params} (result $result)))
+  (func $run (type $run-type) (canon lift (core func $run-core) (memory $memory) (realloc $realloc) string-encoding=utf8))
+  (instance $provider (export "json" (type $json)) (export "plugin-error" (type $plugin-error)) {named} (export "{function}" (func $run)))
+  (export "__PACKAGE__/{interface}@__VERSION__" (instance $provider))
+)"#
+    )
+    .replace("__PACKAGE__", package)
+    .replace("__VERSION__", version);
+    wat::parse_str(wat).unwrap()
+}
+
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod native {
     use super::*;
@@ -1521,6 +1596,7 @@ mod native {
             let failure = PluginFailure {
                 requested_limits: package.requested_limits,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -2595,6 +2671,45 @@ mod native {
             assert_eq!(solidcraft_io::vfs::current_scope(), None);
         }
     }
+    /// A plugin that logs a line and then panics or traps keeps that line: it is all its author
+    /// gets (#26185). The full log stays in the failure and the message shows its last lines.
+    #[test]
+    fn a_trapping_plugin_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("entry", "execute")).unwrap();
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with("Sample"), "{text}");
+        assert!(text.contains("trap=UnreachableCodeReached"), "{text}");
+        assert!(text.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{text}");
+        let crate::EngineError::PluginFailed(failure) = error else { panic!("not a plugin failure: {text}") };
+        assert_eq!(
+            failure.messages,
+            vec![crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Error, message: "LOGGED: about to stop".into() }]
+        );
+
+        // A plugin that logged nothing keeps the message it had.
+        let quiet = Fixture::new("call $box unreachable").run(&mut Session::default()).unwrap_err().to_string();
+        assert!(!quiet.contains("logged"), "{quiet}");
+    }
+
+    /// Only the last three lines are shown, oldest first, and a long line is cut short.
+    #[test]
+    fn a_plugin_failure_shows_only_the_last_few_logged_lines() {
+        let line = |message: String| crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Info, message };
+        let mut lines: Vec<_> = (1..=5).map(|n| line(format!("step {n}"))).collect();
+        lines.push(line("é".repeat(250)));
+        let error = messages::with_log(HostError::Trap { reason: "wasm `unreachable`".into() }, lines);
+        let crate::EngineError::PluginFailed(failure) = messages::named_with_limits("Gears", None, false, None)(error) else { panic!() };
+        assert_eq!(failure.plugin, "Gears");
+        assert_eq!(failure.messages.len(), 6, "the failure keeps every line");
+        let text = failure.text();
+        let shown = text.split_once("before it stopped:\n").unwrap().1;
+        assert_eq!(shown, format!("info: step 4\ninfo: step 5\ninfo: {}…", "é".repeat(200)));
+        // A cancel stays a cancel, whatever was logged.
+        assert!(matches!(messages::with_log(HostError::Cancelled, vec![line("x".into())]), crate::EngineError::Plugin(HostError::Cancelled)));
+    }
     #[test]
     fn a_granted_component_reads_only_the_evaluated_mesh_and_preserves_history() {
         let f = Fixture::new("call $box");
@@ -2799,6 +2914,19 @@ mod native {
         let reply = f.run(&mut s).unwrap();
         assert_eq!(reply["result"]["links"], json!([]), "read entry with file group must return links: {reply}");
         assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "read entry must leave doc and undo unchanged");
+    }
+
+    /// A dialog hook that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_dialog_hook_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = dialog_fixture("");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("dialog-provider", "update-fields")).unwrap();
+        let mut s = Session::default();
+        let failure = f.run(&mut s).unwrap_err().to_string();
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(s.undo.is_empty());
     }
 
     #[test]
@@ -4029,6 +4157,28 @@ mod native {
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
             }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
+            }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
@@ -4856,6 +5006,20 @@ mod importers {
         path.to_string_lossy().into_owned()
     }
 
+    /// An importer that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_importer_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap", &[("smp", &["smp"], false)]);
+        std::fs::write(root.join("plugins/smp/importer.wasm"), log_then_trap("importer", "import-file")).unwrap();
+        let path = put(&root, "part.smp", b"part");
+        let failure = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Importer") && failure.contains("part.smp"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Owner: opening a file the user picked is never stopped by an arbitrary limit. The fixture's
     /// W works through about 100 million fuel, past the manifest's 50 million and its 1 ms, and
     /// still opens, on a stopped clock (a test's) and on the running one (the app's).
@@ -5019,6 +5183,67 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
+    /// `Block` and `Extra` (its height `extra`) survive.
+    fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
+        let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
+        for (command, params) in [
+            ("solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"})),
+            ("solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": extra, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})),
+        ] {
+            made.execute(command, &params).unwrap();
+        }
+        if broken {
+            made.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        }
+        assert_eq!(made.model.results.iter().any(|r| r.error.is_some()), broken);
+        solidcraft_io::write_design(&made.doc).unwrap()
+    }
+
+    /// `allow_failing_features` on an importer's link: the opted-in update takes the surviving
+    /// bodies, and neither its read nor the file's digest lets a later default update take them
+    /// unasked, nor keep them once the file is fixed (#31862).
+    #[test]
+    fn update_links_refuses_an_importers_failing_design_again_after_allowing_it() {
+        let (mut s, root) = installed("allow-failing", &[("smp", &["smp"], false)]);
+        let inserted = filleted_design(10.0, false);
+        let file = put(&root, "bracket.smp", &inserted);
+        let comp = s.execute("component.insert_design", &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let healthy = total_volume(&mut s);
+        assert!(healthy > 8800.0 && healthy < 9000.0, "{healthy}");
+        let changed = |s: &mut Session| s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"].clone();
+        let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Round`")));
+        std::fs::write(&file, filleted_design(15.0, true)).unwrap();
+        let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(refused.contains("fix it before linking it"), "{refused}");
+        let allowed = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(allowed["updated"].as_array().map(Vec::len), Some(1), "{allowed}");
+        assert!(warned(&allowed), "{allowed}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The link keeps no digest of a file it read with a failing feature: whether the file
+        // changed since is not known.
+        assert_eq!(s.doc.links[&comp].file_sha256, None);
+        assert_eq!(changed(&mut s), Value::Null);
+        let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(again.contains("fix it before linking it"), "a default update after an opted-in one: {again}");
+        let batch = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(batch.contains("fix it before linking it"), "{batch}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "the refused update keeps the bodies");
+        let reread = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(reread["failed"], json!([]), "{reread}");
+        assert!(warned(&reread), "{reread}");
+        // Fixed (back to the very bytes it was inserted from), the design updates by default and
+        // the link takes the file's digest again.
+        std::fs::write(&file, &inserted).unwrap();
+        let fixed = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(fixed["updated"].as_array().map(Vec::len), Some(1), "{fixed}");
+        assert!((total_volume(&mut s) - healthy).abs() < 1e-6, "{}", total_volume(&mut s));
+        assert_eq!(s.doc.links[&comp].file_sha256, Some(solidcraft_doc::DesignLink::file_digest(&inserted)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6103,6 +6328,9 @@ mod exporters {
         // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
         assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
@@ -6181,6 +6409,19 @@ mod exporters {
         assert_eq!(files(&root), ["keep.bad"], "no new file and no partial or temporary file");
         // The next export gets a fresh instance.
         assert!(s.execute("file.export", &json!({"path": at(&root, "after.smp")})).is_ok());
+    }
+
+    /// An exporter that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185), and still writes nothing.
+    #[test]
+    fn a_trapping_exporter_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap");
+        std::fs::write(root.join("plugins/smp/exporter.wasm"), log_then_trap("formats-provider", "export-file")).unwrap();
+        let failure = s.execute("file.export", &json!({"path": at(&root, "part.smp")})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Exporter could not export part.smp:"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(files(&root).is_empty(), "{:?}", files(&root));
     }
 
     #[test]
@@ -7379,8 +7620,16 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message =
-            PluginFailure { requested_limits: None, fixed_budget: false, plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message = PluginFailure {
+            requested_limits: None,
+            fixed_budget: false,
+            plugin: "Gears".into(),
+            file: None,
+            exporting: false,
+            error,
+            messages: Vec::new(),
+        }
+        .text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));

@@ -203,7 +203,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -310,7 +310,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveResult>)
-        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false)"),
+        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians (a plain number; the reply adds angle_note saying so) or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false)"),
     CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag)).begins_edit()
         .icon("move")
         .contract(&DRAG_CONTRACT)
@@ -327,7 +327,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
-             flip?: bool; capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
+             flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths",
         ),
@@ -1121,19 +1121,33 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
     }
     drop(state);
+    // A body copied with the history rolled back skips the names bodies get after the marker.
+    let later = super::clipboard::later_body_names(s);
     let mut scratch = s.scratch();
     let mut copies = Vec::new();
     for ((from, from_path), bodies) in groups {
         // The copy is made where its body is, so it starts out in the same place.
         scratch.active_component = from;
         scratch.active_occurrence_path = None;
-        let mut made = string_list(cmd, &scratch.execute("solid.move", &json!({"bodies": bodies, "copy": true}))?, "created_bodies")?;
+        let mut params = json!({"bodies": bodies, "copy": true});
+        // With the history rolled back the copies are named as they are made: renamed afterwards,
+        // the later body of that name would be renamed too.
+        if !later.is_empty() {
+            let state = scratch.model.state();
+            let mut names: Vec<String> = Vec::new();
+            for original in &bodies {
+                let name = solidcraft_doc::copy_name(original, |n| state.body(n).is_some() || later.contains(n) || names.iter().any(|x| x == n));
+                names.push(name);
+            }
+            params["body_names"] = json!(names);
+        }
+        let mut made = string_list(cmd, &scratch.execute("solid.move", &params)?, "created_bodies")?;
         // Each copy is its body's name numbered as all copies are (`Cube (2)`, `Cube (2)(2)`): the
         // move names a copy of `Cube (2)` `Cube (2) (2)`.
         if made.len() == bodies.len() {
             for (copy, original) in made.iter_mut().zip(&bodies) {
                 let state = scratch.model.state();
-                let name = solidcraft_doc::copy_name(original, |n| n != copy.as_str() && state.body(n).is_some());
+                let name = solidcraft_doc::copy_name(original, |n| (n != copy.as_str() && state.body(n).is_some()) || later.contains(n));
                 drop(state);
                 if name != *copy {
                     scratch.execute("body.rename", &json!({"body": copy, "name": name}))?;
@@ -1615,7 +1629,15 @@ fn place_occurrence(
         }
         s.revision += 1;
     }
-    reply(MoveResult { occurrence: id, transform: next, pending: !capture, reverted: false, warning: None, param_warnings: Vec::new() })
+    reply(MoveResult {
+        occurrence: id,
+        transform: next,
+        pending: !capture,
+        reverted: false,
+        warning: None,
+        angle_note: radians_note(p),
+        param_warnings: Vec::new(),
+    })
 }
 
 /// `occurrence.move`'s `keep_joints` (#24112): changes the rigid joints that hold occurrence `id`
@@ -1662,7 +1684,15 @@ fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> M
     let now = s.doc.occurrences.iter().find(|o| o.id == id).map_or(moved, |o| o.transform);
     let same = now.iter().flatten().zip(moved.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
     if same {
-        return MoveResult { occurrence: id, transform: now, pending: false, reverted: false, warning: None, param_warnings: Vec::new() };
+        return MoveResult {
+            occurrence: id,
+            transform: now,
+            pending: false,
+            reverted: false,
+            warning: None,
+            angle_note: radians_note(p),
+            param_warnings: Vec::new(),
+        };
     }
     let name = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     // The placement the caller named, else the first one: a part in a component placed more
@@ -1691,7 +1721,29 @@ fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> M
         "{why}The joints put {name} back where they hold it. To move it, change the joint (joint.edit for its offset or angle, \
          joint.drive for a hinge or slider value), move what it is held to, or use joint.reach"
     );
-    MoveResult { occurrence: id, transform: now, pending: false, reverted: true, warning: Some(warning), param_warnings: Vec::new() }
+    MoveResult {
+        occurrence: id,
+        transform: now,
+        pending: false,
+        reverted: true,
+        warning: Some(warning),
+        angle_note: radians_note(p),
+        param_warnings: Vec::new(),
+    }
+}
+
+/// `occurrence.move`'s note when `angle` or `to.angle` is a plain nonzero number: other commands
+/// (joints, patterns, `joint.drive`) read a plain angle as degrees, this one as radians.
+fn radians_note(p: &Value) -> Option<String> {
+    let (key, value) = match p.get("angle") {
+        Some(Value::Number(n)) => ("angle", n.as_f64()?),
+        _ => ("to.angle", p.get("to")?.get("angle")?.as_f64()?),
+    };
+    if value == 0.0 || !value.is_finite() {
+        return None;
+    }
+    let degrees = (value.to_degrees() * 1e4).round() / 1e4;
+    Some(format!("{key} {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
 }
 
 /// `occurrence.ground`: grounds or ungrounds an occurrence as `grounded` says, or the other way
@@ -2212,6 +2264,12 @@ pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     to_active_frame_geometry(s, kind);
+}
+
+/// Whether [`to_active_frame`] moves a new feature: the active component is placed somewhere
+/// other than where it is modelled, and the command's picks are still in the world.
+pub fn moves_into_active_frame(s: &Session) -> bool {
+    s.active_component != 0 && !crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame())
 }
 
 /// The active component's frame from world coordinates, for a command whose picks `frames` maps

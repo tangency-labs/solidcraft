@@ -349,7 +349,11 @@ fn faces_of(target: &Brep, eu: EdgeuseId) -> Result<[Option<FaceId>; 2]> {
 /// edge use's face (first side) and its radial's (second side).
 type JoinSides = ([[Option<FaceId>; 2]; 2], [Vec<EdgeuseId>; 2]);
 
-fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) -> Result<JoinSides> {
+pub(super) fn join_sides(
+    target: &Brep,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+) -> Result<JoinSides> {
     let eu1_ = *solver_eus
         .first()
         .ok_or_else(|| invalid("corner without blended edge use"))?;

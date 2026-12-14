@@ -3,7 +3,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::{drawing_view::NamedView, prelude::*};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
@@ -46,6 +46,7 @@ fn fixture() -> (Session, String, usize, usize) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -218,6 +219,104 @@ fn the_sheet_draws_each_frame_and_datum_with_its_leader() {
         assert!(group.items.iter().any(|i| matches!(i, solidcraft_geom::paper::Item::Fill { .. })), "{kind:?} has its filled terminator");
         assert!(built.objects.iter().any(|o| o.kind == kind), "{kind:?} can be picked on the sheet");
     }
+}
+
+/// #31806: a datum feature on a size dimension was a bare box. Its triangle sits on the dimension
+/// line, and a datum whose dimension is not drawn keeps its box alone.
+#[test]
+fn the_sheet_draws_a_datum_on_a_dimension_with_its_triangle_on_the_dimension_line() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let (mut s, view, _, hole) = fixture();
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}}}, "text_to_mm": [30, 30]}),
+    )["dimension"]
+        .clone();
+    // Boxes on every side of the view, each far enough from the dimension for a leader.
+    let places = [[0, 40], [0, -40], [45, 25], [45, -25], [-45, 25], [-45, -25]];
+    for at in places {
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"dimension": dimension}, "at": at}));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    let strokes: Vec<(Vec2, Vec2)> = built
+        .scene
+        .groups
+        .iter()
+        .filter(|g| g.kind == ObjectKind::Dimension)
+        .flat_map(|g| &g.items)
+        .filter_map(|i| match i {
+            Item::Stroke { path, .. } => Some(path.iter().map(|seg| (seg.start(), seg.end()))),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let away = |foot: Vec2, (a, b): (Vec2, Vec2)| {
+        let run = b - a;
+        (a + run * ((foot - a).dot(run) / run.dot(run)).clamp(0.0, 1.0)).dist(foot)
+    };
+    let datums: Vec<_> = built.scene.groups.iter().filter(|g| g.kind == ObjectKind::DatumFeature).collect();
+    assert_eq!(datums.len(), places.len());
+    let mut on_a_stroke = 0;
+    for datum in datums {
+        let corners: Vec<Vec2> = datum
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fill { region } => Some(region.outer.segs.iter().map(|seg| seg.start()).collect()),
+                _ => None,
+            })
+            .expect("a datum on a dimension has its filled triangle");
+        assert_eq!(corners.len(), 3);
+        // The middle of the triangle's base is on the dimension line: on one of the dimension's own
+        // strokes, or where its arrowhead stopped the stroke (3 mm at most).
+        let foot = (corners[0] + corners[2]) * 0.5;
+        let least = strokes.iter().map(|stroke| away(foot, *stroke)).fold(f64::INFINITY, f64::min);
+        assert!(least < 3.0 + 1e-6, "the triangle's base at {foot:?} is {least} mm from the dimension line");
+        on_a_stroke += usize::from(least < 1e-6);
+        assert!(
+            datum.items.iter().any(|i| matches!(i, Item::Stroke { closed: false, path, .. } if path.len() == 1)),
+            "the leader joins the triangle to its box"
+        );
+    }
+    assert!(on_a_stroke >= 2, "a box beside the dimension line has its triangle on the line's own stroke: {on_a_stroke}");
+}
+
+/// #31808: a datum whose box is close to the edge it names (3 mm here, where the triangle is 2.5 mm
+/// high) is still drawn with its filled triangle, as one further away is.
+#[test]
+fn the_sheet_draws_a_datum_close_to_its_edge_with_its_triangle() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    for (height, what) in [(18, "3 mm from its edge"), (16, "1 mm from its edge"), (30, "15 mm from its edge")] {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, height]}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::DatumFeature).expect("the datum is drawn");
+        assert!(group.items.iter().any(|i| matches!(i, Item::Fill { .. })), "a datum {what} has its filled triangle");
+    }
+}
+
+/// A frame on the sheet writes its tolerance in the drawing's units, as the dimensions beside it
+/// do: 0.127 mm on a drawing in inches draws as 0.005, the same strokes as a 0.005 mm frame on a
+/// drawing in millimetres, not as 0.127.
+#[test]
+fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let drawn = |tolerance_mm: f64, units: &str| -> Vec<Item> {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+        let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": tolerance_mm, "datums": [{"letters": "A"}]});
+        run(&mut s, FRAME_ADD, frame);
+        run(&mut s, "drawing.set", json!({"units": units}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
+        group.items.clone()
+    };
+    assert_eq!(drawn(0.127, "in"), drawn(0.005, "mm"), "0.127 mm reads 0.005 in inches");
+    assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.

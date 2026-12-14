@@ -203,76 +203,7 @@ fn exact_bezier_piece(
     i: usize,
     j: usize,
 ) -> Result<Option<BSplineSurface>> {
-    use crate::nurbs::nurbs_srf::allocate_nurb_surface;
-
-    fn segment(knots: &[f64], i: usize, degree: usize) -> Option<(f64, f64)> {
-        let start = *knots.get(i)?;
-        let end = *knots.get(i.checked_add(1)?)?;
-        let left = knots.get(i.checked_add(1)?.checked_sub(degree)?..=i)?;
-        let right = knots.get(i.checked_add(1)?..=i.checked_add(degree)?)?;
-        (degree > 0
-            && start < end
-            && left.iter().all(|&x| x == start)
-            && right.iter().all(|&x| x == end))
-        .then_some((start, end))
-    }
-
-    fn fill_clamped_knots(knots: &mut [f64], degree: usize, low: f64, high: f64) -> bool {
-        let Some((left, right)) = knots.split_at_mut_checked(degree + 1) else {
-            return false;
-        };
-        left.fill(low);
-        right.fill(high);
-        true
-    }
-
-    let Some(net) = surface.gw_nurb() else {
-        return Ok(None);
-    };
-    let (p, q) = net.degrees();
-    let (Some(first_row), Some(first_col)) = (i.checked_sub(p), j.checked_sub(q)) else {
-        return Ok(None);
-    };
-    let (Some((u0, u1)), Some((v0, v1))) =
-        (segment(net.u_knots(), i, p), segment(net.v_knots(), j, q))
-    else {
-        return Ok(None);
-    };
-    let (Some(ur), Some(vr)) = (
-        p.checked_mul(2).and_then(|v| v.checked_add(1)),
-        q.checked_mul(2).and_then(|v| v.checked_add(1)),
-    ) else {
-        return Ok(None);
-    };
-    let mut raw = allocate_nurb_surface(p, q, p, q, ur, vr)?;
-    if !(fill_clamped_knots(raw.u_knots_mut(), p, u0, u1)
-        && fill_clamped_knots(raw.v_knots_mut(), q, v0, v1))
-    {
-        return Ok(None);
-    }
-    for a in 0..=p {
-        for b in 0..=q {
-            *raw.cpt_mut(a, b)? = net.cpt(first_row + a, first_col + b)?;
-        }
-    }
-    let piece = BSplineSurface::from_nurb(raw, false);
-    let Some(result) = piece.gw_nurb() else {
-        return Ok(None);
-    };
-    if result
-        .u_knots()
-        .iter()
-        .enumerate()
-        .any(|(index, &value)| value != if index <= p { u0 } else { u1 })
-        || result
-            .v_knots()
-            .iter()
-            .enumerate()
-            .any(|(index, &value)| value != if index <= q { v0 } else { v1 })
-    {
-        return Ok(None);
-    }
-    Ok(Some(piece))
+    exact_knot_patch(surface, [(i, i), (j, j)])
 }
 
 pub(super) fn solve<O: SolutionObject>(
@@ -308,19 +239,50 @@ pub(super) fn solve<O: SolutionObject>(
     // A discarded cell must miss even after accounting for the difference
     // between its stored controls and the exact screw at the same parameters.
     let zone = (Ivl::from(tol) + Ivl::from(bound)).hi;
-    let Some(kept) = net_prune(k, s, c, uv, iv, zone).transpose()? else {
+    let Some(mut kept) = net_prune(k, s, c, uv, iv, zone).transpose()? else {
         return Ok(None);
     };
-    if kept.cells.len() > 1 && !(0..3).any(|axis| separated_footprints(s, &kept.cells, axis, zone))
-    {
-        return Ok(None);
-    }
     if kept.total < MIN_CELL_COUNT {
         return Ok(None);
     }
     if kept.cells.is_empty() {
         return Ok(Some(SolutionArray::new()));
     }
+    let separated = kept.cells.len() == 1
+        || (0..3).any(|axis| separated_footprints(s, &kept.cells, axis, zone));
+    if separated {
+        let result = solve_separated_cells(k, s, c, iv, tol, handles, &kept.cells)?;
+        if result.is_some() {
+            return Ok(result);
+        }
+    }
+    if matches!(c.kind(), CurveKind::BSpline(_)) && s.kept_sweep().is_some() {
+        return Ok(crate::error::ignored(solve_angular_windows(
+            k,
+            s,
+            c,
+            iv,
+            tol,
+            handles,
+            &mut kept.cells,
+        ))?
+        .flatten());
+    }
+    Ok(None)
+}
+
+fn solve_separated_cells<O: SolutionObject>(
+    k: &Kernel,
+    s: &Surface,
+    c: &Curve,
+    iv: Extent1d,
+    tol: f64,
+    handles: [Option<O>; 2],
+    cells: &[([f64; 4], [usize; 2])],
+) -> Result<Option<SolutionArray<O>>> {
+    let Some(sweep) = s.procedural_sweep() else {
+        return Ok(None);
+    };
     let SurfaceKind::BSpline(parent) = s.kind() else {
         return Ok(None);
     };
@@ -330,8 +292,8 @@ pub(super) fn solve<O: SolutionObject>(
     if template.net_is_fitted() != s.net_is_fitted() {
         return Ok(None);
     }
-    let mut result = SolutionArray::try_with_capacity(kept.cells.len())?;
-    for &([u0, v0, u1, v1], [i, j]) in &kept.cells {
+    let mut result = SolutionArray::try_with_capacity(cells.len())?;
+    for &([u0, v0, u1, v1], [i, j]) in cells {
         k.check_cancelled(OP)?;
         let Some(piece) = exact_bezier_piece(parent, i, j)? else {
             return Ok(None);
@@ -392,6 +354,208 @@ pub(super) fn solve<O: SolutionObject>(
         }
     }
     Ok(Some(result))
+}
+
+/// The source knots and controls needed for one axis of an unchanged patch.
+/// The enclosing knots already have full multiplicity in the source.
+struct PatchAxis<'a> {
+    interior: &'a [f64],
+    first_control: usize,
+    last_control: usize,
+}
+
+impl<'a> PatchAxis<'a> {
+    fn new(knots: &'a [f64], degree: usize, first: usize, last: usize) -> Option<Self> {
+        let first_control = first.checked_sub(degree)?;
+        let left = knots.get(first_control.checked_add(1)?..=first)?;
+        let right = knots.get(last.checked_add(1)?..=last.checked_add(degree)?)?;
+        let (low, high) = (*left.first()?, *right.first()?);
+        if last < first
+            || !(low < high && left.iter().all(|&x| x == low) && right.iter().all(|&x| x == high))
+        {
+            return None;
+        }
+        let interior = knots.get(first_control.checked_add(1)?..=last.checked_add(degree)?)?;
+        Some(Self {
+            interior,
+            first_control,
+            last_control: last.checked_sub(first_control)?,
+        })
+    }
+
+    fn write_knots(&self, out: &mut [f64]) -> Option<()> {
+        let (first, rest) = out.split_first_mut()?;
+        let (last, interior) = rest.split_last_mut()?;
+        if interior.len() != self.interior.len() {
+            return None;
+        }
+        *first = *self.interior.first()?;
+        *last = *self.interior.last()?;
+        for (written, &source) in interior.iter_mut().zip(self.interior) {
+            *written = source;
+        }
+        Some(())
+    }
+
+    fn keeps_knots(&self, written: &[f64]) -> bool {
+        let Some((first, rest)) = written.split_first() else {
+            return false;
+        };
+        let Some((last, interior)) = rest.split_last() else {
+            return false;
+        };
+        Some(first) == self.interior.first()
+            && Some(last) == self.interior.last()
+            && interior == self.interior
+    }
+}
+
+/// A knot-aligned patch with the source surface's original control points.
+fn exact_knot_patch(
+    surface: &BSplineSurface,
+    [(u_first, u_last), (v_first, v_last)]: [(usize, usize); 2],
+) -> Result<Option<BSplineSurface>> {
+    use crate::nurbs::nurbs_srf::allocate_nurb_surface;
+    let Some(net) = surface.gw_nurb() else {
+        return Ok(None);
+    };
+    let (p, q) = net.degrees();
+    let (Some(u), Some(v)) = (
+        PatchAxis::new(net.u_knots(), p, u_first, u_last),
+        PatchAxis::new(net.v_knots(), q, v_first, v_last),
+    ) else {
+        return Ok(None);
+    };
+    let (n, m) = (u.last_control, v.last_control);
+    let (Some(ur), Some(vr)) = (
+        u.interior.len().checked_add(1),
+        v.interior.len().checked_add(1),
+    ) else {
+        return Ok(None);
+    };
+    let mut raw = allocate_nurb_surface(n, m, p, q, ur, vr)?;
+    if u.write_knots(raw.u_knots_mut()).is_none() || v.write_knots(raw.v_knots_mut()).is_none() {
+        return Ok(None);
+    }
+    for i in 0..=n {
+        for j in 0..=m {
+            *raw.cpt_mut(i, j)? = net.cpt(u.first_control + i, v.first_control + j)?;
+        }
+    }
+    let piece = BSplineSurface::from_nurb(raw, false);
+    let Some(result) = piece.gw_nurb() else {
+        return Ok(None);
+    };
+    Ok((u.keeps_knots(result.u_knots()) && v.keeps_knots(result.v_knots())).then_some(piece))
+}
+
+type AngularWindow = ([f64; 4], [(usize, usize); 2]);
+
+/// Intersect a constant-speed line with the exact knot patches in the angular
+/// windows that survive the conservative cell filter. Outside those windows
+/// the positive-weight control hulls exclude the curve, including tolerance
+/// and the bound between the stored net and the screw definition.
+/// Each patch must have one regular interior crossing. Ambiguous windows
+/// leave the intersection to the general solver.
+fn solve_angular_windows<O: SolutionObject>(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    iv: Extent1d,
+    tolerance: f64,
+    handles: [Option<O>; 2],
+    cells: &mut [([f64; 4], [usize; 2])],
+) -> Result<Option<SolutionArray<O>>> {
+    let Some(sweep) = surface.kept_sweep() else {
+        return Ok(None);
+    };
+    let (_, _, swapped) = sweep.definition_map();
+    let start = |&[u, v, ..]: &[f64; 4]| if swapped { u } else { v };
+    let end = |&[.., u, v]: &[f64; 4]| if swapped { u } else { v };
+    cells.sort_by(|(a, _), (b, _)| start(a).total_cmp(&start(b)));
+    let mut windows: Vec<AngularWindow> = Vec::new();
+    windows
+        .try_reserve_exact(cells.len())
+        .map_err(|_| Failure::new(OP, NurbsFailure::Memory).into_error())?;
+    for &(bounds, [u, v]) in cells.iter() {
+        if let Some((prior, indices)) = windows.last_mut() {
+            if start(&bounds) <= end(prior) {
+                let [u0, v0, u1, v1] = bounds;
+                let [prior_u0, prior_v0, prior_u1, prior_v1] = prior;
+                *prior_u0 = prior_u0.min(u0);
+                *prior_v0 = prior_v0.min(v0);
+                *prior_u1 = prior_u1.max(u1);
+                *prior_v1 = prior_v1.max(v1);
+                let [prev_u, prev_v] = indices;
+                *prev_u = (prev_u.0.min(u), prev_u.1.max(u));
+                *prev_v = (prev_v.0.min(v), prev_v.1.max(v));
+                continue;
+            }
+        }
+        windows.push((bounds, [(u, u), (v, v)]));
+    }
+    let mut all = SolutionArray::try_with_capacity(windows.len())?;
+    let SurfaceKind::BSpline(parent) = surface.kind() else {
+        return Ok(None);
+    };
+    for ([u0, v0, u1, v1], indices) in windows {
+        k.check_cancelled(OP)?;
+        let [(i0, i1), (j0, j1)] = indices;
+        if (i1 - i0 + 1)
+            .checked_mul(j1 - j0 + 1)
+            .is_none_or(|n| n > MAX_CELLS)
+        {
+            return Ok(None);
+        }
+        let Some(patch) = exact_knot_patch(parent, indices)? else {
+            return Ok(None);
+        };
+        let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+        let mut cell = surface.clone_for_evaluation()?;
+        cell.clear_definition();
+        *cell.kind_mut() = SurfaceKind::BSpline(patch);
+        if cell.net_is_fitted() != surface.net_is_fitted() {
+            return Ok(None);
+        }
+        let roots = match cell
+            .global_curve_intersect_in(k, handles, None, &domain, curve, &iv, tolerance)
+        {
+            Ok(roots) => roots,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let [root] = roots.as_slice() else {
+            return Ok(None);
+        };
+        let [t, u, v, ..] = root.start.parameters;
+        if root.solution_type != SolutionType::SingleValue
+            || root.limit_root
+            || !(iv.min() < t && t < iv.max() && u0 < u && u < u1 && v0 < v && v < v1)
+        {
+            return Ok(None);
+        }
+        let exact = match sweep.evaluate_definition_point(Point2::new(u, v)) {
+            Ok(value) => value,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let residual = (exact - curve.evaluate_point(k, t)?).length();
+        if !residual.is_finite() || residual > tolerance {
+            return Ok(None);
+        }
+        all.add(root);
+    }
+    all.as_mut_slice()
+        .sort_unstable_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+    for pair in all.as_slice().windows(2) {
+        let [a, b] = pair else { return Ok(None) };
+        let p = curve.evaluate_point(k, a.start.parameters[0])?;
+        let q = curve.evaluate_point(k, b.start.parameters[0])?;
+        if (p - q).length() <= tolerance {
+            return Ok(None);
+        }
+    }
+    Ok(Some(all))
 }
 
 fn separated_footprints(

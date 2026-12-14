@@ -61,7 +61,7 @@ print_stderr = "deny"
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }
 # The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
-# starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+# starts this same executable with `--cli` (src/lib.rs, packaging/*/package.*).
 # Without its default features: this package's own turn on the same ones (its features only
 # forward to the engine), so a `--no-default-features` build of the app leaves them out too.
 solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
@@ -153,7 +153,7 @@ solidcraft-3dx-client = { workspace = true }
 # driver does not shut the app out.
 hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
 # Files opened from Finder and the Dock (src/open_documents.rs), and the full-screen title bar's
-# window (src/main.rs); all already come with eframe and rfd.
+# window (src/lib.rs); all already come with eframe and rfd.
 objc2 = "0.6"
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
 raw-window-handle = "0.6"

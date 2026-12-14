@@ -209,6 +209,174 @@ fn body_folders_go_out_as_step_layers_and_come_back_as_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A numbered copy is made for one material name and is reused for that name alone (#25169
+/// review): two names that begin with the same 64 characters stay two materials. The first name
+/// at 7 and then at 8 g/cm³ makes the name and its copy `<name> (imported 1)`; the second name at
+/// 8 g/cm³ is free and comes in under its own name, and the first name at 8 g/cm³ again reuses its
+/// copy.
+#[test]
+fn a_numbered_material_copy_is_reused_for_its_own_name_only() {
+    let dir = temp_dir("material-copies");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    let stem = "x".repeat(64);
+    let (first, second) = (format!("{stem} first"), format!("{stem} second"));
+    let mut n = Session::default();
+    let mut material_of = |name: &str, density: &str, k: usize| {
+        let text = single
+            .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}')"))
+            .replace("POSITIVE_RATIO_MEASURE(7.85)", &format!("POSITIVE_RATIO_MEASURE({density})"));
+        let path = dir.join(format!("{k}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+        n.doc.body_material(&last)
+    };
+    let made = [material_of(&first, "7.0", 1), material_of(&first, "8.0", 2), material_of(&second, "8.0", 3), material_of(&first, "8.0", 4)];
+    // The second name is free: it is its own material, not the first name's copy.
+    assert_eq!(made[2], second);
+    assert_eq!(made, [first.clone(), format!("{first} (imported 1)"), second.clone(), format!("{first} (imported 1)")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body a STEP file gives a colour and a material shows the file's colour, as it did before
+/// imports brought materials; a material the user assigns after the import shows its look over
+/// that colour, as it always has (#25169 review, raised by CodeRabbit). Saved and opened again, a
+/// Paste New copy of its component, and the body after a cut still show the file's colour.
+#[test]
+fn a_material_assigned_after_import_shows_over_the_files_colour() {
+    let dir = temp_dir("material-after-import");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut one, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    let path = dir.join("red-steel.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let mut n = Session::default();
+    let component = run(&mut n, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let names = |n: &Session| n.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let shown = |n: &Session, name: &str| n.doc.body_color(n.model.state().body(name).unwrap());
+    let red = Some([1.0, 0.0, 0.0]);
+    let [body] = <[String; 1]>::try_from(names(&n)).unwrap();
+    assert_eq!(n.doc.body_material(&body), "Steel");
+    assert_eq!(shown(&n, &body), red, "the file's red, not Steel's look");
+    let back = solidcraft_doc::Document::from_json(&n.doc.to_json()).unwrap();
+    assert_eq!(back.body_color(n.model.state().body(&body).unwrap()), red);
+    // A Paste New copy of the component.
+    run(&mut n, "component.paste_new", json!({"component": component, "translate": [0, 50, 0]}));
+    let copies: Vec<String> = names(&n).into_iter().filter(|b| *b != body).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!((n.doc.body_material(&copies[0]), shown(&n, &copies[0])), ("Steel".to_string(), red));
+    // The piece of a cut that keeps the body's name keeps its colour and its material from the
+    // file, and shows the colour. (A piece split off it has no colour from the file, so it shows
+    // its inherited Steel's look, as it would without this.)
+    let before = names(&n);
+    run(&mut n, "solid.box", json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "body_name": "Gap"}));
+    run(&mut n, "solid.combine", json!({"target": body, "tools": ["Gap"], "operation": "cut"}));
+    let pieces: Vec<String> = names(&n).into_iter().filter(|b| *b == body || !before.contains(b)).collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert!(pieces.iter().all(|p| n.doc.body_material(p) == "Steel"), "{pieces:?}");
+    assert_eq!(shown(&n, &body), red);
+    // The user's Brass, after the import, shows its look.
+    run(&mut n, "material.assign", json!({"bodies": [body.clone()], "material": "Brass"}));
+    let brass = solidcraft_doc::appearance::material_look("Brass").unwrap().rgb();
+    assert_eq!(shown(&n, &body), Some(brass), "the Brass the user picked");
+    assert_eq!(shown(&n, &copies[0]), red, "the copy keeps the file's");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A material name the 128-character cut leaves ending in a space is trimmed after the cut (#25169
+/// review, raised by CodeRabbit): 127 `a`s and ` b` come in as the 127 `a`s, a design material
+/// the design finds again by name, so the body weighs with the file's 7 g/cm³, not the default's.
+#[test]
+fn a_material_name_cut_before_a_space_is_trimmed() {
+    let dir = temp_dir("material-cut");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let path = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let long = format!("{} b", "a".repeat(127));
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{long}','{long}')"))
+        .replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.0)");
+    std::fs::write(&path, text).unwrap();
+    let mut n = Session::default();
+    run(&mut n, "file.insert_step", json!({"path": path}));
+    let body = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let name = "a".repeat(127);
+    assert_eq!(n.doc.user_materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [name.as_str()]);
+    assert_eq!((n.doc.body_material(&body), n.doc.density(&body)), (name, 7.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
+/// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
+/// density, made in the new design (once, however often the file is inserted), and a body of the
+/// default material writes and gets no material. A built-in name with another density in the file
+/// comes in as a design material of its own, the name followed by ` (imported 1)`.
+#[test]
+fn physical_materials_go_out_in_step_and_come_back() {
+    let dir = temp_dir("materials");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 150, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [300, 0, 0], "body_name": "Spacer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [400, 0, 0], "body_name": "Block"}));
+    run(&mut s, "material.create", json!({"name": "Tool steel", "density_g_cm3": 7.8}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Spacer"], "material": "Tool steel"}));
+    let path = dir.join("materials.step").to_string_lossy().to_string();
+    run(&mut s, "file.export_step", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.85)"), "{text}");
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Tool steel','Tool steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.8)"), "{text}");
+    assert_eq!(text.matches("'material name'").count(), 4, "two bodies with a material, two entities each: {text}");
+
+    let mut n = Session::default();
+    for _ in 0..2 {
+        run(&mut n, "file.insert_step", json!({"path": path}));
+    }
+    // Each body by where its box starts.
+    let state = n.model.state();
+    let material_at = |x: i64| -> Vec<String> {
+        let mut found: Vec<String> = state
+            .bodies
+            .iter()
+            .filter(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == x)
+            .map(|b| n.doc.body_material(&b.name))
+            .collect();
+        found.dedup();
+        found
+    };
+    assert_eq!(material_at(0), vec!["Steel".to_string()]);
+    assert_eq!(material_at(300), vec!["Tool steel".to_string()]);
+    assert_eq!(material_at(400), vec![solidcraft_doc::DEFAULT_MATERIAL.to_string()]);
+    let made: Vec<(&str, f64)> = n.doc.user_materials.iter().map(|m| (m.name.as_str(), m.density)).collect();
+    assert_eq!(made, vec![("Tool steel", 7.8)]);
+    let plate = state.bodies.iter().find(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == 0).unwrap();
+    assert_eq!(n.doc.density(&plate.name), 7.85);
+
+    let other = dir.join("other.step").to_string_lossy().to_string();
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    assert_eq!(single.matches("POSITIVE_RATIO_MEASURE(7.85)").count(), 1, "{single}");
+    std::fs::write(&other, single.replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.8)")).unwrap();
+    run(&mut n, "file.insert_step", json!({"path": other}));
+    let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert_eq!(n.doc.body_material(&last), "Steel (imported 1)");
+    assert_eq!(n.doc.density(&last), 7.8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let dir = temp_dir("assembly");
@@ -1953,6 +2121,92 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names that differ by the case of a non-ASCII letter, or by Unicode form, are one file on a disk
+/// that ignores both (Windows, macOS): each part takes its own file, as `Pin` and `PIN` do. On a
+/// case-sensitive disk the names are told apart as well, so the result is the same on every system.
+#[test]
+fn split_to_files_keeps_names_that_differ_by_accent_case_or_form_distinct() {
+    let dir = temp_dir("split-accent-batch");
+    let sizes = [3.0, 4.0, 5.0];
+    let boxes: Vec<_> = sizes.iter().map(|&n| box_solid(Vec3::ZERO, Vec3::new(n, n, n)).unwrap()).collect();
+    // Composed capital, composed small, and the small letter as `e` plus an accent mark.
+    let names = ["\u{c9}tag\u{e8}re", "\u{e9}tag\u{e8}re", "e\u{301}tag\u{e8}re"];
+    let mut products = vec![ExportProduct {
+        name: "Asm".into(),
+        bodies: Vec::new(),
+        children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into()), (3, at(20.0, 0.0, 0.0), "p3".into())],
+    }];
+    for (name, body) in names.iter().zip(&boxes) {
+        products.push(ExportProduct {
+            name: (*name).into(),
+            bodies: vec![ExportBody { name: (*name).into(), body, color: None }],
+            children: Vec::new(),
+        });
+    }
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("shelf.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let parts: Vec<std::path::PathBuf> = r["split_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| solidcraft_io::vfs::name_key(n).starts_with("\u{e9}tag\u{e8}re")))
+        .collect();
+    assert_eq!(parts.len(), 3, "{parts:?}; {r}");
+    let keys: std::collections::HashSet<_> = parts.iter().map(|p| solidcraft_io::vfs::name_key(&p.file_name().unwrap().to_string_lossy())).collect();
+    assert_eq!(keys.len(), 3, "names a case-insensitive disk takes for one file: {parts:?}");
+    let mut found = Vec::new();
+    for p in &parts {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": p.to_string_lossy()}));
+        let boxes = shown_boxes(&part);
+        assert_eq!(boxes.len(), 1, "{}: {boxes:?}", p.display());
+        found.push(boxes[0]);
+    }
+    found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    found.dedup();
+    assert_eq!(found.len(), 3, "each part keeps its own body: {found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file already in the folder that differs only by a non-ASCII letter's case, or by Unicode form,
+/// is not replaced: with `overwrite` the new part takes `_1`; without it the split is refused.
+#[test]
+fn split_to_files_does_not_replace_a_file_that_differs_by_accent_case_or_form() {
+    for (stale, step_name) in [("\u{c9}TAG\u{c8}RE.sc", "\u{e9}tag\u{e8}re.step"), ("cafe\u{301}.sc", "caf\u{e9}.step")] {
+        let dir = temp_dir("split-accent-disk");
+        let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+        let products = vec![ExportProduct {
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        }];
+        let path = dir.join(step_name);
+        std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+        let out = dir.join("parts");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(stale), b"do-not-touch").unwrap();
+        let split = json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()});
+        let mut s = Session::default();
+        let err = s.execute("file.insert_step", &split).unwrap_err().to_string();
+        assert!(err.contains("collides"), "{stale}: {err}");
+        let mut with = split.clone();
+        with["overwrite"] = json!(true);
+        let r = run(&mut s, "file.insert_step", with);
+        let written = std::path::Path::new(r["split_files"][0].as_str().unwrap());
+        let stem = step_name.trim_end_matches(".step");
+        assert_eq!(written.file_name().and_then(|n| n.to_str()), Some(format!("{stem}_1.sc").as_str()), "{stale}: {r}");
+        assert_eq!(std::fs::read(out.join(stale)).unwrap(), b"do-not-touch", "{stale} must stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A pre-existing other-case file is not overwritten: with `overwrite` the new part takes `_1`.
 #[test]
 fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
@@ -2232,4 +2486,20 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     assert_eq!(old.doc.occurrences, [kept_placement]);
     assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #31156: a STEP assembly holds the captured places, so a move not captured yet is said.
+#[test]
+fn step_export_says_a_move_not_captured_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    let id = s.doc.occurrences[0].id;
+    let mut moved = s.doc.occurrences[0].transform;
+    moved[0][3] += 50.0;
+    s.pending_moves.insert(id, moved);
+    let path = dir.path().join("moved.step");
+    let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
 }
