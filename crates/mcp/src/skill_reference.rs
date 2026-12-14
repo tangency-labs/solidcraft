@@ -103,6 +103,12 @@ fn file_of(skill: &'static Skill, file: &str) -> Result<&'static str, String> {
 pub(crate) fn read(args: &Map<String, Value>) -> Result<Value, String> {
     let name = args.get("skill").and_then(Value::as_str).ok_or("`skill` is required and must be a string")?;
     let skill = find(name)?;
+    // SPIKE (RFC #32260): the modelling skill asked for without a file answers with a short index
+    // that sends run_script builds straight to writing the program (every fresh agent read the
+    // 28 KB reference first, about half of all it read).
+    if name == "solidcraft-modeling" && matches!(args.get("file"), None | Some(Value::Null)) {
+        return Ok(Value::String(MODELING_INDEX.into()));
+    }
     let file = match args.get("file") {
         None | Some(Value::Null) => {
             if skill.files.iter().any(|(name, _)| *name == "reference.md") {
@@ -116,3 +122,14 @@ pub(crate) fn read(args: &Map<String, Value>) -> Result<Value, String> {
     };
     file_of(skill, file).map(|text| Value::String(text.into()))
 }
+
+/// SPIKE (RFC #32260): what `skill_reference {skill: "solidcraft-modeling"}` answers without a file.
+const MODELING_INDEX: &str = "# solidcraft-modeling\n\n\
+Building with run_script (TypeScript inside SolidCraft): run_script's description already holds what a part build needs: \
+its verbs, the twenty common commands with their parameters, and the reply shapes. Write the program now; read more only \
+when a command you need is not listed there.\n\n\
+Files (skill_reference {skill: \"solidcraft-modeling\", file}):\n\
+- reference.md (28 KB): every command shape, ids, plane axes, a worked batch example and the known traps of this version. \
+For commands run_script's description does not list, or for building with batch.\n\
+- SKILL.md: the workflow.\n\n\
+find_commands {query} gives one command's parameters without reading the whole reference.\n";
