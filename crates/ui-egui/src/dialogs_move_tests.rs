@@ -330,8 +330,10 @@ fn the_box_shows_the_dragged_axis() {
     let mut d = move_dialog(FREE);
     let g = |handle, change| crate::gizmo::Drag { handle, change, started: true, done: true };
     drag(&app, &mut d, g(crate::gizmo::Handle::Axis(1), Change::Translate(Vec3::new(0.0, 5.0, 0.0))));
+    let step = crate::canvas::snap_step(app.cam.half_height());
+    let expected_y = crate::canvas::format_len_drag(&app.session.doc, 5.0, step, app.preferences.length_decimals);
     let (label, kind, value) = d.primary().unwrap();
-    assert_eq!((label, kind, value.as_str()), ("Y", ValueKind::Length, "5 mm"));
+    assert_eq!((label, kind, value.as_str()), ("Y", ValueKind::Length, expected_y.as_str()));
     *value = "7 mm".into();
     let Kind::Move { x, y, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str()), ("0 mm", "7 mm"), "typing edits Y");
@@ -4207,4 +4209,40 @@ fn clearing_move_fields_defaults_to_zero_without_error() {
     let p = params(&app, &rotate).expect("Rotate with cleared Angle must not error");
     assert_eq!(p["angle"], json!("0 deg"));
     assert_eq!(ang(&app, "").unwrap(), 0.0);
+}
+
+/// #32468: snapped Move/Copy triad drags (including 3D ball drags whose view-plane snap does not
+/// fall on integer world axes) follow Preferences › Length decimals instead of writing 12-digit
+/// model floats, while free (Alt) drags retain full precision.
+#[test]
+fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.cam.distance = 200.0;
+    app.preferences.length_decimals = 2;
+
+    let delta = Vec3::new(-192.760594754321, -192.408620015432, -98.662434869123);
+    let mut d = move_dialog(FREE);
+    crate::tool_modifiers::set_manipulator_free(false);
+    drag(&app, &mut d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    let Kind::Move { x, y, z, .. } = &d.kind else { panic!("not a move") };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("-192.76 mm", "-192.41 mm", "-98.66 mm"));
+
+    // Respects a coarser Length decimals setting too when the zoom snap step allows it.
+    app.preferences.length_decimals = 1;
+    let mut d1 = move_dialog(FREE);
+    drag(&app, &mut d1, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    let Kind::Move { x, y, z, .. } = &d1.kind else { panic!("not a move") };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("-192.8 mm", "-192.4 mm", "-98.7 mm"));
+
+    // Free drag (Alt held) keeps full model precision rather than rounding to Length decimals.
+    let mut free = move_dialog(FREE);
+    crate::tool_modifiers::set_manipulator_free(true);
+    drag(&app, &mut free, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    crate::tool_modifiers::set_manipulator_free(false);
+    let Kind::Move { x, y, z, .. } = &free.kind else { panic!("not a move") };
+    assert_eq!(x.as_str(), crate::length_input::model(&app.session.doc, delta.x));
+    assert_eq!(y.as_str(), crate::length_input::model(&app.session.doc, delta.y));
+    assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }

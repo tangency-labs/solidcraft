@@ -996,15 +996,35 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         let len = |v: &String| sketch_move_len(app, v);
         let deg = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0).to_degrees();
         d.extra.insert("drag0".into(), serde_json::json!([len(x), len(y), len(z), deg]));
+        d.extra.insert("drag0_fields".into(), serde_json::json!([x, y, z]));
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            format_len(&app.session.doc, mm)
+        } else {
+            format_len_drag(&app.session.doc, mm, snap_step(app.cam.half_height()), app.preferences.length_decimals)
+        }
+    };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
     match g.change {
         crate::gizmo::Change::Translate(v) => {
-            *x = format_len(&app.session.doc, v0[0] + v.dot(t.frame[0]));
-            *y = format_len(&app.session.doc, v0[1] + v.dot(t.frame[1]));
+            let apply_axis = |i: usize, slot: &mut String, delta: f64| {
+                if delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            };
+            apply_axis(0, x, v.dot(t.frame[0]));
+            apply_axis(1, y, v.dot(t.frame[1]));
             if *three_d {
-                *z = format_len(&app.session.doc, v0[2] + v.dot(t.frame[2]));
+                apply_axis(2, z, v.dot(t.frame[2]));
             }
         }
         crate::gizmo::Change::Rotate { angle: a, .. } => {
@@ -1013,7 +1033,9 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         }
     }
     if g.done {
-        d.extra.remove("drag0");
+        for key in ["drag0", "drag0_fields"] {
+            d.extra.remove(key);
+        }
     }
 }
 

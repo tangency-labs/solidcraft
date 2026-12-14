@@ -207,8 +207,15 @@ impl DragStart {
                         if field != original {
                             field.clone_from(original);
                         }
-                    } else {
+                    } else if crate::tool_modifiers::manipulator_free() {
                         *field = crate::length_input::model(&app.session.doc, value);
+                    } else {
+                        *field = crate::canvas::format_len_drag(
+                            &app.session.doc,
+                            value,
+                            crate::canvas::snap_step(app.cam.half_height()),
+                            app.preferences.length_decimals,
+                        );
                     }
                 }
             }
