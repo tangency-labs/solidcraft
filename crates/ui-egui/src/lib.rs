@@ -5234,8 +5234,18 @@ impl SolveApp {
     /// when it is, or `{"ok": false, "error"}`; it is dropped unanswered when the load is.
     /// Importer refusals also include `plugin_error` with `kind`, `plugin` and `reason`.
     pub fn open_path_answered(&mut self, path: &str) -> std::sync::mpsc::Receiver<Value> {
+        self.open_answered(path, None)
+    }
+
+    /// Open a downloaded copy under its link name, detached from its temporary file.
+    pub fn open_linked_design(&mut self, path: &str, name: String) -> std::sync::mpsc::Receiver<Value> {
+        self.open_answered(path, Some(name))
+    }
+
+    fn open_answered(&mut self, path: &str, linked_name: Option<String>) -> std::sync::mpsc::Receiver<Value> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut request = file_load::Request::new(path, file_load::Kind::Open);
+        request.linked_name = linked_name;
         request.reply = Some(tx);
         if let Err(e) = file_load::begin_request(self, request) {
             self.set_status(e, true);

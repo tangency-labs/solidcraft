@@ -3296,7 +3296,7 @@ impl Batches {
                     }
                     let bytes = visible_indices(runs)?;
                     let count = u32::try_from(bytes.len() / 4).ok()?;
-                    let indices = buffer_init(device, "sc_visible_opaque", &bytes, wgpu::BufferUsages::INDEX)?;
+                    let indices = optional_buffer_init(device, "sc_visible_opaque", &bytes, wgpu::BufferUsages::INDEX)?;
                     Some(ClassGpu::Indexed { indices, count })
                 });
             }
@@ -5310,6 +5310,15 @@ fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu:
     }
 }
 
+/// An optional batch can fall back to the original runs. Respect an earlier
+/// scene failure, but do not record a new one for a refused optimization.
+fn optional_buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+    if upload_refused() {
+        return None;
+    }
+    crate::buffer_init(device, label, contents, usage).ok()
+}
+
 /// As [`buffer_init`], written through `queue` ([`crate::buffer_write`]).
 fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
     if upload_refused() {
@@ -5493,6 +5502,12 @@ pub fn frame_key(cb: &Frame) -> u64 {
     picture_key(cb, cb.occlusion)
 }
 
+// WebGL restores full detail at rest even if the requested budget stays
+// fixed. The picture cache and the instance draw must agree on that switch.
+fn effective_lod_px(cb: &Frame, browser: bool) -> Option<f32> {
+    if browser && (!cb.occlusion || cb.coarse_lod_px.is_none() || cb.product) { Some(0.0) } else { cb.coarse_lod_px }
+}
+
 fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     use std::hash::Hash as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5533,6 +5548,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
         format!("{ground:?}").hash(&mut h);
     }
     cb.coarse_lod_px.map(f32::to_bits).hash(&mut h);
+    effective_lod_px(cb, cfg!(target_arch = "wasm32")).map(f32::to_bits).hash(&mut h);
     cb.edge_px.to_bits().hash(&mut h);
     temporal_occlusion.hash(&mut h);
     // A drag's layer: the scene it holds and where it is drawn.
@@ -5833,7 +5849,7 @@ impl Renderer {
             cb.edge_px,
             // Browser levels are new and only for adaptive movement. Retain the
             // complete shared mesh for the settled frame and for captures.
-            if cfg!(target_arch = "wasm32") && (!cb.occlusion || cb.coarse_lod_px.is_none() || cb.product) { Some(0.0) } else { cb.coarse_lod_px },
+            effective_lod_px(cb, cfg!(target_arch = "wasm32")),
             hidden,
             cb.hover_body.as_deref(),
         );
@@ -6433,7 +6449,7 @@ impl Renderer {
         // where there are any: the edges are drawn a second time.
         let see_through = m.see_through() || moving.is_some_and(|mv| mv.see_through()) || sk.trans.is_some() || h.trans.is_some();
         if see_through {
-            lines(pass, &res.line_depth, &m.lines);
+            lines(pass, &res.line_depth, model_lines);
             in_moving(pass, &|pass, mv| lines(pass, &res.line_depth, &mv.lines));
             // And the instanced bodies' edges.
             let edge_depth = |pass: &mut wgpu::RenderPass<'static>, b: &Batches| {
@@ -7313,7 +7329,10 @@ mod tests {
         assert!(upload_with(&device, "sc_short_circuit_upload", &[0; 288], PBR_SIZE, bad_usage).is_none());
         assert!(upload_write(&device, &queue, "sc_short_circuit_upload_write", &[0; 288], TRI_SIZE).is_none());
         assert!(pollster::block_on(scope.pop()).is_none(), "short-circuited uploads must not call device.create_buffer");
+        assert!(optional_buffer_init(&device, "sc_optional_skipped", &[0; 64], wgpu::BufferUsages::INDEX).is_none());
         assert_eq!(take_upload_failure().as_deref(), Some("GPU out of memory"));
+        assert!(optional_buffer_init(&device, "sc_optional_refused", &[0; 64], bad_usage).is_none());
+        assert!(!upload_refused(), "the fallback runs and later uploads remain usable");
 
         // Verify `upload_scene` skips trailing buffers and `glass_cpu`, and `Batches::take` does
         // not re-attempt the same failed scene key until a different key arrives.
@@ -9889,6 +9908,17 @@ mod glass_tests {
     }
 
     #[test]
+    fn browser_restores_full_detail_even_with_a_fixed_coarse_budget() {
+        let mut frame = test_frame(test_scene(), 1.0);
+        frame.coarse_lod_px = Some(2.0);
+        frame.occlusion = true;
+        assert_eq!(effective_lod_px(&frame, true), Some(2.0));
+        frame.occlusion = false;
+        assert_eq!(effective_lod_px(&frame, true), Some(0.0));
+        assert_eq!(effective_lod_px(&frame, false), Some(2.0));
+    }
+
+    #[test]
     fn adaptive_motion_defers_only_shaded_block_edges_and_restores_them_at_rest() {
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         let target = GpuTarget {
@@ -9901,6 +9931,10 @@ mod glass_tests {
         };
         let mut r = Renderer::new(&device, target, None);
         let mut scene = test_scene();
+        let glass = scene.color([0, 0, 255, 128]);
+        for p in [[-5., -5., 0.5], [5., -5., 0.5], [0., 5., 0.5]] {
+            scene.glass_tri(p, [0., 0., 1.], glass);
+        }
         let color = scene.color([0, 255, 0, 255]);
         let mut block = BlockBuilder::default();
         block.line([-4.0, 0.0, 1.0], [4.0, 0.0, 1.0], color, 2.0);
@@ -9911,18 +9945,26 @@ mod glass_tests {
         frame.coarse_lod_px = Some(2.0);
         let original = render_frame(&mut r, &device, &queue, &frame, true);
         let stats = r.stats();
-        assert_eq!(stats.lock().unwrap().line_segments, 2);
+        // With glass, each visible line is submitted for both color and depth.
+        assert_eq!(stats.lock().unwrap().line_segments, 4);
         frame.ssaa = 0.75;
-        render_frame(&mut r, &device, &queue, &frame, true);
-        assert_eq!(stats.lock().unwrap().line_segments, 1);
+        let moving = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(stats.lock().unwrap().line_segments, 2);
         frame.ssaa = 1.0;
         assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), original);
+        // A deferred edge must leave no depth trace on the glass behind it.
+        let mut without_block = scene.clone();
+        without_block.blocks.clear();
+        frame.ssaa = 0.75;
+        frame.key += 1;
+        *frame.slot.lock().unwrap() = Some(without_block);
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), moving);
         scene.defer_block_edges = false;
         frame.key += 1;
         *frame.slot.lock().unwrap() = Some(scene);
         frame.ssaa = 0.75;
         render_frame(&mut r, &device, &queue, &frame, true);
-        assert_eq!(stats.lock().unwrap().line_segments, 2);
+        assert_eq!(stats.lock().unwrap().line_segments, 4);
     }
 
     #[test]

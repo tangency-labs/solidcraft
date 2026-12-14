@@ -84,6 +84,8 @@ impl Kind {
 pub struct Request {
     /// The file, or for a recovery the design's name.
     pub path: String,
+    /// Name of a web copy whose path is only a temporary download.
+    pub(crate) linked_name: Option<String>,
     pub kind: Kind,
     /// A control-channel caller waiting for the command's reply.
     pub reply: Option<Sender<ControlResponse>>,
@@ -166,6 +168,7 @@ impl Request {
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
             path: path.into(),
+            linked_name: None,
             kind,
             reply: None,
             scope: solidcraft_engine::io::vfs::current_scope(),
@@ -1384,6 +1387,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
+        linked_name: None,
         kind,
         reply: Some(req.reply.clone()),
         scope,
@@ -2383,7 +2387,16 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         && r.ready.is_none()
     {
         r.ready = match r.rx.try_recv() {
-            Ok(job) => Some(job),
+            Ok(mut job) => {
+                // Establish the loaded baseline on the incoming session, before either
+                // tab can release commands queued during its provisional preview.
+                if let Ok(made) = &mut job
+                    && let Some(name) = r.request.linked_name.take()
+                {
+                    adopt_linked_design(&mut made.session, name);
+                }
+                Some(job)
+            }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("the file operation stopped; the current design is unchanged".into())),
         };
@@ -2491,12 +2504,21 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     }
 }
 
+/// A design just opened from a link is a clean copy under the link's name: its saved state is
+/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
+/// design is dirty) records nothing until the first edit (#17519).
+fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+    session.path = None;
+    session.doc_mut().name = name;
+    session.mark_saved();
+}
+
 /// A linked open is answered only when complete. Until then its preview
 /// shares the evaluated world's immutable cells and accepts camera changes.
 fn preview_meshes(app: &mut SolveApp) {
     let Some(r) = app.file_load.running.as_ref() else { return };
     if app.preferences.file_operations_wait
-        || !r.request.path.starts_with("/linked/")
+        || r.request.linked_name.is_none()
         || r.provisional.tab.is_some()
         || r.cancelled()
         || !quiet(app, r)
@@ -5393,19 +5415,25 @@ M30
     }
 
     #[test]
-    fn linked_preview_shows_only_ready_parts_and_cancels_without_landing() {
-        let ctx = crate::fonts::test_context();
-        let mut original = solidcraft_engine_app::session();
-        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
-        let mut app = SolveApp::new(original, Default::default());
-        let before = app.session.doc.clone();
+    fn a_design_opened_from_a_link_is_clean_until_edited() {
+        let mut session = solidcraft_engine::Session::default();
+        adopt_linked_design(&mut session, "arm".into());
+        assert_eq!(session.doc.name, "arm");
+        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
+        session.doc_mut().name = "arm 2".into();
+        assert!(session.is_dirty(), "an edit makes it unsaved");
+    }
+
+    fn linked_preview(app: &mut SolveApp, ctx: &egui::Context) -> (u64, Arc<solidcraft_engine::doc::ModelState>) {
         let mut next = solidcraft_engine_app::session();
         for i in 0..16 {
             next.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*4,0,0],"operation":"new_body"})).unwrap();
         }
-        let request = Request::new("/linked/many.sc", Kind::Open);
+        next.path = Some("/linked/many.sc".into());
+        let mut request = Request::new("/linked/many.sc", Kind::Open);
+        request.linked_name = Some("many".into());
         app.file_load.queued.push_back(request);
-        start_staged(&mut app);
+        start_staged(app);
         let stage = app.file_load.running.as_mut().unwrap().staged.as_mut().unwrap();
         stage.session = Some(next);
         stage.ran = Some(json!({}));
@@ -5417,12 +5445,81 @@ M30
         let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
         assert!(ready > 0 && ready < 16);
         app.file_load.browser_mesh_progress(serial, ready, true, false);
-        crate::open_meshing::without_threads(|| tick(&mut app, &ctx));
-        assert!(browser_preview(&app));
-        crate::open_meshing::refresh(&mut app, 1.);
-        let shown = crate::open_meshing::shown_world(&app);
+        crate::open_meshing::without_threads(|| tick(app, ctx));
+        assert!(browser_preview(app));
+        crate::open_meshing::refresh(app, 1.);
+        let shown = crate::open_meshing::shown_world(app);
         assert_eq!(shown.bodies.len(), ready);
         assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+        (serial, world)
+    }
+
+    #[test]
+    fn linked_preview_keeps_a_queued_edit_unsaved() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        let (serial, world) = linked_preview(&mut app, &ctx);
+        let waits = app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[100,0,0],"operation":"new_body"})).unwrap();
+        assert_eq!(waits["waiting_for_rebuild"], true);
+        for body in &world.bodies {
+            body.mesh_in_place();
+        }
+        app.file_load.browser_mesh_progress(serial, world.bodies.len(), false, true);
+        crate::open_meshing::without_threads(|| {
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+        });
+        assert!(!app.session.provisional);
+        assert_eq!(app.session.doc.name, "many");
+        assert!(app.session.path.is_none());
+        assert_eq!(crate::open_meshing::session_world(&app.session).bodies.len(), 17);
+        assert!(app.session.is_dirty());
+    }
+
+    #[test]
+    fn linked_preview_filters_unmeshed_parts_after_a_tab_round_trip() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let first = app.docs.active_tab();
+        let (_, world) = linked_preview(&mut app, &ctx);
+        let tab = app.docs.current_tab();
+        app.cam.yaw += 0.5;
+        let camera = app.cam;
+        let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
+        crate::open_meshing::without_threads(|| {
+            assert!(crate::documents::select_tab(&mut app, first));
+            crate::open_meshing::start(&mut app, None);
+            crate::open_meshing::refresh(&mut app, 2.);
+            crate::open_meshing::tick(&mut app, &ctx);
+            assert!(crate::open_meshing::progress(&app).is_none());
+            assert!(crate::documents::select_tab(&mut app, tab));
+            assert!(browser_preview(&app));
+            for missing in [false, true] {
+                if missing {
+                    app.open_meshing = None;
+                }
+                assert!(crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()));
+                crate::open_meshing::tick(&mut app, &ctx);
+                crate::open_meshing::refresh(&mut app, 3.);
+                let shown = crate::open_meshing::shown_world(&app);
+                assert_eq!(shown.bodies.len(), ready);
+                assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+                assert_eq!(app.cam, camera);
+            }
+        });
+    }
+
+    #[test]
+    fn linked_preview_shows_only_ready_parts_and_cancels_without_landing() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let before = app.session.doc.clone();
+        linked_preview(&mut app, &ctx);
         app.file_load.cancel_running();
         tick(&mut app, &ctx);
         assert!(!app.session.provisional);

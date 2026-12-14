@@ -17,8 +17,8 @@ pub struct Download {
     pending: Option<(String, Vec<u8>)>,
     progress: Rc<RefCell<Option<(String, usize)>>>,
     /// The downloaded design being opened (a few features a frame, #10198): the answer to come,
-    /// the name it takes and the file it was read from.
-    opening: Option<(std::sync::mpsc::Receiver<serde_json::Value>, String, String)>,
+    /// and the temporary file to release when it arrives.
+    opening: Option<(std::sync::mpsc::Receiver<serde_json::Value>, String)>,
 }
 
 impl Download {
@@ -102,22 +102,20 @@ impl Download {
         let path = format!("/linked/{}.{}", if file.is_empty() { "design" } else { &file }, solidcraft_engine::io::DESIGN_EXT);
         vfs::insert(&path, bytes);
         // Opened as any design is, with its progress and Cancel; finished in `opened`.
-        self.opening = Some((app.open_path_answered(&path), name, path));
+        self.opening = Some((app.open_linked_design(&path, name), path));
         self.opened(app);
     }
 
-    /// The downloaded design is in: it is a clean copy under the link's name.
+    /// Release the downloaded file once the loader has finished with it.
     fn opened(&mut self, app: &mut SolveApp) {
-        let Some((rx, _, _)) = &self.opening else { return };
+        let Some((rx, _)) = &self.opening else { return };
         let (ok, cancelled) = match rx.try_recv() {
             Ok(reply) => (reply["ok"].as_bool() == Some(true), reply["error"].as_str().is_some_and(|e| e.contains("cancelled"))),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => (false, false),
         };
-        let Some((_, name, path)) = self.opening.take() else { return };
-        if ok && app.session.path.as_deref() == Some(path.as_str()) {
-            crate::adopt_linked_design(&mut app.session, name);
-        } else if !ok && !cancelled {
+        let Some((_, path)) = self.opening.take() else { return };
+        if !ok && !cancelled {
             app.set_status("Could not open design link: the downloaded file is not a valid SolidCraft design", true);
         }
         let _ = vfs::remove(&path);
