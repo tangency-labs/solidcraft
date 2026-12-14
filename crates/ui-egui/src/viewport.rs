@@ -1479,7 +1479,6 @@ fn base_scene_key_with_names(
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
     crate::occurrence_drag::ghosted(app).hash(&mut h);
-    app.preferences.cosmetic_threads.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
     solidcraft_theme::vision().hash(&mut h);
@@ -4363,8 +4362,8 @@ fn body_scene(
         if let Some(slot) = triangle_edge {
             set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
         }
-        if app.preferences.cosmetic_threads
-            && thread_budget.available()
+        // Cosmetic thread markings are always shown (no setting since 2026-12-14).
+        if thread_budget.available()
             && shaded
             && !faded
             && thread_budget.has_thread(&b.name, &st.threads)
@@ -26099,16 +26098,10 @@ mod tests {
                 .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
                 .count()
         };
-        assert_eq!(count(build_scene(&app)), 0, "markings are off by default");
-        let off_key = scene_key(&app);
-        app.preferences.cosmetic_threads = true;
-        assert_ne!(scene_key(&app), off_key, "toggling invalidates the scene without a camera move");
-        assert!(count(build_scene(&app)) > 20);
+        // Test change: the markings have no setting any more (owner, 2026-12-14): a fresh app
+        // draws them, so the default-off and toggle checks are replaced by "shown with no setting".
+        assert!(count(build_scene(&app)) > 20, "markings show with no setting");
         assert!(crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
-        app.preferences.cosmetic_threads = false;
-        assert_eq!(count(build_scene(&app)), 0);
-        assert!(!crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
-        app.preferences.cosmetic_threads = true;
         app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3., 0., 5.) }];
         let selection = app.session.selection.clone();
         assert!(count(build_scene(&app)) > 20);
@@ -26128,7 +26121,10 @@ mod tests {
     }
 
     #[test]
-    fn cosmetic_threads_preference_controls_internal_and_external_markings_without_editing_the_design() {
+    fn cosmetic_threads_mark_internal_and_external_threads_with_no_setting_and_without_editing_the_design() {
+        // Test change: was `cosmetic_threads_preference_controls_…`, which turned the removed
+        // setting on and off. The markings are always drawn now (owner, 2026-12-14); a script still
+        // sending the old key is told it is ignored and turns nothing off.
         for internal in [false, true] {
             let mut s = solidcraft_engine_app::session();
             let face = if internal {
@@ -26154,14 +26150,11 @@ mod tests {
                     .count()
             };
             let key = scene_key(&app);
-            assert_eq!(count(&app), 0);
-            crate::prefs::set(&mut app, &json!({"cosmetic_threads":true})).unwrap();
-            assert_ne!(scene_key(&app), key);
             assert!(count(&app) > 20, "internal={internal}");
             assert!(crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
             crate::prefs::set(&mut app, &json!({"cosmetic_threads":false})).unwrap();
-            assert_eq!(scene_key(&app), key);
-            assert_eq!(count(&app), 0);
+            assert_eq!(scene_key(&app), key, "the removed key changes nothing");
+            assert!(count(&app) > 20, "internal={internal}: the removed key turns nothing off");
             assert_eq!(app.session.doc.to_json(), design);
             assert_eq!(app.cam, camera);
         }
@@ -26179,7 +26172,6 @@ mod tests {
         s.execute("component.activate", &json!({"component":0})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         let started = std::time::Instant::now();
-        app.preferences.cosmetic_threads = true;
         let scene = build_scene(&app).merged();
         let strokes = scene
             .lines
