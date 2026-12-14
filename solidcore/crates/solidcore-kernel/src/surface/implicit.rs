@@ -3561,28 +3561,17 @@ impl AnalyticSupport {
         Err(not_form())
     }
 
-    /// A cylinder, cone or sphere read off `form` about this support's own axis ([`Reading::AboutAxis`]),
-    /// trying [`exact_form_converter`] when unequal interior double knots cause the uniform polar
-    /// converter to miss [`evaluates_as`]. Returns `Ok(None)` when this support is not one
-    /// of these, or neither reading proves [`evaluates_as`].
+    /// A cylinder, cone or sphere read off `form` about this support's own axis
+    /// ([`Reading::AboutAxis`]), returning `Ok(None)` when this support is not one of these,
+    /// or the reading does not prove [`evaluates_as`].
     fn proved_about_axis(&self, k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
         if !self.reads_about_axis() {
             return Ok(None);
         }
         match self.on_form(k, form, Reading::AboutAxis) {
             Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
-            Ok(mut about) => {
-                if let SurfaceKind::Cone(c) = about.kind_mut() {
-                    match exact_form_converter(c, form) {
-                        Ok(true) if evaluates_as(k, &about, form)? => return Ok(Some(about)),
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        _ => {}
-                    }
-                }
-                Ok(None)
-            }
             Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(None),
+            Ok(_) | Err(_) => Ok(None),
         }
     }
 
@@ -3819,6 +3808,25 @@ impl AnalyticSupport {
         // torus returned above).
         // this support's own numbers on the recognised parametrisation, which the generator
         // and the sweep converter carry, so that `of` reads the support back unchanged
+        // the generator's speed is the semi-angle's, 1/cos (1 for a cylinder; the cone's
+        // own check, "Bad Cone GenCurve LineScale"; `Cone::transform_using` keeps it so,
+        // #3386). `on_axis_from` takes it from the ratio of the form's heights to the
+        // recognised ones, which on a short band far from the origin rounds past 2*EFF_ZERO
+        // (#29944, solidcraft#32347); the line keeps its point at the middle of the heights,
+        // and `evaluates_as` proves the result.
+        let set_gen_line_scale = |c: &mut Cone, speed: f64| {
+            if let Some(crate::curve::curve::CurveKind::Line(line)) = c
+                .rev
+                .gen_curve
+                .as_mut()
+                .map(crate::curve::curve::Curve::kind_mut)
+            {
+                let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
+                if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
+                    line.set_line_scale_about_middle(speed);
+                }
+            }
+        };
         match (surface.kind_mut(), *self) {
             (SurfaceKind::Cone(c), Self::Cylinder { placement, radius }) => {
                 on_axis_from(
@@ -3831,10 +3839,12 @@ impl AnalyticSupport {
                 c.base_radius = radius;
                 c.semi_angle_deg = 0.0;
                 c.cylinder = true;
+                set_gen_line_scale(c, 1.0);
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
+                    exact_form_converter(c, &form)?;
                 }
             }
             (
@@ -3854,28 +3864,12 @@ impl AnalyticSupport {
                 )?;
                 c.base_radius = base_radius;
                 c.semi_angle_deg = semi_angle_deg;
-                // the generator's speed is the semi-angle's, 1/cos (the cone's own check, "Bad
-                // Cone GenCurve LineScale"; `Cone::transform_using` keeps it so, #3386).
-                // `on_axis_from` takes it from the ratio of the form's heights to the recognised
-                // ones, which on a band 0.007 mm tall 14 m from the axis rounded 2.5e-10 off it
-                // (#29944); the line keeps its point at the middle of the heights, and
-                // `evaluates_as` proves the result
-                let speed = 1.0 / det::cos(semi_angle_deg * PI / 180.0);
-                if let Some(crate::curve::curve::CurveKind::Line(line)) = c
-                    .rev
-                    .gen_curve
-                    .as_mut()
-                    .map(crate::curve::curve::Curve::kind_mut)
-                {
-                    let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
-                    if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
-                        line.set_line_scale_about_middle(speed);
-                    }
-                }
+                set_gen_line_scale(c, 1.0 / det::cos(semi_angle_deg * PI / 180.0));
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
+                    exact_form_converter(c, &form)?;
                 }
             }
             (SurfaceKind::Sphere(sp), Self::Sphere { placement, radius }) => {
@@ -4018,19 +4012,20 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     c.rev.polar = own.rev.polar;
     c.rev.polar_curve = own.rev.polar_curve;
     c.rev.base = form.copy();
+    exact_form_converter(c, form)?;
     Ok(())
 }
 
-/// Not upstream (#25712): keep `own_converter`'s exact canonical polar circle (its control
-/// points, weights, frame, angles and exact-conversion flags imposed from the support's
-/// placement), updating only its knot vector (both the polar circle's NURB and
-/// `polar.natural_knots`) to the retained form's clamped double-knot sweep vector when the
-/// form has the same span structure with unequal interior knot spacing (for instance, a
-/// near-semicircular cylinder wall built by `reparam_mult_knots` and then leaned into a cone
-/// by draft).
+/// Keep a cylinder or cone's exact canonical polar circle (its control points, weights, frame,
+/// angles and exact-conversion flags), updating only its knot vector (the polar circle's NURB,
+/// its own polar converter and `c.rev.polar.natural_knots`) to the retained form's clamped
+/// double-knot sweep vector when the form has the same span structure with different interior
+/// knots (for instance, unequal spacing from `reparam_mult_knots` before draft, #25712, or
+/// arc-length rounding drift on a small-radius surface far from the origin, #32347, where the
+/// rebuilt polar knots would otherwise drift past `Surface::assert_valid` Test #7's tolerance).
 ///
-/// Because every control point, weight and span angle stays `own_converter`'s, both a turned
-/// support frame (#2588) and a Moebius reparametrisation of a span are still refused by
+/// Because every control point, weight and span angle stays canonical, both a turned support
+/// frame (#2588) and a Moebius reparametrisation of a span are still refused by
 /// [`evaluates_as`].
 ///
 /// # Errors
@@ -4088,6 +4083,11 @@ fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
     }
     let reknotted = NurbCurve::new(polar_nurb.cpts().to_vec(), 2, form_full_knots.to_vec())?;
     circle.base.nurb = Some(reknotted);
+    if circle.polar.is_polar_conversion_possible()
+        && circle.polar.natural_knots.len() == knots.len()
+    {
+        circle.polar.natural_knots.clone_from(&knots);
+    }
     c.rev.polar.natural_knots = knots;
     Ok(true)
 }
@@ -7758,5 +7758,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// SolidCraft #32347: rebuilding a small-radius cylinder far from the origin via
+    /// `AnalyticSupport::build` must keep the generator's `line_scale` at `1.0` (cone
+    /// validity Test #5) and sync the polar converter's knots to the form's clamped
+    /// double-knot sweep vector (revolution validity Test #7) even when far-from-origin
+    /// arc-length rounding shifts interior knots past `EFF_ZERO`.
+    #[test]
+    fn far_small_cylinder_build_keeps_gen_line_scale_and_polar_knots_valid() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let origin = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let radius = 0.14_f64;
+        let height = 0.24_f64;
+
+        let mut cyl = Cone::new_cylinder_bounded(
+            origin, x, y, radius, 0.0, 360.0, height, false, false, false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let nurb = cyl.rev.base().gw_nurb().unwrap();
+        let (u_deg, v_deg) = nurb.degrees();
+        let mut u_knots = nurb.u_knots().to_vec();
+        // Shift interior double knots by ~2e-11 (past Test #7's EFF_ZERO = 1e-12),
+        // matching the far-from-origin arc-length rounding drift on `s=0.01 far`.
+        for idx in [3, 4] {
+            u_knots[idx] -= 2.0e-11;
+        }
+        for idx in [5, 6] {
+            u_knots[idx] += 1.5e-11;
+        }
+        let drifted = NurbSurface::new(
+            nurb.cpts().clone(),
+            u_deg,
+            v_deg,
+            u_knots,
+            nurb.v_knots().to_vec(),
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(drifted, false);
+
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x, y),
+            radius,
+        };
+        let built = support.build(&k, form.copy()).unwrap();
+        assert_eq!(AnalyticSupport::of(&built), Some(support));
+
+        let mut report = AssertArray::new();
+        let valid = built
+            .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+            .unwrap();
+        assert!(
+            valid,
+            "rebuilt far small cylinder failed assert_valid: {report:?}"
+        );
+
+        let SurfaceKind::Cone(c) = built.kind() else {
+            panic!("expected a cylindrical surface");
+        };
+        let polar_curve = c.rev.polar_curve().unwrap();
+        let current = polar_curve
+            .polar_converter()
+            .is_current(&k, polar_curve, None, ObjectKey(2))
+            .unwrap();
+        assert!(
+            current,
+            "polar curve converter must stay current after knot sync"
+        );
+
+        // A turned support frame must still be refused.
+        let (ct, st) = (det::cos(1e-3_f64), det::sin(1e-3_f64));
+        let turned = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x * ct + y * st, -x * st + y * ct),
+            radius,
+        };
+        assert!(
+            turned.build(&k, form).is_err(),
+            "turned frame must still be refused"
+        );
     }
 }
