@@ -2570,7 +2570,7 @@ fn editors_keep_a_plane_given_as_origin_and_normal() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["kernel"]["area_mm2"].as_f64().unwrap_or(-1.0).round()))
+                .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["area_mm2"].as_f64().unwrap().round()))
                 .collect::<Vec<_>>()
         };
         let before = shown(&mut h);
@@ -2581,6 +2581,70 @@ fn editors_keep_a_plane_given_as_origin_and_normal() {
             h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{command} {params}: {sent}: {e:?}"));
         }
         assert_eq!(shown(&mut h), before, "{command} {params}");
+    }
+}
+
+/// Edit Feature of a Surface Extend inside a component placed away from the origin keeps its fixed
+/// target plane in the frame `surface.extend` stores, so OK without a change leaves the extension
+/// where it was.
+#[test]
+fn surface_extend_editor_keeps_a_fixed_plane_in_a_placed_component() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+    let plane = json!({"origin": [50.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]});
+    h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[40, 15, 25]], "up_to": plane})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    let shown = |h: &mut Harness| {
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        measured["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["area_mm2"].as_f64().unwrap().round()))
+            .collect::<Vec<_>>()
+    };
+    let before = shown(&mut h);
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("edit extend: {e}"));
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    assert_eq!(shown(&mut h), before, "OK without a change moved the placed component's extension");
+}
+
+/// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
+/// deselecting the replacement does not bring the old plane back.
+#[test]
+fn trim_editor_drops_a_kept_fixed_plane_when_a_replacement_tool_is_picked() {
+    for source in ["click", "box"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+        let plane = json!({"origin": [5.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]});
+        h.app.run("surface.trim", json!({"body": "Sheet", "keep": [20, 15, 25], "plane": plane})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!(d.inputs[1].items.len(), 0);
+            assert!(d.extra.get("plane").is_some(), "{source}: the kept plane must be there first");
+            d.active = 1;
+            let tool = Sel::Plane { name: "XY".into(), feature: None };
+            match source {
+                "click" => d.pick(&h.app.session, tool.clone()),
+                _ => d.take_box(&h.app.session, vec![tool.clone()], false),
+            }
+            assert!(d.extra.get("plane").is_none(), "{source}: a replacement tool drops the kept plane");
+            d.pick(&h.app.session, tool);
+            assert!(d.inputs[1].items.is_empty(), "{source}: the replacement was deselected");
+        }
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "{source}: no tool and no kept plane must refuse");
     }
 }
 

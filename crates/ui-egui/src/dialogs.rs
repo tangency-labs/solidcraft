@@ -3298,9 +3298,10 @@ impl Dialog {
                 *at = None;
             }
         }
-        // A list keeps the saved reference of each row still picked (`saved_rows`).
+        // A list keeps the saved reference of each row still picked (`saved_rows`); Trim's tool
+        // list drops its kept fixed plane once another tool is picked.
         if let Some(key) = stored_input_reference_key(self, self.active)
-            && !self.active_input().is_some_and(|i| i.multi)
+            && pick_replaces_stored_reference(self, self.active)
         {
             self.extra.remove(key);
         }
@@ -3443,7 +3444,7 @@ impl Dialog {
             return;
         }
         if let Some(key) = stored_input_reference_key(self, self.active)
-            && !self.active_input().is_some_and(|i| i.multi)
+            && pick_replaces_stored_reference(self, self.active)
         {
             self.extra.remove(key);
         }
@@ -5373,6 +5374,14 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             }
         }
     }
+}
+
+/// Whether a pick into input `index` replaces the saved reference kept for it. A multi list keeps
+/// the reference of each row still picked (`saved_rows`), except Trim's tool list, whose kept
+/// fixed plane goes once another tool is picked, so clearing that tool cannot bring the old plane
+/// back.
+fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
+    !d.inputs.get(index).is_some_and(|i| i.multi) || (index == 1 && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. })))
 }
 
 /// Selection input rows: label, "N selected" (or a hint) and a clear button; clicking a row
