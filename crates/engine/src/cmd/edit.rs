@@ -2016,6 +2016,43 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
     set
 }
 
+/// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
+/// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
+/// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    if o.contains_key("center") && o.contains_key("centre") {
+        return Err(bad(cmd, "BoxFeature: give `center` or `centre`, not both"));
+    }
+    let center = o.remove("center").or_else(|| o.remove("centre"));
+    let has_corner = o.contains_key("corner");
+    let explicit_centred = match o.get("centred") {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    if let Some(center) = center {
+        if has_corner {
+            return Err(bad(cmd, "BoxFeature: give either `center` or `corner`, not both"));
+        }
+        if explicit_centred == Some(false) {
+            return Err(bad(cmd, "BoxFeature: `center` cannot be used with `centred: false`; pass `corner` instead"));
+        }
+        o.insert("corner".into(), center);
+        o.insert("centred".into(), json!(true));
+    } else if has_corner && explicit_centred.unwrap_or(stored_centred) {
+        return Err(bad(
+            cmd,
+            "BoxFeature is centred (`centred: true`), so its anchor is its centre rather than a corner: pass `center` to move the centre, or pass `corner` with `centred: false` to switch to a corner-anchored box",
+        ));
+    }
+    Ok(set)
+}
+
 /// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
 /// step changes its angle, never which member it turns, and an Import keeps the STEP body it
 /// selected.
@@ -2083,6 +2120,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
+    let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
