@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far a fitted face may stray, default 0.01 mm). Planes and cylinders move exactly; other faces are fitted. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -2156,6 +2156,46 @@ mod tests {
             assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
             assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
         }
+    }
+
+    /// #32056: every face goes to its exact offset, none is fitted, and `tolerance` only says how
+    /// far apart neighbouring offsets' edges may be and still be joined. So a lofted spline face
+    /// offset by 2 is the same face at any tolerance, a sphere of radius 10 offset by 2 is the
+    /// sphere of radius 12, and the help says that and no longer speaks of fitted faces.
+    #[test]
+    fn an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, -4], [30, 3]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0, 0, 30], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}),
+        );
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 5], [12, -3], [22, 7], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}], "body_name": "Skin"}),
+        );
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": [100, 0, 0], "body_name": "Ball"}));
+        let mut skins = Vec::new();
+        for (i, tolerance) in ["0.0001", "0.01", "1", "5"].into_iter().enumerate() {
+            let name = format!("SkinOff{i}");
+            run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "tolerance": tolerance, "body_name": name}));
+            skins.push(area(&s, &name));
+            let ball = format!("BallOff{i}");
+            run(&mut s, "surface.offset", json!({"body": "Ball", "faces": [[110, 0, 0]], "distance": 2, "tolerance": tolerance, "body_name": ball}));
+            let want = 4.0 * std::f64::consts::PI * 144.0;
+            assert!((area(&s, &ball) - want).abs() < 1e-6 * want, "tolerance {tolerance}: {} against {want}", area(&s, &ball));
+        }
+        assert!(skins.iter().all(|a| *a == skins[0]), "one face at every tolerance: {skins:?}");
+
+        let help = crate::cmd::find_command("surface.offset").unwrap().params;
+        assert!(help.contains("joined into one edge") && help.contains("none is fitted"), "{help}");
+        assert!(!help.contains("fitted face may stray") && !help.contains("other faces are fitted"), "{help}");
     }
 
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
