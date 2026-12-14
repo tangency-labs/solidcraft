@@ -7431,6 +7431,7 @@ dependencies = [
  "cad-geom",
  "craft-script",
  "image",
+ "log",
  "serde_json",
  "solidcraft-control",
  "solidcraft-engine",
