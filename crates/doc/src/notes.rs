@@ -1,6 +1,10 @@
 //! Notes: text anchored to a point in model space, drawn in the viewport as a small
 //! screen-facing callout (#1631). Personal design documentation — reminders, decisions,
 //! warnings — saved with the design, not collaboration.
+//!
+//! A note belongs to a component (0, the root, for one saved before components had notes), and a
+//! note written in Annotate mode lies on that mode's annotation plane (RFC 0025, §4.1): it is
+//! listed under the plane, hidden with it and removed with it. It stays a screen-facing callout.
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,16 @@ pub struct Note {
     /// Hidden notes are kept but not drawn (`browser.visibility` shows and hides them).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The component it belongs to (0 = the design's root).
+    #[serde(default, skip_serializing_if = "is_root")]
+    pub component: u64,
+    /// The annotation plane it lies on, one of its component's, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+}
+
+fn is_root(component: &u64) -> bool {
+    *component == 0
 }
 
 impl Note {
@@ -34,19 +48,27 @@ mod tests {
     use super::*;
 
     fn note(id: u64) -> Note {
-        Note { id, anchor: Vec3::new(1.0, 2.0, 3.0), text: format!("Check clearance here.\nLine {id}"), hidden: false }
+        Note { id, anchor: Vec3::new(1.0, 2.0, 3.0), text: format!("Check clearance here.\nLine {id}"), hidden: false, component: 0, plane: None }
     }
 
     #[test]
     fn a_design_with_notes_survives_a_round_trip() {
         let mut doc = crate::Document::new("Noted");
         doc.notes.push(note(1));
-        doc.notes.push(Note { id: 2, anchor: Vec3::new(-4.0, 0.0, 6.5), text: "Adjust after the test print".into(), hidden: true });
+        doc.notes.push(Note {
+            id: 2,
+            anchor: Vec3::new(-4.0, 0.0, 6.5),
+            text: "Adjust after the test print".into(),
+            hidden: true,
+            component: 3,
+            plane: Some(7),
+        });
         let json = serde_json::to_string(&doc).unwrap();
         let back: crate::Document = serde_json::from_str(&json).unwrap();
         assert_eq!(back, doc);
         assert_eq!(back.notes.len(), 2);
         assert!(back.notes[1].hidden);
+        assert_eq!((back.notes[1].component, back.notes[1].plane), (3, Some(7)));
     }
 
     #[test]
@@ -63,6 +85,8 @@ mod tests {
         doc.notes.push(note(1));
         let json = serde_json::to_string(&doc).unwrap();
         assert!(!json.contains("hidden"));
+        let saved = serde_json::to_value(&doc.notes[0]).unwrap();
+        assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
     }
 

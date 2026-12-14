@@ -81,11 +81,15 @@ pub struct LoftShape {
     pub connectors: Vec<Vec<LoftPoint>>,
     pub leave: [LoftLeave; 2],
     pub continuity: [Continuity; 2],
+    /// The draft (radians) each end above `g0` leaves along: 0 square to the section's plane,
+    /// otherwise along the section's extrusion drafted by it, outward from its inside when
+    /// positive (a body's drafted walls, where the section is its face).
+    pub draft: [f64; 2],
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [Continuity::G0; 2] }
+        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [Continuity::G0; 2], draft: [0.0; 2] }
     }
 }
 
@@ -101,15 +105,20 @@ impl LoftShape {
     }
 
     /// The ends' continuity as solidcore takes it, in the order the loft is built (as
-    /// [`Self::leaves`]): `g0` free, `g1` to `g3` square to the section's plane with that many
-    /// derivatives across it, at the straight row's speed. Refused past `g3`, and beside an end
+    /// [`Self::leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its
+    /// extrusion drafted by [`Self::draft`]) with that many derivatives across it, at the
+    /// straight row's speed. Refused past `g3`, and beside an end
     /// angle or strength or connectors, which measure against the free loft.
     pub(crate) fn ends(&self, reversed: bool) -> Result<[OpsEnd; 2]> {
         let mut ends = [OpsEnd::Free; 2];
-        for (end, g) in ends.iter_mut().zip(self.continuity) {
-            let g = g.built_by(Construction::Bridge)?;
+        for ((end, g), angle) in ends.iter_mut().zip(self.continuity).zip(self.draft) {
+            let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
             if g != Continuity::G0 {
-                *end = OpsEnd::Square { weight: 1.0, order: g.order() };
+                *end = if angle == 0.0 {
+                    OpsEnd::Square { weight: 1.0, order: g.order() }
+                } else {
+                    OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
+                };
             }
         }
         if !self.free_ends() {

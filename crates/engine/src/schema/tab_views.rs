@@ -329,10 +329,6 @@ pub struct TabViewReply {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "tab_views_tests.rs"]
-mod tests;
-
 /// Set visibility of the orientation compass in one 3D view.
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]

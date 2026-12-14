@@ -6,6 +6,7 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::PI;
 
@@ -18,7 +19,7 @@ fn tube(s: &mut Session, body: &str, radius: f64, path: f64, angle: f64, section
     let mut stations: Vec<[f64; 4]> = (0..sections)
         .map(|i| {
             let t = angle * i as f64 / (sections - 1) as f64;
-            [path * t.cos(), path * t.sin(), -t.sin(), t.cos()]
+            [path * t.det_cos(), path * t.det_sin(), -t.det_sin(), t.det_cos()]
         })
         .collect();
     if over > 0.0 {
@@ -139,9 +140,10 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
 /// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
 /// their centre line, it used to build a closed body of the wrong shape: its surface swung out
 /// far past every section (to z = -3.2 and y = 21.7 for 4 mm) and its volume fell by a fifth,
-/// to the same 13122.84 mm³ for every such offset. Moved off centre, the loft now either stays
-/// within its sections, near the centred loft's volume, or is refused; it never builds a body
-/// past them.
+/// to the same 13122.84 mm³ for every such offset. Later its skin dipped 12 µm behind the first
+/// section's plane and the check refused it (an edge 7.6 µm off its faces). Moved off centre,
+/// the loft now builds within its sections, ending exactly on the first and last sections'
+/// planes, near the centred loft's volume.
 #[test]
 fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() {
     // (x of the plane, half-width along y, half-height along z, centre z)
@@ -162,7 +164,7 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
             let points: Vec<[f64; 2]> = (0..12)
                 .map(|k| {
                     let t = PI * k as f64 / 6.0;
-                    [a * t.sin(), c - b * t.cos()]
+                    [a * t.det_sin(), c - b * t.det_cos()]
                 })
                 .collect();
             run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
@@ -177,18 +179,14 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
     let want = volume(&mut centred);
     for first_centre in [17.0, 16.0, 15.0] {
         let (mut moved, built) = loft(first_centre);
-        match built {
-            Ok(_) => {}
-            // the one refusal expected: the kernel check finds the skin off its edges (today
-            // at centre 17, where the chord-length skin dips behind its first plane)
-            Err(crate::EngineError::Other(e)) if e.contains("check refuses the result") && e.contains("Bad Gap") => continue,
-            Err(e) => panic!("centre {first_centre}: refused for another reason: {e:?}"),
-        }
+        built.unwrap_or_else(|e| panic!("centre {first_centre}: {e:?}"));
         let (lo, hi) = bounds(&mut moved, "Body");
         assert!(
             lo[1] > -20.0 - 0.05 && hi[1] < 20.0 + 0.05 && lo[2] > 8.0 - 0.05 && hi[2] < 32.0 + 0.05,
             "centre {first_centre}: from {lo:?} to {hi:?}"
         );
+        // the skin ends on the first and last sections' planes
+        assert!((lo[0] + 30.0).abs() < 1e-9 && hi[0].abs() < 1e-9, "centre {first_centre}: x from {} to {}", lo[0], hi[0]);
         let got = volume(&mut moved);
         assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
     }

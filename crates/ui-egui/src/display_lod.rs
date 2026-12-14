@@ -15,6 +15,7 @@
 //! drawn triangles (#1064). Display only: the reference mesh the model reads, exports and the
 //! B-rep never change.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +24,8 @@ use cad_values::Vec3;
 use solidcraft_engine::doc::ModelBody;
 use solidcraft_engine::doc::display_quality::{DisplayQuality, MAX_REFINE, refinement_for};
 use solidcraft_engine::geom::{Aabb3, Mesh};
-use solidcraft_kernel::services::tess::TessPlan;
+use solidcraft_kernel::api::DisplayPlan as _;
+use solidcraft_kernel::api::TessPlan;
 
 /// Most triangles all refined bodies may draw together (on top of the rest of the model).
 pub(crate) const TRIANGLE_BUDGET: usize = 6_000_000;
@@ -85,7 +87,7 @@ impl Lens {
     /// The view of `cam` in a viewport `height_px` physical pixels high.
     pub fn new(cam: &solidcraft_viewport::Camera, height_px: f64) -> Lens {
         let perspective = cam.fov > 0.0;
-        let scale = if perspective { height_px / (2.0 * (cam.fov * 0.5).tan()) } else { height_px / (2.0 * cam.half_height()) };
+        let scale = if perspective { height_px / (2.0 * (cam.fov * 0.5).det_tan()) } else { height_px / (2.0 * cam.half_height()) };
         Lens { eye: cam.eye(), back: cam.back(), scale, perspective, near: (cam.distance * 1e-2).max(1e-3) }
     }
 
@@ -605,7 +607,7 @@ mod tests {
     #[test]
     fn a_part_turned_by_a_motion_study_is_refined_once() {
         use serde_json::json;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let run = |s: &mut solidcraft_engine::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -20], "body_name": "Base", "name": "Base"}));
         run(
