@@ -21,14 +21,8 @@ use crate::{KernelError, Result};
 /// Most hole picks.
 const MAX_PICKS: usize = 10_000;
 
-/// The inner loops Untrim takes away.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum UntrimHoles<'a> {
-    /// Every inner loop of the face.
-    All,
-    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
-    At(&'a [Vec3]),
-}
+/// The inner loops Untrim takes away (kernel-api's, so a held kernel is asked with them).
+pub use solidcraft_kernel_api::UntrimHoles;
 
 /// Face `face` of `body` (in its face order) untrimmed: the inner loops `holes` names taken
 /// away and, with `outer`, the outer boundary restored to the surface's natural bounds (an
