@@ -3361,6 +3361,26 @@ fn a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance() {
     }
 }
 
+#[test]
+fn a_closed_shell_keeps_a_cavity_two_zone_tolerances_thick() {
+    all_fixes();
+    let wall = 12.49999;
+    // The sealed inset has the same six faces as the box, with each dimension reduced by 2t.
+    let cavity = 35.00002 * 15.00002 * 0.00002;
+    for (angle, label) in [(0.0, "axis-aligned"), (0.37, "rotated")] {
+        let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        if angle != 0.0 {
+            let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
+            b.transform(&turn).unwrap();
+        }
+        shelled_closed(&b, wall, 60_000.0, cavity, label);
+        let (record, _) = b.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12, "{label}");
+        assert_eq!(record.edges.len(), 24, "{label}");
+        assert_eq!(record.vertices.len(), 16, "{label}");
+    }
+}
+
 /// solidcraft#27213: balls shelled closed keep a ball of a hundredth of a millimetre or less
 /// inside, whatever their size (refused before at radius 10, wall 9.97, and radius 1000, wall
 /// 999), down to the limit: a ball of radius 2e-4 and 6e-5 (12 tolerances across) inside one of
