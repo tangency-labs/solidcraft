@@ -2338,7 +2338,7 @@ pub(crate) fn ui_render_beside_tab(slot: &mut crate::documents::DocSlot, bg: &Ba
 /// thread shows only the values already measured, a worker would measure the rest), it is drawn
 /// here, as before.
 fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest) -> Option<(params::Render, Option<vfs::PathScope>)> {
-    if req.method != "ui.render" || session.model.checking_features() {
+    if req.method != "ui.render" {
         return None;
     }
     let q: params::Render = params::parse(&req.params).ok()?;
@@ -5666,6 +5666,8 @@ pub(crate) mod tests {
         app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
         app.run("component.create", json!({"name": "Slider"})).unwrap();
         app.run("solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        // A curved face: Surface Types leaves planes in the body's colour.
+        app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [20, 60, 0], "operation": "new_body"})).unwrap();
         app.session.settle_feature_checks(true);
         let asked = json!({"width": 64, "height": 48, "axes": true});
         let (req, _reply) = ControlRequest::new("ui.render", asked.clone());
@@ -5682,10 +5684,10 @@ pub(crate) mod tests {
         assert!(same(&mut app, "a selection") != plain);
         app.session.selection.clear();
         app.session.surface_types = true;
-        same(&mut app, "Surface Types");
+        assert!(same(&mut app, "Surface Types") != plain);
         app.session.surface_types = false;
         app.session.colored_components = Some(());
-        same(&mut app, "the components' colours");
+        assert!(same(&mut app, "the components' colours") != plain);
         app.session.colored_components = None;
         app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Zebra { stripes: 12.0 });
         app.session.isocurves = vec![solidcraft_engine::IsoPick { body: "Body1".into(), at: cad_values::Vec3::new(20.0, 15.0, 20.0), count: 3 }];
@@ -5713,6 +5715,27 @@ pub(crate) mod tests {
         // A Thickness analysis is drawn on the window's thread, which shows only what is measured.
         app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 1.0, max: None });
         assert!(ui_render_beside(&mut app, &req).is_none());
+    }
+
+    /// A model render while the design's feature checks run is drawn on the window's thread; once
+    /// they have ended, though nothing has settled them yet (a design gone to a background tab
+    /// with its checks running), the render settles them and is drawn beside the window.
+    #[test]
+    fn a_model_render_beside_the_window_settles_checks_that_have_ended() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+        app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+        app.session.settle_feature_checks(true);
+        let (req, _reply) = ControlRequest::new("ui.render", json!({"width": 64, "height": 48}));
+        let end = app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        assert!(ui_render_beside(&mut app, &req).is_none(), "drawn here while the checks run");
+        assert!(app.session.model.checking_features());
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while ui_render_beside(&mut app, &req).is_none() {
+            assert!(std::time::Instant::now() < deadline, "checks that have ended keep the render on the window's thread");
+            std::thread::yield_now();
+        }
+        assert!(!app.session.model.checking_features(), "the render settled the checks");
     }
 
     fn batch(h: &mut crate::scenario::Harness, params: serde_json::Value) -> serde_json::Value {
