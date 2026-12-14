@@ -485,7 +485,7 @@ impl Session {
         for (_, name) in self.made_bodies() {
             gone.remove(&name);
         }
-        for name in self.doc.features.iter().flat_map(|f| &f.body_names) {
+        for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
             gone.remove(name);
         }
         if gone.is_empty() {

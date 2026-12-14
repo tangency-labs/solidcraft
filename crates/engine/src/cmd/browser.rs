@@ -4252,6 +4252,34 @@ mod tests {
         }
     }
 
+    /// The same for a body whose feature is suppressed at the delete, and for a body built
+    /// outside a deleted component from a sketch inside it.
+    #[test]
+    fn a_delete_forgets_the_hide_of_a_suppressed_or_cascaded_body() {
+        for (command, suppressed) in [("timeline.delete", true), ("component.delete", true), ("component.delete", false)] {
+            let mut s = Session::default();
+            let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            // Outside the component when it is not suppressed: deleted only for its sketch.
+            if !suppressed {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "name": "Old"}));
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": "Old"}));
+            }
+            match command {
+                "component.delete" => run(&mut s, command, json!({"component": component})),
+                _ => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            assert!(s.visibility.hidden_bodies.is_empty(), "{command} suppressed={suppressed}: {:?}", s.visibility.hidden_bodies);
+        }
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));

@@ -912,6 +912,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.pin_body_names();
     let imported = imported_bodies_within(s, id);
     let made = s.made_bodies();
+    // The names each feature saved for its bodies, a suppressed one's included.
+    let saved: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -974,8 +976,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
     remove_emptied_folders(d, &held);
     let gone = removed.components;
-    let dead = made.into_iter().filter(|(feature, _)| removed.features.contains(feature)).map(|(_, name)| name);
-    let dead = dead.chain(body_owners.iter().filter(|(_, feature, _)| removed.features.contains(feature)).map(|(name, ..)| name.clone())).collect();
+    // Features elsewhere built on the component's sketches go with it.
+    let taken = |feature: &u64| removed.deleted.contains(feature);
+    let dead = made.into_iter().chain(body_owners.iter().map(|(name, feature, _)| (*feature, name.clone())));
+    let dead = dead.filter(|(feature, _)| taken(feature)).map(|(_, name)| name);
+    let dead = dead.chain(saved.into_iter().filter(|(feature, _)| taken(feature)).flat_map(|(_, names)| names).filter(|n| !n.is_empty())).collect();
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);
