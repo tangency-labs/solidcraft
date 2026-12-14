@@ -9,17 +9,78 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The backup of a file written with `backup: true`.
+/// The longest name a file system takes: 255 bytes, on Windows 255 UTF-16 units.
+const NAME_LIMIT: usize = 255;
+
+/// How much of [`NAME_LIMIT`] `name` takes.
+fn name_len(name: &std::ffi::OsStr) -> usize {
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStrExt::encode_wide(name).count();
+    #[cfg(not(windows))]
+    name.as_encoded_bytes().len()
+}
+
+/// What [`short_name`] adds to the start of a name: `~` and eight hex digits.
+const HASH_BYTES: usize = 9;
+
+/// The start of `name`, at most `bytes` bytes of it cut between characters, and a hash of the
+/// whole name, so that two long names with the same start stay apart. The hash is FNV-1a, which
+/// gives the same name in every build.
+pub(crate) fn short_name(name: &str, bytes: usize) -> String {
+    let mut cut = name.len().min(bytes);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{}~{hash:08x}", name.get(..cut).unwrap_or_default())
+}
+
+/// Whether the name of the file at `path` is longer than a file system takes.
+pub fn name_too_long(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name_len(name) > NAME_LIMIT)
+}
+
+/// `<prefix><name><suffix>` beside `path`, with the name cut ([`short_name`]) where the whole of
+/// it would be longer than a file system takes.
+pub fn name_beside(path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let around = prefix.len() + suffix.len();
+    let mut full = std::ffi::OsString::from(prefix);
+    if name_len(name) + around > NAME_LIMIT {
+        full.push(short_name(&name.to_string_lossy(), NAME_LIMIT.saturating_sub(around + HASH_BYTES)));
+    } else {
+        full.push(name);
+    }
+    full.push(suffix);
+    path.with_file_name(full)
+}
+
+/// The backup of a file written with `backup: true`: `<file>.bak`, with the file's name cut
+/// short where that would be too long a name.
 pub fn backup_path(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name_len(name) + ".bak".len() > NAME_LIMIT) {
+        return name_beside(path, "", ".bak");
+    }
     let mut s = path.as_os_str().to_owned();
     s.push(".bak");
     PathBuf::from(s)
 }
 
+/// Most bytes of a file's name that its temporary files repeat: with the dot, the tag, the process
+/// id, the time and `.tmp` around them, a temporary name stays under the 255 bytes a file system
+/// allows, however long the file's own name is.
+const TEMP_STEM_BYTES: usize = 200;
+
+/// What `name`'s temporary files repeat of it: the whole of a short name, else its start and a
+/// hash of the whole ([`short_name`]).
+fn temp_stem(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= TEMP_STEM_BYTES { name.into() } else { short_name(name, TEMP_STEM_BYTES).into() }
+}
+
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
+    path.with_file_name(format!(".{}.{tag}.{}.{nanos}.tmp", temp_stem(&name), std::process::id()))
 }
 
 /// Bytes written between checks for Cancel and reports of how far the write is.
@@ -946,13 +1007,18 @@ pub fn stale_temps(path: &Path) -> Vec<PathBuf> {
 fn temps_beside(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let prefix = format!(".{name}.");
+    // A long name's temporary files from before they were cut repeat the whole of it.
+    let prefixes = [format!(".{}.", temp_stem(&name)), format!(".{name}.")];
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp")))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .is_some_and(|n| prefixes.iter().any(|prefix| n.starts_with(prefix)) && n.ends_with(".tmp"))
+        })
         .collect()
 }
 
@@ -1747,6 +1813,48 @@ mod tests {
         write_atomic(&p, b"three", false).unwrap();
         assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
         assert!(stale_temps(&p).is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A file name the file system allows (up to 255 bytes) saves and saves again, with its
+    /// backup: the temporary files and, past 251 bytes, the backup repeat only the start of the
+    /// name, so their names stay within the 255 bytes too, and a leftover one is still found.
+    #[test]
+    fn a_file_with_a_very_long_name_saves_again_and_again() {
+        let d = dir("long-name");
+        for stem in ["o".repeat(202), "a".repeat(240), "b".repeat(246), "c".repeat(249), "d".repeat(252), "é".repeat(126)] {
+            let p = d.join(format!("{stem}.sc"));
+            let len = p.file_name().map_or(0, |n| n.len());
+            write_atomic(&p, b"one", true).unwrap_or_else(|e| panic!("first save of a {len}-byte name: {e}"));
+            write_atomic(&p, b"two", true).unwrap_or_else(|e| panic!("second save of a {len}-byte name: {e}"));
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
+            assert!(stale_temps(&p).is_empty());
+            // A temporary file a crashed save left is found by the same stem.
+            let left = temp_beside(&p, "new");
+            fs::write(&left, b"half").unwrap();
+            assert_eq!(stale_temps(&p), std::slice::from_ref(&left));
+            fs::remove_file(left).unwrap();
+            // As is one from a save made before the name was cut, where its name fitted.
+            if len <= 230 {
+                let old = d.join(format!(".{stem}.sc.new.1.2.tmp"));
+                fs::write(&old, b"half").unwrap();
+                assert_eq!(stale_temps(&p), std::slice::from_ref(&old));
+                fs::remove_file(old).unwrap();
+            }
+        }
+        // Two names that differ only past the cut keep their own backups and temporary files.
+        let [p, q] = ["x", "y"].map(|end| d.join(format!("{}{end}.sc", "e".repeat(251))));
+        for (path, first) in [(&p, b"p1"), (&q, b"q1")] {
+            write_atomic(path, first, true).unwrap();
+            write_atomic(path, b"next", true).unwrap();
+        }
+        assert_eq!((fs::read(backup_path(&p)).unwrap(), fs::read(backup_path(&q)).unwrap()), (b"p1".to_vec(), b"q1".to_vec()));
+        let left = temp_beside(&p, "new");
+        fs::write(&left, b"half").unwrap();
+        assert!(stale_temps(&q).is_empty());
+        // A name that fits keeps the backup name it always had.
+        assert_eq!(backup_path(&d.join("plate.sc")), d.join("plate.sc.bak"));
         let _ = fs::remove_dir_all(&d);
     }
 
