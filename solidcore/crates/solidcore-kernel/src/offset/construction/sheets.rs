@@ -95,13 +95,6 @@ pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
 
-#[cfg(test)]
-thread_local! {
-    /// The halves of boxes as narrow as the parameters go in one direction that the last
-    /// [`certify_regular_on`] on this thread put back to search: tests count the work spent
-    /// next to a point the parameters cannot split.
-    static NARROW_HALVES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
 /// The degree of a certified offset in both directions.
 const DEGREE: usize = 3;
 
@@ -3537,6 +3530,21 @@ pub fn certify_regular_on(
     face: &dyn FaceRegion,
     least: Option<f64>,
 ) -> Result<Regularity> {
+    certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
+}
+
+/// [`certify_regular_on`], adding to `narrow_halves` each half of a box as narrow as the
+/// parameters go in one direction that it puts back to search: the tests count with it the
+/// work spent next to a point the parameters cannot split.
+fn certify_regular_counted(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<f64>,
+    narrow_halves: &mut usize,
+) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
     let mut region = Vec::new();
@@ -3578,8 +3586,6 @@ pub fn certify_regular_on(
     // in one once the proof has made MAX_COLLAPSED_SPLITS such splits
     let mut unsplittable = false;
     let mut narrow_splits = 0usize;
-    #[cfg(test)]
-    NARROW_HALVES.with(|c| c.set(0));
     while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
         k.check_cancelled(OP)?;
         examined += 1;
@@ -3662,9 +3668,8 @@ pub fn certify_regular_on(
                 face.place(r, &reach(&q, &g, scale))
             };
             if place != Place::Outside {
-                #[cfg(test)]
                 if narrow {
-                    NARROW_HALVES.with(|c| c.set(c.get() + 1));
+                    *narrow_halves += 1;
                 }
                 quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
             }
@@ -5510,11 +5515,11 @@ mod tests {
         let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
         let k = Kernel::default();
+        let mut halves = 0;
         assert_eq!(
-            certify_regular(&k, &patch, 0.5, None).unwrap(),
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut halves).unwrap(),
             Regularity::NotCertified
         );
-        let halves = NARROW_HALVES.with(core::cell::Cell::get);
         assert!(
             halves <= 4 * MAX_COLLAPSED_SPLITS,
             "{halves} halves of narrow boxes searched"
@@ -5544,11 +5549,11 @@ mod tests {
         let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let patch = Nurb::new(net, 2, 2, u, v).unwrap();
         let k = Kernel::default();
+        let mut halves = 0;
         assert_eq!(
-            certify_regular(&k, &patch, 0.5, None).unwrap(),
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut halves).unwrap(),
             Regularity::NotCertified
         );
-        let halves = NARROW_HALVES.with(core::cell::Cell::get);
         assert!(
             halves <= 2 * MAX_COLLAPSED_SPLITS,
             "{halves} halves of narrow boxes searched"
