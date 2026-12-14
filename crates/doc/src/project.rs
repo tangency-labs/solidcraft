@@ -1544,19 +1544,26 @@ fn first_hits(
     let mesh = target.mesh();
     let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
     let slack = 4.0 * target.display_tol();
-    let normal = source.normal();
-    let along = dir.dot(normal);
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         // How far the curve lies past the source along the projection; from outside the body when
         // the line runs in the source's plane or the source is out of the body's reach.
-        let from_source = if along.abs() > 1e-9 { (mid - source.origin).dot(normal) / along } else { reach };
-        if from_source < -slack {
-            continue;
-        }
-        let distance = from_source.min(reach);
+        let distance = match solidcraft_kernel::points::line_plane_point(source, mid, dir) {
+            Some(start) => {
+                let apart = solidcraft_kernel::points::point_distance(start.into(), mid.into())
+                    .map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?
+                    .value;
+                // A curve behind the source, on the other side from the picked face, is not
+                // where the projection goes.
+                if apart > slack && !solidcraft_kernel::points::same_direction((mid - start).into(), dir.into()) {
+                    continue;
+                }
+                apart.min(reach)
+            }
+            None => reach,
+        };
         // Started just past the source, so a face the source lies on does not count as a hit.
         let front = distance > 2.0 * slack && mesh.raycast(mid - dir * (distance - slack), dir).is_some_and(|(t, _)| t < distance - 2.0 * slack);
         if !front {
