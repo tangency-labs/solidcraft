@@ -127,6 +127,9 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
+# machine doesn't stretch.
+solidcraft-testkit = { workspace = true }
 # Every command family (crates/engine-*), installed when a test binary loads (engine-app's
 # `test-support`), so no test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }

@@ -31,9 +31,9 @@ fn read_key(text: &str) -> Option<ObjectId> {
     text.parse::<u64>().ok().map(ObjectId::numbered)
 }
 
-pub fn serialize<'a, M, V, S>(map: &'a M, s: S) -> Result<S::Ok, S::Error>
+pub fn serialize<'a, M, V, S>(map: M, s: S) -> Result<S::Ok, S::Error>
 where
-    &'a M: IntoIterator<Item = (&'a ObjectId, &'a V)>,
+    M: IntoIterator<Item = (&'a ObjectId, &'a V)>,
     V: Serialize + 'a,
     S: Serializer,
 {

@@ -1360,6 +1360,7 @@ fn extrude_to_a_round_along_a_curved_edge_ends_on_it_shelled_or_not() {
     assert!((got - want).abs() < want * EXACT, "post {got}, want {want}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #17707: two cylinders of radius 15 whose axes cross at 60°, joined. The tilted one's end face
 /// lies 5 mm from where the axes cross, so the other cylinder cuts it and leaves two crescents
 /// outside. Each crescent, extruded as a Join To Object up to the first cylinder's wall, adds the
@@ -3181,6 +3182,7 @@ fn to_on_the_edge_of_a_wall_along_the_extrusion_ends_on_the_face_that_ends_the_c
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// An edge pick's reach is the body's own tolerance `t` (its record's, no less than 1e-7), once: on the cone-and-wall
 /// part above, a plain To on the wall r = 6 at z = -4 - d lies d from the edge where the cone meets the wall
 /// (the edge is the circle r 6 at z = -4, the pick on the wall's surface right under it). At d = 0.99 t it is on

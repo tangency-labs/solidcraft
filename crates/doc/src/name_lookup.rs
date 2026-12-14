@@ -2199,6 +2199,41 @@ pub fn locate_thread_face_on_body(st: &ModelState, body: Option<&str>, name: &st
     locate_face_on_body_with(st, body, name, p, true)
 }
 
+/// A groove can split a shaft's wall into many crests and leave the other end intact.
+/// A thread picked on the whole wall can still use the one verified piece at its pick,
+/// but only if every piece belongs to the same cylinder on one body.
+pub(crate) fn split_thread_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if !p.is_finite() || strip_piece(core) != core {
+        return None;
+    }
+    let (body, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(body)?;
+    let cylinder = |face| solidcraft_kernel::face_surface(&b.body, face).filter(|s| matches!(s, solidcraft_kernel::FaceSurface::Cylinder { .. }));
+    let wall = cylinder(*pieces.first()?)?;
+    // A click on a display chord can lie just inside the cylinder. Allow that deviation
+    // only towards the wall, never past the trimmed edges of a piece.
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(wall, p).ok()?;
+    let tol = on_tolerance(b);
+    if p.dist(foot) > b.display_tol().max(tol) {
+        return None;
+    }
+    let region = b.body.exact_bounds().ok()?;
+    let mut hit = None;
+    for face in pieces {
+        if !solidcraft_kernel::same_surface(&wall, &cylinder(face)?, tol, &region) {
+            return None;
+        }
+        if let Some(point) = b.body.point_lies_on_face(face, foot, tol).ok()? {
+            if hit.is_some() || !naming::names(b).verified(face) {
+                return None;
+            }
+            hit = Some(FaceHit { body, face, point, verified: true, on_point: true });
+        }
+    }
+    hit
+}
+
 /// Whether [`locate_face_on_body`] resolves `name` directly on `st.bodies[body_index]` without
 /// falling back to scanning other bodies in `st`.
 pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &str, p: Vec3) -> bool {
@@ -2374,6 +2409,32 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
     }
     let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
     search(&solids)
+}
+
+/// A tangent plane reads a surface, not the material bounded by a face. A boolean may
+/// merge its picked face into another face on that same surface (#4361). Accept only an
+/// exact history alias on a verified analytic face containing the saved pick, uniquely
+/// across all bodies. Material-changing features must continue to refuse these aliases.
+pub fn merged_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut found = None;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in 0..names.faces.len() {
+            if !names.verified(face) || !matches!(crate::history_names::matches(&names, face, name), Some(crate::history_names::Match::Alias)) {
+                continue;
+            }
+            solidcraft_kernel::face_surface(&b.body, face)?;
+            let Some((_, point)) = on_face(b, face, p) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body, face, point, verified: true, on_point: true });
+        }
+    }
+    found
 }
 
 /// For a reference that reads only a face's surface (a tangent plane), saved under a piece name

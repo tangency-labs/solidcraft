@@ -311,7 +311,8 @@ fn template_apply(s: &mut Session, p: &Value) -> Result<Value> {
             lost: c.lost.clone(),
         })
         .collect();
-    if !dry_run && !changed.is_empty() {
+    // A property the template's notes read and the drawing lacked is a change too, with no sheet's.
+    if !dry_run && (!changed.is_empty() || applied.properties != record.properties) {
         s.edit_drawing(cmd, |d| {
             *d = applied;
             Ok(())
