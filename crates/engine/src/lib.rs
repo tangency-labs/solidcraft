@@ -7715,20 +7715,14 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let p = match step_params(c) {
-                Ok(p) => p,
-                Err(error) => {
-                    failure = Some(StepFailure { index: i, command: Some(id.to_string()), error });
-                    break;
-                }
-            };
+            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
-                    let (r, step) = timing::time(profile, || self.execute(id, &p));
+                    let (r, step) = timing::time(profile, run);
                     steps.push(step.to_json(i, id));
                     r
                 }
-                None => self.execute(id, &p),
+                None => run(),
             };
             match r {
                 Ok(r) => {

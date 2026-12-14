@@ -2149,6 +2149,10 @@ fn a_script_step_whose_params_are_not_an_object_is_refused_unrun() {
     }
     let mut s = Session::default();
     s.run_script(&json!([{"command": "sketch.create", "params": null}])).unwrap();
+    // A timed run lists the refused step too, as it lists any failing step.
+    let run = s.run_script_kept(&json!([{"command": "component.create", "params": "{}"}]), Some(false), &mut |_, _| {}).unwrap();
+    assert_eq!(run.failure.map(|f| f.index), Some(0));
+    assert_eq!(run.timings.unwrap()["timings"][0]["command"], "component.create");
 }
 
 /// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
