@@ -1455,6 +1455,98 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
     );
 }
 
+/// solidcraft#31827: a pointed cone 100 high or higher could not be shelled (99.9 built). The
+/// cavity of a cone of radius R and height h shelled by t is the cone's own shape, its side
+/// t √(R² + h²) / R lower along the axis and its bottom, where that is closed, t higher: its
+/// height is H = h - t √(R² + h²) / R, less t with the bottom closed, and its volume
+/// π R² h / 3 · (H / h)³. Walls 2 and 10, where a cavity is left.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_tall_pointed_cone_shells_to_its_closed_form() {
+    all_fixes();
+    for (r, h) in [
+        (50.0, 99.0),
+        (50.0, 100.0),
+        (50.0, 110.0),
+        (50.0, 150.0),
+        (50.0, 1000.0),
+        (20.0, 110.0),
+        (5.0, 300.0),
+        (100.0, 100.0),
+    ] {
+        let whole = PI * r * r * h / 3.0;
+        for t in [2.0, 10.0] {
+            let lower = t * (r * r + h * h).sqrt() / r;
+            if h - lower - t <= 0.0 {
+                continue;
+            }
+            for closed in [true, false] {
+                let height = h - lower - if closed { t } else { 0.0 };
+                let want = whole * (1.0 - (height / h).powi(3));
+                let b = crate::make_cone([0.0; 3], r, 0.0, h).unwrap();
+                let bottom = through(&b, &order(&b), [0.0; 3]);
+                let open = if closed { vec![] } else { vec![bottom] };
+                shells_to(&b, &open, t, want, &format!("{r} x {h}, closed {closed}"));
+            }
+        }
+    }
+}
+
+/// solidcraft#31827: the same cone, 50 x 110, standing on a 400 x 400 x 160 block, shelled
+/// closed. The cavity is the block inset by t on every side and, from its top at z = 160 - t
+/// up, the cone's inset: at the cone's slope, with its apex t √(R² + h²) / R below the cone's.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_with_a_tall_pointed_cone_on_it_shells_to_its_closed_form() {
+    all_fixes();
+    let (r, h) = (50.0_f64, 110.0_f64);
+    let cone = |height: f64| PI * (r / h).powi(2) * height.powi(3) / 3.0;
+    for t in [2.0, 10.0] {
+        let block = make_box([-200.0, -200.0, 0.0], [400.0, 400.0, 160.0]).unwrap();
+        let tip = crate::make_cone([0.0, 0.0, 160.0], r, 0.0, h).unwrap();
+        let b = crate::boolean::boolean(block, tip, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let height = h + t - t * (r * r + h * h).sqrt() / r;
+        let cavity = (400.0 - 2.0 * t).powi(2) * (160.0 - 2.0 * t) + cone(height);
+        let want = 400.0 * 400.0 * 160.0 + cone(h) - cavity;
+        shells_to(&b, &[], t, want, "cone on a block");
+    }
+}
+
+/// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
+/// sphere of radius t about it. From 100 high the body was built without that rounding and
+/// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its
+/// side and its bottom moved out, less its tip past the circle where the sphere touches it
+/// (radius t cos a, height t cos² a / sin a, a the half angle at the apex), and the sphere's
+/// cap of height t (1 - sin a) on that circle.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_tall_pointed_cone_grown_is_rounded_about_its_apex() {
+    all_fixes();
+    let t = 2.0_f64;
+    for (r, h) in [
+        (50.0_f64, 99.0_f64),
+        (50.0, 110.0),
+        (5.0, 300.0),
+        (50.0, 500.0),
+        (50.0, 1000.0),
+    ] {
+        let side = (r * r + h * h).sqrt();
+        let (sin, cos) = (r / side, h / side);
+        let sharp = PI * r * r * h / 3.0 * ((h + t + t / sin) / h).powi(3);
+        let tip = PI * (t * cos).powi(2) * (t * cos * cos / sin) / 3.0;
+        let cap = t * (1.0 - sin);
+        let want = sharp - tip + PI * cap * cap * (3.0 * t - cap) / 3.0;
+        let b = crate::make_cone([0.0; 3], r, 0.0, h).unwrap();
+        offset_solid(&b, t, false).unwrap_or_else(|e| panic!("{r} x {h}: {e}"));
+        let v = volume(&b);
+        assert!(rel(v, want) < 1e-9, "{r} x {h}: {v} {want}");
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        assert_eq!(failures, 0, "{r} x {h}");
+    }
+}
+
 /// A Ø20 x 50 cylinder about +Z with a Ø2.4 x 10 notch cut into its top rim, the notch's axis
 /// on the rim `at` degrees round from +X (#18285), each cylinder's seam turned `seam` radians
 /// about its axis (SolidCraft's cylinders have it at 0.6131).
@@ -3991,6 +4083,100 @@ fn transform_face_translates_a_bore_without_resizing_it() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn transform_face_retrims_two_tangent_step_rounds() {
+    all_fixes();
+    for d in [0.1, 0.5, 1.0, 2.0, 4.0] {
+        let b = crate::boolean::boolean(
+            make_box([0.0; 3], [30.0, 10.0, 10.0]).unwrap(),
+            make_box([15.0, 10.0, 0.0], [15.0, 10.0, 10.0]).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        for point in [[15.0, 10.0, 5.0], [15.0, 20.0, 5.0]] {
+            blend(
+                &b,
+                Blend::Round,
+                &[edge_at(&b, point)],
+                &[5.0],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+        }
+        let o = order(&b);
+        let diagonal = 5.0 * det::sin(PI / 4.0);
+        let convex = through(&b, &o, [20.0 - diagonal, 15.0 + diagonal, 5.0]);
+        assert!(transform_face(
+            &b,
+            &o,
+            convex,
+            [-d, 0.0, 0.0],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            0.0,
+        )
+        .unwrap());
+
+        // The seven-sided profile keeps both arcs, with one shared ruling and two end caps.
+        assert_eq!(b.counts().unwrap(), [9, 21, 14], "moved {d}");
+        let (record, _) = b.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        b.check_solid().unwrap();
+        assert!(b.is_manifold_solid().unwrap());
+
+        // The kept concave round stays on its R5 cylinder about (10,15), through its point at
+        // -70 degrees; the moved convex one is on the R5 cylinder about (20 - d, 15), through
+        // its point at 135 degrees. Both angles lie on the arcs for every d here.
+        let o = order(&b);
+        let on = |(cx, cy): (f64, f64), degrees: f64| {
+            let a = degrees * PI / 180.0;
+            [cx + 5.0 * det::cos(a), cy + 5.0 * det::sin(a), 5.0]
+        };
+        let kept = through(&b, &o, on((10.0, 15.0), -70.0));
+        let moved = through(&b, &o, on((20.0 - d, 15.0), 135.0));
+        assert_ne!(kept, moved, "moved {d}");
+
+        // The R5 circles about (10,15) and (20-d,15) cross at x = 15 - d/2, y = 15 +- k, with
+        // h = (10 - d) / 2 and k^2 = 25 - h^2. The cut is on the kept concave round,
+        // y = 15 - k, and the moved round runs on past its old edge down to it. That edge is
+        // the cylinders' marched meeting, within the B-rep tolerance of both. Their radii to
+        // the crossing make the angle 2 beta with sin(beta) = h/5 and cos(beta) = k/5, so a
+        // point within tol of both lines is within 5 tol / min(h, k) of their meeting; twice
+        // that covers the circles' bend at this scale.
+        let tol = b.tolerance().unwrap();
+        let h = (10.0 - d) / 2.0;
+        let k = det::sqrt(25.0 - h * h);
+        let (x, y) = (15.0 - d / 2.0, 15.0 - k);
+        let near = 2.0 * 5.0 * tol / h.min(k);
+        for z in [0.0, 10.0] {
+            assert!(
+                record.vertices.iter().any(|v| {
+                    let [vx, vy, vz] = v.point;
+                    det::hypot(vx - x, vy - y) <= near && (vz - z).abs() <= tol
+                }),
+                "moved {d}: no vertex at ({x}, {y}, {z}): {:?}",
+                record.vertices.iter().map(|v| v.point).collect::<Vec<_>>()
+            );
+        }
+
+        // Green's theorem round the profile: the plane faces give 900 + 20d, the moved arc
+        // from 90 to 180 + alpha degrees and the kept one from -alpha to -90, cos(alpha) =
+        // h / 5, give 50 alpha + 30h - 150 + 5d - 2hk, so twice the area is
+        // 750 + 25d + 50 alpha + 30h - 2hk. Each round lies within tol of its cylinder, and
+        // the two have 50 pi of wall between them.
+        let alpha = det::acos(h / 5.0);
+        let v = 5.0 * (750.0 + 25.0 * d + 50.0 * alpha + 30.0 * h - 2.0 * h * k);
+        let measured = volume(&b);
+        assert!(
+            (measured - v).abs() <= tol * 50.0 * PI,
+            "moved {d}: volume {measured} against {v}"
+        );
+    }
+}
+
+#[test]
 fn transform_face_on_an_invariant_plane_preserves_topology_and_origins() {
     use crate::history::{recorded, Change, FaceOrigin, Made};
     all_fixes();
@@ -4646,6 +4832,40 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
         other => panic!("{other:?}"),
     }
     assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// A cone r 25 to 10 over 50 with a notch r 1.2 in its top rim, its axis 10 from the cone's, at
+/// `at`. The top plane cuts both in circles, which part where 25 - 0.3 z = 10 - 1.2, at z = 54: the
+/// top rises by less than 4, and a move of 4 or more is refused naming the 4 (solidcraft#29693).
+/// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
+/// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
+#[test]
+fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
+    all_fixes();
+    for at in [[0.0, 0.0, 0.0], [300.0, -120.0, 45.0]] {
+        for (base, top, way) in [(25.0, 10.0, 1.0), (10.0, 25.0, -1.0)] {
+            let [x, y, z] = at;
+            let cone = crate::make_cone(at, base, top, 50.0).unwrap();
+            let notch = make_cylinder([x, y + top, z + 40.0], 1.2, 10.0).unwrap();
+            let b = crate::boolean::boolean(cone, notch, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let face = through(&b, &o, [x, y, z + 50.0]);
+            for d in [4.0, 4.001, 8.0] {
+                match offset_faces(&b, &o, &[face], way * d) {
+                    Err(Error::OffsetRefused {
+                        face: named,
+                        why: crate::OffsetRefusal::PastSide { largest },
+                    }) => {
+                        assert_eq!(named, Some(face));
+                        assert!((largest - 4.0).abs() < 1e-9, "{largest}");
+                    }
+                    other => panic!("{at:?}, top {top}, {d}: {other:?}"),
+                }
+            }
+        }
+    }
 }
 
 /// A ball r 10 at the origin less x < 0: its flat face is the disc x = 0. `make_sphere` puts the
@@ -6684,6 +6904,36 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
     }
 }
 
+/// solidcraft#29646: a kernel error an offset types into a bare status inside its call (a shell
+/// or a face move the kernel fails with no refusal of its own) leaves the kernel's own words for
+/// the caller to take, as a call failing with the kernel's error does; the shell said only
+/// "status 1001". A kernel error it types into a refusal of its own leaves none: the refusal
+/// says why.
+#[test]
+fn an_offset_typing_a_kernel_error_into_a_bare_status_keeps_the_kernels_words() {
+    all_fixes();
+    let kernel = solidcore::SolidError::sm_err("offset::the_routine");
+    let words = kernel.to_string();
+    drop(session::take_failure_detail());
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(kernel, &|_| None))));
+    let refused = r.unwrap().unwrap_err();
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(session::take_failure_detail(), Some(words));
+
+    let typed = solidcore::error::Failure::new(
+        "offset::the_routine",
+        solidcore::error::offset::OffsetFailure::SeamOpened {
+            face: solidcore::FaceId::from_index(0),
+        },
+    )
+    .into_error();
+    let r: crate::Result<crate::Result<()>> =
+        run("shell", move |_| Ok(Err(super::status(typed, &|_| None))));
+    assert!(!r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(session::take_failure_detail(), None);
+}
+
 /// A built body that fails what its input did not names the input's entity the kernel's check
 /// names, by its index in the call's record order (#15035): an edge or vertex whose tolerance grew
 /// past its certificate's bound comes from record edge, vertex or face `i`, with both numbers (of
@@ -7677,6 +7927,54 @@ mod drafts {
             println!("rig draft (right {right}): volume {got:.17e}, closed form {v:.17e}");
             assert!(rel(got, v) < 1e-12, "{got} {v}");
             assert_eq!(b.counts().unwrap()[0], 6);
+        }
+    }
+
+    /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
+    /// tolerance, so its corners across the sliver are two tolerances apart and stay four vertices,
+    /// for the blocks 0.6 x 0.4 x 0.25, 60 x 40 x 25 and
+    /// 60000 x 40000 x 25000 near the origin and far from it. The section at height z is
+    /// (a - 2 s z)(b - 2 s z), s = (b - 0.00002) / 2c.
+    #[test]
+    fn four_sides_drafted_until_the_top_is_two_tolerances_wide() {
+        all_fixes();
+        // (a, b, c, s, atan s in radians: the double nearest it)
+        for (a, w, h, s, angle) in [
+            (
+                0.6_f64,
+                0.4_f64,
+                0.25_f64,
+                0.799_96_f64,
+                0.674_716_551_503_738_5_f64,
+            ),
+            (60.0, 40.0, 25.0, 0.799_999_6, 0.674_740_698_321_066_1),
+            (
+                60000.0,
+                40000.0,
+                25000.0,
+                0.799_999_999_6,
+                0.674_740_941_979_650_2,
+            ),
+        ] {
+            let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+            for c in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
+                let b = make_box(c, [a, w, h]).unwrap();
+                let o = order(&b);
+                let faces = [
+                    side(&b, &o, 0, c[0]),
+                    side(&b, &o, 0, c[0] + a),
+                    side(&b, &o, 1, c[1]),
+                    side(&b, &o, 1, c[1] + w),
+                ];
+                let at = format!("{a} x {w} x {h} at {c:?}");
+                draft(&b, &o, &faces, c, Z, Z, angle).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                assert_eq!(b.counts().unwrap()[0], 6, "{at}");
+                assert!(rel(volume(&b), want) < 1e-9, "{at}: {} {want}", volume(&b));
+                b.to_record()
+                    .unwrap_or_else(|e| panic!("{at}: record: {e:?}"));
+            }
         }
     }
 
@@ -9405,6 +9703,112 @@ mod drafts {
         );
     }
 
+    /// solidcraft#25963's step, as a prism 8 deep along y of the profile in x and z: a tower
+    /// -8 <= x <= 0 up to z = 39, a rib -22 <= x <= -8 up to z = 22 against it and a plate
+    /// -30 <= x <= -8 up to z = 8 under the rib and past its end x = -22. The rib's top is
+    /// drafted 45 degrees, pulled along -x, about its line on the plane x = `hinge`: at
+    /// `hinge` = -8 the top drops by its 14 mm length onto the plate's top at the rib's end,
+    /// and the end wall x = -22 (14 tall) closes to nothing. The rib above the plate is then
+    /// the triangle under z = 22 + (x - hinge), of area 98 - 14 (hinge + 8) in x and z, so
+    /// V = 8 (240 + 248 + 98 - 14 (hinge + 8)) = 4688 - 112 (hinge + 8). The prism's 10 faces,
+    /// 24 edges and 16 vertices lose the end wall, its two edges across the prism and one of
+    /// its edges along it (the rib's top now meets the plate's top there): 9, 21, 14.
+    /// Returns the outcome as measured: volume, counts, manifold, check failures.
+    fn draft_the_rib_top(hinge: f64) -> crate::Result<(f64, [usize; 3], bool, usize)> {
+        use crate::sweep::Curve;
+        let p = [
+            [-30.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 39.0],
+            [-8.0, 39.0],
+            [-8.0, 22.0],
+            [-22.0, 22.0],
+            [-22.0, 8.0],
+            [-30.0, 8.0],
+        ];
+        let profile: Vec<Curve> = (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                Curve::Line {
+                    start: [a[0], 0.0, a[1]],
+                    end: [b[0], 0.0, b[1]],
+                }
+            })
+            .collect();
+        let b = crate::sweep::extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            8.0,
+            0.0,
+            crate::sweep::DraftCorner::Curvature,
+            true,
+        )?;
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 22.0).abs() < 1e-9
+                && (bx.max().z - 22.0).abs() < 1e-9
+                && bx.min().x < -21.0
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        draft(
+            &b,
+            &o,
+            &[top],
+            [hinge, 0.0, 22.0],
+            pull,
+            pull,
+            std::f64::consts::FRAC_PI_4,
+        )?;
+        let report = b.check(crate::CheckLevel::All)?;
+        Ok((
+            volume(&b),
+            b.counts()?,
+            b.is_manifold_solid()?,
+            report.failures,
+        ))
+    }
+
+    /// solidcraft#25963 at its exact hinge, x = -8: the end wall closes to nothing and is
+    /// taken out ([`draft_the_rib_top`]).
+    #[test]
+    fn a_rib_top_drafted_onto_the_plate_at_its_end_loses_its_end_wall() {
+        all_fixes();
+        let got = draft_the_rib_top(-8.0);
+        println!("#25963 exact: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
+    }
+
+    /// solidcraft#25963 as reported: the design's hinge is 3.4e-10 inside the rib (the
+    /// sketch solver's rounding), so the end wall closes to a strip 3.4e-10 tall, far inside
+    /// the body's tolerance, where an edge cannot stand between its vertices. That strip
+    /// closes to nothing as at the exact hinge, the volume 4688 + 112 * 3.4e-10.
+    #[test]
+    fn a_rib_top_drafted_to_within_tolerance_of_the_plate_loses_its_end_wall() {
+        const DELTA: f64 = 3.4e-10;
+        all_fixes();
+        let got = draft_the_rib_top(-8.0 - DELTA);
+        println!("#25963 hinge -8 - {DELTA}: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0 + 112.0 * DELTA) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
+    }
+
+    /// solidcraft#25963 the other way: the hinge 3.4e-10 outside the rib, so the top drops
+    /// 3.4e-10 past the plate's plane at the rib's end, far inside the body's tolerance. The
+    /// end wall closes to nothing as at the exact hinge, the volume 4688 - 112 * 3.4e-10.
+    #[test]
+    fn a_rib_top_drafted_to_within_tolerance_past_the_plate_loses_its_end_wall() {
+        const DELTA: f64 = 3.4e-10;
+        all_fixes();
+        let got = draft_the_rib_top(-8.0 + DELTA);
+        println!("#25963 hinge -8 + {DELTA}: {got:?}");
+        let (v, counts, manifold, failures) = got.unwrap();
+        assert!(rel(v, 4688.0 - 112.0 * DELTA) < 1e-9, "{v}");
+        assert_eq!((counts, manifold, failures), ([9, 21, 14], true, 0));
+    }
+
     /// A frustum r 100 at z = 0 to r 40 at z = 200 (its side leaning atan 0.3, 16.70 degrees,
     /// inward) with six blind holes r 5, from z = 150 up through the top, their centres on the
     /// circle r 32 (each reaching out to r 37). Its side drafted to lean 18 degrees, about its
@@ -10446,6 +10850,89 @@ fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
         "{got} is neither {} nor {hand}",
         hand - sliver
     );
+}
+
+/// solidcraft#31610: the block |x| <= 30, |y| <= 20, 0 <= z <= 12, its upright edges rounded at
+/// 8 and its bottom edge at `r`, with a step 15 wide and 8 deep cut into its front (y = -20)
+/// down to z = `h` about each x of `steps`, shelled `t` inward, open at the top or closed. Where
+/// t = h - r the ceiling under a step (z = h - t) is level with the top of the inset round
+/// (z = r): the front wall's inset has no height left there, its outline runs back along its own
+/// lower edge and falls into one piece on each side of the step. Those walls were refused as "not
+/// a manifold solid", the walls just to either side built. Each body is shelled as it was made and
+/// as read back from its record: read back, the closed shell's wall comes as a net on its plane.
+///
+/// Closed form, by z-slices: at z the part inset by t is the block's outline inset by s(z),
+/// (60 - 2 s)(40 - 2 s) - (4 - pi)(8 - s)^2, with s = t from z = r up and
+/// s = r - sqrt((r - t)^2 - (r - z)^2) on the round below, less 15 + 2 t by 8 + t - s(z) for each
+/// step above z = h - t. The shell is that for t = 0 up to z = 12, less that for t up to the open
+/// top or to z = 12 - t. On the round it is integrated over the angle a, z = r - (r - t) sin a.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_stepped_box_shells_where_the_ceiling_under_the_step_is_level_with_the_bottom_round() {
+    all_fixes();
+    let inset = |r: f64, h: f64, steps: f64, t: f64, top: f64| {
+        let p = r - t;
+        let outline = |s: f64| (60.0 - 2.0 * s) * (40.0 - 2.0 * s) - (4.0 - PI) * (8.0 - s).powi(2);
+        let step = |s: f64| (15.0 + 2.0 * t) * (8.0 + t - s);
+        let on_round = |from: f64, area: &dyn Fn(f64) -> f64| {
+            let end = ((r - from) / p).clamp(0.0, 1.0).asin();
+            integral(0.0, end, |a| area(r - p * a.cos()) * p * a.cos())
+        };
+        on_round(t, &outline) + outline(t) * (top - r)
+            - steps * (on_round(h - t, &step) + step(t) * (top - r.max(h - t)))
+    };
+    let check = |r: f64, h: f64, steps: &[f64], t: f64, open: bool, reread: bool| {
+        let what = format!("r {r}, h {h}, steps {steps:?}, t {t}, open {open}, reread {reread}");
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 12.0]).unwrap();
+        let around = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = around.map(|(x, y)| edge_at(&b, [30.0 * x, 20.0 * y, 6.0]));
+        blend(&b, Blend::Round, &upright, &[8.0], &[], Corners::Filled).unwrap();
+        let d = 8.0 * 0.5_f64.sqrt();
+        let mut rim: Vec<usize> = around
+            .map(|(x, y)| edge_at(&b, [(22.0 + d) * x, (12.0 + d) * y, 0.0]))
+            .to_vec();
+        for p in [[0.0, -20.0], [0.0, 20.0], [-30.0, 0.0], [30.0, 0.0]] {
+            rim.push(edge_at(&b, [p[0], p[1], 0.0]));
+        }
+        blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
+        let b = steps.iter().fold(b, |b, x| {
+            let cut = make_box([x - 7.5, -24.0, h], [15.0, 12.0, 13.0 - h]).unwrap();
+            crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        let n = steps.iter().map(|_| 1.0).sum();
+        let part = inset(r, h, n, 0.0, 12.0);
+        assert!(rel(volume(&b), part) < 1e-9, "{what}: part {}", volume(&b));
+        let b = if reread {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let o = order(&b);
+        let top = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-9);
+        let opened: &[usize] = if open { &[top] } else { &[] };
+        shell(&b, &o, opened, -t).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let want = part - inset(r, h, n, t, if open { 12.0 } else { 12.0 - t });
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{what}: {got} vs {want}");
+    };
+    for open in [true, false] {
+        for reread in [true, false] {
+            for (r, h) in [(5.0, 6.0), (4.5, 6.0), (4.0, 6.0), (5.0, 7.0)] {
+                for t in [h - r - 0.01, h - r, h - r + 0.005] {
+                    check(r, h, &[0.0], t, open, reread);
+                }
+            }
+            // two steps at one level pinch the wall twice: three pieces
+            check(5.0, 6.0, &[-12.0, 11.0], 1.0, open, reread);
+        }
+    }
 }
 
 /// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
@@ -14078,6 +14565,504 @@ fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
     }
 }
 
+/// #3639 through the app's +Z cylinder framing, rather than `make_cylinder`.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "angle conversion in a test fixture"
+)]
+fn app_framed_cylinder_flat_drafts_past_the_lower_rim() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    all_fixes();
+    let pick_edge = |b: &Body, o: &Order, p: Point3| {
+        let k = Kernel::default();
+        let brep = b.lock();
+        let picks: Vec<_> = o
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| {
+                edge_closest_point(&k, &brep, e, p)
+                    .is_ok_and(|hit| hit.closest.distance < 1e-8)
+                    .then_some(i)
+            })
+            .collect();
+        let [i] = picks.as_slice() else {
+            panic!("expected one edge at {p:?}; got {picks:?}");
+        };
+        *i
+    };
+    let z = [0.0, 0.0, 1.0];
+    let mut failed = Vec::new();
+    for (diameter, flat_y, degrees, expected) in [
+        (41.0, 11.0, 15.0_f64, 44_166.059_856),
+        (41.0, 11.0, 20.0, 45_053.297_035),
+        (40.0, 11.5, 20.0, 43_378.508_967),
+        (40.0, 13.0, 20.0, 44_083.693_718),
+    ] {
+        let cylinder = seamed_cylinder([0.0; 3], diameter / 2.0, 36.0);
+        let cutter = make_box([-30.0, flat_y, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().y - flat_y).abs() < 1e-8 && (bx.max().y - flat_y).abs() < 1e-8
+        });
+        let top = [
+            Point3::new(0.0, flat_y, 36.0),
+            Point3::new(0.0, -diameter / 2.0, 36.0),
+        ];
+        let inputs = top.map(|p| pick_edge(&b, &o, p));
+        let h = match recorded(&b, &o, Made::Local { moved: &[flat] }, || {
+            super::draft(
+                &b,
+                &o,
+                &[flat],
+                [0.0, 0.0, 36.0],
+                z,
+                z,
+                degrees.to_radians(),
+            )
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                failed.push(format!(
+                    "diameter {diameter}, flat {flat_y}, {degrees} degrees: {e}"
+                ));
+                continue;
+            }
+        };
+        assert!(b.is_manifold_solid().unwrap());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        assert!(
+            h.faces.iter().any(|f| f.change == Change::Modified
+                && f.origins.as_slice() == [FaceOrigin::Face(flat)]),
+            "{h:?}"
+        );
+        let out = order(&b);
+        for (p, input) in top.into_iter().zip(inputs) {
+            let output = pick_edge(&b, &out, p);
+            assert_eq!(h.edges.get(output).unwrap().as_slice(), [input], "{p:?}");
+        }
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() <= 0.001,
+            "{diameter}/{flat_y}: {got} vs {expected}"
+        );
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #3639. The flat face reaches the lower rim at atan((20.5 - 11) / 36).
+/// The reference volumes integrate the disk clipped by y <= 11 + (36 - z) * tan(angle),
+/// splitting the integral at the height where the plane is tangent to the cylinder.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "angle conversion in an analytic test fixture"
+)]
+fn a_cylinder_flat_drafts_past_the_lower_rim() {
+    use crate::history::{recorded, Change, FaceHistory, FaceOrigin, Made};
+
+    all_fixes();
+    let build = |bore: Option<f64>| {
+        let cylinder = make_cylinder([0.0; 3], 20.5, 36.0).unwrap();
+        let cutter = make_box([-30.0, 11.0, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        if let Some(y) = bore {
+            let hole = make_cylinder([0.0, y, -2.0], 2.0, 40.0).unwrap();
+            return crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    let draft = |b: &Body, degrees: f64| {
+        let o = order(b);
+        let flat = face(b, &o, |bx| {
+            (bx.min().y - 11.0).abs() < 1e-8 && (bx.max().y - 11.0).abs() < 1e-8
+        });
+        let z = [0.0, 0.0, 1.0];
+        recorded(b, &o, Made::Local { moved: &[flat] }, || {
+            super::draft(b, &o, &[flat], [0.0, 0.0, 36.0], z, z, degrees.to_radians())
+        })
+        .map(|h| (h, flat))
+    };
+    let mut refusals = Vec::new();
+    for (degrees, plain_volume) in [
+        (14.78_f64, 44_113.655_202),
+        (14.7826, 44_114.283430),
+        (14.7829, 44_114.355904),
+        (14.79, 44_116.070_287),
+        (15.0, 44_166.059_856),
+        (18.0, 44_755.735_525),
+        (20.0, 45_053.297_035),
+    ] {
+        for bore in [None, Some(-6.0)] {
+            let b = build(bore);
+            let bore_face = bore.map(|_| {
+                face(&b, &order(&b), |bx| {
+                    (bx.min().y + 8.0).abs() < 1e-8 && (bx.max().y + 4.0).abs() < 1e-8
+                })
+            });
+            let (h, flat) = match draft(&b, degrees) {
+                Ok(value) => value,
+                Err(e) => {
+                    refusals.push(format!("{degrees} degrees, bore {bore:?}: {e}"));
+                    continue;
+                }
+            };
+            assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees");
+            let expected = plain_volume - bore.map_or(0.0, |_| 144.0 * PI);
+            let got = volume(&b);
+            assert!(
+                (got - expected).abs() < 1e-3,
+                "{degrees} degrees: {got} vs {expected}"
+            );
+            assert_eq!(
+                h.faces
+                    .iter()
+                    .filter(|f| **f
+                        == FaceHistory {
+                            change: Change::Modified,
+                            origins: vec![FaceOrigin::Face(flat)],
+                        })
+                    .count(),
+                1,
+                "{h:?}"
+            );
+            if degrees > 14.7826 {
+                assert_eq!(
+                    h.faces
+                        .iter()
+                        .filter(|f| f.change == Change::Merged
+                            && f.origins.len() == 2
+                            && !f.origins.contains(&FaceOrigin::Face(flat)))
+                        .count(),
+                    1,
+                    "{h:?}"
+                );
+            }
+            if let Some(bore_face) = bore_face {
+                assert!(
+                    h.faces.contains(&FaceHistory {
+                        change: Change::Kept,
+                        origins: vec![FaceOrigin::Face(bore_face)],
+                    }),
+                    "{h:?}"
+                );
+            }
+        }
+    }
+    assert!(refusals.is_empty(), "{refusals:#?}");
+    let breakout = build(Some(10.2));
+    let before = serde_json::to_vec(&breakout.to_record().unwrap().0).unwrap();
+    assert!(draft(&breakout, 20.0).is_err());
+    assert_eq!(
+        before,
+        serde_json::to_vec(&breakout.to_record().unwrap().0).unwrap()
+    );
+}
+
+/// Reference volumes use the same clipped-disk integral as the 41 mm sweep.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "angle conversion in an analytic test fixture"
+)]
+fn both_40_mm_cylinder_flats_draft_past_the_lower_rim() {
+    all_fixes();
+    for (flat_y, expected) in [(11.5, 43_378.508_967), (13.0, 44_083.693_718)] {
+        let cylinder = make_cylinder([0.0; 3], 20.0, 36.0).unwrap();
+        let cutter = make_box([-30.0, flat_y, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().y - flat_y).abs() < 1e-8 && (bx.max().y - flat_y).abs() < 1e-8
+        });
+        let z = [0.0, 0.0, 1.0];
+        super::draft(
+            &b,
+            &o,
+            &[flat],
+            [0.0, 0.0, 36.0],
+            z,
+            z,
+            20.0_f64.to_radians(),
+        )
+        .unwrap_or_else(|e| panic!("flat at {flat_y} mm: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "flat at {flat_y} mm");
+        assert_eq!(b.solid_count().unwrap(), 1, "flat at {flat_y} mm");
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "flat at {flat_y} mm: {got} vs {expected}"
+        );
+    }
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "fixed angle conversion for Draft test"
+)]
+fn a_split_cylinder_flat_keeps_both_wall_origins() {
+    use crate::history::{recorded, Change, FaceHistory, FaceOrigin, Made};
+
+    all_fixes();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_3639_split_cylinder.record.json"
+    ))
+    .unwrap();
+    let mut jittered = record.clone();
+    let mut cylinders = jittered.faces.iter_mut().filter_map(|face| {
+        if let solidcore_record::brep::Surface::Cylinder { radius, .. } = &mut face.surface {
+            Some(radius)
+        } else {
+            None
+        }
+    });
+    assert!(cylinders.next().is_some());
+    let radius = cylinders.next().unwrap();
+    // Two ULPs (about 7e-15 mm) preserve the surface within body tolerance,
+    // but used to prevent the split wall from taking the rim route.
+    *radius = radius.next_up().next_up();
+    for record in [&record, &jittered] {
+        for (degrees, expected) in [
+            (14.78_f64, 44_113.655_202),
+            (14.79, 44_116.070_287),
+            (20.0, 45_053.297_035),
+        ] {
+            let (b, o) = Body::from_record(record, true).unwrap();
+            assert!(b.is_manifold_solid().unwrap());
+            assert_eq!(o.faces.len(), 5);
+            assert!((volume(&b) - 39_183.764_006).abs() < 1e-3);
+            let flat = face(&b, &o, |bx| {
+                (bx.min().y - 11.0).abs() < 1e-8 && (bx.max().y - 11.0).abs() < 1e-8
+            });
+            let z = [0.0, 0.0, 1.0];
+            let history = recorded(&b, &o, Made::Local { moved: &[flat] }, || {
+                super::draft(
+                    &b,
+                    &o,
+                    &[flat],
+                    [0.0, 0.0, 36.0],
+                    z,
+                    z,
+                    degrees.to_radians(),
+                )
+            })
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e}"));
+            assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees");
+            let got = volume(&b);
+            assert!((got - expected).abs() < 1e-3, "{degrees} degrees: {got}");
+            if degrees > 14.78 {
+                // A one-to-one mapping of all five input faces proves that neither
+                // cylindrical piece was lost, duplicated, or merged into the other.
+                assert_eq!(history.faces.len(), o.faces.len(), "{history:?}");
+                for i in 0..o.faces.len() {
+                    let wanted = FaceHistory {
+                        change: if i == flat {
+                            Change::Modified
+                        } else {
+                            Change::Kept
+                        },
+                        origins: vec![FaceOrigin::Face(i)],
+                    };
+                    assert_eq!(
+                        history.faces.iter().filter(|&f| *f == wanted).count(),
+                        1,
+                        "{history:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The old top rim stays at the neutral plane. A later fillet must be able
+/// to follow its original edge, not just find a fresh edge at the same point.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "fixed Draft angles for a regression fixture"
+)]
+fn a_drafted_cylinder_flat_keeps_the_top_edge_for_a_later_fillet() {
+    use crate::blend::{blend_ordered, BlendOptions};
+    use crate::history::{recorded, Made};
+
+    all_fixes();
+    let pick = |b: &Body, o: &Order, point: [f64; 3]| {
+        let k = Kernel::default();
+        let brep = b.lock();
+        let [x, y, z] = point;
+        let point = Point3::new(x, y, z);
+        let candidates: Vec<_> = o
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                edge_closest_point(&k, &brep, e, point).is_ok_and(|c| c.closest.distance < 1e-8)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let [index] = candidates.as_slice() else {
+            panic!("expected one top edge at {point:?}; found {candidates:?}");
+        };
+        *index
+    };
+
+    let mut missing = Vec::new();
+    for degrees in [14.78_f64, 14.79, 20.0] {
+        let c = make_cylinder([0.0; 3], 20.5, 36.0).unwrap();
+        let cut = make_box([-30.0, 11.0, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(c, cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = order(&b);
+        let flat = face(&b, &before, |bb| {
+            (bb.min().y - 11.0).abs() < 1e-8 && (bb.max().y - 11.0).abs() < 1e-8
+        });
+        let rim = [
+            ("top chord", [0.0, 11.0, 36.0]),
+            ("top arc", [12.3, -16.4, 36.0]),
+        ];
+        let originals = rim.map(|(_, p)| pick(&b, &before, p));
+        let z = [0.0, 0.0, 1.0];
+        let history = recorded(&b, &before, Made::Local { moved: &[flat] }, || {
+            super::draft(
+                &b,
+                &before,
+                &[flat],
+                [0.0, 0.0, 36.0],
+                z,
+                z,
+                degrees.to_radians(),
+            )
+        })
+        .unwrap_or_else(|e| panic!("Draft {degrees}°: {e}"));
+        assert!(b.is_manifold_solid().unwrap());
+        let record = b.to_record().unwrap().0;
+        // Separate copies so rounding one edge cannot affect the other probe.
+        for ((label, p), input) in rim.into_iter().zip(originals) {
+            let (reopened, reopened_order) = Body::from_record(&record, true).unwrap();
+            let output = pick(&reopened, &reopened_order, p);
+            let origins = history.edges.get(output).unwrap();
+            let mapped: Vec<_> = history
+                .edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, origins)| origins.contains(&input).then_some(i))
+                .collect();
+            if mapped.as_slice() != [output] || origins.as_slice() != [input] {
+                missing.push(format!(
+                    "{degrees}° {label}: input {input}, physical output {output}, origins {origins:?}, mapped {mapped:?}"
+                ));
+            }
+            blend_ordered(
+                &reopened,
+                &reopened_order,
+                Blend::Round,
+                &[output],
+                &[0.25],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{degrees}° {label}: saved edge would not fillet: {e}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "lost top-edge history:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "analytic angles in fixed Draft fixtures"
+)]
+fn a_cylinder_flat_can_draft_past_the_upper_rim() {
+    all_fixes();
+    let cylinder = make_cylinder([0.0; 3], 20.5, 36.0).unwrap();
+    let cutter = make_box([-30.0, 11.0, -5.0], [60.0, 20.0, 50.0]).unwrap();
+    let body = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let flat = face(&body, &o, |bx| {
+        (bx.min().y - 11.0).abs() < 1e-8 && (bx.max().y - 11.0).abs() < 1e-8
+    });
+    let down = [0.0, 0.0, -1.0];
+    super::draft(
+        &body,
+        &o,
+        &[flat],
+        [0.0; 3],
+        down,
+        down,
+        20.0_f64.to_radians(),
+    )
+    .unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    assert!((volume(&body) - 45_053.297_035).abs() < 1e-3);
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "analytic angle in a fixed Draft fixture"
+)]
+fn a_double_d_shaft_keeps_its_opposite_flat_when_drafted() {
+    use crate::history::{recorded, Change, FaceHistory, FaceOrigin, Made};
+
+    all_fixes();
+    let cylinder = make_cylinder([0.0; 3], 20.5, 36.0).unwrap();
+    let cutter = make_box([-30.0, 11.0, -5.0], [60.0, 20.0, 50.0]).unwrap();
+    let first = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let cutter = make_box([-30.0, -30.0, -5.0], [60.0, 19.0, 50.0]).unwrap();
+    let body = crate::boolean::boolean(first, cutter, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let find_flat = |y: f64| {
+        face(&body, &o, |bx| {
+            (bx.min().y - y).abs() < 1e-8 && (bx.max().y - y).abs() < 1e-8
+        })
+    };
+    let (flat, opposite) = (find_flat(11.0), find_flat(-11.0));
+    let z = [0.0, 0.0, 1.0];
+    let prior_volume = volume(&body);
+    let history = recorded(&body, &o, Made::Local { moved: &[flat] }, || {
+        super::draft(
+            &body,
+            &o,
+            &[flat],
+            [0.0, 0.0, 36.0],
+            z,
+            z,
+            5.0_f64.to_radians(),
+        )
+    })
+    .unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    assert!(volume(&body) > prior_volume);
+    assert!(history.faces.contains(&FaceHistory {
+        change: Change::Kept,
+        origins: vec![FaceOrigin::Face(opposite)],
+    }));
+}
+
 /// A cylinder of radius `r` from `base` for `h` along +x (`along_y` false) or +y (true), framed as
 /// SolidCraft's `solid.cylinder` frames one on an axis: the circle's x the horizontal Z x axis
 /// (+y for an axis along x, -x for one along y), its y the axis x that, and its seam turned
@@ -14162,10 +15147,14 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 ///
 /// Up to 1/8 (walls 0.05, 0.1 and 0.124, which keep the ordinary offset) the shell has the
 /// body's 17 faces, the insets of the 16 that move, and the piece of the open plane that
-/// floors the cavity over the join cylinder's wall: 34. Past it the
-/// inset of the face y = 0 is in two (the box's front and the join cylinder's end), and the
-/// join cylinder's inset is made on each side of the open plane, so it has one face more:
-/// 36.
+/// floors the cavity over the join cylinder's wall: 34. Past it, up to 5/8 where the two
+/// insets stop meeting, the cavity is made on each side of the open plane with that side's
+/// seams turned clear of its rims and its seam splits joined, and has 17 faces too: the box's
+/// five walls and the tower's five, the floor's piece, the notch's end wall, one face for the
+/// cut cylinder (the body's two pieces of it, split by its seam, joined), the join cylinder's
+/// inset on each side of the open plane, and its two ends (the inset of the face y = 0 is in
+/// two, the box's front and the join cylinder's end). From 0.375 the side above the open
+/// plane was refused with the whole body's seams ("the offset of face 4 leaves a gap").
 #[test]
 fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
     all_fixes();
@@ -14173,9 +15162,12 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         (0.05, [34, 88, 58]),
         (0.1, [34, 88, 58]),
         (0.124, [34, 88, 58]),
-        (0.126, [36, 93, 61]),
-        (0.2, [36, 93, 61]),
-        (0.3, [36, 93, 61]),
+        (0.126, [34, 87, 57]),
+        (0.2, [34, 87, 57]),
+        (0.3, [34, 87, 57]),
+        (0.375, [34, 87, 57]),
+        (0.5, [34, 87, 57]),
+        (0.62, [34, 87, 57]),
     ] {
         let (body, o, bottom) = crossed_cut_and_join_cylinders();
         let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));
@@ -14192,4 +15184,124 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         // one shell: the outer wall and the cavity's meet at the opening
         assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "wall {t}");
     }
+}
+
+/// #3639: the exact B-rep of a circle-and-chord sketch extruded by 36 mm.
+/// At 20 degrees the angled plane misses the lower rim. Its clipped-disk
+/// integral is the same as for the box-cut shape in the existing sweep.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "fixed angle conversion for Draft test"
+)]
+fn extruded_d_drafts_past_the_lower_rim() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    all_fixes();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_3639_extruded_d_trace.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let flat = face(&b, &o, |bx| {
+        (bx.min().y - 11.0).abs() < 1e-8 && (bx.max().y - 11.0).abs() < 1e-8
+    });
+    let rim = [Point3::new(0.0, 11.0, 36.0), Point3::new(12.3, -16.4, 36.0)];
+    let pick = |b: &Body, o: &Order, p: Point3| {
+        let k = Kernel::default();
+        let brep = b.lock();
+        let picks: Vec<_> = o
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                edge_closest_point(&k, &brep, e, p).is_ok_and(|hit| hit.closest.distance < 1e-8)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let [i] = picks.as_slice() else {
+            panic!("expected one edge at {p:?}; got {picks:?}")
+        };
+        *i
+    };
+    let inputs = rim.map(|p| pick(&b, &o, p));
+    let z = [0.0, 0.0, 1.0];
+    let history = recorded(&b, &o, Made::Local { moved: &[flat] }, || {
+        super::draft(
+            &b,
+            &o,
+            &[flat],
+            [0.0, 0.0, 36.0],
+            z,
+            z,
+            20.0_f64.to_radians(),
+        )
+    })
+    .unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert!((volume(&b) - 45_053.297_035).abs() < 1e-3);
+    assert!(
+        history
+            .faces
+            .iter()
+            .any(|f| f.change == Change::Modified
+                && f.origins.as_slice() == [FaceOrigin::Face(flat)]),
+        "{history:?}"
+    );
+    let out = order(&b);
+    for (p, input) in rim.into_iter().zip(inputs) {
+        let output = pick(&b, &out, p);
+        assert_eq!(
+            history.edges.get(output).unwrap().as_slice(),
+            [input],
+            "{p:?}"
+        );
+    }
+}
+
+/// The certified plain-cylinder closure does not apply to a sketch extrusion
+/// with a bore. Keep the specific closure refusal and leave its solid intact.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "fixed angle conversion for Draft test"
+)]
+fn extruded_d_with_bore_reports_opening_and_rolls_back() {
+    all_fixes();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_3639_extruded_d_trace.record.json"
+    ))
+    .unwrap();
+    let (stock, _) = Body::from_record(&record, true).unwrap();
+    let tool = make_cylinder([0.0, -6.0, -1.0], 2.0, 38.0).unwrap();
+    let body = crate::boolean::boolean(stock, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let flat = face(&body, &o, |bx| {
+        (bx.min().y - 11.0).abs() < 1e-8 && (bx.max().y - 11.0).abs() < 1e-8
+    });
+    let z = [0.0, 0.0, 1.0];
+    let before = serde_json::to_vec(&body.to_record().unwrap().0).unwrap();
+    let err = super::draft(
+        &body,
+        &o,
+        &[flat],
+        [0.0, 0.0, 36.0],
+        z,
+        z,
+        20.0_f64.to_radians(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Refused { operation: "draft", reason }
+            if reason.contains("could not be extended to close the opening")),
+        "{err:?}"
+    );
+    assert!(body.is_manifold_solid().unwrap());
+    assert_eq!(
+        serde_json::to_vec(&body.to_record().unwrap().0).unwrap(),
+        before
+    );
 }

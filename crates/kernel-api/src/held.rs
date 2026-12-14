@@ -166,6 +166,20 @@ pub struct RunOnColumn {
     pub margin: f64,
 }
 
+/// Where a ray first meets a held body ([`HeldBody::fire_rays`]), in the kernel's ids
+/// ([`HeldTopology`]): the face (where the ray passes through an edge or a vertex, the one of its
+/// faces that turns most toward the ray), the edge or the vertex it passes through, the point on
+/// the ray, the face's outward unit normal there and the distance along the ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldRayPick {
+    pub face: u64,
+    pub edge: Option<u64>,
+    pub vertex: Option<u64>,
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub depth: f64,
+}
+
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
@@ -479,6 +493,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where each of `rays` (`(origin, unit direction)`, finite) first meets the body in front of
+    /// its origin, on the exact faces, edges and vertices at the body's tolerance, in order: each
+    /// ray's own answer (`Ok(None)`: it meets nothing) or error. What picking a face by a ray asks
+    /// when the edge or vertex passed through and the outward normal matter. `None`: the router
+    /// fires them at the record's.
+    fn fire_rays(&self, _rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<HeldRayPick>, BackendError>>> {
+        None
+    }
+
     /// Where `point` is: in the material, outside it, or on a face within the body's
     /// tolerance, the face named as [`HeldBody::ray`] names it. `None`: the router asks the
     /// record.
@@ -540,6 +563,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body cut into parts, one per group of `groups`: each group lists lumps by position
+    /// among the material regions of [`HeldBody::topology`] (the regions past the infinite one
+    /// that are not voids, in its order, which is the canonical order's), and its part is those
+    /// lumps with the voids inside them. Each part is held by this kernel, with its history over
+    /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
+    /// every position is a lump before it asks. `None`: the router cuts the record.
+    fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
@@ -555,6 +588,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on. `None`: the router
     /// reads the record's.
     fn face_surface(&self, _face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        None
+    }
+
+    /// The points of face `face`'s surface (its id in [`HeldBody::topology`]) nearest each of
+    /// `points`, in order: on the surface as it runs over the face's parameter box, not held to
+    /// the face's trims, each searched from the middle of that box; `None` for a point the kernel
+    /// finds no nearest for. What checking a reopened face against its saved shape at points
+    /// spread over it asks. `None`: the router reads the record's.
+    fn face_surface_points(&self, _face: u64, _points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
         None
     }
 

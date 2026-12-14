@@ -588,26 +588,75 @@ pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, m: &[[f64; 4]; 4
     solidcore_tess::TessPlan::transformed_data(plan, m)
 }
 
-/// Meshes a [`MeshMemo`] keeps at most (the oldest goes first).
-const MEMO_MESHES: usize = 4;
+/// Meshes a [`MeshMemo`] keeps at most (the finest other than the newest goes first): a display plan and the four
+/// finer ones view-dependent refinement makes of it (the application's `MAX_REFINE`), so a
+/// refinement never pushes out the plan every copy of a part is drawn from (#32123). Each step
+/// halves the chord, so a plan at most about doubles per step and the four refinements weigh at
+/// most about 30 display plans, which four places could hold before; the fifth adds one plan.
+const MEMO_MESHES: usize = 5;
 
-/// Meshes (or their plans) kept for reuse, by tolerance (see [`remembered`]).
-type Remembered<T = Mesh> = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
+/// Meshes (or their plans) kept for reuse, by tolerance (see [`remembered`]). It reads as the
+/// list of those made, locked only to find or keep one, never while one is made.
+#[derive(Debug)]
+pub(crate) struct Remembered<T = Mesh> {
+    made: std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>,
+    /// A cell for each tolerance being made: its maker holds the cell while making it, and
+    /// threads asking for that tolerance wait on the cell, not on the list.
+    making: std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<T>>>>)>>,
+}
 
-/// The mesh (or plan) at `t` from `kept`, made by `make` and kept (at most [`MEMO_MESHES`]) if
-/// it isn't there. The lock is held while meshing: threads asking for the same mesh wait for it
-/// rather than make it too.
+impl<T> Default for Remembered<T> {
+    fn default() -> Self {
+        Remembered { made: std::sync::Mutex::new(Vec::new()), making: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> std::ops::Deref for Remembered<T> {
+    type Target = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.made
+    }
+}
+
+/// The mesh (or plan) at `t` from `kept`, made by `make` and kept if it isn't there (at most
+/// [`MEMO_MESHES`], the finest other than the newest left out, so the next copy asking for it finds it). Threads asking for the same mesh wait for it rather
+/// than make it too; making it holds neither `kept`'s list nor another tolerance's making, so a
+/// thread asking for another tolerance (the window, for a copy's display plan, while a
+/// refinement plans the part finer) does not wait for it (#32123).
 fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() -> Result<T>) -> Result<std::sync::Arc<T>> {
-    let Ok(mut made) = kept.lock() else { return make().map(std::sync::Arc::new) };
     let key = t.key();
-    if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
+    let cell = {
+        let Ok(made) = kept.made.lock() else { return make().map(std::sync::Arc::new) };
+        if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
+            return Ok(m.clone());
+        }
+        let Ok(mut making) = kept.making.lock() else { return make().map(std::sync::Arc::new) };
+        if let Some((_, cell)) = making.iter().find(|(k, _)| *k == key) {
+            cell.clone()
+        } else {
+            let cell = std::sync::Arc::default();
+            making.push((key, std::sync::Arc::clone(&cell)));
+            cell
+        }
+    };
+    // The first thread to take the cell makes it; one whose maker failed makes it in turn.
+    let mut slot = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(m) = slot.as_ref() {
         return Ok(m.clone());
     }
     let m = std::sync::Arc::new(make()?);
-    if made.len() >= MEMO_MESHES {
-        made.remove(0);
+    *slot = Some(m.clone());
+    if let Ok(mut made) = kept.made.lock() {
+        made.push((key, m.clone()));
+        if made.len() > MEMO_MESHES
+            && let Some(finest) = made.iter().enumerate().filter(|(_, (k, _))| *k != key).min_by_key(|(_, (k, _))| *k).map(|(i, _)| i)
+        {
+            made.remove(finest);
+        }
+        if let Ok(mut making) = kept.making.lock() {
+            making.retain(|(_, c)| !std::sync::Arc::ptr_eq(c, &cell));
+        }
     }
-    made.push((key, m.clone()));
     Ok(m)
 }
 
@@ -622,10 +671,19 @@ pub(crate) struct SharedDisplay {
 
 impl SharedDisplay {
     pub(crate) fn new(original: Body) -> Self {
-        SharedDisplay {
-            original: Body { display_of: None, meshes: None, ..original },
-            meshes: std::sync::Mutex::new(Vec::new()),
-            plans: std::sync::Mutex::new(Vec::new()),
+        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans: Remembered::default() }
+    }
+
+    /// The original's mesh at `t`. When its plan at `t` is made already (the viewport asks for
+    /// a copy's display plan before its mesh), the mesh is that plan's, to the bit the one
+    /// planning the original again gives: the part is planned once, not a second time for its
+    /// mesh. A plan being made meanwhile (its lock held) is not waited for.
+    fn original_mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
+        let key = t.key();
+        let planned = self.plans.try_lock().ok().and_then(|made| made.iter().find(|(k, _)| *k == key).map(|(_, plan)| plan.clone()));
+        match planned {
+            Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)),
+            None => self.original.mesh_untimed(t),
         }
     }
 }
@@ -956,24 +1014,7 @@ impl std::fmt::Debug for RayFaces {
     }
 }
 
-/// Where a ray first meets a body ([`Body::fire_ray`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RayPick {
-    /// The face it meets, by its index in the record (0 for a mesh body).
-    pub face: usize,
-    /// The edge it meets, when it passes through one.
-    pub edge: Option<usize>,
-    /// The vertex it meets, when it passes through one.
-    pub vertex: Option<usize>,
-    /// The point on the ray.
-    pub point: Vec3,
-    /// The face's outward unit normal there.
-    pub normal: Vec3,
-    /// The distance from the ray's origin to the point.
-    pub depth: f64,
-}
-
-pub use solidcraft_kernel_api::body_values::PointClass;
+pub use solidcraft_kernel_api::body_values::{PointClass, RayPick};
 
 /// SMLib's class of a point as the kernel's.
 fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
@@ -2479,6 +2520,16 @@ impl Body {
         if !p.is_finite() {
             return None;
         }
+        // A body another kernel holds: its kernel's distances, in face order as solidcore's, so no
+        // record of it is made. Its error or panic is logged and the record answers, as for its
+        // rays ([`Body::fire_rays`]).
+        match self.held_face_distances(p, tol) {
+            Some(Ok(given)) => return given.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no face distances ({e}); its record answers", self.held_body().map_or("?", |h| h.backend().0))
+            }
+            None => {}
+        }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], tol).ok()?;
@@ -3509,7 +3560,7 @@ impl Body {
         }
         // A placed copy shows its original's mesh, moved: the part is meshed once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref() {
-            let made = remembered(&shared.meshes, t, || shared.original.mesh_untimed(t))?;
+            let made = remembered(&shared.meshes, t, || shared.original_mesh(t))?;
             if let Some(placed) = placed_mesh(&made, m) {
                 return Ok(placed);
             }
@@ -3699,12 +3750,7 @@ impl Body {
             return self.clone();
         }
         Body {
-            meshes: Some(std::sync::Arc::new(MeshMemo {
-                record: self.record.arc().clone(),
-                made: std::sync::Mutex::new(Vec::new()),
-                meshes: true,
-                plans: None,
-            })),
+            meshes: Some(std::sync::Arc::new(MeshMemo { record: self.record.arc().clone(), made: Remembered::default(), meshes: true, plans: None })),
             ..self.clone()
         }
     }
@@ -3720,9 +3766,9 @@ impl Body {
         Body {
             meshes: Some(std::sync::Arc::new(MeshMemo {
                 record: self.record.arc().clone(),
-                made: std::sync::Mutex::new(Vec::new()),
+                made: Remembered::default(),
                 meshes: false,
-                plans: Some(std::sync::Mutex::new(Vec::new())),
+                plans: Some(Remembered::default()),
             })),
             ..self.clone()
         }
@@ -4395,6 +4441,37 @@ impl Body {
         }
     }
 
+    /// The points of face `face`'s exact surface nearest each of `points`, in order: on the
+    /// surface as it runs over the face's parameter box, not held to its trims, each searched from
+    /// the middle of that box ([`solidcore_ops::face_surface::FaceSurface::closest_point`]); `None`
+    /// for a point with no nearest (no convergence within the kernel's steps). A body another
+    /// kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::face_surface_points`]) and
+    /// reads its record (counted here) only when its kernel gives no topology or no answer (an
+    /// error, a panic or an answer of the wrong length is logged).
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a face past the body's faces; [`KernelError::Failed`] for
+    /// the kernel's refusal of the face's surface (a mesh body, a record it cannot convert).
+    #[track_caller]
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "face surface points";
+        match self.held_item_answer(WHAT, face, crate::topology::Numbering::face_id, |b, id| b.face_surface_points(id, points)) {
+            Err(()) => return Err(KernelError::Invalid(format!("{WHAT}: face {face} is past the body's faces"))),
+            Ok(Some(given)) if given.len() == points.len() => return Ok(given),
+            Ok(Some(given)) => log::warn!(
+                "the body {} holds gives {} {WHAT} for {} points; its record answers",
+                self.held_body().map_or("?", |b| b.backend().0),
+                given.len(),
+                points.len()
+            ),
+            Ok(None) => {}
+        }
+        let surface = solidcore_ops::face_surface::FaceSurface::of(self.record(), face).map_err(|e| KernelError::Failed(format!("{WHAT}: {e}")))?;
+        let [[u0, u1], [v0, v1]] = surface.domain();
+        let mid = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+        Ok(points.iter().map(|&p| surface.closest_point(p, mid).ok().map(|c| c.point)).collect())
+    }
+
     /// Whether `point` still lies on face `face` (canonical index), a stored face pick still
     /// naming that face, as the kernel holding the body answers: its point on the face
     /// ([`solidcraft_kernel_api::HeldBody::point_on_face`]) within the allowance solidcore gives a
@@ -4732,6 +4809,23 @@ impl Body {
         }
     }
 
+    /// [`Body::face_normal_angle_interval`] that also bounds a round that runs a whole turn (a
+    /// face on a ring torus, by its heights over the torus's major circle:
+    /// [`solidcore_ops::Body::face_normal_angle_interval_on_rounds`]). For the overhang report
+    /// (#31821); the other is left as it was for what else reads it.
+    pub fn face_normal_angle_interval_on_rounds(&self, face_index: usize, direction: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_normal_angle_interval_on_rounds(order, face_index, [direction.x, direction.y, direction.z]) {
+            Ok(interval) => Ok(interval),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
+        }
+    }
+
     /// Read the surface and trims of one B-rep face while holding the body once. Inside the
     /// callback, use the supplied face for queries without reentering the kernel.
     /// Returns `None` for mesh bodies, missing faces, and faces without an outward use.
@@ -5062,6 +5156,21 @@ impl Body {
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
+    /// Points strictly inside the body's material, at most one under each face, from at most
+    /// `max` faces spread over its face list ([`solidcore_ops::Body::material_points`]): exact,
+    /// no mesh. Unlike points from its box, they lie in the walls of a hollow body (a tube, a
+    /// shell) too. Empty where no face gives one.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a record the kernel refuses and the kernel's
+    /// failure.
+    pub fn material_points(&self, max: usize) -> Result<Vec<Vec3>> {
+        let form = self.exact_form("material points")?;
+        let (body, _) = &*form;
+        let points = body.material_points(max).map_err(|e| ops_failure("material points", e))?;
+        Ok(points.into_iter().map(Vec3::from).collect())
+    }
+
     /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
     /// (with a conservative tolerance margin, from the largest of the record's tolerance and its
     /// edges', [`Body::ray_tolerance`]). Returns `true` when exact bounds are unavailable or empty
@@ -5158,6 +5267,9 @@ impl Body {
                 })
                 .collect();
         }
+        if let Some(given) = self.held_fire_rays(&unit) {
+            return given;
+        }
         let form = match self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into())) {
             Ok(form) => form,
             Err(e) => return unit.into_iter().map(|ray| ray.and_then(|_| Err(e.clone()))).collect(),
@@ -5198,6 +5310,51 @@ impl Body {
                 Ok(Some(RayPick { face, edge, vertex, point, normal, depth: hit.distance }))
             })
             .collect()
+    }
+
+    /// [`Body::fire_rays`] of the valid rays of `unit` as the kernel holding the body fires them
+    /// ([`solidcraft_kernel_api::HeldBody::fire_rays`]), its face, edge and vertex ids numbered
+    /// into the body's order; an invalid ray keeps its own error. `None` when no other kernel holds
+    /// it, it gives no topology or no answer (an answer of another length, or a panic, is
+    /// logged): the record answers then.
+    fn held_fire_rays(&self, unit: &[Result<(Vec3, Vec3)>]) -> Option<Vec<Result<Option<RayPick>>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let valid: Vec<([f64; 3], [f64; 3])> =
+            unit.iter().filter_map(|ray| ray.as_ref().ok().map(|(o, d)| ([o.x, o.y, o.z], [d.x, d.y, d.z]))).collect();
+        let given = match crate::guard("ray", || Ok(cell.body.fire_rays(&valid))) {
+            Ok(given) => given?,
+            Err(e) => {
+                log::warn!("the body {} holds fires no rays ({e}); its record answers", cell.body.backend());
+                return None;
+            }
+        };
+        if given.len() != valid.len() {
+            log::warn!("the body {} holds answers {} of {} rays; its record answers", cell.body.backend(), given.len(), valid.len());
+            return None;
+        }
+        let index = |map: &std::collections::HashMap<u64, u32>, id: u64, what: &str| {
+            map.get(&id)
+                .map(|&i| i as usize)
+                .ok_or_else(|| KernelError::Invalid(format!("ray: the kernel names a {what} {id} its topology does not have")))
+        };
+        let mut given = given.into_iter();
+        Some(
+            unit.iter()
+                .map(|ray| {
+                    ray.as_ref().map_err(Clone::clone)?;
+                    let Some(hit) = given.next().unwrap_or(Ok(None)).map_err(KernelError::from)? else { return Ok(None) };
+                    Ok(Some(RayPick {
+                        face: index(&numbering.faces, hit.face, "face")?,
+                        edge: hit.edge.map(|e| index(&numbering.edges, e, "edge")).transpose()?,
+                        vertex: hit.vertex.map(|v| index(&numbering.vertices, v, "vertex")).transpose()?,
+                        point: Vec3::from(hit.point),
+                        normal: Vec3::from(hit.normal),
+                        depth: hit.depth,
+                    }))
+                })
+                .collect(),
+        )
     }
 
     /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
@@ -5407,14 +5564,18 @@ impl Body {
     /// each the lumps listed with the voids inside them. The parts carry their history over
     /// `[self]`, as lumps do.
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
-        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
-        let record = self.kernel_record();
-        let regions = record.material_regions();
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
         if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
             return Err(KernelError::Invalid("lumps: face source table does not match the body".into()));
         }
+        // The kernel holding the body cuts it, before its record is made.
+        if let Some(parts) = self.held_parts(groups)? {
+            return Ok(parts);
+        }
+        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
+        let record = self.kernel_record();
+        let regions = record.material_regions();
         groups
             .iter()
             .map(|group| {
@@ -5432,6 +5593,45 @@ impl Body {
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
+    }
+
+    /// [`Body::parts`] as the kernel holding this body cuts it
+    /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
+    /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
+    /// shape: each face's construction source, from the face of this body it is (by the
+    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
+    /// holds the body or its kernel gives no answer, or one with another number of parts than
+    /// groups (logged): the record answers then. A position that is not a lump is refused as
+    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
+        use crate::history::FaceOrigin;
+        let Some(held) = self.held_body() else { return Ok(None) };
+        let lumps = self.material_region_count();
+        if let Some(k) = groups.iter().flatten().find(|&&k| k >= lumps) {
+            return Err(KernelError::Invalid(format!("no lump {k}")));
+        }
+        let Some(made) = crate::guard("parts", || held.parts(groups).transpose().map_err(KernelError::from))? else { return Ok(None) };
+        if made.len() != groups.len() {
+            log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
+            return Ok(None);
+        }
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let Some(all) = self.face_sources.as_ref() else {
+            return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
+        };
+        let with_sources = |part: Body| {
+            let Some(history) = part.history() else {
+                log::warn!("parts: the kernel holding the body gives no history; the faces have no construction sources");
+                return part.inherit_regularization_protection(self);
+            };
+            let source = |f: usize| match history.faces.get(f).map(|p| p.origins.as_slice()) {
+                Some([FaceOrigin::Face { operand: 0, face }]) => all.get(*face).cloned().flatten(),
+                _ => None,
+            };
+            let sources = std::sync::Arc::new((0..part.face_count()).map(source).collect::<Vec<_>>());
+            part.with_face_sources(Some(sources)).inherit_regularization_protection(self)
+        };
+        Ok(Some(parts.into_iter().map(with_sources).collect()))
     }
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
