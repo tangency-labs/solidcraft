@@ -529,8 +529,9 @@ fn trace_box(s: &Surface, eval: &k::SurfaceEval, uv_p: [f64; 2], uv_q: [f64; 2],
     (out.iter().all(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi)).then_some(out)
 }
 
-/// The sign of one closed shell, certified by the kernel's volume enclosure.
-/// No numerical estimate decides a repaired shell's absolute direction.
+/// The sign of one closed shell, certified by the kernel's volume enclosure. Only a certified
+/// sign turns a shell: the volume estimate may keep the side a shell's place gives it
+/// ([`shell_volume_positive_at_its_place`]), never turn one.
 ///
 /// A shell holding a net past [`SMALL_NET`] controls is decided within
 /// [`SHELL_SIGN_CELLS`] cells, and refused ("not certified within its work budget") when its
@@ -546,9 +547,10 @@ pub(crate) fn shell_volume_positive_within_budget(record: &solidcore_record::bre
     shell_sign(record, shell, true)
 }
 
-/// The least share of its faces' summed |flux| a solid's estimated volume must reach before
-/// [`solid_faces_out`] keeps the file's sides on the estimate alone. A body whose faces' fluxes
-/// mostly cancel (a thin wall about the estimate's centre) falls below it and is certified.
+/// The least share of its faces' summed |flux| a shell's estimated volume must reach before
+/// [`solid_faces_out`] or [`shell_volume_positive_at_its_place`] keeps the side the file or the
+/// shell's place gives it on the estimate alone. A body whose faces' fluxes mostly cancel (a thin
+/// wall about the estimate's centre) falls below it and is certified.
 const ESTIMATE_SHARE: f64 = 1.0 / 16.0;
 
 /// Most surface evaluations [`shell_volume_estimate`] may spend (some 0.1 µs to 1 µs each): a
@@ -560,6 +562,26 @@ const ESTIMATE_EVALUATIONS: usize = 1 << 22;
 /// [`shell_volume_estimate`], and the least it is cut into.
 const ESTIMATE_PIECES_PER_SPAN: usize = 4;
 const ESTIMATE_LEAST_PIECES: usize = 32;
+
+/// Counts the shells whose sign the certified enclosure decides, in test builds, so a test can
+/// hold an import to the estimate alone. A count, not state: it changes no result.
+#[cfg(test)]
+mod counts {
+    std::thread_local! {
+        static SHELL_SIGNS_CERTIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn count_shell_sign() {
+        SHELL_SIGNS_CERTIFIED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(crate) fn shell_signs_certified() -> usize {
+        SHELL_SIGNS_CERTIFIED.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+pub(crate) use counts::{count_shell_sign, shell_signs_certified};
 
 /// Whether the one shell `shell` of a solid without voids, whose faces the file writes
 /// consistently, faces out (`Ok(true)`: the file's sides are kept) or is proved to face in
@@ -577,10 +599,34 @@ const ESTIMATE_LEAST_PIECES: usize = 32;
 /// per solid, and still ends undecided, keeping the file's sides; on such solids the estimate
 /// gives the same answer without that cost (#24948).
 pub(crate) fn solid_faces_out(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
-    if shell_volume_estimate(record, shell).is_some_and(|(volume, flux)| volume > ESTIMATE_SHARE * flux) {
+    if estimate_supports(record, shell, true) {
         return Ok(true);
     }
     shell_volume_positive_within_budget(record, shell)
+}
+
+/// Whether the volume estimate of `shell` supports the side `positive` gives it: a volume
+/// signed that way by at least [`ESTIMATE_SHARE`] of its faces' summed |flux|. The estimate
+/// may keep the side a file or a shell's place gives it; it never turns a shell.
+fn estimate_supports(record: &solidcore_record::brep::Brep, shell: usize, positive: bool) -> bool {
+    shell_volume_estimate(record, shell).is_some_and(|(volume, flux)| {
+        let signed = if positive { volume } else { -volume };
+        signed > ESTIMATE_SHARE * flux
+    })
+}
+
+/// The sign of one closed shell `shell` of a body with voids when its place decides it: the
+/// outer shell faces out (positive volume), a void into its cavity (negative). The
+/// translation-invariant volume estimate decides when it supports that side, keeping the
+/// file's; otherwise the sign is certified, and only a certified opposite side turns the shell.
+/// A void's side is not optional (the file's `ORIENTED_CLOSED_SHELL` flag may already have
+/// turned it, #3730), so its certification is not capped as a solid's optional check is.
+pub(crate) fn shell_volume_positive_at_its_place(record: &solidcore_record::brep::Brep, shell: usize, cavity: bool) -> Result<bool, Error> {
+    let positive = !cavity;
+    if estimate_supports(record, shell, positive) {
+        return Ok(positive);
+    }
+    shell_volume_positive(record, shell)
 }
 
 /// An estimate of the volume `shell` of `record` encloses, and the sum of its faces' |flux|: the
@@ -595,8 +641,8 @@ pub(crate) fn solid_faces_out(record: &solidcore_record::brep::Brep, shell: usiz
 /// take more than [`ESTIMATE_EVALUATIONS`], or one the quadrature cannot evaluate; the token over
 /// this thread's work stops it between faces (`None`).
 ///
-/// No bound comes with it: it may decide to keep a file's sides ([`solid_faces_out`]), never to
-/// turn one.
+/// No bound comes with it: it may decide to keep a file's sides ([`solid_faces_out`]) or a
+/// shell's ([`shell_volume_positive_at_its_place`]), never to turn one.
 pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell: usize) -> Option<(f64, f64)> {
     use solidcore_record::brep::{Loop, Shell};
     let Some(Shell::Faces { faces, .. }) = record.shells.get(shell) else { return None };
@@ -720,6 +766,8 @@ fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_net
     if big && estimate > SHELL_SIGN_CELLS {
         return Err(over_budget(big, estimate));
     }
+    #[cfg(test)]
+    count_shell_sign();
     let mut kernel = solidcore::kernel::Kernel::default();
     if let Some(token) = solidcore_ops::cancel::current() {
         token.check("STEP shell volume").map_err(|e| e.to_string())?;

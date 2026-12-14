@@ -11,18 +11,28 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod balloon;
 pub(crate) mod breaks;
 pub(crate) mod browser;
+pub(crate) mod centre_line;
+pub(crate) mod centre_mark;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod drawing_settings;
+pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
+pub(crate) mod insert_image;
 pub(crate) mod note;
 mod panels;
+pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
+mod revision_table;
+pub(crate) mod revision_tag;
+pub(crate) mod table_window;
+mod templates;
 mod view_bodies;
 
 use panels::Tool;
@@ -36,21 +46,37 @@ pub struct State {
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
+    revision_tag: Option<revision_tag::Draft>,
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
+    /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
+    /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again
+    /// when the session or any of those changes.
+    browser_bodies: std::collections::HashMap<u64, (u64, view_bodies::ReadFrom, Option<std::sync::Arc<[view_bodies::Listed]>>)>,
     detail: Option<detail::Draft>,
+    detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
-    dimension_hover: Option<dimension::Hover>,
+    edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    balloon: Option<balloon::Draft>,
+    balloon_edit: Option<balloon::Edit>,
+    /// The picture Insert Image places next (#19031).
+    image: Option<insert_image::Draft>,
+    /// The Center Line tool's overshoot and the holes it has picked (#19942).
+    centre_line: Option<centre_line::Draft>,
+    parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
     selection_seen: Option<u64>,
     add_sheet: Option<panels::AddSheet>,
     drawing_settings: Option<drawing_settings::Settings>,
+    apply_template: Option<templates::ApplyTemplate>,
     rename_sheet: Option<u64>,
+    /// The view whose Edit View opens with its Name field ready to type in (#24734).
+    rename_view: Option<u64>,
     sheet_menu: Option<SheetMenu>,
     /// The sheet or drawing waiting on its delete Confirm: (document, drawing, row).
     delete: Option<(u64, u64, MenuRow)>,
@@ -61,6 +87,8 @@ pub struct State {
     strip: Option<Rect>,
     strip_sizes: [Option<egui::Vec2>; 2],
     settings: Option<Rect>,
+    /// A table's editor open in its own window ([`table_window`]).
+    table_window: Option<table_window::TableWindow>,
     /// What was selected in the other workspace when Drawing was entered (Design's selection while
     /// in Drawing, the drawing's while not): each workspace gets its own back when entered again.
     selection_away: Vec<solidcraft_engine::Sel>,
@@ -107,18 +135,26 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.options = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
+        app.drawing_workspace.revision_tag = None;
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
-        app.drawing_workspace.dimension_hover = None;
+        app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
+        app.drawing_workspace.centre_line = None;
+        app.drawing_workspace.balloon = None;
+        app.drawing_workspace.balloon_edit = None;
+        app.drawing_workspace.image = None;
+        app.drawing_workspace.parts_list = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
         app.drawing_workspace.drawing_settings = None;
+        app.drawing_workspace.apply_template = None;
         app.drawing_workspace.rename_sheet = None;
+        app.drawing_workspace.rename_view = None;
         app.drawing_workspace.sheet_menu = None;
         app.drawing_workspace.delete = None;
         app.drawing_workspace.first_sheet = None;
@@ -343,7 +379,7 @@ pub(crate) fn placing_break(app: &SolveApp) -> bool {
 }
 
 pub(crate) fn placing_detail(app: &SolveApp) -> bool {
-    app.drawing_workspace.options == Some(Tool::Detail)
+    app.drawing_workspace.options == Some(Tool::Detail(None))
 }
 
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
@@ -364,6 +400,36 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_parts_list(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::PartsList(None))
+}
+
+pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::RevisionTag(None))
+}
+
+pub(crate) fn placing_image(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Image)
+}
+
+pub(crate) fn placing_centre_mark(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::CentreMark)
+}
+
+pub(crate) fn placing_centre_line(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::CentreLine)
+}
+
+pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Balloon(None))
+}
+
+/// Drops the picks of the tool in hand, Dimension's, Balloon's or Center Line's, and keeps the tool:
+/// the first Esc, as in a sketch. Whether there were any.
+pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
+    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -374,33 +440,131 @@ pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
 }
 
 pub fn can_open_options(id: &str) -> bool {
-    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set")
+    Tool::for_command(id).is_some()
+        || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set" | templates::APPLY | templates::SAVE)
+        || runs_for_the_sheet(id)
+        || to_sheet(id).is_some()
+}
+
+/// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
+/// ids stay planned, so a script calls the real commands; the click passes what the page knows.
+fn runs_for_the_sheet(id: &str) -> bool {
+    matches!(
+        id,
+        "drawing.update.planned"
+            | "drawing.check.planned"
+            | "drawing.revision_table"
+            | "drawing.view.flat_pattern"
+            | "drawing.dimension.from_model.planned"
+    )
+}
+
+/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view selected
+/// on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's
+/// answer or what Model Dimensions added goes on the status line.
+fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
+    let encode = solidcraft_engine::doc::ids::encode;
+    if id == "drawing.view.flat_pattern" {
+        if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
+            app.set_status(why, true);
+        }
+        return;
+    }
+    if id == "drawing.dimension.from_model.planned" {
+        let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
+            app.set_status(tr!(app, "ui.drawing_ribbon.select_view_first").to_string(), true);
+            return;
+        };
+        match app.run("drawing.dimension.from_model", serde_json::json!({"view": encode(view)})) {
+            Ok(reply) => {
+                let count = |list: &str| reply[list].as_array().map_or(0, Vec::len).to_string();
+                let text = tr!(app, "ui.drawing_ribbon.model_dimensions_added", added = &count("added"), skipped = &count("skipped"));
+                app.set_status(text, false);
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    let Some(sheet) = active_sheet(app) else {
+        app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+        return;
+    };
+    let reply = match id {
+        "drawing.update.planned" => app.run("drawing.update", serde_json::json!({})),
+        "drawing.check.planned" => app.run("drawing.check", serde_json::json!({})),
+        _ => app.run("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
+    };
+    match reply {
+        Err(why) => app.set_status(why, true),
+        Ok(answer) if id == "drawing.check.planned" => {
+            let found = answer["findings"].as_array().map_or(0, Vec::len);
+            let text = match found {
+                0 => app.tr("ui.drawing_ribbon.check_clean").to_string(),
+                n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+            };
+            app.set_status(text, false);
+        }
+        Ok(_) => {}
+    }
+}
+
+/// The ribbon's Move to sheet and Copy to sheet: whether each copies. They open the sheet list
+/// the sheet's menu shows for a selected view.
+fn to_sheet(id: &str) -> Option<bool> {
+    match id {
+        "drawing.view.move_to_sheet.planned" => Some(false),
+        "drawing.view.copy_to_sheet.planned" => Some(true),
+        _ => None,
+    }
+}
+
+/// The selected objects of the open drawing, in the order they were selected.
+pub(crate) fn selected_objects(app: &SolveApp) -> Vec<u64> {
+    let open = app.session.open_drawing;
+    app.session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            solidcraft_engine::Sel::Drawing { drawing, object } if open == Some(*drawing) => Some(*object),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Dismiss the current Drawing inspector without touching source or drawing data. The Drawing
-/// Settings window is not the inspector: it stays beside it, and closes itself when Drawing, its
-/// tab or its drawing goes.
+/// Settings and Apply Drawing Template windows are not the inspector: they stay beside it and
+/// beside each other, and each closes itself when Drawing, its tab or its drawing goes.
 pub fn close_panel(app: &mut SolveApp) -> bool {
     let open = app.drawing_workspace.settings_open
         || app.drawing_workspace.options.is_some()
         || app.drawing_workspace.add_sheet.is_some()
-        || app.drawing_workspace.first_sheet.is_some();
+        || app.drawing_workspace.first_sheet.is_some()
+        || app.drawing_workspace.table_window.is_some();
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
+    app.drawing_workspace.rename_view = None;
     app.drawing_workspace.options = None;
     app.drawing_workspace.placement = None;
     app.drawing_workspace.note = None;
+    app.drawing_workspace.revision_tag = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.detail_edit = None;
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
-    app.drawing_workspace.dimension_hover = None;
+    app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
+    app.drawing_workspace.centre_line = None;
+    app.drawing_workspace.balloon = None;
+    app.drawing_workspace.balloon_edit = None;
+    app.drawing_workspace.image = None;
+    app.drawing_workspace.parts_list = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
+    app.drawing_workspace.table_window = None;
     app.drawing_workspace.settings = None;
     open
 }
@@ -408,7 +572,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// Esc with the panel open: a tool's or a double-click's panel closes (true), and the selection
 /// stays for the next Esc. The panel that shows the selected object's options is not a step of its
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
-/// Esc closes the Drawing Settings window.
+/// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
         return true;
@@ -417,16 +581,16 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     if state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for {
         return false;
     }
-    close_panel(app) || app.drawing_workspace.drawing_settings.take().is_some()
+    close_panel(app) || app.drawing_workspace.apply_template.take().is_some() || app.drawing_workspace.drawing_settings.take().is_some()
 }
 
-/// The one view, dimension or note selected shows its options in the right panel, where a tool
+/// The one view, dimension, note, balloon or revision tag selected shows its options in the right panel, where a tool
 /// shows its own, and they go when it is no longer the selection. A tool in hand, the sheet's
 /// settings or a panel opened another way stays as it is; the panel closed by hand stays closed
 /// until the selection changes.
 pub(crate) fn follow_selection(app: &mut SolveApp) {
-    let one = match &app.session.selection[..] {
-        [solidcraft_engine::Sel::Drawing { drawing, object }] if app.session.open_drawing == Some(*drawing) => Some(*object),
+    let one = match selected_objects(app)[..] {
+        [object] => Some(object),
         _ => None,
     };
     if one == app.drawing_workspace.selection_seen {
@@ -444,22 +608,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    let kind = one.and_then(|object| {
-        let drawing = app.session.drawing("drawing.inspect").ok()?;
-        if drawing.view(object).is_some() {
-            Some("view")
-        } else if drawing.dimension(object).is_some() {
-            Some("dimension")
-        } else if drawing.notes.by_id(object).is_some() {
-            Some("note")
-        } else if drawing.feature_frame(object).is_some() {
-            Some("feature_frame")
-        } else if drawing.datum_feature(object).is_some() {
-            Some("datum_feature")
-        } else {
-            None
-        }
-    });
+    // A table opens nothing when picked, as before: its editor waits for a double-click.
+    let kind = one
+        .and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object))
+        .filter(|kind| !matches!(*kind, "parts_list" | "revision_table"));
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
         app.drawing_workspace.shown_for = Some(object);
@@ -485,6 +637,12 @@ fn prepare_editor_with(app: &mut SolveApp, command: &str, params: &serde_json::V
 
 /// Toolbar clicks inspect options. Engine execution still uses command parameters directly.
 pub fn start(app: &mut SolveApp, id: &str) -> bool {
+    start_from(app, id, None)
+}
+
+/// [`start`] from the ribbon button at `opener` (none from a key or the command search): a list
+/// it opens, such as Move to sheet's, goes under that button.
+pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     // Select All selects what is on the sheet shown.
     if id == "select.all" && active(app) && app.session.open_drawing.is_some() {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
@@ -503,14 +661,32 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     if !active(app) || !can_open_options(id) {
         return false;
     }
+    if id == templates::SAVE {
+        // Only the save picker opens, so the panels open stay open.
+        templates::save(app);
+        return true;
+    }
+    if let Some(copy) = to_sheet(id) {
+        if crate::drawing_sheet_page::selected_drawing_view(app).is_some() {
+            app.open_choice_menu(opener, crate::context_menu::Target::ViewToSheet { copy });
+        } else {
+            app.set_status(tr!(app, "ui.drawing_view_to_sheet.select_view").to_string(), true);
+        }
+        return true;
+    }
     let command = match id {
-        "drawing.view.base.planned" => "drawing.view.base",
+        "drawing.view.base.planned" | "drawing.view.pictorial" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
         "drawing.gdt" => "drawing.gdt.frame.add",
         "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
+        "drawing.balloon" => "drawing.balloon.add",
+        "drawing.centre_mark" => "drawing.center_mark.add",
+        "drawing.centre_line" => "drawing.center_line.add",
+        "drawing.image" => "drawing.image.add",
+        "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
         command => command,
     };
     if !prepare_editor(app, command) {
@@ -521,9 +697,18 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.sheet.add" => open_add_sheet(app),
         "drawing.sheet.set" => app.drawing_workspace.settings_open = true,
         drawing_settings::COMMAND => app.drawing_workspace.drawing_settings = drawing_settings::open(app),
+        templates::APPLY => app.drawing_workspace.apply_template = templates::ApplyTemplate::open(app),
         "drawing.view.base" | "drawing.view.base.planned" => {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.view.pictorial" => {
+            app.drawing_workspace.placement = placement::Placement::pictorial(app);
+            app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.image" => {
+            app.drawing_workspace.options = Some(Tool::Image);
+            insert_image::start(app);
         }
         "drawing.view.break" => {
             breaks::start(app);
@@ -537,6 +722,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             gdt::start(app, gdt::Kind::Datum, None);
             app.drawing_workspace.options = Tool::for_command(id);
         }
+        _ if runs_for_the_sheet(id) => run_for_the_sheet(app, id),
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
     if sheet_dxf {
@@ -572,21 +758,23 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
         .map_err(|error| error.to_string())
 }
 
+/// Edit View on view `view`, its Name field ready to type in (#24734). A detail view's card has no
+/// Name field, so a detail is renamed in Edit View too, as its View settings… opens it.
+pub(crate) fn rename_view(app: &mut SolveApp, view: u64) {
+    if app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view(view)).is_none() {
+        return;
+    }
+    edit_object(app, "view", view);
+    if app.drawing_workspace.options == Some(Tool::Detail(Some(view))) {
+        app.drawing_workspace.options = Some(Tool::Edit(Some(view)));
+    }
+    app.drawing_workspace.rename_view = Some(view);
+}
+
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
-    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
-    let kind = if drawing.view(object).is_some() {
-        "view"
-    } else if drawing.dimension(object).is_some() {
-        "dimension"
-    } else if drawing.notes.by_id(object).is_some() {
-        "note"
-    } else if drawing.tables.by_id(object).is_some() {
-        "parts_list"
-    } else {
-        return;
-    };
+    let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| page_for(drawing, object)) else { return };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
     // so the box opens where the menu was opened.
     // From a row of the browser there is no place on the sheet to put the box: its options open.
@@ -650,16 +838,8 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
 /// `point` is the pointer on paper. A cell that shows a logo or the projection symbol has no text.
 pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: egui::Pos2) -> bool {
     use solidcraft_engine::doc::ids::encode;
-    use solidcraft_engine::geom::title_block::CellKind;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
-    let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet) else { return false };
-    let (Some(block), Ok(Some(placed))) = (&record.title_block, record.title_block_layout()) else { return false };
-    let Some(cell) = block.cells.iter().zip(&placed.cells).find(|(_, placed)| placed.rect.contains(point)).map(|(cell, _)| cell) else {
-        return false;
-    };
-    if !matches!(cell.kind, CellKind::Text(_)) {
-        return false;
-    }
+    let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
     let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
     let text = read["sheets"]
         .as_array()
@@ -679,27 +859,66 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     true
 }
 
+/// The text cell of sheet `sheet`'s title block at paper point `point`, if one is there: what a
+/// double-click edits and a right-click puts a logo in. A cell that shows the projection symbol is
+/// none.
+pub(crate) fn title_cell_at(
+    drawing: &solidcraft_engine::doc::drawing::Drawing,
+    sheet: u64,
+    point: Vec2,
+) -> Option<&solidcraft_engine::geom::title_block::Cell> {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let record = drawing.sheets.iter().find(|record| record.id == sheet)?;
+    let placed = record.title_block_layout().ok()??;
+    let block = record.title_block.as_ref()?;
+    let (cell, _) = block.cells.iter().zip(&placed.cells).find(|(_, placed)| placed.rect.contains(point))?;
+    matches!(cell.kind, CellKind::Text(_)).then_some(cell)
+}
+
+/// Where object `object` of `drawing` is edited, by what it is, as [`edit_object`] names it: a page
+/// of the right panel or a tool card (a parts list's included), or for a revision table the table
+/// window. The one rule a double-click, a Browser row's Open, the sheet menu's Edit and the
+/// selection follow.
+pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
+    use solidcraft_engine::doc::drawing::table::Kind;
+    if drawing.view(object).is_some() {
+        Some("view")
+    } else if drawing.dimension(object).is_some() {
+        Some("dimension")
+    } else if drawing.notes.by_id(object).is_some() {
+        Some("note")
+    } else if drawing.balloons.by_id(object).is_some() {
+        Some("balloon")
+    } else if let Some(table) = drawing.tables.by_id(object) {
+        Some(match table.kind {
+            Kind::PartsList(_) => "parts_list",
+            Kind::Revision => "revision_table",
+        })
+    } else if drawing.revision_tag(object).is_some() {
+        Some("revision_tag")
+    } else if drawing.feature_frame(object).is_some() {
+        Some("feature_frame")
+    } else if drawing.datum_feature(object).is_some() {
+        Some("datum_feature")
+    } else {
+        None
+    }
+}
+
 pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     let (command, receiver) = match kind {
         "view" => ("drawing.view.edit", "view"),
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
-        "parts_list" => ("drawing.table.edit", "table"),
+        "balloon" => ("drawing.balloon.edit", "balloon"),
+        "parts_list" | "revision_table" => ("drawing.table.edit", "table"),
+        "revision_tag" => ("drawing.revision.tag.edit", "tag"),
         "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
         "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
-    let exists = match kind {
-        "view" => drawing.view(object).is_some(),
-        "dimension" => drawing.dimension(object).is_some(),
-        "note" => drawing.notes.by_id(object).is_some(),
-        "parts_list" => drawing.tables.by_id(object).is_some(),
-        "feature_frame" => drawing.feature_frame(object).is_some(),
-        "datum_feature" => drawing.datum_feature(object).is_some(),
-        _ => false,
-    };
-    if !exists {
+    if page_for(drawing, object) != Some(kind) {
         return;
     }
     let params = serde_json::Value::Object(serde_json::Map::from_iter([
@@ -710,12 +929,21 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         return;
     }
     let tool = match kind {
+        // A detail view has its own card (#25423); its other settings are a button away there.
+        "view" if detail::is_detail(app, object) => Tool::Detail(Some(object)),
         "view" => Tool::Edit(Some(object)),
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
+        "balloon" => Tool::Balloon(Some(object)),
+        "revision_tag" => Tool::RevisionTag(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
         "datum_feature" => Tool::Datum(Some(object)),
+        // A revision table's editor is the table window, in place of whatever the right panel showed.
+        "revision_table" => {
+            close_panel(app);
+            return table_window::open(app, object);
+        }
         _ => return,
     };
     close_panel(app);
@@ -975,6 +1203,32 @@ fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: ui_ki
     app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
+/// The sheet menu's Move up and Move down: entry id, label, why it is off at that end, and the
+/// step to the neighbour the sheet swaps with.
+const SHEET_MOVES: [(&str, &str, &str, isize); 2] = [
+    ("move_up", "ui.drawing_sheets.move_up", "ui.drawing_sheets.at_start", -1),
+    ("move_down", "ui.drawing_sheets.move_down", "ui.drawing_sheets.at_end", 1),
+];
+
+/// The drawing's sheet ids with `sheet` swapped with its neighbour `step` places on; `None` past
+/// either end, or for a sheet the drawing lacks.
+fn step_order(drawing: &solidcraft_engine::doc::drawing::Drawing, sheet: u64, step: isize) -> Option<Vec<u64>> {
+    let mut order: Vec<u64> = drawing.sheets.iter().map(|s| s.id).collect();
+    let at = order.iter().position(|id| *id == sheet)?;
+    let to = at.checked_add_signed(step).filter(|to| *to < order.len())?;
+    order.swap(at, to);
+    Some(order)
+}
+
+/// Put the open drawing's sheets in `order` (every sheet's id): one undo step, none for the same
+/// order. A refusal goes to the status line.
+pub(crate) fn reorder_sheets(app: &mut SolveApp, order: &[u64]) {
+    let sheets: Vec<String> = order.iter().copied().map(solidcraft_engine::doc::ids::encode).collect();
+    if let Err(error) = app.run("drawing.sheet.reorder", serde_json::json!({ "sheets": sheets })) {
+        app.set_status(error, true);
+    }
+}
+
 fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut menu) = app.drawing_workspace.sheet_menu.take() else { return };
     let (document, drawing_id) = menu.owner;
@@ -988,17 +1242,25 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
     use ui_kit::Item;
     let items = match menu.row {
         MenuRow::Drawing => {
-            // Off with the engine's own refusal (a sheet sketch open).
-            let refusal = solidcraft_engine::find_command("drawing.delete").and_then(|spec| spec.allowed(&app.session).err());
+            // Each is off with the engine's own refusal (a sheet sketch open).
+            let refusal = |id: &str| {
+                solidcraft_engine::find_command(id).and_then(|spec| spec.allowed(&app.session).err()).map(|why| crate::i18n::tr_diagnostic(&why))
+            };
             vec![
                 Item::heading(&drawing.name),
                 Item::action(drawing_settings::COMMAND, tr!(app, "cmd.drawing_set"), "settings"),
+                Item::action(templates::APPLY, tr!(app, "cmd.drawing_template_apply"), "import").off_because(refusal(templates::APPLY)),
+                Item::action(templates::SAVE, tr!(app, "cmd.drawing_template_save"), "save").off_because(refusal(templates::SAVE)),
                 Item::sep(),
-                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal.map(|why| crate::i18n::tr_diagnostic(&why))),
+                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal("drawing.delete")),
             ]
         }
         MenuRow::Sheet(sheet_id) => {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id) else { return };
+            let [up, down] = SHEET_MOVES.map(|(id, label, end, step)| {
+                Item::action(id, app.tr_by_id(label), "reorder")
+                    .off_because(step_order(&drawing, sheet_id, step).is_none().then(|| app.tr_by_id(end).into()))
+            });
             vec![
                 Item::heading(&sheet.name),
                 Item::action("open_new", tr!(app, "sheet_views.open_new"), "sheet"),
@@ -1007,6 +1269,8 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
                 Item::action("duplicate", tr!(app, "ui.drawing_sheets.duplicate"), "copy")
                     .off_because(Some(tr!(app, "ui.drawing_first.unavailable").into())),
                 Item::action("add", tr!(app, "ui.drawing_sheets.add"), "plus"),
+                up,
+                down,
                 Item::sep(),
                 Item::action("delete", tr!(app, "cmd.drawing_sheet_delete"), "delete")
                     .off_because((drawing.sheets.len() <= 1).then(|| tr!(app, "ui.drawing_sheets.last_sheet").into())),
@@ -1022,8 +1286,8 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
         let MenuRow::Sheet(sheet_id) = menu.row else {
-            if action.id == drawing_settings::COMMAND {
-                start(app, drawing_settings::COMMAND);
+            if matches!(action.id.as_str(), drawing_settings::COMMAND | templates::APPLY | templates::SAVE) {
+                start(app, &action.id);
             }
             return;
         };
@@ -1046,7 +1310,13 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
                     app.drawing_workspace.add_sheet = Some(form);
                 }
             }
-            _ => {}
+            id => {
+                if let Some(&(.., step)) = SHEET_MOVES.iter().find(|(move_id, ..)| *move_id == id)
+                    && let Some(order) = step_order(&drawing, sheet_id, step)
+                {
+                    reorder_sheets(app, &order);
+                }
+            }
         }
         return;
     }
@@ -1275,11 +1545,29 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
+/// The card of the drawing tool in hand, or of the placed object being edited, for each tool drawn
+/// as a card ([`Tool::carded`]) rather than in the drawing's docked panel.
+pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
+    match app.drawing_workspace.options.filter(|_| active(app)) {
+        Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::CentreMark) => centre_mark::card(app, ctx),
+        Some(Tool::CentreLine) => centre_line::card(app, ctx),
+        Some(Tool::Image) => insert_image::card(app, ctx),
+        Some(Tool::Balloon(None)) => balloon::card(app, ctx),
+        Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
+        Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),
+        Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
+        _ => {}
+    }
+}
+
 pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
     show_delete_sheet(app, ctx);
+    table_window::show(app, ctx);
     drawing_settings::show(app, ctx);
+    templates::show(app, ctx);
     if app
         .drawing_workspace
         .add_sheet
@@ -1368,7 +1656,7 @@ fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
 
 pub fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.drawing_workspace.settings = None;
-    if !active(app) || (!app.drawing_workspace.settings_open && app.drawing_workspace.options.is_none()) {
+    if !active(app) || !docked(app) {
         return;
     }
     let left = app.preferences.drawing_panel_side == "left";
@@ -1448,9 +1736,13 @@ fn panel_title(app: &SolveApp) -> &'static str {
 }
 
 pub(crate) fn inspector_visible(app: &SolveApp) -> bool {
-    active(app)
-        && app.preferences.drawing_sheets_visibility != "legacy"
-        && (app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some())
+    active(app) && app.preferences.drawing_sheets_visibility != "legacy" && docked(app)
+}
+
+/// Whether the drawing's docked panel has something to show: the sheet's settings, or a tool's
+/// options. A tool drawn as its own card ([`Tool::carded`]) is not shown there too.
+fn docked(app: &SolveApp) -> bool {
+    app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some_and(|tool| !tool.carded())
 }
 
 pub(crate) fn inspector_title(app: &SolveApp) -> &str {
@@ -1495,13 +1787,22 @@ pub(crate) fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if let Some(placement) = &mut app.drawing_workspace.placement {
+    if let Some(mut placement) = app.drawing_workspace.placement.take() {
+        let mut picked = None;
         let finished = inset(ui, |ui| {
-            placement.fields(ui, &app.session.doc);
+            picked = placement.fields(ui, &app.session.doc);
             panels::finish_placement(ui)
         });
+        if let Some((parent, named, degrees)) = picked {
+            if let Some(parent) = parent {
+                placement::apply_orientation(app, parent, named, degrees);
+            }
+            ui.ctx().request_repaint();
+        }
         if finished {
             close_panel(app);
+        } else {
+            app.drawing_workspace.placement = Some(placement);
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
@@ -1515,10 +1816,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if breaks::panel(app, ui) {
             close_panel(app);
         }
-    } else if app.drawing_workspace.options == Some(Tool::Detail) {
-        if detail::panel(app, ui) {
-            close_panel(app);
-        }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
         if export::panel(app, ui) {
             close_panel(app);
@@ -1530,12 +1827,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
-            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
-            if let Err(error) = app.session.execute(command, &params) {
-                app.set_status(error.to_string(), true);
-            }
-        }
+        panels::tool_body(app, ui, tool);
         if panels::footer(ui, tool) {
             close_panel(app);
         }
@@ -1689,6 +1981,28 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    /// A revision table is no parts list: its menu's Edit opens no parts-list page, and a parts
+    /// list's still opens its own (GMHW26's review of #18984). Each table is named by its kind.
+    #[test]
+    fn a_revision_tables_edit_never_opens_the_parts_list_page() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let table = |h: &mut Harness, kind: &str| {
+            let added = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": kind})).unwrap();
+            solidcraft_engine::doc::ids::decode(added["table"].as_str().unwrap()).unwrap()
+        };
+        let parts = table(&mut h, "parts_list");
+        let revisions = table(&mut h, "revision");
+        let drawing = h.app.session.drawing("test").unwrap();
+        assert_eq!(page_for(drawing, parts), Some("parts_list"));
+        assert_eq!(page_for(drawing, revisions), Some("revision_table"));
+        edit(&mut h.app, revisions, egui::Pos2::ZERO);
+        assert_eq!(h.app.drawing_workspace.options, None, "a revision table opens no page");
+        edit(&mut h.app, parts, egui::Pos2::ZERO);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::PartsList(Some(parts))));
     }
 
     /// A placed dimension that reads the view's foreshortened length can be switched to the
@@ -1962,7 +2276,7 @@ mod tests {
         h.frames(3);
         let menu = crate::context_menu::describe(&h.app);
         let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
-        assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+        assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
         crate::context_menu::close(&mut h.app);
         h.frames(2);
 
@@ -2017,6 +2331,102 @@ mod tests {
             assert_eq!(style, expected);
             assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
         }
+    }
+
+    /// A detail view's card (#25423). Editing a detail view opens it, and editing a base view still
+    /// opens Edit View. Shape switches the region keeping its centre and size (a circle of radius r
+    /// becomes a square of side 2r), Width sets its size about its centre, the centre's X box moves
+    /// it, and Border draws its outline round the detail. Each Apply or OK is one undo step; Cancel
+    /// and Esc save nothing; View settings… opens Edit View for the same view.
+    #[test]
+    fn a_detail_views_card_reshapes_its_region_and_sets_its_border() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{DetailBoundary, ViewKind};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let boundary = json!({"circle": {"centre": [5, 2], "radius": 4}});
+        let made = h.app.run("drawing.view.detail", json!({"parent": base["view"], "boundary": boundary, "place": {"at": [300, 100]}})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(base["view"].as_str().unwrap()).unwrap();
+        let detail = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().kind {
+            ViewKind::Detail { boundary, border, .. } => (boundary, border),
+            _ => panic!("not a detail"),
+        };
+        h.frames(4);
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(base))), "a base view opens Edit View");
+        close_panel(&mut h.app);
+        let steps = h.app.session.undo.len();
+        let open = |h: &mut Harness| {
+            edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "a detail view opens its card");
+            assert!(!inspector_visible(&h.app), "and not the drawing's panel too");
+        };
+        open(&mut h);
+        h.step(&json!({"widget": "Rectangle"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "8", "near": "Width"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "10"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h), (DetailBoundary::Rectangle { min: [0.0, -2.0], max: [10.0, 6.0] }, false));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "Apply is one undo step");
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "and the card stays");
+        h.step(&json!({"widget": "5", "near": "X"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "7"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h).0, DetailBoundary::Rectangle { min: [2.0, -2.0], max: [12.0, 6.0] }, "X moves the centre");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        assert_eq!(h.app.drawing_workspace.options, None, "OK closes the card");
+
+        // Cancel and Esc save nothing.
+        for close in [json!({"widget": "Cancel"}), json!({"key": "Escape"})] {
+            open(&mut h);
+            h.step(&json!({"widget": "Border"})).unwrap();
+            h.frames(2);
+            h.step(&close).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.drawing_workspace.options, None, "{close} closes the card");
+            assert!(!detail(&h).1, "{close} saves nothing");
+            assert_eq!(h.app.session.undo.len(), steps + 2);
+        }
+
+        open(&mut h);
+        h.step(&json!({"widget": "Border"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(detail(&h).1, "the border is on");
+        assert_eq!(h.app.session.undo.len(), steps + 3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!detail(&h).1, "and undone in one step");
+
+        open(&mut h);
+        h.step(&json!({"widget": "View settings…"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "View settings… opens Edit View");
+        assert!(inspector_visible(&h.app));
+
+        // Rename opens Edit View, which has the Name field, not the detail's card (#24734).
+        close_panel(&mut h.app);
+        rename_view(&mut h.app, view);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "Rename on a detail opens Edit View");
+        assert_eq!(h.app.drawing_workspace.rename_view, Some(view), "its Name field is to take the focus");
+        h.frames(2);
+        assert!(inspector_visible(&h.app));
+        assert_eq!(h.app.drawing_workspace.rename_view, None, "and Edit View's Name field took it");
     }
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
@@ -2380,6 +2790,24 @@ mod tests {
         assert!((saved.line_angle - (-42_f64).to_radians()).abs() < 1e-12);
     }
 
+    /// #31816: Ctrl+W on a sheet closes its view, but a Ctrl+W chord bound to a tool the sheet has
+    /// (here Ctrl+Shift+W for Dimension) still opens that tool there and closes nothing.
+    #[test]
+    fn a_ctrl_w_chord_bound_to_a_sheet_tool_opens_it() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "sketch.dimension", "Ctrl+Shift+W", true).unwrap();
+        let views = h.app.docs.views.len();
+        h.step(&serde_json::json!({"key": "W", "cmd": true, "shift": true})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)), "the sheet's Dimension opened");
+        assert_eq!((h.app.docs.views.len(), h.app.docs.count()), (views, 1), "nothing closed");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
@@ -2393,10 +2821,14 @@ mod tests {
         for (tab, id, tool) in [
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
+            ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
+            ("DRAWING ANNOTATE", "drawing.centre_line", Tool::CentreLine),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
             ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
+            ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
+            ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),
         ] {
             close_panel(&mut h.app);
@@ -2409,11 +2841,114 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
-        for id in ["drawing.update.planned", "drawing.view.section.planned"] {
-            let spec = solidcraft_engine::find_command(id).unwrap();
-            assert!(crate::toolbar::coming_soon(&h.app, spec), "{id} opens nothing yet: faded, coming soon");
-        }
+        let section = solidcraft_engine::find_command("drawing.view.section.planned").unwrap();
+        assert!(crate::toolbar::coming_soon(&h.app, section), "Section View opens nothing yet: faded, coming soon");
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
+    }
+
+    /// The ribbon's Pictorial View is Base View's placement looking isometric (#18995): a click on
+    /// the sheet places the view `drawing.view.base` makes with `view: "iso"`, and Esc ends it.
+    #[test]
+    fn pictorial_view_opens_base_view_placement_looking_isometric() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        let spec = solidcraft_engine::find_command("drawing.view.pictorial").unwrap();
+        assert!(!crate::toolbar::coming_soon(&h.app, spec), "Pictorial View is drawn as a working tool, not faded");
+        assert!(start(&mut h.app, "drawing.view.pictorial"));
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Base));
+        assert!(placing_view(&h.app));
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let at = [paper.left() + paper.width() * 0.35, paper.center().y];
+        h.step(&json!({"move": at})).unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(4);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!placing_view(&h.app));
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(drawing.views.len(), 1, "one click places one view");
+        let placed = h.app.run("drawing.view.inspect", json!({"view": solidcraft_engine::doc::ids::encode(drawing.views[0].id)})).unwrap();
+        let iso = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"iso","scale":"1:1","position_mm":[300,200]})).unwrap();
+        let iso = h.app.run("drawing.view.inspect", json!({"view": iso["view"]})).unwrap();
+        assert_eq!((&placed["kind"], &placed["direction"]), (&iso["kind"], &iso["direction"]), "{placed}");
+        // Scripts call the real command: the ribbon id stays planned and refuses.
+        assert!(h.app.run("drawing.view.pictorial", json!({})).is_err());
+    }
+
+    /// The ribbon's Flat Pattern View and Model Dimensions run their commands (#18995): Model
+    /// Dimensions on the view selected on the sheet, saying what it added, and Flat Pattern View on the
+    /// sheet shown. Each is one undo step; a refusal goes on the status line and changes nothing.
+    #[test]
+    fn flat_pattern_and_model_dimensions_buttons_run_their_commands() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        let status = |h: &Harness| h.app.status.clone().map(|(text, _, error)| (text, error));
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let top = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"top","scale":"1:1","position_mm":[150,150]})).unwrap();
+        let top = solidcraft_engine::doc::ids::decode(top["view"].as_str().unwrap()).unwrap();
+        h.app.ui.tab = "DRAWING ANNOTATE".into();
+        h.frames(4);
+        for id in ["drawing.view.flat_pattern", "drawing.dimension.from_model.planned"] {
+            let spec = solidcraft_engine::find_command(id).unwrap();
+            assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
+        }
+        let dimensions = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+
+        crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
+        assert_eq!(status(&h), Some((tr!(h.app, "ui.drawing_ribbon.select_view_first").to_string(), true)), "nothing selected");
+        assert_eq!(dimensions(&h), 0);
+        let drawing = h.app.session.open_drawing.unwrap();
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: top }]})).unwrap();
+        crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
+        assert_eq!(dimensions(&h), 2, "the top view shows the box's length and width: {:?}", h.app.status);
+        let said = tr!(h.app, "ui.drawing_ribbon.model_dimensions_added", added = "2", skipped = "1");
+        assert_eq!(status(&h), Some((said, false)), "its height is left out");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(dimensions(&h), 0, "in one undo step");
+
+        let views = h.app.session.drawing("drawing.inspect").unwrap().views.len();
+        assert!(start(&mut h.app, "drawing.view.flat_pattern"));
+        assert!(status(&h).is_some_and(|(_, error)| error), "a box has no flat pattern: {:?}", h.app.status);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().views.len(), views, "nothing changes");
+        // Scripts call the real commands: the ribbon ids stay planned and refuse.
+        for id in ["drawing.view.flat_pattern", "drawing.dimension.from_model.planned"] {
+            assert!(h.app.run(id, json!({})).is_err(), "{id}");
+        }
+
+        // A sheet-metal plate, as `drawing.view.flat`'s own tests make it.
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+        h.app.run("sheet.manage_rules", rule).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+        h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        let flats = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let sheet = drawing.sheets[0].id;
+            drawing.views.iter().filter(|view| matches!(view.kind, ViewKind::Flat { .. }) && view.sheet == sheet).count()
+        };
+        h.app.status = None;
+        crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
+        assert_eq!(flats(&h), 1, "a flat pattern view on the sheet shown: {:?}", h.app.status);
+        assert!(status(&h).is_none_or(|(_, error)| !error), "{:?}", h.app.status);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(flats(&h), 0, "in one undo step");
     }
 
     /// A drawing's views and notes are picked, selected all, cleared and deleted with the model's
@@ -2777,6 +3312,45 @@ mod tests {
         assert_eq!(inspected["place"], serde_json::json!({"at":[310.0,180.0]}));
     }
 
+    /// The sheet settings' "Title block reads the design": a new drawing's sheet reads it, unticking
+    /// stops the sheet documenting the design, ticking it again starts; a linked design greys it out.
+    #[test]
+    fn title_block_reads_the_design_ticks_on_and_off() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let documents = |h: &Harness| h.app.session.drawing("test").unwrap().sheets[0].documents;
+        assert!(documents(&h).is_some(), "a new drawing's sheet reads the design");
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "{:?}", h.app.status);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_some(), "{:?}", h.app.status);
+        // A drawing of a linked design, whose file can't be read yet: its sheet reads nothing and the
+        // tick is greyed out, so a click leaves it unticked without a refusal.
+        let dir = std::env::temp_dir().join(format!("solidcraft-title-reads-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": dir.join("case.solidcraft").to_string_lossy()})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path})).unwrap();
+        assert!(documents(&h).is_none(), "a linked design's sheet reads nothing");
+        h.app.status = None;
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "the greyed tick stays off: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "and the click is no refusal: {:?}", h.app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn blank_sheet_starts_a_drawing_from_the_workspace() {
         let mut h = Harness::new();
@@ -3135,7 +3709,63 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
             assert_eq!(h.app.cam, cam);
         }
-        assert!(!can_open_options("drawing.update.planned"));
+        assert!(!can_open_options("drawing.view.section.planned"));
+    }
+
+    /// Update Drawing, Check Drawing and Revision Table run their commands on the open drawing
+    /// (#18985). Revision Table adds a revision table to the open sheet in one undo step; Check
+    /// Drawing changes nothing and says what it found on the status line.
+    #[test]
+    fn the_review_and_table_buttons_run_their_commands() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        let buttons = ["drawing.update.planned", "drawing.check.planned", "drawing.revision_table"];
+        for id in buttons {
+            assert!(can_open_options(id), "{id}");
+            assert!(start(&mut h.app, id), "{id}");
+            let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(status, Some((h.app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true)), "{id} with no drawing");
+        }
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        h.frames(3);
+        let drawing = |h: &Harness| h.app.session.drawing("test").unwrap().clone();
+        let tables = |h: &Harness| drawing(h).tables.iter().filter(|t| t.kind == solidcraft_engine::doc::drawing::table::Kind::Revision).count();
+
+        h.app.ui.tab = "DRAWING PARTS".into();
+        h.frames(2);
+        crate::test_support::click(&mut h, "button:drawing.revision_table");
+        assert_eq!(tables(&h), 1, "a revision table on the open sheet");
+        let sheet = drawing(&h).sheets[0].id;
+        assert!(drawing(&h).tables.iter().all(|t| t.sheet == sheet));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(tables(&h), 0, "in one undo step");
+
+        h.app.ui.tab = "DRAWING REVIEW".into();
+        h.frames(2);
+        let before = drawing(&h);
+        crate::test_support::click(&mut h, "button:drawing.check.planned");
+        let found = h.app.run("drawing.check", json!({})).unwrap()["findings"].as_array().map_or(0, Vec::len);
+        let said = match found {
+            0 => h.app.tr("ui.drawing_ribbon.check_clean").to_string(),
+            n => h.app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+        };
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((said.as_str(), false)));
+        assert_eq!(drawing(&h), before, "Check Drawing changes nothing");
+        h.app.status = None;
+        crate::test_support::click(&mut h, "button:drawing.update.planned");
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "Update Drawing runs: {:?}", h.app.status);
+        for id in buttons {
+            let spec = solidcraft_engine::find_command(id).unwrap();
+            assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
+        }
+        // Scripts call the real commands: the ribbon ids stay planned and refuse.
+        for id in buttons {
+            assert!(h.app.run(id, json!({})).is_err(), "{id}");
+        }
     }
 
     fn app_width(h: &Harness) -> f32 {
@@ -3326,6 +3956,27 @@ mod tests {
         assert_eq!(open_drawing_settings(&h), None, "a second Esc closes the window");
     }
 
+    /// Apply Drawing Template is a window of its own too: opening it leaves Drawing Settings open,
+    /// and opening Drawing Settings leaves it open, in either order.
+    #[test]
+    fn drawing_settings_and_apply_drawing_template_stay_open_together() {
+        let mut h = drawing_open(serde_json::json!({}));
+        let drawing = Some((h.app.session.uid, the_drawing(&h).id));
+        for order in [["Drawing Settings", "Apply Drawing Template"], ["Apply Drawing Template", "Drawing Settings"]] {
+            for item in order {
+                drawing_menu(&mut h, item);
+            }
+            assert_eq!(open_drawing_settings(&h), drawing, "Drawing Settings stays open, opened {order:?}");
+            assert!(h.app.drawing_workspace.apply_template.is_some(), "Apply Drawing Template stays open, opened {order:?}");
+            // Leaving Drawing closes both.
+            enter(&mut h.app, false).unwrap();
+            enter(&mut h.app, true).unwrap();
+            h.frames(3);
+            assert_eq!(open_drawing_settings(&h), None);
+            assert!(h.app.drawing_workspace.apply_template.is_none());
+        }
+    }
+
     /// `ui.start` of `drawing.set` (the palette's and agents' way) opens the window. It belongs to the
     /// drawing it opened on: it closes when another drawing opens, and when its own drawing closes.
     #[test]
@@ -3393,6 +4044,102 @@ mod tests {
         h.step(&json!({"click":{"handle":"dialog:list:drawing_settings_language:de"}})).unwrap();
         h.frames(2);
         assert_eq!(the_drawing(&h).language, "de");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+    }
+
+    /// The open drawing's sheet ids, in order.
+    fn sheet_ids(h: &Harness) -> Vec<u64> {
+        the_drawing(h).sheets.iter().map(|sheet| sheet.id).collect()
+    }
+
+    fn sheet_row(sheet: u64) -> String {
+        format!("drawing:browser:sheet:{}", solidcraft_engine::doc::ids::encode(sheet))
+    }
+
+    /// A drawing of sheets A, B and C in the Browser, the sheet cards off: the harness and their ids.
+    fn three_sheets() -> (Harness, [u64; 3]) {
+        let mut h = drawing_open(serde_json::json!({}));
+        h.app.preferences.drawing_sheets_visibility = "off".into();
+        for name in ["B", "C"] {
+            h.app.run("drawing.sheet.add", serde_json::json!({ "name": name })).unwrap();
+        }
+        h.frames(8);
+        let ids = sheet_ids(&h);
+        (h, [ids[0], ids[1], ids[2]])
+    }
+
+    /// Drag the Browser row `from` onto the middle of the row `to`.
+    fn drag_row(h: &mut Harness, from: &str, to: &str) {
+        let (from, to) = (crate::scenario::handle_at(from).unwrap(), crate::scenario::handle_at(to).unwrap());
+        assert_eq!(h.call("ui.drag", serde_json::json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y,"steps":12}))["ok"], true);
+    }
+
+    /// A sheet's row dragged onto another sheet's row goes before that sheet, in one undo step, and
+    /// the page stays on its sheet. An undo puts the order back.
+    #[test]
+    fn dragging_a_sheet_row_reorders_the_sheets_in_one_undo_step() {
+        let (mut h, [a, b, c]) = three_sheets();
+        // As a person does: a click on B's row opens B in the Sheet view. Setting only the page's
+        // sheet doesn't last, since the Sheet view shows its own sheet (C, the last added) each frame.
+        h.step(&serde_json::json!({"click":{"handle":sheet_row(b)}})).unwrap();
+        h.frames(3);
+        assert_eq!(active_sheet(&h.app), Some(b), "the click opens B");
+        let steps = h.app.session.undo.len();
+        drag_row(&mut h, &sheet_row(c), &sheet_row(a));
+        assert_eq!(sheet_ids(&h), [c, a, b]);
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        assert_eq!(active_sheet(&h.app), Some(b), "the page stays on its sheet");
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(sheet_ids(&h), [a, b, c]);
+    }
+
+    /// A sheet dropped on the drawing's own row goes last; the last sheet dropped there changes
+    /// nothing and makes no undo step.
+    #[test]
+    fn a_sheet_dropped_on_the_drawing_row_goes_last() {
+        let (mut h, [a, b, c]) = three_sheets();
+        let drawing = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(the_drawing(&h).id));
+        let steps = h.app.session.undo.len();
+        drag_row(&mut h, &sheet_row(a), &drawing);
+        assert_eq!(sheet_ids(&h), [b, c, a]);
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        drag_row(&mut h, &sheet_row(a), &drawing);
+        assert_eq!(sheet_ids(&h), [b, c, a]);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "the last sheet stays last, with no undo step");
+    }
+
+    /// Right-click the sheet's Browser row, click `entry` in its menu, and close the menu.
+    fn sheet_menu_entry(h: &mut Harness, sheet: u64, entry: &str) {
+        h.step(&serde_json::json!({"click":{"handle":sheet_row(sheet)},"button":"right"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({ "widget": entry })).unwrap();
+        h.frames(3);
+        h.app.drawing_workspace.sheet_menu = None;
+        h.frames(2);
+    }
+
+    /// The sheet menu's Move up and Move down swap the sheet with its neighbour, one undo step
+    /// each. They are off at the first and last sheet, and with one sheet.
+    #[test]
+    fn sheet_menu_moves_a_sheet_up_and_down() {
+        let mut one = drawing_open(serde_json::json!({}));
+        one.app.preferences.drawing_sheets_visibility = "off".into();
+        one.frames(4);
+        let (only, steps) = (sheet_ids(&one)[0], one.app.session.undo.len());
+        for entry in ["Move up", "Move down"] {
+            sheet_menu_entry(&mut one, only, entry);
+        }
+        assert_eq!(one.app.session.undo.len(), steps, "one sheet moves nowhere");
+
+        let (mut h, [a, b, c]) = three_sheets();
+        let steps = h.app.session.undo.len();
+        sheet_menu_entry(&mut h, a, "Move up");
+        sheet_menu_entry(&mut h, c, "Move down");
+        assert_eq!((sheet_ids(&h), h.app.session.undo.len()), (vec![a, b, c], steps), "off at the first and the last sheet");
+        sheet_menu_entry(&mut h, b, "Move up");
+        assert_eq!(sheet_ids(&h), [b, a, c]);
+        sheet_menu_entry(&mut h, b, "Move down");
+        assert_eq!(sheet_ids(&h), [a, b, c]);
         assert_eq!(h.app.session.undo.len(), steps + 2);
     }
 
@@ -3634,6 +4381,227 @@ mod tests {
         assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id));
     }
 
+    /// Right-clicks the Browser's drawing row and picks `item` from its menu.
+    fn drawing_menu(h: &mut Harness, item: &str) {
+        let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(the_drawing(h).id));
+        h.step(&serde_json::json!({"click":{"handle":row},"button":"right"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":item})).unwrap();
+        h.frames(3);
+    }
+
+    /// Apply Drawing Template on the Browser's drawing row shows what its dry run says before
+    /// anything changes: here, the view the smaller sheet leaves outside. Apply is one undo step that
+    /// moves no view, and an undo puts the paper back. Running the command opens no window.
+    #[test]
+    fn drawing_menu_applies_a_template_after_its_dry_run() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = drawing_open(json!({}));
+        let view = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[310,180]})).unwrap();
+        h.frames(4);
+        let size = |h: &Harness| the_drawing(h).sheets[0].sheet.size;
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
+        h.app.run("drawing.template.apply", json!({"template":"iso-a4-part","dry_run":true})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_workspace.apply_template.is_none(), "a command run by a program opens no window");
+
+        let (doc, steps) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        drawing_menu(&mut h, "Apply Drawing Template");
+        h.step(&json!({"click":{"handle":"drawing:template:iso-a4-part"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Views outside the drawing area (1)").is_some(), "the dry run's answer shows first");
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "nothing changes before Apply");
+        assert_eq!(h.app.session.undo.len(), steps);
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A4));
+        assert!(h.app.drawing_workspace.apply_template.is_none(), "Apply closes the window");
+        let inspected = h.app.run("drawing.view.inspect", json!({"view":view["view"]})).unwrap();
+        assert_eq!(inspected["place"], json!({"at":[310.0,180.0]}), "the view stays where it was");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
+    }
+
+    /// Everything on a sheet stays selected: after going to Design and back, and when more is added to
+    /// the selection (Shift+click). The Sheet kept only some kinds when it put its picks away and back,
+    /// and before each command, so a centre mark, a centre line, a GD&T frame or a datum was lost, and
+    /// Delete left them on the sheet (#23234).
+    #[test]
+    fn every_kind_of_sheet_object_stays_selected() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+        let hole = json!({"radius": 3, "height": 40, "base": [20, -10, 5], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [175, 140]})).unwrap();
+        let view = made["view"].clone();
+        h.frames(4);
+        let edges = h.app.session.model.state().body("Block").unwrap().mesh().edges.len();
+        let on_edge = |index: usize| json!({"body": "Block", "index": index});
+        // The first edge the front view takes for each: the hole's rim for the centre mark, a straight edge for the datum
+        // and the frame naming it. The centre line runs between two of the box's corners.
+        let marked = (0..edges).any(|i| h.app.run("drawing.center_mark.add", json!({"view": view, "edge": on_edge(i), "overshoot_mm": 2.0})).is_ok());
+        let line = json!({"view": view, "a": [0, 0, 0], "b": [40, 0, 0], "overshoot_mm": 2.0});
+        h.app.run("drawing.center_line.add", line).unwrap();
+        let datum_edge =
+            (0..edges).find(|i| h.app.run("drawing.gdt.datum.add", json!({"view": view, "controls": {"edge": on_edge(*i)}, "at": [0, 30]})).is_ok());
+        let frame = json!({"view": view, "controls": {"edge": on_edge(datum_edge.unwrap())}, "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+        h.app.run("drawing.gdt.frame.add", frame).unwrap();
+        h.frames(3);
+        assert!(marked, "a centre mark on the hole");
+
+        let drawing = the_drawing(&h);
+        let on = drawing.on_sheet(drawing.sheets[0].id);
+        let objects = [on.views[0], on.centre_marks[0], on.centre_lines[0], on.feature_frames[0], on.datum_features[0]];
+        let items: Vec<_> = objects.iter().map(|&object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object }).collect();
+        // Shift+click: the four picked first are still there once the view is added to them.
+        h.app.run("select.set", json!({"items": &items[1..]})).unwrap();
+        h.frames(2);
+        h.app.run("select.set", json!({"items": &items[..1], "add": true})).unwrap();
+        h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(lost.is_empty() && kept.len() == items.len(), "adding to the selection keeps what was picked before; lost {lost:?}");
+
+        // Design and back: all five are still selected.
+        enter(&mut h.app, false).unwrap();
+        h.frames(2);
+        enter(&mut h.app, true).unwrap();
+        h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(
+            lost.is_empty() && kept.len() == items.len(),
+            "a view, a centre mark, a centre line, a frame and a datum are still selected after Design and back; lost {lost:?}"
+        );
+    }
+
+    /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
+    /// opens beside it, as it does beside Drawing Settings.
+    #[test]
+    fn picking_a_view_keeps_apply_drawing_template_open() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({}));
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[175,140]})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        drawing_menu(&mut h, "Apply Drawing Template");
+        assert!(h.app.drawing_workspace.apply_template.is_some());
+
+        let drawing = the_drawing(&h).id;
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: view }]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing, object: view }]);
+        assert!(h.app.drawing_workspace.apply_template.is_some(), "the window stays open");
+        assert_eq!(h.app.drawing_workspace.options.and_then(Tool::object), Some(view), "the view's panel opens beside the window");
+    }
+
+    /// Save as Drawing Template writes the open drawing to the `.scdwgt` file the save picker names, as
+    /// no undo step; a `.json` name typed there keeps the engine's note that it went beside as `.scdwgt`.
+    /// Apply Drawing Template's Template file… offers `.scdwgt`, `.scdwg` drawings and older `.json` templates, then
+    /// restyles the changed drawing from that file in one step; a cancelled pick changes nothing, and a
+    /// file that is not a template shows the engine's message with Apply off.
+    #[test]
+    fn the_open_drawing_saves_as_a_template_and_a_template_file_applies() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let size = |h: &Harness| the_drawing(h).sheets[0].sheet.size;
+        let status = |h: &Harness| h.app.status.clone().map(|(text, ..)| text).unwrap_or_default();
+
+        // The pickers answer as a person would, each noting the file types it offers.
+        let offered: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let next: Rc<RefCell<Option<String>>> = Rc::default();
+        let types = |extensions: &[&str]| extensions.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let (dir, seen) = (h.dir.clone(), offered.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push(types(extensions));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        let (seen, answer) = (offered.clone(), next.clone());
+        h.app.services.pick_open = Some(Box::new(move |filters| {
+            seen.borrow_mut().push(filters.iter().flat_map(|f| f.extensions.clone()).collect());
+            Box::pin(std::future::ready(answer.borrow_mut().take()))
+        }));
+        let folder = h.dir.clone();
+        let choose = move |name: &str| Some(folder.join(name).to_string_lossy().into_owned());
+
+        let steps = h.app.session.undo.len();
+        drawing_menu(&mut h, "Save as Drawing Template");
+        h.frames(3);
+        assert!(h.dir.join("Bracket template.scdwgt").is_file(), "the .scdwgt file the save picker names is written");
+        assert!(status(&h).contains("Bracket template.scdwgt"), "{}", status(&h));
+        assert_eq!(h.app.session.undo.len(), steps, "saving a template is no undo step");
+
+        let sheet = solidcraft_engine::doc::ids::encode(the_drawing(&h).sheets[0].id);
+        h.app.run("drawing.sheet.set", json!({"sheet": sheet, "size": SheetSize::Standard(PaperSize::A4)})).unwrap();
+        let steps = h.app.session.undo.len();
+        drawing_menu(&mut h, "Apply Drawing Template");
+        *next.borrow_mut() = choose("Bracket template.scdwgt");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        let changes = format!("{} changes to match the template.", the_drawing(&h).sheets[0].name);
+        assert!(h.widget(&changes).is_some(), "the file's dry run shows");
+
+        // No file chosen: the picker is cancelled.
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert_eq!((size(&h), h.app.session.undo.len()), (SheetSize::Standard(PaperSize::A4), steps), "a cancelled pick changes nothing");
+        assert!(h.widget(&changes).is_some(), "and keeps the file picked before");
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!((size(&h), h.app.session.undo.len()), (SheetSize::Standard(PaperSize::A3), steps + 1));
+
+        // A `.json` name typed in the save picker: the template goes beside it as `.scdwgt`, and the
+        // status line is the engine's note saying so, not a "saved" naming the `.json` file.
+        let old = h.dir.join("Old.json").to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(old.clone())))));
+        drawing_menu(&mut h, "Save as Drawing Template");
+        h.frames(3);
+        assert!(h.dir.join("Old.scdwgt").is_file());
+        assert_eq!(status(&h), solidcraft_ui_text::format("drawing.template_saved_as_scdwgt", &[("name", "Old.scdwgt")]));
+
+        h.app.run("drawing.sheet.set", json!({"sheet": sheet, "size": SheetSize::Standard(PaperSize::A4)})).unwrap();
+        std::fs::write(h.dir.join("notes.json"), r#"{"notes":[]}"#).unwrap();
+        let doc = h.app.session.doc.clone();
+        drawing_menu(&mut h, "Apply Drawing Template");
+        *next.borrow_mut() = choose("notes.json");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:drawing_template_error").is_some(), "the engine's message shows");
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "Apply is off");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "nothing changes");
+        let template_types = vec!["scdwgt", "scdwg", "json"];
+        assert_eq!(*offered.borrow(), [vec!["scdwgt"], template_types.clone(), template_types.clone(), template_types], "save offers .scdwgt");
+
+        // The broken file put right and picked again at the same path, with the design unchanged: it
+        // is read again, so its dry run replaces the message and Apply restyles the drawing.
+        std::fs::copy(h.dir.join("Bracket template.scdwgt"), h.dir.join("notes.json")).unwrap();
+        *next.borrow_mut() = choose("notes.json");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:drawing_template_error").is_none(), "the old message is gone");
+        assert!(h.widget(&changes).is_some(), "the put-right file's dry run shows");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3), "Apply restyles the drawing from it");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn new_sheet_view_menu_keeps_its_model_window_when_existing_sheets_are_elsewhere() {
@@ -3748,5 +4716,236 @@ mod tests {
         assert!(first.app.session.open_drawing.is_none());
         assert!(first.app.session.doc.drawings.is_empty(), "no Drawing or Sheet is created before confirmation");
         assert!(first.app.drawing_workspace.add_sheet.is_none());
+    }
+
+    #[test]
+    fn base_view_placement_supports_all_orientations_and_in_plane_rotation() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{ViewKind, ViewPlace};
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        assert_eq!(placement::parse_angle_deg("0"), Some(0.0));
+        assert_eq!(placement::parse_angle_deg("45°"), Some(45.0));
+        assert_eq!(placement::parse_angle_deg("-90"), Some(270.0));
+        assert_eq!(placement::parse_angle_deg("135.5 deg"), Some(135.5));
+        assert_eq!(placement::parse_angle_deg(""), None);
+        assert_eq!(placement::parse_angle_deg("abc"), None);
+        assert_eq!(placement::parse_angle_deg("NaN"), None);
+        assert_eq!(placement::format_angle_deg(0.0), "0");
+        assert_eq!(placement::format_angle_deg(90.0), "90");
+        assert_eq!(placement::format_angle_deg(45.5), "45.5");
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"button:drawing.view.base.planned"}})).unwrap();
+        h.frames(6);
+        assert!(placing_view(&h.app));
+
+        // Default remains Front at 0°.
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let default_req = h.app.drawing_workspace.placement.as_ref().unwrap().request(drawing).unwrap();
+        assert_eq!(default_req["view"], json!("front"));
+
+        for slug in ["front", "top", "right", "left", "bottom", "back", "iso_front_right", "iso_front_left", "iso_back_right", "iso_back_left"] {
+            assert!(
+                crate::scenario::rect_of(&format!("drawing:placement:orientation:{slug}")).is_some(),
+                "missing placement orientation button {slug}"
+            );
+        }
+
+        let click_target = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        click_target(&mut h, "drawing:placement:orientation:iso_front_left");
+        click_target(&mut h, "drawing:placement:angle:90");
+
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let y = paper.center().y;
+        let base_x = paper.left() + paper.width() * 0.35;
+        let projected_x = paper.left() + paper.width() * 0.57;
+        h.step(&json!({"move":[base_x, y]})).unwrap();
+        h.step(&json!({"click":[base_x, y]})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":[projected_x, y]})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.views.len(), 2);
+        let base = drawing.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap();
+        let ViewKind::Base { view: direction, .. } = base.kind else { panic!("expected base view") };
+        assert_eq!(direction, ViewDirection::rotated(NamedView::IsoFrontLeft, 90.0));
+        let projected = drawing.views.iter().find(|view| view.kind.parent() == Some(base.id)).unwrap();
+        assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
+    }
+
+    /// #31852: the Projected View panel's Orientation buttons turn the view it projects from. A
+    /// projected parent cannot be turned (the command refuses), so its buttons are disabled; a base
+    /// parent's still act.
+    #[test]
+    fn projected_view_orientation_is_disabled_for_a_projected_parent() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        let projected = h.app.run("drawing.view.projected", json!({"parent": base["view"], "side": "right"})).unwrap();
+        let id = |reply: &serde_json::Value| reply["view"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+        let (base, projected) = (id(&base), id(&projected));
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        let base_direction = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let ViewKind::Base { view, .. } = drawing.view(base).unwrap().kind else { panic!("the base view") };
+            view
+        };
+
+        assert!(start_projected(&mut h.app, projected));
+        h.frames(4);
+        click(&mut h, "drawing:placement:orientation:top");
+        let tool = h.app.drawing_workspace.placement.as_ref().expect("the tool stays open");
+        assert_eq!(tool.orientation(), NamedView::Front, "a projected parent's Orientation buttons are disabled");
+        assert_eq!(base_direction(&h), ViewDirection::rotated(NamedView::Front, 0.0), "nothing was turned");
+
+        assert!(start_projected(&mut h.app, base));
+        h.frames(4);
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(base_direction(&h), ViewDirection::rotated(NamedView::Top, 0.0), "a base parent still turns");
+    }
+
+    #[test]
+    fn edit_view_changes_base_view_orientation_and_rotation() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::{Looking, ViewDirection};
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150]})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let made_right = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made_right["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+
+        // Projected views do not expose base-view orientation buttons.
+        edit(&mut h.app, right, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("drawing:edit:orientation:front").is_none());
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+
+        let base_dir = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let ViewKind::Base { view, .. } = drawing.view(id).unwrap().kind else { panic!("expected base view") };
+            view
+        };
+        let click_target = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+
+        let before_right_basis = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(right).unwrap().basis;
+        let steps_before = h.app.session.undo.len();
+
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Top), "Top takes effect on the click");
+        click_target(&mut h, "drawing:edit:orientation:bottom");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Bottom));
+        click_target(&mut h, "drawing:edit:orientation:iso_back_left");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft), "isometric takes effect on the click");
+        click_target(&mut h, "drawing:edit:angle:90");
+        assert_eq!(base_dir(&h, base), ViewDirection::rotated(NamedView::IsoBackLeft, 90.0));
+        let after_right_basis = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(right).unwrap().basis;
+        assert_ne!(after_right_basis, before_right_basis, "projected view follows the new base orientation");
+
+        // Each chip is its own undo step; OK after undo writes nothing back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft));
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Front));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Front));
+        assert_eq!(h.app.session.undo.len(), steps_before);
+
+        // A custom oblique Looking direction is preserved unless a named orientation is picked.
+        let custom = Looking { direction: [1.0, 2.0, 3.0], up: [0.0, 0.0, 1.0], origin: [0.0, 0.0, 0.0] };
+        let custom_made =
+            h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": custom, "scale": "1:1", "position_mm": [260, 150]})).unwrap();
+        let custom_id = solidcraft_engine::doc::ids::decode(custom_made["view"].as_str().unwrap()).unwrap();
+        h.frames(3);
+        let steps_custom = h.app.session.undo.len();
+        edit(&mut h.app, custom_id, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Looking(custom));
+        assert_eq!(h.app.session.undo.len(), steps_custom);
+
+        edit(&mut h.app, custom_id, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top), "a named chip replaces a custom direction on the click");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top));
+    }
+    #[test]
+    fn workspace_redo_keeps_model_and_drawing_histories_separate() {
+        let mut h = Harness::new();
+        let drawing = drawing_with_a_view(&mut h);
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        assert!(!active(&h.app));
+        assert_eq!(h.app.session.open_drawing, drawing, "leaving Drawing keeps the drawing open");
+        h.app.run("solid.box", serde_json::json!({"length":5,"width":5,"height":5})).unwrap();
+        let features = h.app.session.doc.features.len();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        assert_eq!(h.app.session.open_drawing, drawing, "the same drawing");
+        let views = |h: &Harness| h.app.session.drawing("test").unwrap().views.len();
+        assert_eq!(views(&h), 1);
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(views(&h), 0, "undo in Drawing takes back the drawing's step");
+        assert_eq!(h.app.session.doc.features.len(), features, "and not the model's");
+        crate::workspace::enter(&mut h.app, "render").unwrap();
+        assert_eq!(h.app.session.open_drawing, drawing, "Render leaves Drawing the same way");
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), features - 1, "undo in Design takes back the model's step");
+        assert_eq!(views(&h), 0, "and leaves the drawing's alone");
+        h.app.run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), features);
+        assert_eq!(views(&h), 0);
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(views(&h), 1);
+        assert_eq!(h.app.session.doc.features.len(), features);
+        assert_eq!(h.app.session.open_drawing, drawing);
     }
 }

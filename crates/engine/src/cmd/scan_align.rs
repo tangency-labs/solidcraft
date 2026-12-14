@@ -116,7 +116,7 @@ fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
     }
     // Plane name ("XY", "XZ", "YZ", or construction plane name)
     let pl_ref = super::features::plane_param(s, Some(v), cmd)?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let world = s.world_state()?;
     let pl = s.placed_document().resolve_plane_in(&vals, &pl_ref, 0, 0, Some(&*world)).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(ResolvedPlane::Explicit { origin: to_arr(pl.origin), normal: to_arr(pl.normal()) })
@@ -137,12 +137,18 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         if let Some(vec) = axis {
             return Ok(DirectionInput::Vector(vec));
         }
-        // A construction axis as other commands find it: by its id (a dialog's pick, #28984) or its
-        // name, kept by its own name.
-        let named = s.doc.find_feature(trimmed).filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }));
-        let trimmed = named.map_or(trimmed, |f| f.name.as_str());
+        // A construction axis as other commands find it: by its name or its id (a dialog's pick,
+        // #28984), read by its id (#28953). A name several axes hold is refused.
+        let feature = s
+            .doc
+            .find_one_feature_in(trimmed, Some(s.active_component), |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
+            .map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several construction axes are called `{trimmed}` (ids {ids}): give its id"))
+            })?
+            .map_or(0, |f| f.id);
         let world = s.world_state()?;
-        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
+        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(feature))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;
         return Ok(DirectionInput::Vector(to_arr(dir)));
     }
@@ -162,7 +168,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
             let ep = vec3(edge_val)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`direction.edge` must be finite [x, y, z]"))?;
-            let (vals, _) = s.doc.param_values();
+            let vals = s.doc.evaluation_values();
             let world = s.world_state()?;
             let d = solidcraft_doc::construct::straight_direction(
                 &s.placed_document(),
@@ -509,6 +515,7 @@ mod overlap_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
@@ -523,8 +530,8 @@ mod tests {
     fn tilt(p: Vec3) -> Vec3 {
         // Rotate 25° about X, then 35° about Y, then translate by (80, -40, 25).
         let (ax, ay) = (25.0_f64.to_radians(), 35.0_f64.to_radians());
-        let (sx, cx) = ax.sin_cos();
-        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.det_sin_cos();
+        let (sy, cy) = ay.det_sin_cos();
         let y1 = p.y * cx - p.z * sx;
         let z1 = p.y * sx + p.z * cx;
         let x2 = p.x * cy + z1 * sy;

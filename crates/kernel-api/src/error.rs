@@ -18,6 +18,10 @@ pub enum KernelError {
     /// A stored B-rep number failed the coordinate ceiling check.
     #[error("invalid input: {cause}", cause = solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING))]
     CoordinateCeiling,
+    /// The half-space tool would exceed the extrusion builder's allowed reach: the plane is too
+    /// far from the body. Callers word it for their command and the design's unit.
+    #[error("the plane is out of range")]
+    HalfSpaceOutOfRange,
     #[error("the operation failed: {0}")]
     Failed(String),
     /// A full check refused a cut at a uniquely identified original target face.
@@ -108,7 +112,7 @@ pub fn fold_wall_bound(radius: f64) -> f64 {
     }
     // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
     let um = radius * 1000.0;
-    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
+    let step = if radius >= 0.1 { 10.0 } else { cad_geom::det::powf(10.0, cad_geom::det::log10(um).floor() - 1.0) };
     (um / step).ceil() * step / 1000.0
 }
 
@@ -178,6 +182,7 @@ impl From<KernelError> for BackendError {
     fn from(e: KernelError) -> BackendError {
         match e {
             KernelError::Invalid(m) => BackendError::Invalid(m),
+            e @ KernelError::HalfSpaceOutOfRange => BackendError::Invalid(e.to_string()),
             // The same words the record check gave before this had its own variant.
             KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING).to_string()),
             KernelError::TooLarge(why) => {

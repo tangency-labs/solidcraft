@@ -6,7 +6,7 @@
 //! Every stored homogeneous coefficient is enclosed, including at the shared endpoints.
 //! Allocation is bounded by the ordinary screw builder's station and control-net limits.
 
-use super::{atan_ivl, lift_error_bound, ProceduralSweep};
+use super::{atan_ivl, lift_error_bound, ProceduralSweep, ScrewAxialLift};
 use crate::blend::fillet_section::interval::box3::{
     add, boxed, cross, dot, norm, scale, subtract, Box3,
 };
@@ -17,6 +17,13 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::Surface as Nurbs;
 use std::f64::consts::TAU;
+
+mod cubic;
+
+pub(super) fn cubic_subdivisions(d: &ProceduralSweep, limit: usize, budget: f64) -> Result<usize> {
+    let motion = d.screw().ok_or_else(|| bad("expected a screw motion"))?;
+    cubic::subdivisions(&d.taus, motion.pitch(), limit, budget)
+}
 
 const OP: &str = "surface::procedural_sweep::refined_net";
 
@@ -168,16 +175,25 @@ pub(super) fn chart_distance(actual: &Nurbs, rebuilt: &Nurbs) -> Result<Option<I
     Ok(Some(error.bound()))
 }
 
-/// Build a refined net in definition coordinates and return its complete bound.
-/// The exact evaluator uses the stored axis, while the ideal net uses its exact
-/// normalization. Enclose that difference separately before accepting the net.
+pub(super) struct RefinedNet {
+    pub(super) net: BSplineSurface,
+    pub(super) normal_offset_error: f64,
+    pub(super) fitted_profile_error: f64,
+}
+
+/// Construct the refined net with bounds to the exact offset and the ideal
+/// sweep of its fitted profile. The exact evaluator uses the stored axis,
+/// while the net uses its exact normalization. Enclose that difference in
+/// both bounds.
 pub(super) fn build(
     k: &Kernel,
     d: &ProceduralSweep,
     divisions: usize,
     max_spans: usize,
     max_points: usize,
-) -> Result<(BSplineSurface, f64)> {
+    lift: ScrewAxialLift,
+) -> Result<RefinedNet> {
+    let cubic = lift == ScrewAxialLift::Cubic;
     let motion = d.screw().ok_or_else(|| bad("expected a screw motion"))?;
     let normal = d
         .normal
@@ -193,8 +209,9 @@ pub(super) fn build(
     let station_count = spans
         .checked_add(1)
         .ok_or_else(|| bad("screw station count overflow"))?;
+    let degree: usize = if cubic { 3 } else { 2 };
     let columns = spans
-        .checked_mul(2)
+        .checked_mul(degree)
         .and_then(|n| n.checked_add(1))
         .ok_or_else(|| bad("screw control count overflow"))?;
     if profile
@@ -219,8 +236,15 @@ pub(super) fn build(
         .try_reserve_exact(station_count)
         .map_err(|_| bad("cannot allocate refined screw stations"))?;
     let mut arcs = Vec::new();
-    arcs.try_reserve_exact(spans)
-        .map_err(|_| bad("cannot allocate refined screw spans"))?;
+    let mut cubic_arcs = Vec::new();
+    if cubic {
+        cubic_arcs
+            .try_reserve_exact(spans)
+            .map_err(|_| bad("cannot allocate cubic screw spans"))?;
+    } else {
+        arcs.try_reserve_exact(spans)
+            .map_err(|_| bad("cannot allocate refined screw spans"))?;
+    }
     let mut lift_error = 0.0_f64;
     for (parent, &tau) in d.stations.windows(2).zip(&d.taus) {
         k.check_cancelled(OP)?;
@@ -246,9 +270,6 @@ pub(super) fn build(
             if !(left < right && right <= end) {
                 return Err(bad("rounded screw subdivision is not ordered"));
             }
-            let actual_width = (Ivl::from(right) - Ivl::from(left)) / width;
-            let sub_tau = tan_certified(Ivl::from(tau) * actual_width);
-            lift_error = lift_error.max(lift_error_bound(sub_tau.hi));
             let unit_left = if left == start {
                 Ivl::from(0.0)
             } else {
@@ -259,7 +280,17 @@ pub(super) fn build(
             } else {
                 to_unit(right)
             };
-            arcs.push(subarc(unit_left, unit_right, mid, Ivl::from(tau), lambda)?);
+            if cubic {
+                let (arc, bound) =
+                    cubic::subarc(unit_left, unit_right, mid, Ivl::from(tau), lambda)?;
+                lift_error = lift_error.max(bound);
+                cubic_arcs.push(arc);
+            } else {
+                let actual_width = (Ivl::from(right) - Ivl::from(left)) / width;
+                let sub_tau = tan_certified(Ivl::from(tau) * actual_width);
+                lift_error = lift_error.max(lift_error_bound(sub_tau.hi));
+                arcs.push(subarc(unit_left, unit_right, mid, Ivl::from(tau), lambda)?);
+            }
             stations.push(right);
             left = right;
         }
@@ -280,6 +311,22 @@ pub(super) fn build(
         let mut row: Vec<CPoint> = Vec::new();
         row.try_reserve_exact(columns)
             .map_err(|_| bad("cannot allocate a refined screw control row"))?;
+        for (span, arc) in cubic_arcs.iter().enumerate() {
+            for (j, c) in arc.iter().enumerate() {
+                let rotated = add(scale(radial, c.cos), scale(tangent, c.sin));
+                let h = add(add(scale(base, c.weight), rotated), scale(axis, c.lift));
+                let actual = if j == 0 && span > 0 {
+                    *row.last()
+                        .ok_or_else(|| bad("missing shared cubic screw control"))?
+                } else {
+                    let [x, y, z] = h.map(Ivl::mid);
+                    let actual = CPoint::new(x, y, z, c.weight.mid());
+                    row.push(actual);
+                    actual
+                };
+                error.include(h, c.weight, actual)?;
+            }
+        }
         for (span, arc) in arcs.iter().enumerate() {
             for (j, c) in arc.iter().enumerate() {
                 let turned = add(scale(radial, c.cos), scale(tangent, c.sin));
@@ -311,9 +358,18 @@ pub(super) fn build(
     let v: Vec<_> = stations
         .iter()
         .enumerate()
-        .flat_map(|(i, &knot)| std::iter::repeat_n(knot, if i == 0 || i == spans { 3 } else { 2 }))
+        .flat_map(|(i, &knot)| {
+            std::iter::repeat_n(
+                knot,
+                if i == 0 || i == spans {
+                    degree + 1
+                } else {
+                    degree
+                },
+            )
+        })
         .collect();
-    let net = BSplineSurface::from_nurb(Nurbs::new(rows, 1, 2, u.clone(), v.clone())?, false);
+    let net = BSplineSurface::from_nurb(Nurbs::new(rows, 1, degree, u.clone(), v.clone())?, false);
     let installed = net
         .gw_nurb()
         .ok_or_else(|| bad("missing refined screw net"))?;
@@ -332,16 +388,20 @@ pub(super) fn build(
         + Ivl::from(2.0) * Ivl::from((axis_sq - one).mag()))
         * (Ivl::from(reach) + profile_error)
         + Ivl::from(lambda.mag()) * Ivl::from((length - one).mag()) * Ivl::from(angles);
-    let bound = error.bound()
-        + profile_error
-        + axis_error
-        + Ivl::from(lambda.mag()) * Ivl::from(lift_error)
-        + Ivl::from(net_evaluation_rounding(&net)?)
-        + Ivl::from(d.floor()?);
-    if !bound.is_finite() || bound.hi <= 0.0 {
+    let controls = error.bound();
+    let lift = Ivl::from(lambda.mag()) * Ivl::from(lift_error);
+    let evaluation = Ivl::from(net_evaluation_rounding(&net)?);
+    let floor = Ivl::from(d.floor()?);
+    let normal_offset = controls + profile_error + axis_error + lift + evaluation + floor;
+    let fitted_profile = controls + axis_error + lift + evaluation + floor;
+    if !normal_offset.is_finite() || normal_offset.hi <= 0.0 || !fitted_profile.is_finite() {
         return Err(bad("refined screw bound is not finite"));
     }
-    Ok((net, bound.hi))
+    Ok(RefinedNet {
+        net,
+        normal_offset_error: normal_offset.hi,
+        fitted_profile_error: fitted_profile.hi,
+    })
 }
 
 /// Enclose evaluation rounding of a degree-(1,2) tensor net with simple
@@ -356,9 +416,10 @@ fn net_evaluation_rounding(net: &BSplineSurface) -> Result<f64> {
     let bad = |reason| SolidError::invalid_input(OP, reason);
     let c = net.canonical()?;
     let (u_degree, v_degree) = (c.u_degree, c.v_degree);
-    if !matches!((u_degree, v_degree), (1, 2) | (2, 1)) {
+    let largest_degree = u_degree.max(v_degree);
+    if !matches!((u_degree, v_degree), (1, 2 | 3) | (2 | 3, 1)) {
         return Err(bad(
-            "runtime bound requires degree-(1,2) or degree-(2,1) cells",
+            "runtime bound requires a linear profile and a quadratic or cubic angular chart",
         ));
     }
     let count = |knots: &[f64], multiplicities: &[usize], degree: usize| -> Result<usize> {
@@ -405,7 +466,7 @@ fn net_evaluation_rounding(net: &BSplineSurface) -> Result<f64> {
     let u = Ivl::from(UNIT);
     let one = Ivl::from(1.0);
     // The stored chart may swap the two axes. Use the larger operation count.
-    let g = gamma(14);
+    let g = gamma(if largest_degree == 3 { 20 } else { 14 });
     let gamma_sum = Ivl::checked(g, g);
     let max_quotient = |knots: &[f64]| -> Result<Ivl> {
         let mut result = Ivl::from(0.0);
@@ -432,20 +493,29 @@ fn net_evaluation_rounding(net: &BSplineSurface) -> Result<f64> {
     };
     let eu = max_quotient(&c.u_knots)?;
     let ev = max_quotient(&c.v_knots)?;
-    let eu = if u_degree == 2 {
-        quadratic_error(eu)?
-    } else {
-        eu
+    let cubic_error = |q: Ivl| -> Result<Ivl> {
+        let quadratic = quadratic_error(q)?;
+        let product = quadratic + q + quadratic * q + u * (one + quadratic) * (one + q) + tiny;
+        let both = Ivl::from(2.0) * product;
+        let total = both + u * (Ivl::from(2.0) + both) + tiny;
+        if !total.hi.is_finite() || total.hi >= 0.5 {
+            return Err(bad("cubic basis rounding is not proved below one half"));
+        }
+        Ok(total)
     };
-    let ev = if v_degree == 2 {
-        quadratic_error(ev)?
-    } else {
-        ev
+    let extend_error = |degree, q| match degree {
+        3 => cubic_error(q),
+        2 => quadratic_error(q),
+        _ => Ok(q),
     };
+    let eu = extend_error(u_degree, eu)?;
+    let ev = extend_error(v_degree, ev)?;
     let tensor = eu + ev + eu * ev + u * (one + eu) * (one + ev) + tiny;
-    let factor = Ivl::from(6.0) * tensor + gamma_sum * (one + Ivl::from(6.0) * tensor);
-    let eh = factor * Ivl::from(hmax) + Ivl::from(32.0) * tiny;
-    let ew = factor * Ivl::from(wmax) + Ivl::from(32.0) * tiny;
+    let terms = Ivl::from(if largest_degree == 3 { 8.0 } else { 6.0 });
+    let bottom = Ivl::from(if largest_degree == 3 { 64.0 } else { 32.0 }) * tiny;
+    let factor = terms * tensor + gamma_sum * (one + terms * tensor);
+    let eh = factor * Ivl::from(hmax) + bottom;
+    let ew = factor * Ivl::from(wmax) + bottom;
     let den = Ivl::from(wmin) - ew;
     if den.lo < f64::MIN_POSITIVE {
         return Err(bad("runtime weight denominator not normal and positive"));

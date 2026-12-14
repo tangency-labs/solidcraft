@@ -22,14 +22,17 @@
 //! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::{Body, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface};
 
 use crate::Result as DocResult;
@@ -65,9 +68,9 @@ pub(crate) struct Slab<'a> {
 /// from (a roll's angle within half a turn of 0).
 #[derive(Clone, Copy)]
 pub(crate) struct Depth {
-    w: f64,
+    pub(crate) w: f64,
     deeper: Vec3,
-    at: Vec2,
+    pub(crate) at: Vec2,
 }
 
 /// The sheet's material as a shadow is read in it: for a point of space, how deep it lies into
@@ -97,22 +100,22 @@ impl Fibers for Slab<'_> {
     fn depth(&self, p: Vec3) -> Option<Depth> {
         let q = self.from.point(p);
         let side = |inward: bool| if inward { -1.0 } else { 1.0 };
-        let rho = q.x.hypot(q.y);
+        let rho = q.x.det_hypot(q.y);
         let radial = Vec3::new(q.x / rho, q.y / rho, 0.0);
         let (w, deeper, at) = match *self.surface {
             Surface::Plane => (q.z, Vec3::Z, Vec2::new(q.x, q.y)),
             Surface::Cylinder { radius, material_inward } => {
                 let s = side(material_inward);
-                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.atan2(q.x), material_inward)))
+                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.det_atan2(q.x), material_inward)))
             }
             Surface::Cone { half_angle, material_inward } => {
                 // In the half plane through the axis: along the ruling, and off it.
-                let (sin, cos) = half_angle.sin_cos();
+                let (sin, cos) = half_angle.det_sin_cos();
                 let s = side(material_inward);
                 (
                     (rho * cos - q.z * sin) * s,
                     (radial * cos - Vec3::Z * sin) * s,
-                    Vec2::new(rho * sin + q.z * cos, turned(q.y.atan2(q.x), material_inward)),
+                    Vec2::new(rho * sin + q.z * cos, turned(q.y.det_atan2(q.x), material_inward)),
                 )
             }
         };
@@ -246,7 +249,7 @@ fn exact(curve: &RecordCurve, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) ->
     if !pts.iter().all(|x| (x.dist(center) - radius).abs() <= on) {
         return Vec::new();
     }
-    let angle = |x: Vec2| (x - center).y.atan2((x - center).x);
+    let angle = |x: Vec2| (x - center).y.det_atan2((x - center).x);
     let sweep: f64 = pts.iter().zip(pts.iter().skip(1)).map(|(a, b)| (angle(*b) - angle(*a) + PI).rem_euclid(TAU) - PI).sum();
     // Past a half turn, in halves: an arc's ends stay well apart.
     let n = if sweep.abs() > PI { 2 } else { 1 };
@@ -272,10 +275,10 @@ pub(crate) fn components(q: &Query, walls: &[usize]) -> DocResult<Vec<Vec<usize>
     }
     let mut group: Vec<usize> = (0..walls.len()).collect();
     for (i, &f) in walls.iter().enumerate() {
-        for l in &entry(&q.record().faces, f, "face")?.loops {
-            let Bounds::Edges { edges } = l else { continue };
+        for l in &face_loops(q, f)? {
+            let TopoLoop::Edges(edges) = l else { continue };
             for oe in edges {
-                for g in q.edge_faces(oe.edge as usize) {
+                for g in q.edge_faces(oe.0 as usize) {
                     if let Some(j) = walls.iter().position(|w| *w == g && g != f) {
                         let (a, b) = (root(&mut group, i), root(&mut group, j));
                         // In range: `root` returns a place in `group`.
@@ -298,15 +301,21 @@ pub(crate) fn components(q: &Query, walls: &[usize]) -> DocResult<Vec<Vec<usize>
     Ok(out.into_iter().map(|(_, list)| list).collect())
 }
 
+/// Face `f`'s loops through the router Query (no record made of a body another kernel holds); a
+/// face the body does not have is [`crate::DocError::Missing`].
+fn face_loops(q: &Query, f: usize) -> DocResult<Vec<TopoLoop>> {
+    q.face_loops(f).ok_or(crate::DocError::Missing { what: "face", index: f, count: q.face_count() })
+}
+
 /// Which of `folded`'s pieces the edges of `walls` lie in, by their places in its list. A wall
 /// that isn't a face of `q`'s record is [`crate::DocError::Missing`].
 pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> DocResult<BTreeSet<usize>> {
     let mut out = BTreeSet::new();
     for &f in walls {
-        for l in &entry(&q.record().faces, f, "face")?.loops {
-            let Bounds::Edges { edges } = l else { continue };
+        for l in &face_loops(q, f)? {
+            let TopoLoop::Edges(edges) = l else { continue };
             for oe in edges {
-                for (_, p) in q.edge_points(oe.edge as usize, sag).unwrap_or_default() {
+                for (_, p) in q.edge_points(oe.0 as usize, sag).unwrap_or_default() {
                     if let Some((k, _)) = folded.read(p) {
                         out.insert(k);
                     }
@@ -322,7 +331,12 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
 /// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
 /// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
 /// the origin and back to the last few units of floating-point rounding.
-fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, &RecordFace), tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
+pub(crate) fn same_surface(
+    a: (Option<FaceSurface>, &RecordFace),
+    b: (Option<FaceSurface>, &RecordFace),
+    tol: f64,
+    region: &solidcraft_geom::Aabb3,
+) -> bool {
     match (a.0, b.0) {
         (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
         (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),
@@ -337,36 +351,50 @@ fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, 
 /// others are read at their inner points (a line at its middle), where a face it left holds them
 /// apart from its outline, which its loops draw only to their pcurves' rounding.
 pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
+    // Each body's loops, exact surfaces and queries through the router and Body::face_exact:
+    // no record is made of a body another kernel holds.
     let (qa, qb) = (Query::of(was), Query::of(now));
-    let (ra, rb) = (qa.record(), qb.record());
     let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(was).union(&bounds(now));
-    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+    let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
         loops
             .iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges),
-                _ => None,
+                TopoLoop::Edges(edges) => Some(edges),
+                TopoLoop::Vertex(_) => None,
             })
             .flatten()
-            .map(|oe| oe.edge as usize)
+            .map(|&(e, _)| e as usize)
             .collect()
     };
-    let old: Vec<((Option<FaceSurface>, &RecordFace), &[Bounds])> =
-        ra.faces.iter().enumerate().map(|(f, face)| ((face_surface(was, f), face), face.loops.as_slice())).collect();
-    rb.faces
-        .iter()
+    // A face's analytic surface, or its exact one when it has none (compared exactly).
+    let surfaces = |b: &Body| -> Vec<(Option<FaceSurface>, Option<FaceExact>)> {
+        (0..b.face_count())
+            .map(|f| match face_surface(b, f) {
+                Some(s) => (Some(s), None),
+                None => (None, b.face_exact(f)),
+            })
+            .collect()
+    };
+    let same = |a: &(Option<FaceSurface>, Option<FaceExact>), b: &(Option<FaceSurface>, Option<FaceExact>)| match (a, b) {
+        ((Some(x), _), (Some(y), _)) => solidcraft_kernel::same_surface(x, y, tol, &region),
+        ((None, Some(x)), (None, Some(y))) => solidcraft_kernel::same_exact_surface(x, y, tol),
+        _ => false,
+    };
+    let old: Vec<((Option<FaceSurface>, Option<FaceExact>), Vec<TopoLoop>)> =
+        surfaces(was).into_iter().enumerate().map(|(f, s)| (s, qa.face_loops(f).unwrap_or_default())).collect();
+    surfaces(now)
+        .into_iter()
         .enumerate()
-        .filter(|(f, face)| {
-            let here = (face_surface(now, *f), *face);
-            let under: Vec<(usize, &[Bounds])> =
-                old.iter().enumerate().filter(|(_, (o, _))| same_surface(here, *o, tol, &region)).map(|(o, (_, loops))| (o, *loops)).collect();
+        .filter(|(f, here)| {
+            let under: Vec<(usize, &[TopoLoop])> =
+                old.iter().enumerate().filter(|(_, (o, _))| same(here, o)).map(|(o, (_, loops))| (o, loops.as_slice())).collect();
             if under.is_empty() {
                 return true;
             }
             let outline: Vec<usize> = under.iter().flat_map(|(_, loops)| edges_of(loops)).collect();
-            edges_of(&face.loops).into_iter().any(|e| {
+            edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
                 let Some([t0, t1]) = qb.edge_interval(e) else { return false };
                 let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
                 if outline.iter().any(|o| qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)) {
@@ -634,7 +662,7 @@ impl Reader<'_> {
             }
             let next = self.onto(f, p + dir * step, step * 4.0).and_then(|(g, _)| self.settle(f, g));
             let turned = next.and_then(|x| way(x, Some(dir)).map(|w| (x, w)));
-            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).cos()) else {
+            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).det_cos()) else {
                 if step <= self.tol * 10.0 {
                     return Err(lost());
                 }
@@ -659,7 +687,7 @@ impl Reader<'_> {
                 }
             }
             path.push(x);
-            if w.dot(dir) > (TAU / 160.0).cos() {
+            if w.dot(dir) > (TAU / 160.0).det_cos() {
                 step = (step * 1.5).min(self.step);
             }
             (p, dir) = (x, w);
@@ -919,12 +947,11 @@ pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], 
             d.w >= -near && d.w <= slab.thickness() + near && (region_holds(region, at) || outline_distance(region, at) <= near)
         })
     };
-    let rec = q.record();
     let mut out = Vec::new();
     for &f in walls {
-        let inside = entry(&rec.faces, f, "face")?.loops.iter().all(|l| match l {
-            Bounds::Edges { edges } => edges.iter().all(|oe| q.edge_points(oe.edge as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
-            Bounds::Vertex { .. } => true,
+        let inside = face_loops(q, f)?.iter().all(|l| match l {
+            TopoLoop::Edges(edges) => edges.iter().all(|oe| q.edge_points(oe.0 as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
+            TopoLoop::Vertex(_) => true,
         });
         if inside {
             out.push(f);
@@ -948,7 +975,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64) -> Result<Vec<Loop2>, S
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
     // point (an edge's bit between a vertex and a touch beside it).
-    let join = r.tol.max(r.q.record().tolerance) * 10.0;
+    let join = r.tol.max(r.q.tolerance()) * 10.0;
     let pieces: Vec<Piece> = pieces.into_iter().filter(|Piece(p, _)| p.first().is_some_and(|p0| p.iter().any(|x| x.dist(*p0) > join))).collect();
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut ends: Vec<[usize; 2]> = Vec::new();

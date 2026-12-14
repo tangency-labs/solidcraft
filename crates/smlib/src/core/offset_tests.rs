@@ -3,6 +3,7 @@
 //!
 //! The bodies are solidcore's own boxes, cylinders and linear sweeps (and booleans of them).
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -289,7 +290,7 @@ fn case(name: &str) -> Case {
         "offset_sheet_plate" => c(Op::OffsetSheet(PLATE, 3.0), Expect::Sheet(600.0, [0.0, 0.0, 3.0], [30.0, 20.0, 3.0])),
         // A sphere's one face closes on itself (tangency-labs/smlib fix #17): r = 10 moved out 2 is
         // the ball of radius 12, (4/3) π 12³; moved in 10, to its centre, nothing is left.
-        "offset_sheet_a_sphere" => c(Op::OffsetSheet(BALL, 2.0), Expect::Volume(4.0 / 3.0 * PI * 12.0f64.powi(3))),
+        "offset_sheet_a_sphere" => c(Op::OffsetSheet(BALL, 2.0), Expect::Volume(4.0 / 3.0 * PI * 12.0f64.det_powi(3))),
         "offset_sheet_a_sphere_to_its_centre" => c(Op::OffsetSheet(BALL, -10.0), Expect::Fails(Error::Empty)),
         // The quarter cylinder moved 2 along its normal (outward: the arc's tangent swept along
         // z): radius 7, area (π/2) 7 · 10.
@@ -332,7 +333,7 @@ fn case(name: &str) -> Case {
         // the section at height z is (a - 2 z tanθ)(b - 2 z tanθ), so
         // V = abh - (a + b) h² tanθ + (4/3) h³ tan²θ.
         "draft_box_sides" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             let (a, b, h) = (30.0, 20.0, 10.0);
             let sides = vec![[15.0, 0.0, 5.0], [30.0, 10.0, 5.0], [15.0, 20.0, 5.0], [0.0, 10.0, 5.0]];
             c(
@@ -343,18 +344,18 @@ fn case(name: &str) -> Case {
         // The front (y = 0) alone drafted θ = 5° about the bottom: a wedge of a h² tanθ / 2
         // comes off along its length.
         "draft_one_side" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0; 3], Z, Z, 5f64.to_radians()), Expect::Volume(ABC - 30.0 * 100.0 * s / 2.0))
         }
         // A negative angle leans it out: the same wedge goes on.
         "draft_one_side_out" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0; 3], Z, Z, -5f64.to_radians()), Expect::Volume(ABC + 30.0 * 100.0 * s / 2.0))
         }
         // Hinged at the top (z = 10) and leaning in going up, the face leans out below the
         // hinge: the wedge goes on.
         "draft_one_side_hinged_at_the_top" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0, 0.0, 10.0], Z, Z, 5f64.to_radians()), Expect::Volume(ABC + 30.0 * 100.0 * s / 2.0))
         }
         // A cylinder along the pull drafts to a cone (tangency-labs/smlib fix #27, develop
@@ -362,7 +363,7 @@ fn case(name: &str) -> Case {
         // and r = R - h tanθ (a cone and its two caps): V = π h (R² + R r + r²) / 3.
         "draft_a_curved_face" => {
             let (big, h) = (5.0, 10.0);
-            let small = big - h * 0.1f64.tan();
+            let small = big - h * 0.1f64.det_tan();
             c(
                 Op::Draft(Shape::Cylinder([0.0; 3], big, h), vec![[5.0, 0.0, 5.0]], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 0.1),
                 Expect::Volume(PI * h * (big * big + big * small + small * small) / 3.0),
@@ -372,7 +373,7 @@ fn case(name: &str) -> Case {
         // generators 5° more (fork d51a723): r 10 + 20 tan(atan(-0.1) - 5°) at the top.
         "draft_a_cone_about_the_pull" => {
             let (big, h, a) = (10.0, 20.0, 5f64.to_radians());
-            let small = big + h * ((-0.1f64).atan() - a).tan();
+            let small = big + h * ((-0.1f64).det_atan() - a).det_tan();
             c(
                 Op::Draft(Shape::Frustum([0.0; 3], big, 8.0, h), vec![[0.0, 9.0, 10.0]], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], a),
                 Expect::Volume(PI * h * (big * big + big * small + small * small) / 3.0),
@@ -808,7 +809,7 @@ fn a_draft_moves_a_face() {
     let rod = make_cylinder([20.0, 20.0, -5.0], 5.0, 30.0).unwrap();
     let holed = super::boolean::boolean(&plate, &rod, BooleanOp::Subtract).unwrap().unwrap();
     let pinned = super::boolean::boolean(&plate, &rod, BooleanOp::Union).unwrap().unwrap();
-    let t = 5f64.to_radians().tan();
+    let t = 5f64.to_radians().det_tan();
     // A wall x = 20 up to z = 10, then a wall leaning in 5 degrees: the lower wall turned 5
     // degrees about z = 10 lies on the upper one's plane.
     let p = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 10.0], [20.0 - 10.0 * t, 0.0, 20.0], [0.0, 0.0, 20.0]];
@@ -919,7 +920,7 @@ fn two_points_on_one_face_pick_it_once() {
     let z = [0.0, 0.0, 1.0];
     let drafted = draft(&block(), &[[10.0, 0.0, 5.0], [20.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
     assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
-    let wedge = 30.0 * 100.0 * 0.1f64.tan() / 2.0;
+    let wedge = 30.0 * 100.0 * 0.1f64.det_tan() / 2.0;
     assert!(rel(volume(&drafted, 1e-8).unwrap(), 6000.0 - wedge) < 1e-9);
 }
 
@@ -932,10 +933,10 @@ fn two_points_on_one_face_pick_it_once() {
 #[test]
 fn a_draft_about_an_oblique_neutral_plane_hinges_on_its_trace() {
     let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
-    let phi = (5f64.to_radians().sin() / 0.8).asin();
+    let phi = (5f64.to_radians().det_sin() / 0.8).det_asin();
     let drafted = draft(&block, &[[30.0, 10.0, 5.0]], TOL, [0.0; 3], [0.0, 0.6, 0.8], [0.0, 0.0, 1.0], 5f64.to_radians()).unwrap();
     assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
-    let v = 6000.0 - 2000.0 * phi.tan();
+    let v = 6000.0 - 2000.0 * phi.det_tan();
     assert!(rel(volume(&drafted, 1e-8).unwrap(), v) < 1e-9, "{} vs {v}", volume(&drafted, 1e-8).unwrap());
 }
 
@@ -1030,7 +1031,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     // H = √3 / 2 P; the root at 6 − 5H/8 and the profile out past the crest at 6 + P/20, the
     // flanks at 30° to the radius: each rises (out − root) tan 30° across them
     let tooth = 3f64.sqrt() / 2.0 * pitch;
-    let (root, out, t) = (crest - 5.0 * tooth / 8.0, crest + pitch / 20.0, (PI / 6.0).tan());
+    let (root, out, t) = (crest - 5.0 * tooth / 8.0, crest + pitch / 20.0, (PI / 6.0).det_tan());
     let flank = (out - root) * t;
     let (low, high) = (-pitch - pitch / 8.0, -pitch + pitch / 8.0);
     let corners = [[0.0, root, low], [0.0, out, low - flank], [0.0, out, high + flank], [0.0, root, high]];
@@ -1048,7 +1049,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     // the profile's plane (the +y half of x = 0)
     let r = 0.5 * (root + crest);
     let psi = (0.5 * height - f(r)) / c;
-    let pick = [-r * psi.sin(), r * psi.cos(), 0.5 * height];
+    let pick = [-r * psi.det_sin(), r * psi.det_cos(), 0.5 * height];
     // composite Simpson's rule over [a, b] in 2n steps
     let simpson = |g: &dyn Fn(f64) -> f64, a: f64, b: f64| {
         let n = 2000;
@@ -1064,7 +1065,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
         let (a, b) = (s + d * t / l, d * c / (s * l));
         let a_s = 1.0 - d * t * l_s / (l * l);
         let b_s = -d * c * (l + s * l_s) / (s * l * s * l);
-        ((a * a + b * b).sqrt(), f(s) + d / l + c * b.atan2(a), a * a_s + b * b_s)
+        ((a * a + b * b).sqrt(), f(s) + d / l + c * b.det_atan2(a), a * a_s + b * b_s)
     };
     // The radius whose point moves to `r`, by bisection (`r′` rises with `s`).
     let from = |r: f64, d: f64| {
@@ -1091,7 +1092,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
             continue;
         }
         let gained = simpson(&|s| moved(s, d).1 * moved(s, d).2, from(root, d), from(crest, d));
-        let lost = (low + t * root) * (crest * crest - root * root) / 2.0 - t * (crest.powi(3) - root.powi(3)) / 3.0;
+        let lost = (low + t * root) * (crest * crest - root * root) / 2.0 - t * (crest.det_powi(3) - root.det_powi(3)) / 3.0;
         let want = height / c * (gained - lost);
         let body = match offset_faces(&thread, &[pick], TOL, d) {
             Ok(body) => body,

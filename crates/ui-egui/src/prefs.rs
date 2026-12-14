@@ -2,6 +2,7 @@
 //! restores the opening snapshot, Apply keeps editing, and Defaults affects the current page.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -920,11 +921,58 @@ pub enum OriginPlaneNames {
     /// XY, XZ and YZ. Also what a naming this version doesn't know reads as (`lenient`).
     #[default]
     Xyz,
-    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them.
+    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them. Shown as
+    /// the views face the planes ([`Self::facing`]): with Y up, Front is XY and Top is XZ.
     TopFrontRight,
+    /// Top, Front and Right as the standard views face XY, XZ and YZ, in that order, when that
+    /// isn't the Z-up naming (never saved; [`Self::facing`] gives it).
+    #[serde(skip)]
+    Facing([FacingView; 3]),
+}
+
+/// The standard view that looks straight at an origin plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacingView {
+    Top,
+    Front,
+    Right,
+}
+
+impl FacingView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => tr!("ui.top"),
+            Self::Front => tr!("ui.front"),
+            Self::Right => tr!("ui.right"),
+        }
+    }
 }
 
 impl OriginPlaneNames {
+    /// The naming to show with `camera`'s views: Top, Front and Right as its standard views face
+    /// the origin planes (the up axis, or a design's own Front and Top), so with Y up the Front
+    /// view looks at the plane called Front (XY). XY, XZ and YZ stay as they are.
+    pub fn facing(self, camera: &solidcraft_viewport::Camera) -> Self {
+        if self != Self::TopFrontRight {
+            return self;
+        }
+        // The Front view looks along the frame's +Y from its −Y side; Top down its Z. The up axis
+        // and a design's frame both map the frame's axes onto world axes exactly, so each is one
+        // of the six signed world axes and a plane faces the view whose axis is its normal.
+        let front = camera.from_frame(Vec3::new(0.0, -1.0, 0.0));
+        let top = camera.from_frame(Vec3::Z);
+        let view = |normal: Vec3| {
+            if front == normal || front == -normal {
+                FacingView::Front
+            } else if top == normal || top == -normal {
+                FacingView::Top
+            } else {
+                FacingView::Right
+            }
+        };
+        let views = [view(Vec3::Z), view(Vec3::Y), view(Vec3::X)];
+        if views == [FacingView::Top, FacingView::Front, FacingView::Right] { self } else { Self::Facing(views) }
+    }
     pub const ALL: [Self; 2] = [Self::Xyz, Self::TopFrontRight];
     /// The origin planes' ids, in the order the Preferences list them.
     pub const PLANES: [&'static str; 3] = ["XY", "XZ", "YZ"];
@@ -936,6 +984,10 @@ impl OriginPlaneNames {
             (Self::TopFrontRight, "XY") => tr!("ui.top"),
             (Self::TopFrontRight, "XZ") => tr!("ui.front"),
             (Self::TopFrontRight, "YZ") => tr!("ui.right"),
+            (Self::Facing(views), plane) => match Self::PLANES.iter().position(|p| *p == plane).and_then(|i| views.get(i)) {
+                Some(view) => view.label(),
+                None => name,
+            },
             _ => name,
         }
     }
@@ -947,10 +999,10 @@ impl OriginPlaneNames {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedOriginDisplay", into = "SavedOriginDisplay")]
 pub enum OriginDisplay {
-    /// Also what a value this version doesn't know reads as (`lenient`).
-    #[default]
     Shown,
-    /// Shown until the design has a body, as the model is at the history marker.
+    /// Shown until the first sketch starts or the design has a body, as the model is at the history marker.
+    /// The default, also for a value this version doesn't know (`lenient`); a saved `false` stays Shown.
+    #[default]
     Automatic,
     Hidden,
 }
@@ -1155,7 +1207,7 @@ impl SketchExitView {
 /// Whether two cameras look the same way: pans and zooms move a camera without turning it.
 /// Half a degree absorbs rounding in the animation that turned the view to face the sketch.
 fn same_orientation(a: Camera, b: Camera) -> bool {
-    let near = 0.5_f64.to_radians().cos();
+    let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
@@ -1546,7 +1598,7 @@ pub(crate) fn follow_view_fov(app: &mut SolveApp) {
     }
     let old = std::mem::replace(&mut app.prefs_window.drawn_fov, fov);
     if old > 0.0 && old != fov {
-        let k = (old * 0.5).tan() / (fov * 0.5).tan();
+        let k = (old * 0.5).det_tan() / (fov * 0.5).det_tan();
         app.cam.distance *= k;
         if let Some(anim) = &mut app.cam_anim {
             anim.from.distance *= k;
@@ -1786,6 +1838,8 @@ pub struct PrefsWindow {
     /// The Profile operations preference the profiler last followed: applied when it changes,
     /// so `diagnostics.profile` (an agent) and SOLIDCRAFT_PROFILE can switch it in between.
     applied_profile: Option<bool>,
+    /// The Kernel preference the router last switched to ([`apply_kernel`]).
+    applied_kernel: Option<String>,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -1956,6 +2010,18 @@ pub(crate) fn open_profiles(app: &mut SolveApp) {
     open_at(app, PAGE_GENERAL);
 }
 
+/// Returns the committed Assistant custom instructions, or `None` while the Preferences
+/// dialog is open with an uncommitted draft (`Apply` or `OK` commits it; `Cancel` discards it) (#30782).
+pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
+    if app.prefs_window.shell.open
+        && let Some(snapshot) = app.prefs_window.shell.snapshot()
+        && snapshot.prefs.agent_instructions != app.preferences.agent_instructions
+    {
+        return None;
+    }
+    Some(app.preferences.agent_instructions.as_str())
+}
+
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
@@ -2031,10 +2097,15 @@ impl Snapshot {
         let plugin_grants = std::mem::take(&mut app.preferences.plugin_grants);
         let plugin_importer_options = std::mem::take(&mut app.preferences.plugin_importer_options);
         let view_window_setups = std::mem::take(&mut app.preferences.view_window_setups);
+        // Library places change through their commands, not the dialog: Cancel keeps them too.
+        let library_places = std::mem::take(&mut app.preferences.library_places);
+        let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
+        app.preferences.library_places = library_places;
+        app.preferences.my_library_folder = my_library_folder;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2110,6 +2181,8 @@ impl Snapshot {
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
+            held.library_places.clone_from(&app.preferences.library_places);
+            held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held == app.preferences
         };
         same_prefs
@@ -2149,6 +2222,8 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.plugin_grants.clone_from(&app.preferences.plugin_grants);
     prefs.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
+    prefs.library_places.clone_from(&app.preferences.library_places);
+    prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -2445,6 +2520,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.prefs_window.applied_profile = Some(profile);
     }
+    apply_kernel(app);
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
@@ -2492,6 +2568,73 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // After a drag ends, as scaling under a held slider would move it.
     ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
+}
+
+/// The kernel the Kernel preference (`Prefs::kernel`) names among those this build offers
+/// (`solidcraft_kernel::held_kernel::offered`): `None` for solidcore, or a name this build has no
+/// kernel for.
+pub(crate) fn kernel_named<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    offered.iter().copied().find(|k| *k == pref.trim())
+}
+
+/// The kernel the General page shows as the one the designs are built on: the one the Kernel
+/// preference names, else the one the router asks first now (chosen at start by `--kernel` or
+/// `SOLIDCRAFT_KERNEL` while the preference names none), else solidcore (`None`).
+pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    if pref.trim() == solidcraft_engine::kernel::api::route::SOLIDCORE {
+        return None;
+    }
+    kernel_named(pref, offered).or_else(|| {
+        let first = solidcraft_engine::kernel::held_kernel::first()?;
+        offered.iter().copied().find(|k| *k == first)
+    })
+}
+
+/// The router asks the kernel the Kernel preference names first, switched when the preference
+/// changes, and every open design is built again on it: its results reused would stay the other
+/// kernel's. An empty preference (the default) switches nothing, so the kernel `--kernel` or
+/// `SOLIDCRAFT_KERNEL` chose at start stands; `solidcore` switches to solidcore alone. A build
+/// that offers no other kernel (the builds we ship) never switches.
+pub(crate) fn apply_kernel(app: &mut SolveApp) {
+    let pref = app.preferences.kernel.trim().to_owned();
+    if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        return;
+    }
+    app.prefs_window.applied_kernel = Some(pref.clone());
+    let offered = solidcraft_engine::kernel::held_kernel::offered();
+    if offered.is_empty() {
+        return;
+    }
+    // Empty: the kernel the program started with (`--kernel`), back again after a switch.
+    if pref.is_empty() {
+        if solidcraft_engine::kernel::held_kernel::switch_to_start() {
+            log::info!("the designs are built on the kernel the program started with again");
+            rebuild_open_designs(app);
+        }
+        return;
+    }
+    let name = kernel_named(&pref, &offered);
+    if name.is_none() && pref != solidcraft_engine::kernel::api::route::SOLIDCORE {
+        log::warn!("the Kernel preference names {pref}, which this build has no kernel for; the designs are built as before");
+        return;
+    }
+    if solidcraft_engine::kernel::held_kernel::first().as_deref() == name {
+        return;
+    }
+    if let Err(e) = solidcraft_engine::kernel::held_kernel::switch(name) {
+        log::warn!("Kernel preference: {e}");
+        return;
+    }
+    log::info!("the designs are built on {} now", name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE));
+    rebuild_open_designs(app);
+}
+
+/// Every open design built again on the kernel the program switched to.
+fn rebuild_open_designs(app: &mut SolveApp) {
+    app.session.rebuild_on_kernel();
+    for slot in app.docs.background_mut() {
+        slot.session.rebuild_on_kernel();
+    }
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -2663,19 +2806,22 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
+/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
+    use crate::viewport::Hit;
+    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
+        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+        _ => None,
+    })
+}
+
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
 /// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
 /// the view's centre when nothing is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
-    use crate::viewport::Hit;
-    for h in crate::viewport::pick(app, proj, at) {
-        match h {
-            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => {
-                return point;
-            }
-            _ => {}
-        }
+    if let Some(point) = model_point_under(app, proj, at) {
+        return point;
     }
     // Over empty space: the middle of the bodies in view, not of everything shown (#2616).
     if let Some(c) = crate::viewport::in_view_centre(app, proj) {
@@ -2709,7 +2855,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         3 => "³",
         _ => "",
     };
-    let value = v * k.powi(power);
+    let value = v * k.det_powi(power);
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
@@ -2723,7 +2869,7 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
     let (_, unit) = unit_scale(&app.session.doc.units);
     let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
     let (scale, suffix) = unit_scale(secondary);
-    let value = v * scale.powi(power);
+    let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
     let sup = match power {
         2 => "²",
@@ -2757,6 +2903,18 @@ pub fn graphics_backend_label(backend: &str) -> String {
         "metal" => "Metal".into(),
         other => other.to_string(),
     }
+}
+
+/// Whether `saved`, the graphics card named in Preferences › Graphics, is `listed`, a card the
+/// graphics API lists. One card has another name under each API: OpenGL adds the driver's
+/// suffix after a slash (`NVIDIA GeForce RTX 3080/PCIe/SSE2`) where Direct3D 12 and Vulkan
+/// don't, so a card chosen under one API is still found after switching to the other. Case is
+/// ignored, as the start-up choice does; a part of a name is never enough.
+pub fn same_graphics_card(saved: &str, listed: &str) -> bool {
+    fn card(name: &str) -> &str {
+        name.split('/').next().unwrap_or(name).trim()
+    }
+    saved.eq_ignore_ascii_case(listed) || (!card(saved).is_empty() && card(saved).eq_ignore_ascii_case(card(listed)))
 }
 
 /// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
@@ -3904,6 +4062,32 @@ fn themes_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<cr
     Vec::<serde_json::Value>::deserialize(saved)?.iter().map(|value| theme_from_preferences(value, false).map_err(serde::de::Error::custom)).collect()
 }
 
+/// The saved library places that still read, at most [`MAX_PLACES`](solidcraft_engine::io::library::MAX_PLACES).
+/// A row this version can't read (a kind from a newer release) is dropped on its own, with a log
+/// line, not with the others, and so is a row for the built-in library, which is always listed.
+fn places_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<solidcraft_engine::io::library::PlaceRow>, D::Error> {
+    use solidcraft_engine::io::library::MAX_PLACES;
+    let saved = Vec::<serde_json::Value>::deserialize(saved)?;
+    if saved.len() > MAX_PLACES {
+        log::warn!("preferences: {} library places saved; keeping the first {MAX_PLACES}", saved.len());
+    }
+    Ok(saved
+        .into_iter()
+        .filter_map(|row| match serde_json::from_value::<solidcraft_engine::io::library::PlaceRow>(row) {
+            Ok(row) if row.place.path().is_some() => Some(row),
+            Ok(_) => {
+                log::warn!("preferences: a library place for the built-in library is left out; it is always listed");
+                None
+            }
+            Err(error) => {
+                log::warn!("preferences: a library place can't be read ({error}); leaving it out");
+                None
+            }
+        })
+        .take(MAX_PLACES)
+        .collect())
+}
+
 /// Shared action for the Preferences button and `ui.prefs`.
 pub(super) fn forget_stand_up(app: &mut SolveApp) {
     app.preferences.stand_up_answers.clear();
@@ -4653,9 +4837,13 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
-    // Every saved file carries the old default limit; it reads as no limit.
-    if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
-        p.agent_chat_turn_limit = 0;
+    // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
+    // limit, once. 24 chosen from then on (what "Limited" starts at) stays.
+    if !p.agent_chat_turn_limit_migrated {
+        if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
+            p.agent_chat_turn_limit = 0;
+        }
+        p.agent_chat_turn_limit_migrated = true;
     }
     // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
     // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
@@ -4663,6 +4851,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !p.navigator_texture_migrated {
         p.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
+    }
+    // Every file saved while double Esc finished a sketch by default carries it on, chosen or
+    // not; it reads as the new default, off, once. Turned back on from then on, it stays.
+    if !p.escape_twice_migrated {
+        p.escape_twice_finishes_sketch = false;
+        p.escape_twice_migrated = true;
     }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
@@ -4675,6 +4869,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::wheel_zoom_speed(&p) {
         p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
+    }
+    if !accepted::look_at_speed(&p) {
+        p.look_at_speed = Prefs::default().look_at_speed;
     }
     if !accepted::home_fit_size(&p) {
         p.home_fit_size = Prefs::default().home_fit_size;
@@ -4817,6 +5014,12 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
+/// The built-in templates of an assembly's drawings (`assembly`) or a part's, smallest paper first:
+/// the ones Preferences and Apply Drawing Template list.
+pub(crate) fn templates_for(assembly: bool) -> Vec<&'static str> {
+    template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect()
+}
+
 /// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
 /// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
@@ -4841,9 +5044,40 @@ fn pop_out_window_defaults<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// The entries of a saved list or table that still read, each tried on its own, so one from a newer
+/// release (an agent kind, a theme base) doesn't empty the others. `None` when the setting is no list
+/// or table (`default` tells which it is), or `saved` is the other shape.
+fn entries_that_read(key: &str, saved: &serde_json::Value, default: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    const MAX_ENTRIES: usize = 10_000;
+    let reads = |one: Value| {
+        let read = serde_json::from_value::<Prefs>(Value::Object([(key.to_owned(), one)].into_iter().collect()));
+        if let Err(error) = &read {
+            log::warn!("preferences: an entry of `{key}` can't be read ({error}); leaving it out");
+        }
+        read.is_ok()
+    };
+    match (default?, saved) {
+        (Value::Array(_), Value::Array(list)) => {
+            Some(Value::Array(list.iter().take(MAX_ENTRIES).filter(|entry| reads(Value::Array(vec![(*entry).clone()]))).cloned().collect()))
+        }
+        // A table is empty by default; a group of named settings (the navigation bar) is not.
+        (Value::Object(empty), Value::Object(table)) if empty.is_empty() => Some(Value::Object(
+            table
+                .iter()
+                .take(MAX_ENTRIES)
+                .filter(|(name, entry)| reads(Value::Object([((*name).clone(), (*entry).clone())].into_iter().collect())))
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
 /// Saved preferences, keeping every one that still reads. A value this version doesn't
 /// understand (a setting a newer or older release saved differently, a hand edit) falls back to
-/// its default on its own instead of discarding all of them.
+/// its default on its own instead of discarding all of them; a list or table keeps the entries
+/// that read.
 pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let Ok(p) = serde_json::from_value::<Prefs>(saved.clone()) {
         return limit_toolbar_tabs(limit_disabled_plugins(migrate(p)));
@@ -4851,7 +5085,9 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
+        o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -4859,6 +5095,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
             }
             let old = o.insert(k.clone(), v.clone());
             if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_err() {
+                if let Some(kept) = entries_that_read(k, v, old.as_ref()) {
+                    o.insert(k.clone(), kept);
+                    if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_ok() {
+                        continue;
+                    }
+                }
                 log::warn!("preferences: `{k}` is not understood by this version; using its default");
                 if let Some(old) = old {
                     o.insert(k.clone(), old);
@@ -4887,6 +5129,9 @@ fn prepare_preferences(
     }
     refuse_unavailable_preferences(p, WINDOWS_SMOOTH_WINDOW_DRAG_AVAILABLE)?;
     let mut cur = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    // The places asked for, read strictly: a saved file's reader (`places_that_read`) leaves out a row
+    // it can't read and cuts a long list, which is right for a file, but a request is refused instead.
+    let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
         for (k, v) in src {
             if !o.contains_key(k) {
@@ -4910,6 +5155,18 @@ fn prepare_preferences(
                     .map(|(i, value)| theme_from_preferences(value, true).map_err(|error| format!("`custom_themes[{i}]`: {error}")))
                     .collect::<Result<_, _>>()?;
                 o.insert(k.clone(), serde_json::to_value(themes).map_err(|e| e.to_string())?);
+            } else if k == "library_places" {
+                use solidcraft_engine::io::library::{MAX_PLACES, PlaceRow};
+                let rows = v
+                    .as_array()
+                    .filter(|rows| rows.len() <= MAX_PLACES)
+                    .ok_or_else(|| format!("`library_places` must be an array of at most {MAX_PLACES} places"))?;
+                let rows: Vec<PlaceRow> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| serde_json::from_value(row.clone()).map_err(|error| format!("`library_places[{i}]`: {error}")))
+                    .collect::<Result<_, _>>()?;
+                asked_places = Some(rows);
             } else if k != "theme_options" {
                 o.insert(k.clone(), v.clone());
             }
@@ -4974,13 +5231,25 @@ fn prepare_preferences(
     {
         return Err(format!("`graphics_backend` must be one of {}", GRAPHICS_BACKENDS.join(", ")));
     }
-    if let Some(v) = p.get("dimension_colour")
-        && !v.is_null()
-        && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
-    {
-        return Err("`dimension_colour` must be null or three numbers 0…255".into());
+    let colours = [
+        "dimension_colour",
+        "drawing_centre_line_colour",
+        "drawing_dimension_line_colour",
+        "drawing_dimension_text_colour",
+        "drawing_hidden_line_colour",
+    ];
+    for key in colours {
+        if let Some(v) = p.get(key)
+            && !v.is_null()
+            && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
+        {
+            return Err(format!("`{key}` must be null or three numbers 0…255"));
+        }
     }
     let mut new: Prefs = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+    if let Some(rows) = asked_places {
+        new.library_places = rows;
+    }
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
         return Err("unknown weld_symbol_standard".into());
     }
@@ -4992,13 +5261,15 @@ fn prepare_preferences(
     if !accepted::wheel_zoom_speed(&new) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
     }
+    if !accepted::arcball_sensitivity(&new) {
+        return Err("`arcball_sensitivity` must be 0.25…4".into());
+    }
     // Before `migrate`, which puts a template this version doesn't have back to the default.
     for (key, chosen, assembly) in
         [("part_drawing_template", &new.part_drawing_template, false), ("assembly_drawing_template", &new.assembly_drawing_template, true)]
     {
         if !is_new_drawing_template(chosen, assembly) {
-            let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", templates_for(assembly).join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -5021,6 +5292,10 @@ fn prepare_preferences(
     }
     if !accepted::mass_decimals(&new) {
         return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // Before `migrate`, which puts a saved speed out of range back to the default.
+    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
+        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
@@ -5095,6 +5370,22 @@ fn prepare_preferences(
             solidcraft_engine::io::vfs::check(&grant.folder.to_string_lossy()).map_err(|e| format!("`plugin_grants` folder for `{id}`: {e}"))?;
         }
     }
+    // The places' one rule, as `library.places.*` keeps it, when this request changes them (a list
+    // saved before is not judged again here).
+    if p.get("library_places").is_some() || p.get("my_library_folder").is_some() {
+        let my_library = Some(new.my_library_folder.trim()).filter(|folder| !folder.is_empty());
+        solidcraft_engine::io::library::check_places(my_library, &new.library_places).map_err(|e| format!("`library_places`: {e}"))?;
+    }
+    // The same for a library place: a later scan reads it as the app.
+    let new_folders = new.library_places.iter().filter(|row| !app.preferences.library_places.contains(row)).filter_map(|row| row.place.path());
+    let my_library = (new.my_library_folder != app.preferences.my_library_folder && !new.my_library_folder.trim().is_empty())
+        .then_some(new.my_library_folder.as_str());
+    for folder in new_folders.chain(my_library) {
+        if let Some(why) = solidcraft_engine::io::library::place_refusal(folder) {
+            return Err(format!("library place {folder}: {why}"));
+        }
+        solidcraft_engine::io::vfs::check(folder).map_err(|e| format!("library place {folder}: {e}"))?;
+    }
     if new.disabled_plugins.len() > crate::plugins::MAX_DISABLED || new.disabled_plugins.iter().any(|id| !crate::plugins::valid_id(id)) {
         return Err(format!("`disabled_plugins` must be at most {} ids of lowercase letters, digits and hyphens", crate::plugins::MAX_DISABLED));
     }
@@ -5139,9 +5430,6 @@ fn prepare_preferences(
     if !once(&new.hidden_toolbar_tabs, &allowed) {
         return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
     }
-    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
-        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
-    }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());
     }
@@ -5161,7 +5449,7 @@ fn prepare_preferences(
         return Err("`drawing_sheets_visibility` must be multiple, always, off or legacy".into());
     }
     if !accepted::drawing_calibration(&new) || crate::drawing_sheet_page::SheetColour::parse(&new.drawing_sheet_colour).is_none() {
-        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, theme, blueprint or prussian_blue".into());
+        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, theme, blueprint or prussian_blue".into());
     }
     if !accepted::drawing_panel_width(&new)
         || !["top", "bottom", "under_browser"].contains(&new.drawing_sheet_dock.as_str())
@@ -5980,6 +6268,25 @@ mod tests {
     }
 
     #[test]
+    fn one_saved_list_entry_this_version_cannot_read_keeps_the_others() {
+        use serde_json::json;
+        let agent = |id: &str, kind: &str| json!({"id": id, "name": id, "kind": kind});
+        let theme = |id: &str, base: &str| json!({"id": id, "name": id, "base": base, "colors": {}});
+        let read = super::lenient(&json!({
+            "agents": [agent("first", "api"), agent("newer", "a_later_kind"), agent("last", "acp")],
+            "custom_themes": [theme("mine", "dark"), theme("newer", "a_later_base"), 7],
+            "network_hosts": ["files.example", 7],
+            "agent_always_allow": {"first": ["x"], "newer": 7},
+        }));
+        assert_eq!(read.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(read.custom_themes.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(read.network_hosts, ["files.example"]);
+        assert_eq!(read.agent_always_allow.keys().collect::<Vec<_>>(), ["first"]);
+        // A list that is no list at all still reads as the default.
+        assert!(super::lenient(&json!({"agents": {"first": agent("first", "api")}})).agents.is_empty());
+    }
+
+    #[test]
     fn navigation_bar_control_reads_writes_validates_and_restores() {
         use crate::navigation_bar::NavigationBar;
         use serde_json::json;
@@ -6046,8 +6353,8 @@ mod tests {
             json!({"open":"Interface/Navigation bar", "navigation_bar":{"slots":["fit","visual_style","selection_mode","display","spin"]}}),
         );
         navbar_click(&mut h, "prefs:navbar:slot:selection_mode");
-        navbar_click(&mut h, "prefs:navbar:shows:1");
-        assert_eq!(h.app.preferences.navigation_bar.menu_display("selection_mode"), MenuDisplay::IconOnly);
+        navbar_click(&mut h, "prefs:navbar:shows:0");
+        assert_eq!(h.app.preferences.navigation_bar.menu_display("selection_mode"), MenuDisplay::IconAndValue);
         navbar_click(&mut h, "prefs:navbar:anchor:0");
         assert_eq!(h.app.preferences.navigation_bar.position, Position::Left);
         assert_eq!(h.app.preferences.navigation_bar.edge, crate::ui_kit::NavigationEdge::Top);
@@ -8359,6 +8666,7 @@ mod tests {
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
+            ("sketch_state_marks", json!(true), PAGE_SKETCH),
             ("sketch_mirror_auto_line", json!(false), PAGE_SKETCH),
             ("sketch_tracking_guides", json!(false), PAGE_SKETCH),
             ("sketch_tracking_points", json!(false), PAGE_SKETCH),
@@ -8811,6 +9119,77 @@ mod tests {
         other.load_prefs(&saved);
         assert_eq!(serde_json::to_value(&other.preferences.personal_sheet_rules).unwrap(), expected);
         assert!(other.session.doc.sheet.rules.is_empty(), "a personal rule is not a rule of the design");
+    }
+
+    /// The library places are saved and read back, survive every page reset, and keep the rows
+    /// that read when one doesn't; a list over the cap is cut on load.
+    #[test]
+    fn library_places_survive_a_save_page_resets_and_a_row_that_does_not_read() {
+        use serde_json::json;
+        // Whole paths on every platform: a place needs one, and "/x" is not one on Windows.
+        let root = std::env::temp_dir();
+        let place = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let row = |i: usize| json!({"place": {"kind": "folder", "path": place(&format!("libraries-{i}"))}, "read_only": i.is_multiple_of(2)});
+        let p = super::lenient(&json!({"length_decimals": 4, "library_places": [row(0), {"place": {"kind": "shelf", "path": "/x"}}, null, row(1)]}));
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(serde_json::to_value(&p.library_places).unwrap(), json!([row(0), row(1)]), "the row from a newer version is dropped alone");
+        let many: Vec<_> = (0..100).map(row).collect();
+        assert_eq!(super::lenient(&json!({"library_places": many})).library_places.len(), solidcraft_engine::io::library::MAX_PLACES);
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_places": [row(0)], "my_library_folder": place("my-libraries")})).unwrap();
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let saved = app.prefs();
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&saved);
+        assert_eq!(serde_json::to_value(&other.preferences.library_places).unwrap(), json!([row(0)]));
+        assert_eq!(other.preferences.my_library_folder, place("my-libraries"));
+    }
+
+    /// `ui.prefs` keeps the places' one rule: a row that doesn't read, a list over the cap, a folder
+    /// listed twice or as My Library, or the built-in library is refused with its reason, never left
+    /// out or cut without a word. A built-in row saved before is left out on load, and never stops a
+    /// request that doesn't change the places.
+    #[test]
+    fn ui_prefs_refuses_the_place_lists_the_place_commands_refuse() {
+        use serde_json::json;
+        let root = std::env::temp_dir();
+        let place = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let row = |name: &str| json!({"place": {"kind": "folder", "path": place(name)}, "read_only": false});
+        let built_in = json!({"place": {"kind": "built_in"}, "read_only": true});
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_places": [row("a")], "my_library_folder": place("mine")})).unwrap();
+        let many: Vec<_> = (0..=solidcraft_engine::io::library::MAX_PLACES).map(|i| row(&format!("many-{i}"))).collect();
+        for (places, why) in [
+            (json!([row("b"), {"place": {"kind": "shelf", "path": place("x")}}]), "library_places[1]"),
+            (json!(many), "at most"),
+            (json!([row("b"), row("b")]), "listed already"),
+            (json!([row("mine")]), "listed already"),
+            (json!([built_in.clone()]), "always listed"),
+        ] {
+            let err = super::set(&mut app, &json!({"library_places": places})).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert!(super::set(&mut app, &json!({"my_library_folder": place("a")})).unwrap_err().contains("listed already"));
+        assert_eq!(serde_json::to_value(&app.preferences.library_places).unwrap(), json!([row("a")]), "nothing changed");
+
+        let saved = super::lenient(&json!({"library_places": [built_in, row("a")]}));
+        assert_eq!(serde_json::to_value(&saved.library_places).unwrap(), json!([row("a")]), "the built-in row is left out on load");
+        let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
+        app.preferences.library_places.push(built_in_row);
+        super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// My Library is the `libraries` folder in SolidCraft's data folder, or none without one.
+    #[test]
+    fn my_library_is_in_the_data_folder() {
+        let folder = super::Prefs::default().my_library_folder;
+        match solidcraft_engine::recovery::data_dir() {
+            Some(data) => assert_eq!(std::path::Path::new(&folder), data.join("libraries")),
+            None => assert!(folder.is_empty(), "{folder}"),
+        }
     }
 
     /// The interface font (#1290): a font that can be read, or empty for the built-in one; saved
@@ -11863,6 +12242,117 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A card Windows reports twice (once more for a virtual monitor's driver) is one choice: the
+    /// card is saved by its name. The list shows it once, and the next card below it (#32060).
+    #[test]
+    fn graphics_card_picker_lists_a_card_reported_twice_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        // The second report of the card is told apart only by its description: the name decides.
+        let card = ("Discrete card".to_string(), "Discrete card (DiscreteGpu, Dx12)".to_string());
+        let again = ("Discrete card".to_string(), "Discrete card (VirtualGpu, Dx12)".to_string());
+        let software = ("Basic Render Driver".to_string(), "Basic Render Driver (Cpu, Dx12)".to_string());
+        h.app.services.graphics_adapters = vec![card, again, software];
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:0").is_some(), "the card is listed");
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:2").is_none(), "the card is listed once");
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:1"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Basic Render Driver", "the second entry is the next card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:0"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Discrete card");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card has another name under each graphics API (OpenGL adds `/PCIe/SSE2`): one chosen
+    /// under OpenGL is still the chosen card under Direct3D 12, without the "unavailable" or
+    /// "not used" notice. A card that is really gone still reads Automatic, with the notice.
+    #[test]
+    fn graphics_card_chosen_under_another_api_stays_chosen() {
+        let dx12 = vec![
+            ("Intel(R) UHD Graphics 630".to_string(), "Intel(R) UHD Graphics 630 (IntegratedGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "nvidia geforce rtx 3080"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3090/PCIe/SSE2"), None);
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce"), None, "a part of the name is not the card");
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, ""), None);
+        let gl = vec![("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string())];
+        assert_eq!(super::graphics::saved_graphics_card(&gl, "NVIDIA GeForce RTX 3080"), Some(0));
+        // Both names listed: the whole name in another case wins over the same card's other name,
+        // as start-up's choice does, so the list shows the card the window gets.
+        let both = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&both, "nvidia geforce rtx 3080/pcie/sse2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&both, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = dx12;
+        h.app.viewport.adapter = "Dx12 · NVIDIA GeForce RTX 3080".into();
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)"), "the card is shown as chosen: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("is unavailable") || t.contains("was not used")), "no notice: {texts:?}");
+
+        h.app.preferences.graphics_adapter = "Removed GPU".into();
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "Automatic"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("The saved graphics card is unavailable")), "{texts:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card chosen in Preferences applies at the next start: until then the window still runs
+    /// on the card it started with, and the page does not say the choice "was not used" (it was
+    /// not tried yet). A card saved at start that the window did not get still says so (#8341),
+    /// and so does choosing that card again. A host that does not say which card the window
+    /// started with keeps the old comparison with the saved choice.
+    #[test]
+    fn graphics_card_chosen_since_start_is_not_called_unused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-since-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · Microsoft Basic Render Driver".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let unused = |h: &mut crate::scenario::Harness| painted_texts(h).iter().any(|t| t.contains("was not used"));
+
+        // Started on WARP as chosen, then the RTX chosen: it applies at the next start.
+        h.app.services.graphics_adapter_at_start = Some("Microsoft Basic Render Driver".into());
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080".into();
+        assert!(!unused(&mut h), "a card chosen since start is not called unused");
+        // Started on Automatic, then the RTX chosen: the same.
+        h.app.services.graphics_adapter_at_start = Some(String::new());
+        assert!(!unused(&mut h));
+
+        // The RTX was saved at start, yet the window runs on WARP: not used (#8341), also when
+        // chosen again under another API's name.
+        h.app.services.graphics_adapter_at_start = Some("NVIDIA GeForce RTX 3080".into());
+        assert!(unused(&mut h), "the card saved at start was not used");
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        assert!(unused(&mut h));
+        // A host that does not say: the saved choice is compared, as before.
+        h.app.services.graphics_adapter_at_start = None;
+        assert!(unused(&mut h));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));
@@ -12796,7 +13286,8 @@ mod tests {
     fn origin_visibility_keeps_the_old_on_off_values() {
         crate::i18n::install();
         use OriginDisplay::{Automatic, Hidden, Shown};
-        assert_eq!(Prefs::default().hide_origin, Shown);
+        assert_eq!(Prefs::default().hide_origin, Automatic, "the default");
+        assert_eq!(lenient(&json!({"zoom_reverse":true})).hide_origin, Automatic, "never saved");
         for (saved, choice, written) in [
             (json!(false), Shown, json!(false)),
             (json!(true), Hidden, json!(true)),
@@ -12810,12 +13301,12 @@ mod tests {
         }
         for unknown in [json!("sometimes"), json!(1), json!(null), json!([true]), json!({"hidden":true})] {
             let read = lenient(&json!({"hide_origin":unknown, "zoom_reverse":true}));
-            assert_eq!((read.hide_origin, read.zoom_reverse), (Shown, true), "{unknown}");
+            assert_eq!((read.hide_origin, read.zoom_reverse), (Automatic, true), "{unknown}");
         }
 
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        for (key, choice) in [("hidden", Hidden), ("shown", Shown), ("automatic", Automatic)] {
+        for (key, choice) in [("hidden", Hidden), ("automatic", Automatic), ("shown", Shown)] {
             h.call("ui.prefs", json!({"open":"Design"}));
             let handle = format!("prefs:hide_origin:{key}");
             super::reveal_preference(&mut h, &handle);
@@ -12825,19 +13316,19 @@ mod tests {
         }
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.hide_origin, Automatic, "the choice is saved");
+        assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
         assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
         assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic, "Cancel takes it back");
+        assert_eq!(h.app.preferences.hide_origin, Shown, "Cancel takes it back");
         h.call("ui.prefs", json!({"open":"Design"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(h.app.preferences.hide_origin, Shown, "Restore Defaults");
+        assert_eq!(h.app.preferences.hide_origin, Automatic, "Restore Defaults");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic);
+        assert_eq!(h.app.preferences.hide_origin, Shown);
     }
 
     /// The snap-suppress choice and Direct interaction read in the user's language: the classic
@@ -14916,6 +15407,36 @@ mod tests {
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
     }
 
+    /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
+    /// speed does, so a view change never takes minutes.
+    #[test]
+    fn a_saved_look_at_speed_out_of_range_reads_as_the_default() {
+        for bad in [0.001, 0.1, 40.0] {
+            assert_eq!(lenient(&json!({"look_at_speed": bad})).look_at_speed, 1.0, "{bad}");
+        }
+        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).look_at_speed, 2.5, "a value in range is kept");
+        // `ui.prefs` still refuses one out of range, and keeps the value it had.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"look_at_speed": 2.5})).unwrap();
+        for bad in [0.1, 40.0] {
+            assert!(set(&mut app, &json!({"look_at_speed": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.look_at_speed, 2.5, "a refused value changes nothing");
+    }
+
+    /// The Rounded Arcball's speed takes only 0.25…4 through `ui.prefs`, as the wheel zoom speed
+    /// does: a value out of range is refused and changes nothing.
+    #[test]
+    fn arcball_sensitivity_out_of_range_is_refused() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"arcball_sensitivity": 3.0})).unwrap();
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0);
+        for bad in [0.1, 4.5, -1.0, 100.0] {
+            assert!(set(&mut app, &json!({"arcball_sensitivity": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0, "a refused value changes nothing");
+    }
+
     #[test]
     fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
         // A fresh profile, and a file with no texture.
@@ -14941,10 +15462,38 @@ mod tests {
     }
 
     #[test]
+    fn double_esc_finishing_a_sketch_is_off_once_for_older_preferences() {
+        assert!(!Prefs::default().escape_twice_finishes_sketch);
+        assert!(!lenient(&json!({})).escape_twice_finishes_sketch);
+        // Saved while it was on by default: every such file says `true`, chosen or not, so it
+        // reads as off once, on the strict read and on the one that drops a value it doesn't understand.
+        assert!(!lenient(&json!({"escape_twice_finishes_sketch": true})).escape_twice_finishes_sketch);
+        assert!(!lenient(&json!({"escape_twice_finishes_sketch": true, "msaa": "lots"})).escape_twice_finishes_sketch);
+        let read = lenient(&json!({"escape_twice_finishes_sketch": true}));
+        assert!(read.escape_twice_migrated, "the migration is recorded");
+        // Runs once: turned back on since, it stays on across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"escape_twice_finishes_sketch": true})).unwrap();
+        assert!(app.preferences.escape_twice_finishes_sketch);
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(restored.preferences.escape_twice_finishes_sketch, "on, chosen after the migration, stays on");
+        assert!(lenient(&json!({"escape_twice_finishes_sketch": true, "escape_twice_migrated": true, "msaa": "lots"})).escape_twice_finishes_sketch);
+    }
+
+    #[test]
     fn the_agent_chat_limit_is_off_unless_chosen() {
         assert_eq!(Prefs::default().agent_chat_turn_limit, 0);
         assert_eq!(migrate(lenient(&json!({"agent_chat_turn_limit": 24}))).agent_chat_turn_limit, 0, "the old default reads as no limit");
         assert_eq!(lenient(&json!({"agent_chat_turn_limit": 10})).agent_chat_turn_limit, 10);
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "msaa": "lots"})).agent_chat_turn_limit, 0);
+        // 24 is what "Limited" starts at: chosen now, it is still there after a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"agent_chat_turn_limit": crate::agent_chat::gate::SEEDED_TURN_LIMIT})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.agent_chat_turn_limit, 24, "a chosen limit stays on");
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "agent_chat_turn_limit_migrated": true, "msaa": "lots"})).agent_chat_turn_limit, 24);
     }
 
     #[test]
@@ -15664,6 +16213,7 @@ mod graphics_preset_tests {
 #[cfg(test)]
 mod perspective_fov_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
 
     fn press(h: &mut crate::scenario::Harness, at: egui::Pos2, pressed: bool) {
@@ -15822,7 +16372,7 @@ mod perspective_fov_tests {
         h.app.cam_anim = Some(solidcraft_viewport::CameraAnim::new(h.app.cam, to, h.app.now));
         let from = h.app.cam;
         set(&mut h.app, &json!({"perspective_fov": 1.0})).unwrap();
-        let k = (0.6f64 * 0.5).tan() / 0.5f64.tan();
+        let k = (0.6f64 * 0.5).det_tan() / 0.5f64.det_tan();
         let anim = h.app.cam_anim.as_ref().expect("still animating");
         assert!((anim.to.distance - 300.0 * k).abs() < 1e-9 && (anim.from.distance - from.distance * k).abs() < 1e-9, "{:?}", (anim.from, anim.to));
     }
@@ -17063,5 +17613,24 @@ mod job_picker_label_tests {
         open_at(&mut h.app, PAGE_MOUSE3D);
         h.frames(10);
         assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
+    }
+}
+
+#[cfg(test)]
+mod plane_facing_tests {
+    use super::*;
+
+    #[test]
+    fn top_front_right_follow_the_way_the_views_face_the_planes() {
+        crate::i18n::install();
+        let names = OriginPlaneNames::TopFrontRight;
+        let z_up = solidcraft_viewport::Camera::default();
+        assert_eq!(names.facing(&z_up), names, "Z up: the engine's names");
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| names.facing(&z_up).label(p)), ["Top", "Front", "Right"]);
+        let y_up = solidcraft_viewport::Camera { up: solidcraft_viewport::UpAxis::Y, ..Default::default() };
+        let shown = names.facing(&y_up);
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| shown.label(p)), ["Front", "Top", "Right"], "Y up: Front is XY, Top is XZ");
+        assert_eq!(shown.label("Plane1"), "Plane1", "construction planes keep their own names");
+        assert_eq!(OriginPlaneNames::Xyz.facing(&y_up), OriginPlaneNames::Xyz, "XY, XZ and YZ stay");
     }
 }

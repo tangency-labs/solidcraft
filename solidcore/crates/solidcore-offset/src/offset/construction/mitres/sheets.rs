@@ -43,7 +43,9 @@ use solidcore_kernel::offset::construction::sheets::{
     certify_regular, classify_radius, least_wall, Regularity, SheetClass,
 };
 use solidcore_kernel::surface::cone::p1::Cone;
+use solidcore_kernel::surface::implicit::AnalyticSupport;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use solidcore_kernel::surface::side::BoxSide;
 use solidcore_kernel::surface::sphere::Sphere;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::torus::Torus;
@@ -208,7 +210,7 @@ fn face_displacements(
 /// the exact offset surface when it is not `Spine`.
 ///
 /// `signed_surf_d` is the signed displacement along the surface's own natural normal.
-fn offset_analytic_surface(
+pub(crate) fn offset_analytic_surface(
     k: &Kernel,
     surface: &Surface,
     signed_surf_d: f64,
@@ -585,6 +587,49 @@ fn unmoved_face_reach(
     Ok(max_reach)
 }
 
+/// Extends an exact analytic surface (`Plane`, `Cone`, `Sphere`, `Torus`) along each valid
+/// domain side via [`Surface::continued`] so it keeps its exact analytic kind (`SurfaceKind`),
+/// rather than demoting into a bounded B-spline via `extended_sides_keeping_parameters`.
+fn extend_analytic_surface(k: &Kernel, base: &Surface, reach_dist: f64) -> Result<Surface> {
+    if !(reach_dist.is_finite() && reach_dist > 0.0) {
+        return Ok(base.clone());
+    }
+    if AnalyticSupport::check(k, base).is_err() {
+        return match reach::extended_by_margin(k, base, reach_dist) {
+            Ok(ext) => Ok(ext),
+            Err(SolidError::ExtendRefused { .. }) => Ok(base.clone()),
+            Err(e) => Err(e),
+        };
+    }
+
+    let mut current = base.clone();
+    for side in BoxSide::ALL {
+        k.check_cancelled(OP)?;
+        let dom = current.natural_uv_domain_with_nurb(k)?;
+        match current.continued(k, &dom, side, reach_dist) {
+            Ok(grown) => current = grown,
+            Err(SolidError::ExtendRefused {
+                distance: Some(room),
+                ..
+            }) if room.is_finite() && room > 1e-9 => {
+                if let Ok(grown) = current.continued(k, &dom, side, room) {
+                    current = grown;
+                }
+            }
+            Err(SolidError::ExtendRefused { .. } | SolidError::InvalidInput { .. }) => {}
+            Err(SolidError::Unsupported { .. }) => {
+                return match reach::extended_by_margin(k, base, reach_dist) {
+                    Ok(ext) => Ok(ext),
+                    Err(SolidError::ExtendRefused { .. }) => Ok(base.clone()),
+                    Err(e) => Err(e),
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(current)
+}
+
 /// Builds all Stage S1 offset sheets for `brep` under `spec`.
 ///
 /// Exact analytics stay exact (`tolerance == 0.0`) and are classified into `Regular`,
@@ -678,15 +723,7 @@ pub fn build_offset_sheets(
                 plan.spine_faces.insert((face, side));
                 continue;
             };
-            let extended = if reach_dist > 0.0 {
-                match reach::extended_by_margin(k, &base, reach_dist) {
-                    Ok(ext) => ext,
-                    Err(SolidError::ExtendRefused { .. }) => base.clone(),
-                    Err(e) => return Err(e),
-                }
-            } else {
-                base.clone()
-            };
+            let extended = extend_analytic_surface(k, &base, reach_dist)?;
             (base, extended, class, 0.0)
         } else {
             let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;

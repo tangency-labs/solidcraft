@@ -4,6 +4,7 @@
 //! parameter can be referenced by name from any expression; the dependency graph and cycles
 //! come from the expression references.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "params_import_order.rs"]
@@ -81,6 +82,18 @@ impl FeatureKind {
         let mut v = Vec::new();
         self.walk_exprs_mut(&mut |(_, e, _, role)| {
             if role == ExprRole::Placement {
+                v.push(e);
+            }
+        });
+        v
+    }
+
+    /// The coordinates among [`FeatureKind::placement_exprs_mut`] that are lengths, without the
+    /// direction components, which have no unit.
+    pub fn placement_lengths_mut(&mut self) -> Vec<&mut Expr> {
+        let mut v = Vec::new();
+        self.walk_exprs_mut(&mut |(_, e, kind, role)| {
+            if role == ExprRole::Placement && kind == Kind::Length {
                 v.push(e);
             }
         });
@@ -396,6 +409,65 @@ impl Document {
         (param_errors, first_error)
     }
 
+    /// Whether [`Self::driven_timeline_violations`] gives the parameter `name` an error: a
+    /// feature input of that name reads a driven dimension of its own feature or of a later one,
+    /// or a sketch dimension of that name one of a later sketch, directly or through other
+    /// parameters. The same rule, walked from `name` alone. `index` is
+    /// [`Self::param_def_index`].
+    fn reads_driven_out_of_order(&self, name: &str, index: &std::collections::HashMap<&str, DefAt<'_>>) -> bool {
+        let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, f) in self.features.iter().enumerate() {
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                for (_, driven, _, _) in sketch.driven_dimensions() {
+                    driven_owner.entry(driven).or_insert(i);
+                }
+            }
+        }
+        if driven_owner.is_empty() {
+            return false;
+        }
+        // The latest feature owning a driven dimension that `start` reads, however far.
+        let latest = |start: Vec<String>| -> Option<usize> {
+            let mut seen = BTreeSet::new();
+            let mut pending = start;
+            let mut found = None;
+            while let Some(cur) = pending.pop() {
+                if !seen.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(&owner) = driven_owner.get(cur.as_str()) {
+                    found = found.max(Some(owner));
+                }
+                if let Some(at) = index.get(cur.as_str()) {
+                    pending.extend(expr::references(at.expr()));
+                }
+            }
+            found
+        };
+        let mut own_latest = None;
+        for (feat_idx, f) in self.features.iter().enumerate() {
+            if f.param_names.iter().any(|n| n == name) {
+                for (k, (_, e, _)) in f.kind.inputs().into_iter().enumerate() {
+                    if f.param_names.get(k).is_some_and(|n| n == name) && latest(expr::references(&e)).is_some_and(|owner| owner >= feat_idx) {
+                        return true;
+                    }
+                }
+            }
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                let named = |p: &Option<String>| p.as_deref() == Some(name);
+                let planar = sketch.constraints.iter().filter(|c| named(&c.param)).map(|_| true);
+                let wire = sketch.wire_constraints.iter().filter(|c| named(&c.param)).map(|_| false);
+                for own in planar.chain(wire) {
+                    let owner = *own_latest.get_or_insert_with(|| latest(vec![name.to_string()]));
+                    if owner.is_some_and(|owner| owner > feat_idx || (!own && owner == feat_idx)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn name_taken(&self, n: &str) -> bool {
         self.param(n).is_some()
             || self.text_param(n).is_some()
@@ -440,8 +512,13 @@ impl Document {
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let driven: Vec<&str> = self
-            .features
+        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
+    }
+
+    /// The names of the sketches' named driven dimensions (read-only parameters).
+    fn driven_names(&self) -> impl Iterator<Item = &str> {
+        self.features
             .iter()
             .filter_map(|f| match &f.kind {
                 FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
@@ -449,9 +526,6 @@ impl Document {
             })
             .flatten()
             .map(String::as_str)
-            .collect();
-        let taken = numbers_after("d", self.taken_names().chain(driven));
-        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -460,8 +534,9 @@ impl Document {
         let n = self.features.get(idx).map(|f| f.kind.inputs().len()).unwrap_or(0);
         let missing = self.features.get(idx).is_some_and(|f| (0..n).any(|k| f.param_names.get(k).is_none_or(|x| x.is_empty())));
         if missing {
-            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name.
-            let taken = numbers_after("d", self.taken_names());
+            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name,
+            // nor a named driven dimension's, as `free_d_names` and the file reader leave those out too.
+            let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
             let mut next = 1u64;
             if let Some(f) = self.features.get_mut(idx) {
                 if f.param_names.len() < n {
@@ -572,6 +647,25 @@ impl Document {
         }
     }
 
+    /// A sheet metal or plastic rule's expression `e` read as a feature reads its own (#9015): a
+    /// bare number beside a parameter or the rule's `Thickness` is in the rule's `units` (the
+    /// design's when it was typed; mm when empty), so `w - 0.15` typed in an inch design is
+    /// 0.15 in less than `w`. A bare number on its own keeps its saved reading.
+    pub(crate) fn rule_expr(units: &str, e: &str, lookup: &dyn Fn(&str) -> Result<Value>, kind: Kind) -> Result<f64> {
+        let scale = doc_len(units.trim());
+        if kind == Kind::Length && scale != 1.0 && !expr::is_literal(e) {
+            let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+            return expr::eval_with_defaults(e, lookup, defaults)?.to_kind_in(kind, defaults);
+        }
+        expr::eval_with(e, lookup)?.to_kind(kind)
+    }
+
+    /// The `units` a sheet metal or plastic rule typed in this design reads its bare numbers in:
+    /// the design's length unit, kept empty for mm (as a rule saved before reads them).
+    pub fn rule_units(&self) -> String {
+        if doc_len(self.units.trim()) == 1.0 { String::new() } else { self.units.trim().to_string() }
+    }
+
     /// A measured length (mm) written as a value in the design's units, with its unit: `1 in`
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
@@ -591,11 +685,11 @@ impl Document {
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
             _ => {
-                let scale = 10f64.powi(places);
+                let scale = 10f64.det_powi(places);
                 return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
             }
         };
-        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
+        let decimals = (f64::from(places) + per_unit.det_log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
@@ -747,6 +841,14 @@ impl Document {
         // The names each text parameter built from parameters reads (#26038).
         let text_refs: BTreeMap<String, Vec<String>> =
             self.text_params.iter().filter(|p| p.built).map(|p| (p.name.clone(), crate::text_params::references(&p.text))).collect();
+        // Who reads each built text parameter, in one pass over those references: asking per text
+        // parameter which texts read it walked every reference once per text parameter (#29895).
+        let mut built_readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (n, reads) in &text_refs {
+            for x in reads {
+                built_readers.entry(x.as_str()).or_default().push(n.as_str());
+            }
+        }
         let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
         {
             let all = self.all_param_exprs();
@@ -866,19 +968,25 @@ impl Document {
                 });
             }
         }
+        // One index of the text parameters for the whole listing: reading each built text's words
+        // looks up every name it reads, and a scan of the text list per name made many text
+        // parameters quadratic to list (#29895).
+        let text_lookup = crate::text_params::TextLookup::new(&self.text_params);
         for p in &self.text_params {
             // A text built from parameters shows what it comes to now, or why it can't. A plain text
             // shows its own text: looking it up by name would show another row's when two share a name.
             let (text, error) = if !p.built {
                 (p.text.clone(), None)
             } else {
-                match self.text_value(&p.name, &vals) {
+                match self.text_value_indexed(&text_lookup, &p.name, &vals) {
                     Ok(text) => (text, None),
                     Err(e) => (p.text.clone(), Some(e.to_string())),
                 }
             };
             let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
-            readers.extend(text_refs.iter().filter(|(_, r)| r.contains(&p.name)).map(|(n, _)| n.clone()));
+            if let Some(readers_of_it) = built_readers.get(p.name.as_str()) {
+                readers.extend(readers_of_it.iter().map(|&n| n.to_string()));
+            }
             rows.push(ParamRow {
                 name: p.name.clone(),
                 expression: p.text.clone(),
@@ -1037,9 +1145,14 @@ impl Document {
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
         let names = rows.iter().map(|(name, ..)| name.clone()).collect();
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
+        }
+        // A text built from parameters must come to a text, as `parameters.add` asks of it: one
+        // that reads an unknown name, or texts built from each other in a circle, are refused.
+        if let Some((n, e)) = rows.iter().find_map(|(n, ..)| next.text_param(n).and_then(|_| next.text_value(n, &vals).err()).map(|e| (n, e))) {
+            return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
         *self = next;
@@ -1245,6 +1358,34 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, old: &str
     n
 }
 
+/// Where the definition of a parameter is: a stored parameter, or a named feature input with
+/// its expression and kind.
+enum DefAt<'a> {
+    Stored(&'a crate::Param),
+    Input(&'a Expr, Kind),
+}
+
+impl DefAt<'_> {
+    fn expr(&self) -> &str {
+        match self {
+            Self::Stored(p) => &p.expr,
+            Self::Input(e, _) => e,
+        }
+    }
+}
+
+/// The definition of the named input `name` as [`Document::param_defs`] lists it. A bare number
+/// stored in an input is mm (the design's units are written in when it is typed); anything else
+/// that comes out unit-less (a unit-less parameter used as a length) is in the design's units,
+/// `design_unit` ([`Document::input_design_unit`]).
+fn input_def(name: &str, e: &Expr, k: Kind, design_unit: Option<&str>) -> ParamDef {
+    let unit = match (k, design_unit) {
+        (Kind::Length, Some(u)) if !expr::is_literal(e) => u.to_string(),
+        _ => k.default_unit().to_string(),
+    };
+    ParamDef { name: name.to_string(), expr: e.to_string(), unit }
+}
+
 /// The parameters the design's sheet metal rules and its plastic rules read. Every sheet metal
 /// or plastic feature reads all the rules of its kind, so they are read once for a whole list of
 /// features ([`Document::feature_reads`]), not again for each feature.
@@ -1259,12 +1400,25 @@ impl Document {
     pub fn param_defs(&self) -> Vec<ParamDef> {
         let mut v: Vec<ParamDef> =
             self.params.iter().map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }).collect();
-        // In a design in mm a length input is in mm whether or not it is a bare number, so its
-        // expression is not read to tell: every command builds this list for every named input.
-        let design_unit = expr::unit_info(self.units.trim())
+        let design_unit = self.input_design_unit();
+        self.walk_named_inputs(&mut |name, e, k| v.push(input_def(name, e, k, design_unit)));
+        v
+    }
+
+    /// The unit of a named length input that is not a bare number: the design's length unit when
+    /// it is not mm. In a design in mm a length input is in mm whether or not it is a bare number,
+    /// so its expression is not read to tell: every command builds the definitions of every named
+    /// input.
+    fn input_design_unit(&self) -> Option<&str> {
+        expr::unit_info(self.units.trim())
             .is_some_and(|(k, _)| k == Kind::Length)
             .then(|| self.units.trim())
-            .filter(|u| *u != Kind::Length.default_unit());
+            .filter(|u| *u != Kind::Length.default_unit())
+    }
+
+    /// Each named feature input, in the order [`Self::param_defs`] lists them: its name,
+    /// expression and kind.
+    fn walk_named_inputs<'a>(&'a self, visit: &mut dyn FnMut(&'a str, &'a Expr, Kind)) {
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;
@@ -1277,19 +1431,60 @@ impl Document {
                 if let Some(name) = f.param_names.get(slot)
                     && !name.is_empty()
                 {
-                    // A bare number stored in an input is mm (the design's units are written in
-                    // when it is typed); anything else that comes out unit-less (a unit-less
-                    // parameter used as a length) is in the design's units.
-                    let unit = match (k, design_unit) {
-                        (Kind::Length, Some(u)) if !expr::is_literal(e) => u.to_string(),
-                        _ => k.default_unit().to_string(),
-                    };
-                    v.push(ParamDef { name: name.clone(), expr: e.to_string(), unit });
+                    visit(name, e, k);
                 }
                 slot += 1;
             });
         }
-        v
+    }
+
+    /// The definition [`Self::param_defs`] lists last for each name, which is the one an
+    /// evaluation of them all takes.
+    fn param_def_index(&self) -> std::collections::HashMap<&str, DefAt<'_>> {
+        let mut index = std::collections::HashMap::new();
+        for p in &self.params {
+            index.insert(p.name.as_str(), DefAt::Stored(p));
+        }
+        self.walk_named_inputs(&mut |name, e, k| {
+            index.insert(name, DefAt::Input(e, k));
+        });
+        index
+    }
+
+    /// The values [`Self::param_values`] gives the parameters `names`, to the bit, worked out
+    /// from the definitions they read, directly or through other parameters, instead of from
+    /// every parameter of the design. A name without a value there is left out here too.
+    ///
+    /// A parameter's value depends only on what it reads: it has one when nothing it reads,
+    /// however far, has an error, is missing or reads itself again. A parameter of a loop, or one
+    /// that reads a parameter of a loop, has no value in any order of evaluation. The driven
+    /// dimensions and the timeline's refusals are taken as [`Self::param_values`] takes them.
+    pub(crate) fn param_values_of(&self, names: &[&str]) -> BTreeMap<String, Value> {
+        let index = self.param_def_index();
+        let design_unit = self.input_design_unit();
+        let mut defs = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        while let Some(name) = pending.pop() {
+            let Some(at) = index.get(name.as_str()) else { continue };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let def = match at {
+                DefAt::Stored(p) => ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() },
+                DefAt::Input(e, k) => input_def(&name, e, *k, design_unit),
+            };
+            pending.extend(expr::references(&def.expr));
+            defs.push(def);
+        }
+        let driven = self.has_driven_params();
+        let (driven_vals, unavailable) = if driven { self.driven_param_tables(None) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (mut vals, _) = expr::eval_params_uncached_with(&defs, driven_vals, unavailable, doc_len(&self.units));
+        vals.retain(|name, _| names.contains(&name.as_str()));
+        if driven {
+            vals.retain(|name, _| !self.reads_driven_out_of_order(name, &index));
+        }
+        vals
     }
 
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
@@ -1306,6 +1501,19 @@ impl Document {
         if !self.has_driven_params() && live_driven.is_none_or(BTreeMap::is_empty) {
             return expr::eval_params(&self.param_defs(), doc_len(&self.units));
         }
+        let (driven, unavailable) = self.driven_param_tables(live_driven);
+        let (mut vals, mut errs) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len(&self.units));
+        let (timeline_errs, _) = self.driven_timeline_violations();
+        for (name, err) in timeline_errs {
+            vals.remove(&name);
+            errs.insert(name, err);
+        }
+        (vals, errs)
+    }
+
+    /// The driven dimensions [`Self::param_values_with`] reads: the values of the active ones,
+    /// and the error of each one that has none.
+    fn driven_param_tables(&self, live_driven: Option<&BTreeMap<String, Value>>) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         let mut driven = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
         for d in self.driven_params() {
@@ -1345,13 +1553,7 @@ impl Document {
                 },
             }
         }
-        let (mut vals, mut errs) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len(&self.units));
-        let (timeline_errs, _) = self.driven_timeline_violations();
-        for (name, err) in timeline_errs {
-            vals.remove(&name);
-            errs.insert(name, err);
-        }
-        (vals, errs)
+        (driven, unavailable)
     }
 
     /// A parameter's value in its own unit (e.g. 2 for a 50.8 mm parameter in inches).
@@ -1406,8 +1608,15 @@ impl Document {
                 if target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
+                // A text column's cell names parameters only when it is built from them.
+                let text = self.text_param(target).is_some();
+                let references = |value: &String| match text {
+                    true if crate::text_params::is_built(value) => crate::text_params::references(value),
+                    true => Vec::new(),
+                    false => expr::references(value),
+                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| expr::references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -1762,22 +1971,29 @@ impl Document {
         for rule in &mut self.configs.rules {
             rule.rename_parameter(old, new, rename);
         }
-        // A text parameter's cells are texts, not expressions.
+        // A text parameter's cells are texts, not expressions: only one built from parameters
+        // names them, in its own words (`'STRIP-' + number(k, 0)`).
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
         // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            if text {
-                break;
-            }
             let changed: Vec<(usize, String)> = self
                 .configs
                 .columns
                 .iter()
                 .zip(&r.cells)
                 .enumerate()
-                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
-                .filter_map(|(i, (_, cell))| {
-                    let renamed = rename(cell, old, new);
+                .filter_map(|(i, (column, cell))| {
+                    let crate::config::Column::Param(c) = column else { return None };
+                    let renamed = if texts.contains(c) {
+                        if !crate::text_params::is_built(cell) {
+                            return None;
+                        }
+                        crate::text_params::rename_reference(cell, old, new)
+                    } else if text {
+                        return None;
+                    } else {
+                        rename(cell, old, new)
+                    };
                     (renamed != *cell).then_some((i, renamed))
                 })
                 .collect();
@@ -1927,11 +2143,16 @@ impl Document {
     }
 
     /// The parameters a feature reads through expressions it holds itself, not through a named
-    /// input or dimension of its own: a sketch's point coordinates, texts, equations and pattern
-    /// expressions, and the rules a sheet metal or plastic feature is built with. What the rules
-    /// read comes from [`Document::rule_reads`], worked out once for all the features.
+    /// input or dimension of its own: the coordinates that place it (a hole's or a primitive's
+    /// position and axis, a placed plane's origin), a sketch's point coordinates, texts,
+    /// equations and pattern expressions, and the rules a sheet metal or plastic feature is built
+    /// with. What the rules read comes from [`Document::rule_reads`], worked out once for all the
+    /// features.
     fn feature_reads(f: &crate::Feature, rules: &RuleReads) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
+        // Placement coordinates get no parameter name, so no named input reads them for the
+        // feature: a parameter only a hole's position read looked unused.
+        names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
         names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
@@ -2346,11 +2567,17 @@ pub(crate) mod param_rows_tests {
         static PARAM_SEARCHES: Cell<usize> = const { Cell::new(0) };
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
     pub(crate) fn count_param_search() {
         PARAM_SEARCHES.set(PARAM_SEARCHES.get() + 1);
+    }
+
+    /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
+    pub(crate) fn count_text_search() {
+        TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -2755,6 +2982,33 @@ pub(crate) mod param_rows_tests {
         let all: Vec<String> = (0..sketches).map(|i| format!("Feature:S{i}")).collect();
         assert_eq!(texts[0].used_by, all);
         assert!(texts[1..].iter().all(|r| r.used_by.is_empty()));
+    }
+
+    /// Listing a design of many text parameters built from parameters took quadratic time: every
+    /// built text's words looked each name they read up in the text list by a scan, and every row
+    /// walked every built text's references to find its readers (#29895). The rows read through
+    /// one index of the text parameters, so listing them searches the text list not at all.
+    #[test]
+    fn the_listing_searches_the_text_list_no_thing_like_its_number_of_text_parameters() {
+        let texts = 2000;
+        let mut doc = Document::new("many texts");
+        doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
+        TEXT_SEARCHES.set(0);
+        let rows = doc.param_rows();
+        // Reading the words of the 2000 built texts used to search the list once per name per
+        // text, 2000 × 2000 at least; the index makes it none.
+        assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // Every text reads the same words and comes to the same text.
+        let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
+        assert_eq!(built.len(), texts);
+        assert!(built.iter().all(|r| r.text.as_deref() == Some("S5")));
+        // Each text reads `h`, so `h` lists every one of them, in name order.
+        let h = rows.iter().find(|r| r.name == "h").unwrap();
+        assert_eq!(h.used_by.len(), texts);
+        assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
+        assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
     }
 
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`

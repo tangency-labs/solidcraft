@@ -114,6 +114,36 @@ test("a direction keeps its number when it follows a parameter with a unit", asy
   expect(compiler.report.fixed).toContain("hole.direction[0]: 1 (follows flip, a length, in a count field)");
 });
 
+test("a polar pattern's placement moves its axis with its first copy", async () => {
+  const params = defineParams({});
+  const mod = {
+    params,
+    default: () => (
+      <part name="p">
+        <difference>
+          <box size={[40, 40, 5]} />
+          <polarPattern at={[10, 20, 0]} radius={5} count={4}>
+            <hole at={[0, 0, 0]} d={2} />
+          </polarPattern>
+        </difference>
+      </part>
+    ),
+  };
+  const linked = link(mod);
+  const sent: { command: string; params: Record<string, unknown> }[] = [];
+  const session = {
+    run: async (command: string, p: Record<string, unknown>) => {
+      sent.push({ command, params: p });
+      return {};
+    },
+  } as unknown as Session;
+  const compiler = new Compiler(session, params);
+  compiler.paramValues = linked.values;
+  await compiler.document(linked.nodes);
+  expect(sent.find((s) => s.command === "solid.hole")?.params.position).toEqual([15, 20, 0]);
+  expect(sent.find((s) => s.command === "solid.pattern.circular")?.params.axis).toEqual({ origin: [10, 20, 0], dir: [0, 0, 1] });
+});
+
 test("edges are told apart by their ends, midpoint and length", () => {
   expect(shape(e(0, [0, 0, 0], [0, 0, 5], [0, 0, 2.5], 5), 1e-6)).toEqual({ kind: "line", dir: [0, 0, 1] });
   const full = shape(e(1, [10, 0, 0], [10, 0, 0], [-10, 0, 0], 2 * Math.PI * 10), 1e-6);

@@ -1,5 +1,6 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -478,9 +479,75 @@ fn move_copy_shows_the_triad_for_a_picked_3d_line() {
         }
         let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
         let middle = h.at(&json!({"world":[10,5,7.5]})).unwrap();
-        assert!((ball[0] - middle[0]).hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
+        assert!((ball[0] - middle[0]).det_hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
         h.step(&json!({"key":"Escape"})).unwrap();
     }
+}
+
+/// A 3D line's end selected before Move/Copy opens is its Entities, with the triad on it
+/// (#29821): clicked with no tool, and selected as a sketch point with Select 3D Curve Points.
+#[test]
+fn move_copy_takes_a_3d_point_selected_before_it_opens() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Top"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap();
+    let wire = h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].id.clone();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    let end = h.at(&json!({"world":[20,10,15]})).unwrap();
+    h.step(&json!({"click":{"world":[20,10,15]}})).unwrap();
+    assert_eq!(crate::sketch3d::selected(&h.app).map(|(w, i, _)| (w, i)), Some((wire.clone(), 1)), "the click selects the line's end");
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::SketchPoint { id: format!("{wire}@1") }]);
+    h.frames(3);
+    for handle in ["x", "y", "z", "ball"] {
+        assert!(has(&mut h, handle), "the triad shows {handle} for the selected end");
+    }
+    let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
+    assert!((ball[0] - end[0]).det_hypot(ball[1] - end[1]) < 1.0, "the triad sits on the end: {ball:?} {end:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    // The same end as the app's selection, as Select 3D Curve Points picks it.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(!crate::sketch3d::click(&mut h.app, &proj, proj.rect.left_top()), "a click on nothing clears the drawn point");
+    h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sketch}:{wire}:0") }];
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::SketchPoint { id: format!("{wire}@0") }]);
+    h.frames(3);
+    assert!(has(&mut h, "ball"), "the triad shows for the selected start");
+}
+
+/// A drawn 3D point selected in one sketch is not another sketch's point of the same wire id:
+/// editing that other sketch, Move/Copy opens with nothing picked and nothing wears the ring.
+#[test]
+fn a_3d_point_selected_in_one_sketch_is_not_picked_in_another() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.visibility.origin_hidden = Some(true);
+    let mut wires = Vec::new();
+    for name in ["A", "B"] {
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap();
+        wires.push(h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].id.clone());
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    assert_eq!(wires[0], wires[1], "both sketches have a wire of the same id");
+    h.app.run("sketch.edit", json!({"sketch":"A"})).unwrap();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[20,10,15]}})).unwrap();
+    assert!(crate::sketch3d::selected(&h.app).is_some(), "the click selects A's end");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.edit", json!({"sketch":"B"})).unwrap();
+    h.settle();
+    assert!(crate::sketch3d::selected(&h.app).is_none(), "A's end is not B's");
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Move/Copy in B picks nothing");
 }
 
 /// Shared setup: a box whose top-face vertices sit off the active 3D sketch's XY plane.
@@ -757,6 +824,38 @@ fn move_copy_triad_sits_where_the_turned_point_lands() {
     }
     let c = move_triad_centre(&h);
     assert!((c.x + 5.0).abs() < 1e-6 && (c.y - 10.0).abs() < 1e-6, "{c:?}");
+}
+
+/// A click or a drag on the triad's Y arrow gives the canvas box the keyboard for Y: a number
+/// typed straight after moves along Y, not along X, the field that had it before (#31989).
+#[test]
+fn move_copy_triad_arrow_gives_the_box_the_keyboard_for_its_distance() {
+    // A click, a drag, and a press and release in a frame of their own with no frame of the
+    // pointer over the arrow first (input queued while the window is busy).
+    for how in ["click", "drag", "queued click"] {
+        let mut h = flat_move("mm");
+        match how {
+            "drag" => h.step(&json!({"drag":[{"gizmo":"y"},{"gizmo":"y","by":[0,8,0]}]})).unwrap(),
+            "click" => h.step(&json!({"click":{"gizmo":"y"}})).unwrap(),
+            _ => {
+                let [x, y] = h.at(&json!({"gizmo":"y"})).unwrap();
+                let pos = egui::pos2(x as f32, y as f32);
+                let button =
+                    |pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                h.frame_with(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+            }
+        }
+        h.frames(4);
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard after a {how}");
+        h.step(&json!({"text":"15 mm"})).unwrap();
+        h.frames(4);
+        let Some(crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("the sketch move")
+        };
+        let length = |text: &str| crate::length_input::eval(&h.app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
+        assert_eq!(y, "15 mm", "typed after a {how} on the Y arrow");
+        assert!(length(x).is_some_and(|v| v.abs() < 1e-9), "X stays 0 after a {how} on the Y arrow: {x}");
+    }
 }
 
 /// Click `points` in turn, each a world point the 3D tools must take as given, within `tol` (a
@@ -1143,10 +1242,10 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // The pick is put straight into the running tool, so the per-frame stale-pick filter
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
-    // Parallel and Perpendicular keep it.
+    // Parallel and Perpendicular keep it, and Coincident, which holds a 3D point on one (#30208).
     for (cmd, kept) in [
         ("sketch.constraint.tangent", false),
-        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
     ] {
