@@ -154,6 +154,39 @@ fn an_extruded_ring_bore_under_a_curved_cut_keeps_its_depth() {
     assert_eq!(h["through"], false, "the hole stops on the block: {h}");
 }
 
+/// Clearance holes countersunk for ISO 10642 screws, drilled into bores sketched with the plate,
+/// keep the plate's thickness as their depth. The plate is a 60 x 40 sketch extruded 10 mm with
+/// the M6 and M8 clearance circles in it (ISO 273 normal fit: Ø6.6 and Ø9), so each bore puts the
+/// angle in its second NURBS parameter, whose range is its circumference (6.6π = 20.73 and 9π =
+/// 28.27). The countersinks are the heads' dk plus 0.5 mm each side: 13.44 + 1 and 17.92 + 1.
+#[test]
+fn clearance_holes_countersunk_for_iso_10642_in_sketched_bores_keep_the_plates_thickness() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PlateSk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 20], "radius": 3.3}));
+    run(&mut s, "sketch.circle.center", json!({"center": [45, 20], "radius": 4.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Plate", "body_name": "Plate"}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Plate"}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    for (x, d) in [(15.0, 6.6), (45.0, 9.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["diameter"], d) && close(&h["depth"], 10.0) && h["through"] == true, "{h}");
+    }
+
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "clearance": "M6", "head": "ISO 10642", "name": "M6"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "clearance": "M8", "head": "ISO 10642", "name": "M8"}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Plate"}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    for (x, d, cs) in [(15.0, 6.6, 14.44), (45.0, 9.0, 18.92)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["diameter"], d) && close(&h["depth"], 10.0), "the depth is the plate's thickness, not π × Ø: {h}");
+        assert!(close(&h["center"][2], 10.0) && h["through"] == true, "{h}");
+        assert!(close(&h["countersink"]["diameter"], cs) && close(&h["countersink"]["angle_deg"], 90.0), "{h}");
+    }
+}
+
 #[test]
 fn a_mirrored_hole_is_reported_where_it_ends_up() {
     let mut s = crate::session();
