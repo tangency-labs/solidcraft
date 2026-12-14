@@ -1738,7 +1738,11 @@ jobs:
     needs: [changes, checks, clippy]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
-    timeout-minutes: ${{ vars.CI_RUNNER_WINDOWS && 135 || 45 }}
+    # Every run of this job compiles from cold (see the rust-cache step), usually in 23-29 minutes,
+    # but a slow runner once took 35 minutes for the test step alone and the job hit 45 in a merge
+    # batch, which then failed for nothing. Merge batches (batch/* pushes) get 90 minutes; pull
+    # requests keep 45.
+    timeout-minutes: ${{ vars.CI_RUNNER_WINDOWS && 135 || (startsWith(github.ref, 'refs/heads/batch/') && 90 || 45) }}
     outputs:
       # On a pull request, the main commit this build merged onto and the merged tree, so that
       # windows-startup runs its smoke scripts from the tree the exe was built from (as the

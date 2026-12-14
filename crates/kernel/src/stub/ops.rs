@@ -350,6 +350,15 @@ pub fn split_faces_where_crossed(_body: &Body, _faces: &[usize], _tool: &SplitTo
     refused("split faces where crossed")
 }
 
+/// The swept volume of `b` under `motion`: everything it passes through as a slide, a turn or a
+/// screw carries it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres.
 ///

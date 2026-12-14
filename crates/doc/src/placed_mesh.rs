@@ -584,7 +584,7 @@ mod tests {
             ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
-        Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
+        Body::held(Arc::new(HeldBox { record: solid.try_record().unwrap().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
     }
 
     /// A body another kernel holds is drawn and picked as a window draws and picks a body: its

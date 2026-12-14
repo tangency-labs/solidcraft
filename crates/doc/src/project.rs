@@ -6405,7 +6405,7 @@ mod exact_loop_tests {
     fn a_curved_edge_read_as_a_line_off_its_vertex_still_closes_its_face() {
         use solidcraft_kernel::api::record::brep as rec;
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
-        let mut brep = solid.record().clone();
+        let mut brep = solid.try_record().unwrap().clone();
         let point = |r: &rec::Brep, v: u32| {
             let p = r.vertices[v as usize].point;
             Vec3::new(p[0], p[1], p[2])

@@ -50,7 +50,9 @@ use super::certificate::{
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
+use super::form::{gn_form, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
+use super::section::{GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
 use super::series::{Trunc, MAX_S, V3};
 use super::station::{as_b_spline, gn_solve_station, smax, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
@@ -59,6 +61,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
+use std::sync::Arc;
 
 /// The operation this module's failures name.
 pub const OP: &str = "blend::fillet_section::definition_box";
@@ -121,6 +124,13 @@ pub struct GnDefFace<'a> {
     /// Not the fork's (#14284): which of each support's directions continue past its net's
     /// ends for the feet's box, by the support's kind ([`EndContinuation::of`]).
     ends: [EndContinuation; 2],
+    /// Not the fork's (#13644): the jets the feet's series hold across, a G^n section's
+    /// order n (2 to [`GN_MAX_ORDER`], [`section_enclosable`]); 0 for the ball's circle,
+    /// which takes the feet alone.
+    n: usize,
+    /// Not the fork's (#13644): a G^n section's form at its fixed thumbweight
+    /// ([`gn_form`]), `None` for the ball's circle.
+    form: Option<Arc<GnSectionForm>>,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -156,6 +166,44 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
     true
 }
 
+/// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
+/// ball's circle ([`definition_enclosable`]) or a G^n section (order 2 to
+/// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
+/// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
+/// coefficients are finite (a thumbweight far enough below 0 overflows them).
+/// A G^n section's rows are then one rational form in t ([`gn_form`]) over the feet's jets,
+/// `S = sum_ik c_ik(s) G_ik(t) / W(t)`, which `EvaluateDefinition` makes and the
+/// enclosure takes as it is. The equal area thumbweight, resolved at every station
+/// ([`GN_THUMBWEIGHT_EQUAL_AREA`]), makes the form vary along s and is not taken.
+#[must_use]
+pub fn section_enclosable(surface: &Surface) -> bool {
+    let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
+        return false;
+    };
+    let order = d.order() as usize;
+    if order == 1 {
+        return definition_enclosable(surface);
+    }
+    let w = d.def.thumbweight;
+    let fixed = w != GN_THUMBWEIGHT_EQUAL_AREA && w.is_finite() && w < 1.0;
+    if !(2..=GN_MAX_ORDER).contains(&order) || !fixed || d.law().is_some() {
+        return false;
+    }
+    let form = gn_form(order, w);
+    let finite = form
+        .w
+        .iter()
+        .chain(form.g.iter().flatten().flatten())
+        .all(|x| x.is_finite());
+    finite
+        && (0..2).all(|i| {
+            d.support(i).is_some_and(|sup| {
+                sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
+                    && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
+            })
+        })
+}
+
 /// `sm_GnDefFaceOf`: the face `surface`, a blend by its definition, for the certificate.
 ///
 /// # Errors
@@ -164,15 +212,34 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
 /// that is not enclosed (only the ball's circle of one radius between NURBS faces is)");
 /// those of the supports' and the leader's NURBS data.
 pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
-    let def = match surface.kind() {
-        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => d.as_ref(),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
-            ))
-        }
-    };
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
+        )),
+    }
+}
+
+/// Not the fork's (#13644): [`gn_def_face_of`] for the volume enclosure, which also reads a
+/// G^n section of a fixed thumbweight on its definition ([`section_enclosable`]).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a definition [`section_enclosable`] does not take; as
+/// [`gn_def_face_of`] otherwise.
+pub fn gn_section_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if section_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition whose section is not enclosed (the ball's circle of one radius or a G^n section of a fixed thumbweight and constant offsets, between NURBS faces, is)",
+        )),
+    }
+}
+
+/// The face of the definition `def`, which the caller's check took.
+fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
     let (Some(s0), Some(s1)) = (def.support(0), def.support(1)) else {
         return Err(SolidError::blend(
             OP,
@@ -196,6 +263,8 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
     };
     let sup_n = [nurbs_of(s0)?, nurbs_of(s1)?];
     let (a, b, swapped) = def.definition_map();
+    let order = def.order() as usize;
+    let n = if order >= 2 { order } else { 0 };
     Ok(GnDefFace {
         def,
         sup: [s0, s1],
@@ -215,6 +284,8 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
         pieces: Vec::new(),
         failed: Vec::new(),
         ends: [EndContinuation::of(s0), EndContinuation::of(s1)],
+        n,
+        form: (n >= 2).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
     })
 }
 
@@ -401,8 +472,16 @@ fn solve_piece(
 /// coefficients `b`, at every t in `t`.
 #[must_use]
 pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
+    let d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    bern_taylor_ivl_over(&d, t, lj)
+}
+
+/// Not the fork's (#13644): [`bern_taylor_over`] of Bernstein coefficients each known only
+/// within an interval, at every t in `t`.
+#[must_use]
+pub fn bern_taylor_ivl_over(b: &[Ivl], t: Ivl, lj: usize) -> Vec<Ivl> {
     let mut out = vec![Ivl::from(0.0); lj + 1];
-    let mut d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    let mut d = b.to_vec();
     let mut fact = 1.0_f64;
     let mut j_fact = 1.0_f64;
     let mut j = 0;
@@ -594,7 +673,7 @@ fn partials_on(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -641,8 +720,55 @@ fn partials_on(
     // only as smooth as that line (T-4812 kernel review)
     let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
 
-    // the arc from the first rail to the second about the ball's centre, weights 1,
-    // cos(theta / 2), 1 (to total order lk: the rest is not asked for)
+    let sum = match &d.form {
+        Some(form) => form_over(&e, form, d.n, t, lk)?,
+        None => arc_over(&e, t, lk)?,
+    };
+
+    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
+    let mut out = Partials::default();
+    let mut fa = 1.0_f64;
+    for a in 0..=lk {
+        if a > 0 {
+            fa *= a as f64;
+        }
+        let mut fb = 1.0_f64;
+        for b in 0..=(lk - a) {
+            if b > 0 {
+                fb *= b as f64;
+            }
+            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
+            let mut scale = Ivl::from(fa * fb);
+            for _ in 0..i {
+                scale = scale * Ivl::from(d.b[0]);
+            }
+            for _ in 0..j {
+                scale = scale * Ivl::from(d.b[1]);
+            }
+            let [sx, sy, sz] = &sum.a;
+            out.set(
+                a,
+                b,
+                V3 {
+                    x: sx.at(i, j) * scale,
+                    y: sy.at(i, j) * scale,
+                    z: sz.at(i, j) * scale,
+                },
+            );
+        }
+    }
+    Ok((out, crossed, held))
+}
+
+/// The ball's circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
+/// the arc from the first rail to the second about the ball's centre, weights 1,
+/// cos(theta / 2), 1, as `EvaluateDefinition` makes it, in `(sigma, dt)` to total order `lk`
+/// (the rest is not asked for).
+///
+/// # Errors
+///
+/// `SM_ERR` where a radius or the arc's weight is not proved positive.
+fn arc_over(e: &Enclosure, t: Ivl, lk: usize) -> Result<Tv> {
     let one = Ivl::from(1.0);
     let mut rho1 = Tv::zero_with_order(lk, lk, lk);
     let mut rho2 = rho1.clone();
@@ -689,45 +815,44 @@ fn partials_on(
     let [bs0, bs1, bs2] = &basis;
     let wb1 = w.mul(bs1);
     let inv_den = t2_pow(&bs0.add(&wb1).add(bs2), -1.0)?;
-    let sum = rho1
+    Ok(rho1
         .times(bs0)
         .add(&p1.times(&wb1))
         .add(&rho2.times(bs2))
-        .times(&inv_den);
+        .times(&inv_den))
+}
 
-    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
-    let mut out = Partials::default();
-    let mut fa = 1.0_f64;
-    for a in 0..=lk {
-        if a > 0 {
-            fa *= a as f64;
+/// Not the fork's (#13644): a G^n section of the fixed form `form` over `s x t` from the
+/// feet's enclosure `e`, whose series hold the jets `c_ik` to `n` across, as
+/// `EvaluateDefinition` makes it: `sum_ik c_ik(sigma) G_ik(t) / W(t)`, `G_ik` and `W` the
+/// form's rows of jet k of face i and its weights in the Bernstein basis of degree `3n + 1`
+/// over every t of the box ([`bern_taylor_over`]), in `(sigma, dt)` to total order `lk`.
+///
+/// # Errors
+///
+/// `SM_ERR` where the weight `W` is not proved positive over `t`.
+fn form_over(e: &Enclosure, form: &GnSectionForm, n: usize, t: Ivl, lk: usize) -> Result<Tv> {
+    let across = |b: &[f64]| {
+        let mut x = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+        for (j, c) in bern_taylor_over(b, t, lk).into_iter().enumerate() {
+            x.set(0, j, c);
         }
-        let mut fb = 1.0_f64;
-        for b in 0..=(lk - a) {
-            if b > 0 {
-                fb *= b as f64;
+        x
+    };
+    let inv_w = t2_pow(&across(&form.w), -1.0)?;
+    let mut sum = Tv::zero_with_order(lk, lk, lk);
+    for (ff, gf) in e.f.iter().zip(&form.g) {
+        for (kk, gk) in gf.iter().enumerate().take(n + 1) {
+            let mut c = Tv::zero_with_order(lk, lk, lk);
+            for (cq, fq) in c.a.iter_mut().zip(&ff.a) {
+                for i in 0..=lk {
+                    cq.set(i, 0, fq.at(i, kk));
+                }
             }
-            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
-            let mut scale = Ivl::from(fa * fb);
-            for _ in 0..i {
-                scale = scale * Ivl::from(d.b[0]);
-            }
-            for _ in 0..j {
-                scale = scale * Ivl::from(d.b[1]);
-            }
-            let [sx, sy, sz] = &sum.a;
-            out.set(
-                a,
-                b,
-                V3 {
-                    x: sx.at(i, j) * scale,
-                    y: sy.at(i, j) * scale,
-                    z: sz.at(i, j) * scale,
-                },
-            );
+            sum = sum.add(&c.times(&across(gk).mul(&inv_w)));
         }
     }
-    Ok((out, crossed, held))
+    Ok(sum)
 }
 
 /// The net's piece (by its knot span along s) that holds the part `s` of the definition:
@@ -815,7 +940,7 @@ fn reseeded(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -898,6 +1023,7 @@ fn on_the_held_pieces(
         at,
         d.r,
         d.side,
+        d.n,
         lk,
         d.ends,
         [[u0, v0], [u1, v1]],
