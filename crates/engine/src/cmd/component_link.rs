@@ -3015,8 +3015,9 @@ fn evaluate_parsed_design(
     }
     record_failing_feature_warnings(&part, &shown, &mut load_warnings);
     // A failing feature of its own, or of a design it links and reads as it opens (saved without
-    // that design's bodies): the notes of those reads come up with the design's own.
-    let has_failing_features = notes_failing_feature(&load_warnings);
+    // that design's bodies): the notes of those reads come up with the design's own. Without
+    // `allow_failing_features` a design with either is refused, so a default read skips the notes.
+    let has_failing_features = allow_failing && notes_failing_feature(&load_warnings);
     // These bodies were refused during this evaluation, not merely mentioned in historical
     // reader warnings. Keep their reasons with recurring source notes even for an unchanged
     // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
