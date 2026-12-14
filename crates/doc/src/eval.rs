@@ -29284,6 +29284,8 @@ mod form_offset;
 pub(crate) mod frame_member;
 #[path = "eval_loft_shape.rs"]
 pub(crate) mod loft_shape;
+#[path = "eval_net_edit.rs"]
+mod net_edit;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
@@ -31824,6 +31826,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
+        FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
         | FeatureKind::ReplaceFace { .. }

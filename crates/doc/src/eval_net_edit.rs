@@ -1,0 +1,99 @@
+//! Evaluation of the control-net edits: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
+//! `kernel::nets::edit_nets`). The body keeps its name, its faces, edges and their names: only
+//! the surfaces of the picked faces, and the trims of the faces beside them, are made again.
+
+use super::*;
+use crate::{NetContinuity, NetCounts};
+use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit};
+
+/// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
+/// rebuild of it.
+pub(crate) const MAX_REBUILD_TOLERANCE_MM: f64 = 100.0;
+
+/// The highest degree a rebuild asks for along u or v.
+pub(crate) const MAX_REBUILD_DEGREE: u32 = 16;
+
+/// The most control points along u or v a rebuild asks for (spans plus degree).
+pub(crate) const MAX_REBUILD_POINTS: u32 = 4096;
+
+/// Why `degree` and `spans` cannot make a net, or `None` when they can: each degree 1 to
+/// [`MAX_REBUILD_DEGREE`], each span count at least 1, and spans plus degree at most
+/// [`MAX_REBUILD_POINTS`] each way.
+pub(crate) fn net_counts_problem(degree: NetCounts, spans: NetCounts) -> Option<&'static str> {
+    let ok_degree = |d: u32| (1..=MAX_REBUILD_DEGREE).contains(&d);
+    if !ok_degree(degree.u) || !ok_degree(degree.v) {
+        return Some("each degree must be 1 to 16");
+    }
+    if spans.u < 1 || spans.v < 1 {
+        return Some("each span count must be at least 1");
+    }
+    let fits = |s: u32, d: u32| s.checked_add(d).is_some_and(|n| n <= MAX_REBUILD_POINTS);
+    if !fits(spans.u, degree.u) || !fits(spans.v, degree.v) {
+        return Some("spans plus degree must be at most 4096 each way");
+    }
+    None
+}
+
+/// The kernel's continuity for the design's.
+pub(crate) fn kernel_continuity(c: NetContinuity) -> Continuity {
+    match c {
+        NetContinuity::Keep => Continuity::Keep,
+        NetContinuity::G0 => Continuity::G0,
+    }
+}
+
+/// The edits a rebuild asks of the kernel: one per face, each to `degree` and `spans`.
+pub(crate) fn rebuild_edits(faces: &[usize], degree: NetCounts, spans: NetCounts) -> Vec<FaceEdit> {
+    faces
+        .iter()
+        .map(|&face| FaceEdit {
+            face,
+            edit: NetEdit::Rebuild { degree: [degree.u as usize, degree.v as usize], spans: [spans.u as usize, spans.v as usize] },
+        })
+        .collect()
+}
+
+/// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
+pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
+        return Err(DocError::Invalid("Rebuild Surface: not a rebuild".into()));
+    };
+    let tol = val(vals, tolerance, Kind::Length)?;
+    if !(tol.is_finite() && tol > 0.0 && tol <= MAX_REBUILD_TOLERANCE_MM) {
+        return Err(DocError::Invalid(format!("Rebuild Surface: the tolerance must be greater than 0 and at most 100 mm, not {tol}")));
+    }
+    if let Some(why) = net_counts_problem(*degree, *spans) {
+        return Err(DocError::Invalid(format!("Rebuild Surface: {why}")));
+    }
+    let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    // The faces at the picks (each moved onto its named face before the feature is evaluated),
+    // each once, in the order they were picked.
+    let mut picked: Vec<usize> = Vec::new();
+    for p in faces {
+        let fi = crate::appearance::face_index_at(&mb, p.0)
+            .ok_or_else(|| DocError::Invalid(format!("Rebuild Surface: no face of `{body}` at {}", p.0)))?;
+        if !picked.contains(&fi) {
+            picked.push(fi);
+        }
+    }
+    if picked.is_empty() {
+        return Err(DocError::Invalid("Rebuild Surface: pick the faces to rebuild".into()));
+    }
+    let edits = rebuild_edits(&picked, *degree, *spans);
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
+    let (rebuilt, report) =
+        kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(|why| DocError::Invalid(format!("Rebuild Surface: {why} ({})", why.code())))?;
+    let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
+    let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();
+    if larger > 0 {
+        *warning = Some(format!("the rebuilt net is larger than its input on {larger} of {} face(s)", report.faces.len()));
+    }
+    // The kernel's history maps every face and edge to the one it was, so the body keeps its
+    // names.
+    let remade = mb.remade(mb.traced().then(rebuilt));
+    if let Some(slot) = st.bodies.get_mut(i) {
+        *slot = remade;
+    }
+    Ok(())
+}

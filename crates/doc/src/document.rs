@@ -4000,6 +4000,23 @@ pub enum FeatureKind {
         #[walk(length = "Tolerance")]
         tolerance: Expr,
     },
+    /// The B-spline faces at `faces` of `body` rebuilt (`surface.rebuild`): each face's surface
+    /// refitted to the `degree` and number of `spans` asked for in u and v, its trim and its
+    /// edges kept, and the result refused unless every point of the new face lies within
+    /// `tolerance` of the old one. `continuity` says what the faces next to a rebuilt face must
+    /// keep with it across their shared edge: the tangent and curvature they had (`keep`), or only
+    /// position (`g0`). The edges of a rebuilt face move with it; a free edge, a seam and an edge
+    /// between two rebuilt faces follow, and a neighbour that cannot follow refuses the feature.
+    SurfaceRebuild {
+        body: BodyName,
+        faces: Vec<FacePick>,
+        degree: NetCounts,
+        spans: NetCounts,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
+        continuity: NetContinuity,
+    },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
     /// `control_face` pick) (`surface.morph`).
@@ -4373,6 +4390,30 @@ impl FilletTurn {
             FilletTurn::Swept => solidcraft_kernel::FilletTurn::Auto,
             FilletTurn::Auto => solidcraft_kernel::FilletTurn::MitreFirst,
         }
+    }
+}
+
+/// A count in each direction of a surface's control net (a degree, a number of spans).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetCounts {
+    pub u: u32,
+    pub v: u32,
+}
+
+/// What a face next to a rebuilt one keeps with it across their shared edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetContinuity {
+    /// The continuity the edge had: tangent faces stay tangent, curvature-continuous ones stay so.
+    #[default]
+    Keep,
+    /// Position only: the faces still meet, at whatever angle the rebuild leaves.
+    G0,
+}
+
+impl NetContinuity {
+    pub fn is_keep(&self) -> bool {
+        *self == NetContinuity::Keep
     }
 }
 
@@ -5685,6 +5726,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
+            FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -5803,6 +5845,7 @@ impl FeatureKind {
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
+            FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -5908,6 +5951,7 @@ impl FeatureKind {
             "BoundaryFeature" => "surface_boundary",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
+            "RebuildFeature" => "surface_rebuild",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6033,6 +6077,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
+            FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6188,6 +6233,7 @@ define_default_feature_kinds!(
     Boundary => ("Boundary", "feature_name.Boundary", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
+    Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

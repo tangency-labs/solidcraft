@@ -3,7 +3,8 @@
 //! still closed, and its faces and edges still where they were in the record. A box's top with
 //! a corner raised, its vertical edge following. Two lofted panels sewn along an edge: the
 //! points of the seam tied across it, moving together, and a seam whose rows have other knots
-//! refused by name.
+//! refused by name. A rebuild of faces in place (`edit_faces`): each edge freed, shared, held
+//! or followed, or the rebuild refused naming the edge.
 
 #![allow(
     clippy::unwrap_used,
@@ -13,12 +14,14 @@
     clippy::float_cmp
 )]
 
+use solidcore_ops::continuity::ContinuityTolerances;
 use solidcore_ops::stitch::{open_edges, sew};
 use solidcore_ops::surface_cvs::{
-    face_net, falloff_weight, move_face_cvs, move_face_net, tied_points, FacePoint, Falloff, Net,
-    Picks, SeamMismatch, Shape,
+    edit_faces, face_net, falloff_weight, move_face_cvs, move_face_net, tied_points, EdgeKind,
+    EditLimits, EditRefusal, EditReport, FacePoint, FaceRebuild, Falloff, Net, NetRefusal, Picks,
+    SeamMismatch, Shape, EDIT_MAX_SAMPLES,
 };
-use solidcore_ops::sweep::{loft, Curve as Curve3};
+use solidcore_ops::sweep::{extrude, loft, Curve as Curve3, DraftCorner};
 use solidcore_ops::{
     blend_ordered, make_box, make_cone, make_cylinder, Blend, BlendOptions, Body, CheckLevel,
     Corners, Error,
@@ -615,4 +618,468 @@ fn a_falloff_edit_by_a_seam_keeps_it_shut_and_stops_there() {
             }
         }
     }
+}
+
+/// The continuity a rebuild keeps in these tests: 0.001 mm, 1° (in radians, as a literal: ops
+/// computes no trigonometry), and loose higher orders.
+fn keep() -> Option<ContinuityTolerances> {
+    Some(ContinuityTolerances {
+        gap_mm: 1e-3,
+        angle_rad: 0.017_453_292_519_943_295,
+        curvature_per_mm: 1e-2,
+        curvature_change_per_mm2: 1e-1,
+        curvature_change_rate_per_mm3: 1.0,
+    })
+}
+
+/// A rebuild of face `face` of `r` to the degrees and spans `with` gives from the face's own net.
+fn rebuild_as(
+    r: &Brep,
+    face: usize,
+    with: impl Fn(&Net) -> ([usize; 2], [usize; 2]),
+) -> FaceRebuild {
+    let (degree, spans) = with(&face_net(r, face).unwrap());
+    FaceRebuild {
+        face,
+        degree,
+        spans,
+    }
+}
+
+/// The face's own degrees and spans (a refit into its own space).
+fn own(net: &Net) -> ([usize; 2], [usize; 2]) {
+    (
+        net.degree,
+        [net.rows - net.degree[0], net.cols - net.degree[1]],
+    )
+}
+
+/// The kind each edge of a report took, by edge.
+fn kinds(report: &EditReport) -> Vec<(usize, EdgeKind)> {
+    report.edges.iter().map(|e| (e.edge, e.kind)).collect()
+}
+
+/// A lofted panel refitted into its own space comes back itself: its bound is rounding, its net
+/// the same shape, its four edges free, and its record valid with every index in place.
+#[test]
+fn a_lone_panel_rebuilt_into_its_own_space_is_itself() {
+    let a = record(
+        &loft(
+            &[
+                vec![cubic(0.0, [0.0; 4])],
+                vec![cubic(0.5, [0.2, 0.0, 0.0, 0.2])],
+                vec![seam_curve()],
+            ],
+            2,
+            false,
+        )
+        .unwrap(),
+    );
+    let asked = rebuild_as(&a, 0, own);
+    let limits = EditLimits {
+        tolerance: 1e-9,
+        keep: keep(),
+    };
+    let (after, report) = edit_faces(&a, &[asked], &limits).unwrap();
+    assert_eq!(report.faces.len(), 1);
+    let f = report.faces[0];
+    assert!(f.bound < 1e-12, "{f:?}");
+    assert_eq!(f.before, f.after);
+    assert_eq!(report.edges.len(), 4, "{report:?}");
+    assert!(report
+        .edges
+        .iter()
+        .all(|e| e.kind == EdgeKind::Free && e.moved_at_most == f.bound));
+    assert_eq!(after.faces.len(), a.faces.len());
+    assert_eq!(after.edges.len(), a.edges.len());
+    Body::from_record(&after, false).unwrap();
+}
+
+/// A panel's bilinear refit is no closer than its bend: refused with the certified bound it
+/// reached; a looser tolerance takes the same refit, its corners where they were.
+#[test]
+fn a_rebuild_past_its_tolerance_is_refused_with_its_bound() {
+    let a = record(
+        &loft(
+            &[
+                vec![cubic(0.0, [0.0; 4])],
+                vec![cubic(0.5, [0.2, 0.0, 0.0, 0.2])],
+                vec![seam_curve()],
+            ],
+            2,
+            false,
+        )
+        .unwrap(),
+    );
+    let bilinear = FaceRebuild {
+        face: 0,
+        degree: [1, 1],
+        spans: [1, 1],
+    };
+    let tight = EditLimits {
+        tolerance: 1e-6,
+        keep: None,
+    };
+    let refused = edit_faces(&a, &[bilinear], &tight);
+    assert!(
+        matches!(refused, Err(EditRefusal::PastTolerance { face: 0, bound }) if bound > 1e-6),
+        "{refused:?}"
+    );
+    let loose = EditLimits {
+        tolerance: 10.0,
+        keep: None,
+    };
+    let (after, report) = edit_faces(&a, &[bilinear], &loose).unwrap();
+    assert_eq!(report.faces[0].after.count, [2, 2]);
+    let (was, now) = (face_net(&a, 0).unwrap(), face_net(&after, 0).unwrap());
+    for corner in [
+        (0, 0),
+        (was.rows - 1, 0),
+        (0, was.cols - 1),
+        (was.rows - 1, was.cols - 1),
+    ] {
+        let p = at(&was, corner);
+        assert!(
+            now.points.iter().any(|q| near(p, *q, 1e-12)),
+            "{p:?} in {now:?}"
+        );
+    }
+}
+
+/// Bad arguments and budgets are refused before anything is read, each by name; a box's face
+/// is refused by its kind.
+#[test]
+fn a_rebuild_s_arguments_are_refused_before_it_runs() {
+    let (r, _, _) = sewn_panels(seam_curve());
+    let ok = FaceRebuild {
+        face: 0,
+        degree: [3, 2],
+        spans: [1, 1],
+    };
+    let limits = EditLimits {
+        tolerance: 1.0,
+        keep: None,
+    };
+    let argument = |got: Result<(Brep, EditReport), EditRefusal>| {
+        assert!(matches!(got, Err(EditRefusal::Argument(_))), "{got:?}");
+    };
+    argument(edit_faces(&r, &[], &limits));
+    argument(edit_faces(&r, &[ok, ok], &limits));
+    for degree in [[0, 2], [3, 17]] {
+        argument(edit_faces(&r, &[FaceRebuild { degree, ..ok }], &limits));
+    }
+    argument(edit_faces(
+        &r,
+        &[FaceRebuild {
+            spans: [0, 1],
+            ..ok
+        }],
+        &limits,
+    ));
+    argument(edit_faces(
+        &r,
+        &[FaceRebuild {
+            spans: [4094, 1],
+            ..ok
+        }],
+        &limits,
+    ));
+    for tolerance in [f64::NAN, -1.0, f64::INFINITY] {
+        argument(edit_faces(
+            &r,
+            &[ok],
+            &EditLimits {
+                tolerance,
+                keep: None,
+            },
+        ));
+    }
+    let many = FaceRebuild {
+        spans: [1000, 1000],
+        ..ok
+    };
+    assert!(matches!(
+        edit_faces(&r, &[many], &limits),
+        Err(EditRefusal::TooManySamples { max, .. }) if max == 1 << 20
+    ));
+    // each face within its budget, the call past its own (decided before any face is read)
+    let wide = FaceRebuild {
+        spans: [250, 250],
+        ..ok
+    };
+    let five: Vec<FaceRebuild> = (0..5).map(|face| FaceRebuild { face, ..wide }).collect();
+    assert!(matches!(
+        edit_faces(&r, &five, &limits),
+        Err(EditRefusal::TooManySamples { max, .. }) if max == EDIT_MAX_SAMPLES
+    ));
+    let boxed = record(&make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap());
+    assert_eq!(
+        edit_faces(&boxed, &[ok], &limits),
+        Err(EditRefusal::Net {
+            face: 0,
+            why: NetRefusal::NotSpline { kind: "plane" }
+        })
+    );
+}
+
+/// Two sewn panels rebuilt together share their seam: one degree and span count along it on
+/// both, its rows one curve's (tied again), each panel within its bound; the open edges free.
+#[test]
+fn sewn_panels_rebuilt_together_share_their_seam() {
+    let (r, open, seam) = sewn_panels(seam_curve());
+    let limits = EditLimits {
+        tolerance: 1e-9,
+        keep: keep(),
+    };
+    let both = [rebuild_as(&r, 0, own), rebuild_as(&r, 1, own)];
+    let (after, report) = edit_faces(&r, &both, &limits).unwrap();
+    assert!(
+        kinds(&report).contains(&(seam, EdgeKind::Inner)),
+        "{report:?}"
+    );
+    for e in &open {
+        assert!(
+            kinds(&report).contains(&(*e, EdgeKind::Free)),
+            "{e}: {report:?}"
+        );
+    }
+    let tied = tied_points(&after).unwrap();
+    assert!(
+        tied.iter().any(|t| t.edge == seam && t.ties.is_ok()),
+        "{tied:?}"
+    );
+    Body::from_record(&after, false).unwrap();
+}
+
+/// One sewn panel rebuilt alone: a target that refines its seam's cubic holds the seam exactly
+/// (the edge untouched, its neighbour's surface too); a quadratic target, which cannot, is
+/// refused naming the seam and the panel it would leave; two panels with other span counts along
+/// their seam are refused naming the seam.
+#[test]
+fn a_panel_rebuilt_alone_holds_its_seam_or_names_it() {
+    let (r, _, seam) = sewn_panels(seam_curve());
+    let net = face_net(&r, 0).unwrap();
+    // the direction along the seam: the cubic sections'
+    let k = usize::from(net.degree[0] != 3);
+    let other = 1 - k;
+    let limits = EditLimits {
+        tolerance: 1.0,
+        keep: None,
+    };
+    let mut degree = net.degree;
+    let mut spans = [1, 1];
+    spans[other] = 2;
+    spans[k] = 2;
+    let refining = FaceRebuild {
+        face: 0,
+        degree,
+        spans,
+    };
+    let (after, report) = edit_faces(&r, &[refining], &limits).unwrap();
+    let held = report.edges.iter().find(|e| e.edge == seam).unwrap();
+    assert_eq!((held.kind, held.moved_at_most), (EdgeKind::Held, 0.0));
+    assert_eq!(after.edges[seam].curve, r.edges[seam].curve);
+    assert_eq!(after.faces[1].surface, r.faces[1].surface);
+    Body::from_record(&after, false).unwrap();
+    // a quadratic along the seam cannot hold the cubic, and the panel beside is no plane
+    degree[k] = 2;
+    let refused = edit_faces(
+        &r,
+        &[FaceRebuild {
+            face: 0,
+            degree,
+            spans,
+        }],
+        &limits,
+    );
+    assert_eq!(
+        refused.map(|_| ()),
+        Err(EditRefusal::HeldEdge {
+            edge: seam,
+            neighbour: 1
+        })
+    );
+    // both panels, other span counts along the seam
+    let first = FaceRebuild {
+        face: 0,
+        degree: net.degree,
+        spans,
+    };
+    let mut wider = spans;
+    wider[k] = 3;
+    let second = rebuild_as(&r, 1, |n| {
+        let mut s = [n.rows - n.degree[0], n.cols - n.degree[1]];
+        let along = usize::from(n.degree[0] != 3);
+        s[along] = wider[k];
+        (n.degree, s)
+    });
+    assert_eq!(
+        edit_faces(&r, &[first, second], &limits).map(|_| ()),
+        Err(EditRefusal::SpansDiffer {
+            edge: seam,
+            faces: [0, 1]
+        })
+    );
+}
+
+/// A wavy wall: a cubic in z = 0 closed by a line, extruded 2 up and capped.
+fn wavy_wall() -> Brep {
+    let wave = Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [3.0, -2.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let back = Curve3::Line {
+        start: [4.0, 0.0, 0.0],
+        end: [0.0, 0.0, 0.0],
+    };
+    record(
+        &extrude(
+            &[wave, back],
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap(),
+    )
+}
+
+/// The wall's spline face, by its record index.
+fn wall_face(r: &Brep) -> usize {
+    r.faces
+        .iter()
+        .position(|f| matches!(f.surface, Surface::Spline { .. }))
+        .expect("a spline wall")
+}
+
+/// The wavy wall rebuilt as a quadratic: its edges on the caps cannot be held (a cubic is no
+/// quadratic) but stay in the caps' planes exactly (every refitted point an affine combination of
+/// samples in the plane), so the caps follow; its straight edges are held. The solid stays closed
+/// and valid, no edge loses continuity, and its volume moves by no more than the bound allows.
+#[test]
+fn a_wall_rebuilt_as_a_quadratic_keeps_its_caps_by_following() {
+    let r = wavy_wall();
+    let f = wall_face(&r);
+    let asked = rebuild_as(&r, f, |n| {
+        let k = usize::from(n.degree[0] != 3);
+        let mut degree = n.degree;
+        degree[k] = 2;
+        let mut spans = [1, 1];
+        spans[k] = 4;
+        (degree, spans)
+    });
+    let limits = EditLimits {
+        tolerance: 0.1,
+        keep: keep(),
+    };
+    let (after, report) = edit_faces(&r, &[asked], &limits).unwrap();
+    let bound = report.faces[0].bound;
+    assert!(bound > 0.0 && bound <= 0.1, "{bound}");
+    let followed = report
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Followed)
+        .count();
+    let held = report
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Held)
+        .count();
+    assert_eq!((followed, held), (2, 2), "{report:?}");
+    // the rebuilt rows lie in the caps' planes exactly
+    let net = face_net(&after, f).unwrap();
+    assert!(
+        net.points.iter().all(|p| p[2] == 0.0 || p[2] == 2.0),
+        "{net:?}"
+    );
+    let (before, made) = (
+        Body::from_record(&r, false).unwrap().0,
+        Body::from_record(&after, false).unwrap().0,
+    );
+    assert!(made.is_manifold_solid().unwrap());
+    let (v0, v1) = (before.volume(1e-9).unwrap(), made.volume(1e-9).unwrap());
+    // the wall is at most 4 + 2 * 2 long around and 2 high: an area under 20
+    assert!((v1 - v0).abs() <= bound * 20.0, "{v0} {v1} {bound}");
+}
+
+/// A dense lofted sheet (sections of 201 and 151 control points, as a hull panel's) rebuilt to
+/// 147 cubic spans along its sections and one straight span across: within 0.001 mm by the
+/// certified bound, its net 150 by 2; 20 spans are refused with the bound they reach.
+#[test]
+fn a_dense_sheet_rebuilds_within_its_tolerance() {
+    // an even wave without trigonometry: 3 T8(s), the Chebyshev polynomial, over x in [0, 100]
+    let wave = |x: f64| {
+        let s = x / 50.0 - 1.0;
+        let (mut a, mut b) = (1.0, s);
+        for _ in 1..8 {
+            (a, b) = (b, 2.0 * s * b - a);
+        }
+        3.0 * b
+    };
+    let section = |n: usize, y: f64| {
+        let inner = n - 3;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..inner).map(|i| i as f64 / inner as f64));
+        knots.extend([1.0; 4]);
+        Curve3::Nurbs {
+            degree: 3,
+            points: (0..n)
+                .map(|i| {
+                    let x = 100.0 * i as f64 / (n - 1) as f64;
+                    [x, y, wave(x), 1.0]
+                })
+                .collect(),
+            knots,
+        }
+    };
+    let sheet = record(
+        &loft(
+            &[vec![section(201, 0.0)], vec![section(151, 20.0)]],
+            1,
+            false,
+        )
+        .unwrap(),
+    );
+    let net = face_net(&sheet, 0).unwrap();
+    let k = usize::from(net.degree[0] != 3);
+    let asked = |spans_along: usize| {
+        let mut degree = [1, 1];
+        degree[k] = 3;
+        let mut spans = [1, 1];
+        spans[k] = spans_along;
+        FaceRebuild {
+            face: 0,
+            degree,
+            spans,
+        }
+    };
+    let limits = EditLimits {
+        tolerance: 1e-3,
+        keep: None,
+    };
+    let started = std::time::Instant::now();
+    let (_, report) = edit_faces(&sheet, &[asked(147)], &limits).unwrap();
+    let took = started.elapsed();
+    let f = report.faces[0];
+    eprintln!(
+        "dense rebuild: {:?} -> {:?} in {took:?}, bound {:.3e} mm",
+        f.before.count, f.after.count, f.bound
+    );
+    assert!(f.bound <= 1e-3, "{f:?}");
+    let mut count = [2, 2];
+    count[k] = 150;
+    assert_eq!(f.after.count, count);
+    assert!(f.before.count[k] > 300, "a dense net: {f:?}");
+    let coarse = edit_faces(&sheet, &[asked(20)], &limits);
+    assert!(
+        matches!(coarse, Err(EditRefusal::PastTolerance { bound, .. }) if bound > 1e-3),
+        "{coarse:?}"
+    );
 }

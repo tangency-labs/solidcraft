@@ -1,0 +1,466 @@
+//! A B-spline surface refitted to new degrees with spans of one length over its own domain, and
+//! the boundary rows of its net that such a refit holds exactly.
+//!
+//! [`refit`] is the least-squares fit through the boundary rows of The NURBS Book §9.4.3, made
+//! separable: the surface is sampled at even steps of each parameter (four samples per control
+//! point each way, and one more), each column of samples is fitted along u ([`approx_knots`]),
+//! then each row of the result along v. The fit is linear in the samples and reproduces
+//! constants (its end points are interpolated and its basis sums to one), so a boundary row of
+//! the fit depends only on that boundary's samples, and every control point of the fit is an
+//! affine combination of samples: a boundary in a plane, or on a line, is refitted in that plane
+//! or on that line. How close the fit is, is not claimed here: a caller certifies it
+//! ([`crate::nurbs::srf_deviation::certified_distance`]), which the fit's domain allows directly,
+//! since the fit is on the surface's own domain, its ends the very same numbers.
+//!
+//! [`held_row`] answers whether a boundary row of the surface lies in the space of a refit
+//! along that boundary, and gives it there: the surface raised to the refit's degree and refined
+//! to its knots, exactly ([`elevate_degree`], [`insert_knots`]), when its knots are a part of
+//! the refit's. A refit that takes that row for its own boundary leaves the boundary where it
+//! was.
+//!
+//! Deviations: none (no upstream counterpart).
+
+use crate::error::{Result, SolidError};
+use crate::math::Vec3;
+use crate::nurbs::crv_basic::Boundary;
+use crate::nurbs::crv_fit::p1::approx_knots;
+use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_basic::{Direction, Surface};
+use crate::nurbs::srf_tool::p1::insert_knots;
+use crate::nurbs::srf_tool::p2::elevate_degree;
+
+const OP: &str = "nurbs::srf_rebuild";
+
+/// The most control points a refit makes along one direction.
+pub const MAX_COUNT: usize = 4096;
+
+/// The control points a refit of `degree` with `spans` spans makes along one direction,
+/// `spans + degree`; `None` for a degree of 0 or past [`MAX_DEGREE`], no spans, or a count past
+/// [`MAX_COUNT`].
+#[must_use]
+pub fn refit_count(degree: usize, spans: usize) -> Option<usize> {
+    if degree == 0 || degree > MAX_DEGREE || spans == 0 {
+        return None;
+    }
+    spans
+        .checked_add(degree)
+        .filter(|c| (2..=MAX_COUNT).contains(c))
+}
+
+/// The samples a refit of `count` control points takes along one direction: four per control
+/// point and one more; `None` past `usize`.
+#[must_use]
+pub fn refit_samples(count: usize) -> Option<usize> {
+    count.checked_mul(4)?.checked_add(1)
+}
+
+/// The samples [`refit`] takes for `degree` (u, v) with `spans` (u, v) spans, rows times
+/// columns; `None` where [`refit_count`] refuses either way, or past `usize`.
+#[must_use]
+pub fn refit_budget(degree: [usize; 2], spans: [usize; 2]) -> Option<usize> {
+    let [du, dv] = degree;
+    let [su, sv] = spans;
+    let rows = refit_samples(refit_count(du, su)?)?;
+    let columns = refit_samples(refit_count(dv, sv)?)?;
+    rows.checked_mul(columns)
+}
+
+/// The clamped knot vector of `count` control points of `degree`, its spans of one length, on
+/// `[a, b]`: the ends exactly `a` and `b`, each inner knot `a + (b - a) t` of the unit vector's
+/// `t` ([`clamped_uniform`]).
+///
+/// # Errors
+/// `InvalidInput` for ends not finite or not rising, the unit vector's refusals, and knots that
+/// do not rise once placed (a domain too narrow for the count).
+pub fn uniform_on(count: usize, degree: usize, [a, b]: [f64; 2]) -> Result<Vec<f64>> {
+    if !(a.is_finite() && b.is_finite() && a < b) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a domain not finite or not rising",
+        ));
+    }
+    let length = b - a;
+    if !length.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a domain longer than the floating range",
+        ));
+    }
+    let unit = clamped_uniform(count, degree)?;
+    let placed: Vec<f64> = unit
+        .iter()
+        .map(|&t| {
+            if t <= 0.0 {
+                a
+            } else if t >= 1.0 {
+                b
+            } else {
+                a + length * t
+            }
+        })
+        .collect();
+    if !placed.windows(2).all(|w| matches!(w, [x, y] if x <= y)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a domain too narrow for its knots",
+        ));
+    }
+    Ok(placed)
+}
+
+/// Whether the first and last `degree + 1` of `knots` are each one value.
+fn clamped(knots: &[f64], degree: usize) -> bool {
+    let flat = |ends: Option<&[f64]>| {
+        ends.is_some_and(|e| e.windows(2).all(|w| matches!(w, [x, y] if x == y)))
+    };
+    let Some(last) = knots.len().checked_sub(degree.saturating_add(1)) else {
+        return false;
+    };
+    flat(knots.get(..=degree)) && flat(knots.get(last..))
+}
+
+/// The domain `[first, last]` of a clamped knot vector.
+fn ends(knots: &[f64]) -> Result<[f64; 2]> {
+    match (knots.first(), knots.last()) {
+        (Some(&a), Some(&b)) => Ok([a, b]),
+        _ => Err(SolidError::invalid_input(OP, "an empty knot vector")),
+    }
+}
+
+/// `s` refitted to `degree` (u, v) with `spans` (u, v) spans of one length each way over its own
+/// domain ([`uniform_on`]): the least-squares fit through its boundary rows of its samples at
+/// even steps of each parameter, four per control point each way and one more (module docs).
+/// The result is on the very same domain as `s`, its knots' ends the same numbers.
+///
+/// # Errors
+/// `InvalidInput` for a rational surface, knots not clamped, a degree or span count
+/// [`refit_count`] refuses, more samples than `max_samples` (rows times columns); those of the
+/// evaluation and the fits.
+pub fn refit(
+    s: &Surface,
+    degree: [usize; 2],
+    spans: [usize; 2],
+    max_samples: usize,
+) -> Result<Surface> {
+    if s.is_rational() {
+        return Err(SolidError::invalid_input(OP, "a rational surface"));
+    }
+    if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q())) {
+        return Err(SolidError::invalid_input(OP, "knots not clamped"));
+    }
+    let [du, dv] = degree;
+    let [su, sv] = spans;
+    let (Some(nu), Some(nv)) = (refit_count(du, su), refit_count(dv, sv)) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a degree or span count out of range",
+        ));
+    };
+    let (Some(mu), Some(mv)) = (refit_samples(nu), refit_samples(nv)) else {
+        return Err(SolidError::invalid_input(OP, "too many samples"));
+    };
+    if mu.checked_mul(mv).is_none_or(|n| n > max_samples) {
+        return Err(SolidError::invalid_input(OP, "too many samples"));
+    }
+    let (u_domain, v_domain) = (ends(s.u_knots())?, ends(s.v_knots())?);
+    // even steps: the distinct knots of a polyline of that many points
+    let steps = |count: usize, domain: [f64; 2]| -> Result<Vec<f64>> {
+        let knots = uniform_on(count, 1, domain)?;
+        knots
+            .get(1..=count)
+            .map(<[f64]>::to_vec)
+            .ok_or_else(|| SolidError::invalid_input(OP, "a sample count past its knots"))
+    };
+    let (pu, pv) = (steps(mu, u_domain)?, steps(mv, v_domain)?);
+    let uk = uniform_on(nu, du, u_domain)?;
+    let vk = uniform_on(nv, dv, v_domain)?;
+    // the samples, row a at u = pu[a], column b at v = pv[b]
+    let mut grid: Vec<Vec<Vec3>> = Vec::new();
+    for &a in &pu {
+        grid.push(
+            pv.iter()
+                .map(|&b| s.eval(a, b, Side::Left, Side::Left))
+                .collect::<Result<_>>()?,
+        );
+    }
+    // along u, column by column: along_u[i][b] is the i-th u point of column b
+    let knots_u = KnotVector::from_slice(&uk)?;
+    let mut along_u: Vec<Vec<Vec3>> = (0..nu).map(|_| Vec::new()).collect();
+    for b in 0..mv {
+        let column: Vec<Vec3> = grid.iter().filter_map(|row| row.get(b).copied()).collect();
+        let fit = approx_knots(&column, &pu, &knots_u, nu.saturating_sub(1), du)?;
+        for (row, p) in along_u.iter_mut().zip(fit.cpts()) {
+            row.push(Vec3::new(p.x, p.y, p.z));
+        }
+    }
+    // then along v, row by row
+    let knots_v = KnotVector::from_slice(&vk)?;
+    let mut net: Vec<Vec<CPoint>> = Vec::new();
+    for row in &along_u {
+        let fit = approx_knots(row, &pv, &knots_v, nv.saturating_sub(1), dv)?;
+        net.push(fit.cpts().to_vec());
+    }
+    Surface::new(net, du, dv, uk, vk)
+}
+
+/// The direction a boundary row along `side` runs in: the u = const sides run along v.
+fn along(side: Boundary) -> Direction {
+    match side {
+        Boundary::Left | Boundary::Right => Direction::V,
+        Boundary::Bottom | Boundary::Top => Direction::U,
+    }
+}
+
+/// Each distinct value of `knots` strictly inside its ends, with how often it is there.
+fn inner(knots: &[f64]) -> Vec<(f64, usize)> {
+    let (Some(&a), Some(&b)) = (knots.first(), knots.last()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(f64, usize)> = Vec::new();
+    for &k in knots.iter().filter(|&&k| k > a && k < b) {
+        match out.last_mut() {
+            Some((x, m)) if *x == k => *m = m.saturating_add(1),
+            _ => out.push((k, 1)),
+        }
+    }
+    out
+}
+
+/// The boundary row of `s` along `side` (its control points, in the order of the other
+/// parameter) in the space of `degree` on `knots` (a clamped knot vector along that side, on the
+/// same domain), when that space holds it: `s` raised to `degree` and refined to `knots`
+/// exactly. A knot of `s` counts as one of `knots` within the rounding of placing it
+/// ([`uniform_on`]: eight units in the last place of the domain's largest end); its own value is
+/// kept, so the row is `s`'s boundary exactly. `None` when the space does not hold the row: a
+/// degree of `s` above `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once
+/// raised than in `knots`.
+///
+/// # Errors
+/// `InvalidInput` for a rational surface or knots not clamped; those of the elevation and the
+/// refinement.
+pub fn held_row(
+    s: &Surface,
+    side: Boundary,
+    degree: usize,
+    knots: &[f64],
+) -> Result<Option<Vec<CPoint>>> {
+    if s.is_rational() {
+        return Err(SolidError::invalid_input(OP, "a rational surface"));
+    }
+    let dir = along(side);
+    let (own_degree, own_knots) = match dir {
+        Direction::V => (s.q(), s.v_knots()),
+        _ => (s.p(), s.u_knots()),
+    };
+    if !(clamped(own_knots, own_degree) && clamped(knots, degree)) {
+        return Err(SolidError::invalid_input(OP, "knots not clamped"));
+    }
+    if own_degree > degree {
+        return Ok(None);
+    }
+    let raised = if degree > own_degree {
+        elevate_degree(s, degree - own_degree, dir)?
+    } else {
+        s.clone()
+    };
+    let raised_knots = match dir {
+        Direction::V => raised.v_knots(),
+        _ => raised.u_knots(),
+    };
+    let [a, b] = ends(knots)?;
+    if ends(raised_knots)? != [a, b] {
+        return Ok(None);
+    }
+    let slack = 8.0 * f64::EPSILON * a.abs().max(b.abs()).max(b - a);
+    let own = inner(raised_knots);
+    let target = inner(knots);
+    // each own knot must be a target knot at least as often
+    let mut matched: Vec<Option<(f64, usize)>> = target.iter().map(|_| None).collect();
+    for &(x, m) in &own {
+        let Some(at) = target.iter().position(|&(y, _)| (x - y).abs() <= slack) else {
+            return Ok(None);
+        };
+        let (Some(&(_, wanted)), Some(slot)) = (target.get(at), matched.get_mut(at)) else {
+            return Ok(None);
+        };
+        if m > wanted || slot.is_some() {
+            return Ok(None);
+        }
+        *slot = Some((x, m));
+    }
+    // the knots to insert: what each target knot lacks, at the own value where there is one
+    let mut insert: Vec<f64> = Vec::new();
+    for (&(y, wanted), found) in target.iter().zip(&matched) {
+        let (value, have) = found.unwrap_or((y, 0));
+        insert.extend(std::iter::repeat_n(value, wanted.saturating_sub(have)));
+    }
+    let refined = if insert.is_empty() {
+        raised
+    } else {
+        insert_knots(&raised, &insert, dir)?
+    };
+    let count = knots.len().saturating_sub(degree.saturating_add(1));
+    let row: Vec<CPoint> = match side {
+        Boundary::Left => refined.row(0)?.to_vec(),
+        Boundary::Right => refined.row(refined.n())?.to_vec(),
+        Boundary::Bottom => (0..=refined.n())
+            .map(|i| refined.cpt(i, 0))
+            .collect::<Result<_>>()?,
+        Boundary::Top => (0..=refined.n())
+            .map(|i| refined.cpt(i, refined.m()))
+            .collect::<Result<_>>()?,
+    };
+    if row.len() != count {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a refined row of another length than its knots",
+        ));
+    }
+    Ok(Some(row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nurbs::math::NOW;
+    use crate::nurbs::srf_deviation::certified_distance;
+
+    /// A bicubic Bézier patch on `[0, 2] x [1, 4]`, bent both ways.
+    fn bent() -> Surface {
+        let net: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(
+                            x,
+                            y,
+                            (x - 1.5) * (y - 1.5) * 0.25 + if i == 1 && j == 2 { 0.5 } else { 0.0 },
+                            NOW,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Surface::new(
+            net,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0],
+            vec![1.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn counts_samples_and_knots_on_the_domain() {
+        assert_eq!(refit_count(3, 4), Some(7));
+        assert_eq!(
+            refit_count(1, 1),
+            Some(2),
+            "a straight direction of one span is two points"
+        );
+        assert_eq!(refit_count(0, 4), None);
+        assert_eq!(refit_count(MAX_DEGREE + 1, 1), None);
+        assert_eq!(refit_count(3, 0), None);
+        assert_eq!(refit_count(3, MAX_COUNT), None);
+        assert_eq!(refit_samples(7), Some(29));
+        assert_eq!(refit_samples(usize::MAX), None);
+        let k = uniform_on(7, 3, [1.0, 5.0]).unwrap();
+        assert_eq!(
+            k,
+            vec![1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0]
+        );
+        assert!(uniform_on(7, 3, [1.0, 1.0]).is_err());
+        assert!(uniform_on(7, 3, [f64::NAN, 1.0]).is_err());
+    }
+
+    /// A surface refitted into a space that holds it comes back itself, on its own domain: the
+    /// certified bound is rounding.
+    #[test]
+    fn a_patch_refitted_into_its_own_space_is_itself_on_its_domain() {
+        let s = bent();
+        let r = refit(&s, [3, 3], [1, 1], 1 << 20).unwrap();
+        assert_eq!(
+            (r.u_knots().first(), r.u_knots().last()),
+            (Some(&0.0), Some(&2.0))
+        );
+        assert_eq!(
+            (r.v_knots().first(), r.v_knots().last()),
+            (Some(&1.0), Some(&4.0))
+        );
+        let bound = certified_distance(&s, &r).unwrap();
+        assert!(bound < 1e-12, "{bound}");
+        // a finer space holds it too
+        let finer = refit(&s, [3, 4], [3, 2], 1 << 20).unwrap();
+        assert!(certified_distance(&s, &finer).unwrap() < 1e-12);
+    }
+
+    /// A bilinear refit of the bent patch keeps its corners (the fit interpolates them) and moves
+    /// the rest; a sample budget it would pass is refused.
+    #[test]
+    fn a_coarser_refit_keeps_the_corners_and_minds_the_budget() {
+        let s = bent();
+        let r = refit(&s, [1, 1], [1, 1], 1 << 20).unwrap();
+        assert_eq!((r.n(), r.m()), (1, 1));
+        for (i, j, ri, rj) in [(0, 0, 0, 0), (3, 0, 1, 0), (0, 3, 0, 1), (3, 3, 1, 1)] {
+            let (p, q) = (s.cpt(i, j).unwrap(), r.cpt(ri, rj).unwrap());
+            assert!(
+                (p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs() < 1e-12,
+                "{p:?} {q:?}"
+            );
+        }
+        assert!(
+            certified_distance(&s, &r).unwrap() > 0.01,
+            "the bend is not bilinear"
+        );
+        assert!(refit(&s, [3, 3], [100, 100], 1000).is_err());
+    }
+
+    /// A cubic boundary is held by a cubic space on knots that contain its own (none here, a
+    /// Bézier), and by a quintic one after raising; not by a quadratic one.
+    #[test]
+    fn a_row_is_held_where_the_space_contains_it() {
+        let s = bent();
+        let knots = uniform_on(5, 3, [1.0, 4.0]).unwrap();
+        let row = held_row(&s, Boundary::Left, 3, &knots)
+            .unwrap()
+            .expect("a Bézier row in a cubic spline space");
+        assert_eq!(row.len(), 5);
+        // the row is the boundary: its ends are the corners
+        assert_eq!(row.first().copied(), Some(s.cpt(0, 0).unwrap()));
+        assert_eq!(row.last().copied(), Some(s.cpt(0, 3).unwrap()));
+        let raised = uniform_on(7, 5, [1.0, 4.0]).unwrap();
+        assert!(held_row(&s, Boundary::Left, 5, &raised).unwrap().is_some());
+        let quadratic = uniform_on(4, 2, [1.0, 4.0]).unwrap();
+        assert!(held_row(&s, Boundary::Left, 2, &quadratic)
+            .unwrap()
+            .is_none());
+        // along u (bottom), on the u domain
+        let along_u = uniform_on(4, 3, [0.0, 2.0]).unwrap();
+        assert_eq!(
+            held_row(&s, Boundary::Bottom, 3, &along_u)
+                .unwrap()
+                .map(|r| r.len()),
+            Some(4)
+        );
+    }
+
+    /// A row with an inner knot the space lacks is not held; one whose knot the space has is.
+    #[test]
+    fn a_row_with_a_knot_the_space_lacks_is_not_held() {
+        let s = bent();
+        let with_knot = insert_knots(&s, &[2.5], Direction::V).unwrap();
+        // 4 spans on [1, 4] have knots 1.75, 2.5, 3.25: 2.5 is among them
+        let four = uniform_on(7, 3, [1.0, 4.0]).unwrap();
+        assert!(held_row(&with_knot, Boundary::Right, 3, &four)
+            .unwrap()
+            .is_some());
+        // 3 spans (knots 2, 3) do not
+        let three = uniform_on(6, 3, [1.0, 4.0]).unwrap();
+        assert!(held_row(&with_knot, Boundary::Right, 3, &three)
+            .unwrap()
+            .is_none());
+    }
+}

@@ -8,9 +8,8 @@
 
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
-use solidcore::nurbs::crv_fit::p1::approx_knots;
 use solidcore::nurbs::geom::Rectangle;
-use solidcore::nurbs::knots::{clamped_uniform, is_periodic, KnotVector, Side};
+use solidcore::nurbs::knots::is_periodic;
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::net_check::check_net;
 pub use solidcore::nurbs::net_check::{
@@ -23,6 +22,7 @@ use solidcore::nurbs::srf_basic::{
 use solidcore::nurbs::srf_deviation::certified_distance;
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
+use solidcore::nurbs::srf_rebuild::{refit, refit_budget};
 pub use solidcore::nurbs::srf_seam::SeamMismatch;
 use solidcore::nurbs::srf_seam::{seam_twins, Seam};
 use solidcore::nurbs::srf_tool::p3::remove_all_knots;
@@ -48,6 +48,12 @@ use crate::surface::{record, sheet_starting};
 use crate::sweep::coord_ok;
 use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
+
+mod edit;
+pub use edit::{
+    edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
+    NetShape, EDIT_MAX_SAMPLES,
+};
 
 /// The most sample points a rebuild fits (rows times columns).
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
@@ -955,13 +961,13 @@ fn sides_holding(points: &[(usize, usize)], rows: usize, cols: usize) -> Vec<Bou
 /// - **Planar:** it takes the edge while the edge stays in its plane (within the body's
 ///   tolerance). A line between two planar faces that a moved vertex ends (a box's edge at a
 ///   corner moved along it) runs on to the vertex.
-/// - **On another curved surface:** not rebuilt yet.
+/// - **On another surface:** it takes the edge while the edge stays on it (within the body's
+///   tolerance), its pcurves made again there, as a planar one does.
 ///
 /// # Errors
 /// As [`face_sheet`] and [`move_cvs`]; [`Error::SeamMismatch`] for a moved point on a seam whose
-/// rows are not one curve's; [`Error::Unsupported`] for a moved edge that leaves the plane of a
-/// face it bounds, a moved edge on a face that is not planar or a spline face with a net, or a
-/// face with holes; [`Error::EdgeLeftBehind`] for an edge a moved vertex ends that cannot follow
+/// rows are not one curve's; [`Error::Unsupported`] for a moved edge that leaves the plane or
+/// the surface of a face it bounds, or a face with holes; [`Error::EdgeLeftBehind`] for an edge a moved vertex ends that cannot follow
 /// it; [`Error::Record`] for a result the kernel refuses; the kernel's status.
 pub fn move_face_cvs(
     body: &Brep,
@@ -1016,20 +1022,34 @@ pub fn move_face_net(
     follow_and_splice(body, face, &sheet, moved, &picked)
 }
 
-/// One face's part of an edit: the face, its one-face sheet moved, the points of its net that
-/// moved and the net's rows and columns.
+/// One face's part of an edit: the face, its one-face sheet moved, the sides of its box whose
+/// edges the moved sheet gives, the corner points of its net that moved, and the net's rows and
+/// columns.
 struct Edit {
     face: usize,
     moved: Brep,
-    points: Vec<(usize, usize)>,
+    changed: Vec<Boundary>,
+    corners: Vec<(usize, usize)>,
     dims: (usize, usize),
 }
 
 impl Edit {
-    /// The sides of the face's box whose boundary rows moved.
-    fn changed(&self) -> Vec<Boundary> {
-        let (rows, cols) = self.dims;
-        sides_holding(&self.points, rows, cols)
+    /// The edit of a net whose points `points` moved: every side whose boundary row holds one
+    /// changed, every corner among them moved.
+    fn moving(face: usize, moved: Brep, points: &[(usize, usize)], dims: (usize, usize)) -> Self {
+        let (rows, cols) = dims;
+        let (last_i, last_j) = (rows.saturating_sub(1), cols.saturating_sub(1));
+        Self {
+            face,
+            moved,
+            changed: sides_holding(points, rows, cols),
+            corners: points
+                .iter()
+                .copied()
+                .filter(|&(i, j)| (i == 0 || i == last_i) && (j == 0 || j == last_j))
+                .collect(),
+            dims,
+        }
     }
 
     /// Whether the corner of the face's box where sides `a` and `b` meet moved (its net's corner
@@ -1048,7 +1068,7 @@ impl Edit {
             Boundary::Left | Boundary::Right => None,
         };
         let corner = i(a).or_else(|| i(b)).zip(j(a).or_else(|| j(b)));
-        corner.is_some_and(|c| self.points.contains(&c))
+        corner.is_some_and(|c| self.corners.contains(&c))
     }
 }
 
@@ -1099,24 +1119,21 @@ fn follow_and_splice(
     } else {
         move_cvs(&moved, &more)?
     };
-    edits.push(Edit {
-        face,
-        moved,
-        points: mine.keys().copied().collect(),
-        dims: (after.rows, after.cols),
-    });
+    let points: Vec<(usize, usize)> = mine.keys().copied().collect();
+    edits.push(Edit::moving(face, moved, &points, (after.rows, after.cols)));
     for (g, points) in moves {
         let Some(dims) = faces.get(&g).map(NetFace::dims) else {
             continue;
         };
         let list: Vec<((usize, usize), [f64; 3])> =
             points.iter().map(|(&p, &to)| (p, to)).collect();
-        edits.push(Edit {
-            face: g,
-            moved: move_cvs(&face_sheet(body, g)?, &list)?,
-            points: points.into_keys().collect(),
+        let points: Vec<(usize, usize)> = points.into_keys().collect();
+        edits.push(Edit::moving(
+            g,
+            move_cvs(&face_sheet(body, g)?, &list)?,
+            &points,
             dims,
-        });
+        ));
     }
     splice(body, &edits)
 }
@@ -1146,7 +1163,7 @@ fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
         let old_loop = sheet_sided_loop(old_face, new_face)?;
         let new_loop = sided_loop(new_face)?;
-        let changed = edit.changed();
+        let changed = &edit.changed;
         for (old_use, side) in &old_loop {
             if !changed.contains(side) {
                 continue;
@@ -1313,11 +1330,6 @@ fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
         for r in out.edges.get(e).map(|x| x.uses.clone()).unwrap_or_default() {
             let n = usize::try_from(r.face).map_err(|_| Error::Argument)?;
             if !refit.contains(&n) {
-                if !out.faces.get(n).is_some_and(planar) {
-                    return Err(Error::Unsupported(
-                        "a moved edge bounds a face that is not planar, which is not rebuilt yet",
-                    ));
-                }
                 refit.push(n);
             }
         }
@@ -1412,8 +1424,11 @@ fn face_pcurves(
     let surface = f.nurbs.as_ref().unwrap_or(&f.surface);
     let domain = edited.then_some(f.domain);
     crate::pcurve::pcurves_within(surface, &loops, tol, domain).map_err(|e| match e {
-        crate::pcurve::Error::Failed(_) if !edited => {
+        crate::pcurve::Error::Failed(_) if !edited && planar(f) => {
             Error::Unsupported("a moved edge leaves the plane of a face it bounds")
+        }
+        crate::pcurve::Error::Failed(_) if !edited => {
+            Error::Unsupported("a moved edge leaves the surface of a face it bounds")
         }
         _ => Error::Unsupported("the moved face's edges have no pcurves on it"),
     })
@@ -1577,10 +1592,10 @@ pub fn move_net(
 /// `sheet`'s surface refitted to degrees `(deg_u, deg_v)` with `(spans_u, spans_v)` uniform
 /// spans on `[0, 1]²`, and the kernel's certified bound of how far the refit is from the
 /// surface at every parameter ([`certified_distance`]), kept when within `tol`. The surface,
-/// its box mapped onto `[0, 1]²`, is sampled at even steps of each parameter, four per
-/// control point each way (at most [`REBUILD_MAX_SAMPLES`] in all), and fitted by least
-/// squares through its boundary rows: each column of samples along u at those parameters,
-/// then each row of the result along v ([`approx_knots`], The NURBS Book §9.4.3).
+/// its box mapped onto `[0, 1]²`, is refitted by the kernel ([`refit`]: sampled at even steps
+/// of each parameter, four per control point each way, at most [`REBUILD_MAX_SAMPLES`] in all,
+/// and fitted by least squares through its boundary rows). [`edit_faces`] refits a body's
+/// faces the same way, each on its own box.
 ///
 /// A rational surface (an analytic face's exact form) is not rebuilt: the kernel's certified
 /// bound takes polynomial surfaces only, so a refit could not say how far it moved.
@@ -1588,7 +1603,7 @@ pub fn move_net(
 /// # Errors
 /// As [`control_net`]; [`Error::Unsupported`] for a rational surface; [`Error::Argument`] for
 /// a surface on knots not clamped (a periodic one), a degree of 0 or past the record's most, no
-/// spans, fewer than three or more than a record's control points either way, more samples
+/// spans, fewer than two or more than 4096 control points either way, more samples
 /// than [`REBUILD_MAX_SAMPLES`], or a `tol` not finite or negative; [`Error::PastTolerance`]
 /// with the bound when it is past `tol`; the kernel's status otherwise.
 pub fn rebuild(
@@ -1611,29 +1626,10 @@ pub fn rebuild(
     if !(degrees_ok(deg_u) && degrees_ok(deg_v) && tol.is_finite() && tol >= 0.0) {
         return Err(Error::Argument);
     }
-    let count = |spans: usize, degree: usize| {
-        spans
-            .checked_add(degree)
-            .filter(|c| (3..=4096).contains(c))
-            .ok_or(Error::Argument)
-    };
-    let (nu, nv) = (count(spans_u, deg_u)?, count(spans_v, deg_v)?);
-    let samples = |c: usize| c.checked_mul(4).and_then(|s| s.checked_add(1));
-    let (su, sv) = (
-        samples(nu).ok_or(Error::Argument)?,
-        samples(nv).ok_or(Error::Argument)?,
-    );
-    if su.checked_mul(sv).is_none_or(|n| n > REBUILD_MAX_SAMPLES) {
+    let (degree, spans) = ([deg_u, deg_v], [spans_u, spans_v]);
+    if refit_budget(degree, spans).is_none_or(|n| n > REBUILD_MAX_SAMPLES) {
         return Err(Error::Argument);
     }
-    // even steps on [0, 1]: the distinct knots of a polyline of that many points
-    let steps = |n: usize| -> Result<Vec<f64>> {
-        let knots = clamped_uniform(n, 1).map_err(|_| Error::Argument)?;
-        Ok(knots.get(1..=n).ok_or(Error::Argument)?.to_vec())
-    };
-    let (pu, pv) = (steps(su)?, steps(sv)?);
-    let uk = clamped_uniform(nu, deg_u).map_err(|_| Error::Argument)?;
-    let vk = clamped_uniform(nv, deg_v).map_err(|_| Error::Argument)?;
     let original = kernel_surface(u, v, points)?;
     // A surface on unclamped knots is not sampled: the kernel's surface evaluation keeps
     // upstream's clamped reading of a domain's ends (N_BasisEval), and the certified bound takes
@@ -1651,33 +1647,7 @@ pub fn rebuild(
         };
         unit.reparam_to_interval(square, Direction::U)?;
         unit.reparam_to_interval(square, Direction::V)?;
-        // the samples, row a at u = pu[a], column b at v = pv[b]
-        let mut grid: Vec<Vec<Vec3>> = Vec::new();
-        for &a in &pu {
-            grid.push(
-                pv.iter()
-                    .map(|&b| unit.eval(a, b, Side::Left, Side::Left))
-                    .collect::<solidcore::Result<_>>()?,
-            );
-        }
-        // along u, column by column: rows[i][b] the i-th u point of column b
-        let knots_u = KnotVector::from_slice(&uk)?;
-        let mut along_u: Vec<Vec<Vec3>> = vec![Vec::new(); nu];
-        for b in 0..sv {
-            let column: Vec<Vec3> = grid.iter().filter_map(|row| row.get(b).copied()).collect();
-            let fit = approx_knots(&column, &pu, &knots_u, nu - 1, deg_u)?;
-            for (row, p) in along_u.iter_mut().zip(fit.cpts()) {
-                row.push(Vec3::new(p.x, p.y, p.z));
-            }
-        }
-        // then along v, row by row
-        let knots_v = KnotVector::from_slice(&vk)?;
-        let mut net: Vec<Vec<CPoint>> = Vec::new();
-        for row in &along_u {
-            let fit = approx_knots(row, &pv, &knots_v, nv - 1, deg_v)?;
-            net.push(fit.cpts().to_vec());
-        }
-        let fit = NurbSurface::new(net, deg_u, deg_v, uk.clone(), vk.clone())?;
+        let fit = refit(&unit, degree, spans, REBUILD_MAX_SAMPLES)?;
         let bound = certified_distance(&unit, &fit)?;
         Ok(Ok((fit, bound)))
     })??;
@@ -2024,6 +1994,7 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
 mod tests {
     use super::*;
     use crate::surface::ruled;
+    use solidcore::nurbs::knots::Side;
     use solidcore_record::brep::Curve;
 
     /// The ruled sheet between two cubic splines, a one-face untrimmed sheet.
@@ -2366,8 +2337,35 @@ mod tests {
         // bad arguments
         assert_eq!(rebuild(&s, 0, 3, 1, 1, 1.0), Err(Error::Argument));
         assert_eq!(rebuild(&s, 3, 3, 0, 1, 1.0), Err(Error::Argument));
-        assert_eq!(rebuild(&s, 1, 1, 1, 1, 1.0), Err(Error::Argument));
         assert_eq!(rebuild(&s, 3, 3, 1, 1, f64::NAN), Err(Error::Argument));
+        assert_eq!(
+            rebuild(&s, 3, 3, 4094, 1, 1.0),
+            Err(Error::Argument),
+            "4097 points"
+        );
+    }
+
+    /// The bilinear patch of one span each way (two control points each way, the least a
+    /// B-spline has) is a rebuild like any other: it runs through the corners and is refused
+    /// only by its bound.
+    #[test]
+    fn a_one_span_bilinear_rebuild_runs_through_the_corners() {
+        let s = bicubic();
+        assert!(matches!(
+            rebuild(&s, 1, 1, 1, 1, 1e-6),
+            Err(Error::PastTolerance { bound }) if bound > 1e-6
+        ));
+        let (r, bound) = rebuild(&s, 1, 1, 1, 1, 100.0).unwrap();
+        let net = control_net(&r).unwrap();
+        assert_eq!((net.rows, net.cols), (2, 2));
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let (p, q) = (at(&s, u, v), at(&r, u, v));
+            assert!(
+                p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-12),
+                "{p:?} {q:?}"
+            );
+        }
+        assert!(bound > 0.0);
     }
 
     #[test]

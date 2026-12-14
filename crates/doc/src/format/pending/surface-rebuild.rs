@@ -1,0 +1,9 @@
+//! `FeatureKind::SurfaceRebuild` (Rebuild Surface, `surface.rebuild`): the B-spline faces of a
+//! body refitted to a degree and a number of spans in u and v, within a tolerance. It saves
+//! `body`, `faces` (points on the faces, with their persistent names in the feature's
+//! `face_names`), `degree` and `spans` (each `{"u", "v"}`), `tolerance` (a length expression) and
+//! `continuity` (`"g0"`; left out for the default `"keep"`).
+//!
+//! Older designs do not contain `SurfaceRebuild` features and open unchanged. The last release
+//! opens a design carrying one with a newer-format warning, reads what it knows, and preserves the
+//! unknown feature record on save (`crates/doc/src/newer_file.rs`).

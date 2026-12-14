@@ -301,6 +301,187 @@ pub struct NetCheck {
     pub knots: KnotCheck,
 }
 
+/// How one face's control net is edited ([`ControlNets::edit_nets`]). Every edit keeps the body's
+/// topology (its faces, edges, vertices and loops, in their order) and changes the surfaces of the
+/// faces it names; only how a face's new surface is made differs from one edit to the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NetEdit {
+    /// The face's surface refitted to `degree` along u and v, with `spans` spans of one length
+    /// each way over the face's own parameter box. The refit is kept only within
+    /// [`EditLimits::tolerance`] of the surface, by the kernel's certified bound.
+    Rebuild {
+        /// The degrees along u and v, each 1 to the record's most.
+        degree: [usize; 2],
+        /// The spans along u and v, each at least 1.
+        spans: [usize; 2],
+    },
+}
+
+/// One face's edit: its index in the body's record and the edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceEdit {
+    pub face: usize,
+    pub edit: NetEdit,
+}
+
+/// What an edit keeps across the edges it touches beyond position ([`EditLimits::continuity`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Continuity {
+    /// An edge that is tangent (G1) or curvature continuous (G2) before stays at least as
+    /// smooth, as the kernel's continuity check reads it at its default tolerances; an edit
+    /// that would lose that order is refused ([`NetEditRefused::ContinuityLost`]).
+    #[default]
+    Keep,
+    /// Position only: the faces still meet, and any loss of tangency is reported, not refused.
+    G0,
+}
+
+/// The limits of an edit ([`ControlNets::edit_nets`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditLimits {
+    /// The farthest (in the body's units) an edited face may move from its surface at any
+    /// parameter, by the kernel's certified bound: positive and finite.
+    pub tolerance: f64,
+    pub continuity: Continuity,
+}
+
+/// A net's degrees and control-point counts along u and v.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetShape {
+    pub degree: [usize; 2],
+    pub count: [usize; 2],
+}
+
+/// One edited face: its net before and after, and the kernel's certified bound of how far its
+/// surface moved at any parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceEdited {
+    pub face: usize,
+    pub before: NetShape,
+    pub after: NetShape,
+    pub bound: f64,
+}
+
+/// How an edge of an edited face went into the result ([`EdgeEdited::kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeEdit {
+    /// An open edge of a sheet, used by the edited face alone: it is the face's new boundary.
+    Free,
+    /// A closed face's own seam, used twice by it: its two boundary rows made one again.
+    Seam,
+    /// An edge between two edited faces: one curve, both faces' boundary rows set to it.
+    Inner,
+    /// An edge between an edited face and one that is not edited, which takes the edited face's
+    /// new boundary on its own surface (within the body's tolerance): only its trim is made
+    /// again.
+    Followed,
+    /// An edge between an edited face and one that is not edited, which the edited face's new
+    /// net holds exactly where it was: the edge does not move.
+    Held,
+}
+
+impl EdgeEdit {
+    /// The kind's stable code, for a reply a client reads.
+    pub const fn code(self) -> &'static str {
+        match self {
+            EdgeEdit::Free => "free",
+            EdgeEdit::Seam => "seam",
+            EdgeEdit::Inner => "inner",
+            EdgeEdit::Followed => "followed",
+            EdgeEdit::Held => "held",
+        }
+    }
+}
+
+/// One edge of an edited face: its index in the body's record, how it went into the result, and
+/// the farthest it can have moved (the certified bound of the faces it bounds that were edited;
+/// 0 where it was held).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeEdited {
+    pub edge: usize,
+    pub kind: EdgeEdit,
+    pub moved_at_most: f64,
+}
+
+/// What an edit did: each edited face and each edge of one, in record order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetEdited {
+    pub faces: Vec<FaceEdited>,
+    pub edges: Vec<EdgeEdited>,
+}
+
+/// Why a kernel does not make a control-net edit ([`ControlNets::edit_nets`]). Nothing is changed
+/// when an edit is refused.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NetEditRefused {
+    /// The face's net is not one an edit takes: no such face, a face not on a B-spline surface of
+    /// its own, a trimmed face, periodic or unclamped knots, a body with no exact faces.
+    #[error("face {face}: {why}")]
+    Net { face: usize, why: NetRefused },
+    /// The face is on a rational B-spline surface: the kernel's certified bound takes polynomial
+    /// surfaces only, so how far a refit moved could not be said.
+    #[error("face {face} is on a rational surface, whose refit has no certified bound yet")]
+    Rational { face: usize },
+    /// The edit moves the face farther than the tolerance: `bound` is the kernel's certified bound
+    /// the edit reaches, the best it does at the asked degrees and spans.
+    #[error("face {face} would move up to {bound:.3e}, past the tolerance")]
+    PastTolerance { face: usize, bound: f64 },
+    /// An edge between two edited faces runs along u on one and along v on the other, at another
+    /// degree or span count, so their boundary rows cannot be one curve.
+    #[error("edge {edge} between faces {} and {} has another degree or span count along it on each face", faces[0], faces[1])]
+    SpansDiffer { edge: usize, faces: [usize; 2] },
+    /// An edge between an edited face and face `neighbour`, which is not edited: the refitted
+    /// boundary leaves the neighbour's surface, and the new net cannot hold the old edge exactly.
+    /// Edit the neighbour too (if it is a B-spline face), or pick spans that hold the edge.
+    #[error("edge {edge} leaves face {neighbour}, which is not edited, and the new net cannot hold it where it is")]
+    HeldEdge { edge: usize, neighbour: usize },
+    /// A side of the face holds more than one edge, and the new net cannot hold that side where it
+    /// was, so a vertex in the middle of the side would move off the faces beside it.
+    #[error("a side of face {face} holds several edges (edge {edge} among them), and the new net cannot hold that side where it is")]
+    SideSplit { face: usize, edge: usize },
+    /// An edge that was tangent or curvature continuous would come out less smooth
+    /// ([`Continuity::Keep`]); orders are 0 (position), 1 (tangent) and 2 (curvature), angles the
+    /// largest between the faces' normals at the stations measured, in degrees (`after` reads 0
+    /// also where not even G0 was met at a station).
+    #[error("edge {edge} would go from G{before} to G{after} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)")]
+    ContinuityLost { edge: usize, before: u8, after: u8, angle_before_deg: f64, angle_after_deg: f64 },
+    /// The fit would sample more points than the kernel takes, for one face or for the whole edit.
+    #[error("the fit would sample {samples} points, more than the {max} it takes")]
+    TooManySamples { samples: usize, max: usize },
+    /// An argument the kernel refuses: a degree, span count or tolerance out of range, no face, a
+    /// face named twice.
+    #[error("{0}")]
+    Argument(&'static str),
+    /// The kernel has no control-net edits.
+    #[error("this kernel does not edit control nets")]
+    Unsupported,
+    /// The kernel failed: why.
+    #[error("the edit failed: {0}")]
+    Failed(String),
+}
+
+impl NetEditRefused {
+    /// The refusal's stable code, for a reply a client reads (`past_tolerance`, `held_edge`, ...);
+    /// a face's net refusal by its own code ([`NetRefused::code`]).
+    pub const fn code(&self) -> &'static str {
+        match self {
+            NetEditRefused::Net { why, .. } => why.code(),
+            NetEditRefused::Rational { .. } => "rational",
+            NetEditRefused::PastTolerance { .. } => "past_tolerance",
+            NetEditRefused::SpansDiffer { .. } => "spans_differ",
+            NetEditRefused::HeldEdge { .. } => "held_edge",
+            NetEditRefused::SideSplit { .. } => "side_split",
+            NetEditRefused::ContinuityLost { .. } => "continuity_lost",
+            NetEditRefused::TooManySamples { .. } => "too_many_samples",
+            NetEditRefused::Argument(_) => "argument",
+            NetEditRefused::Unsupported => "unsupported",
+            NetEditRefused::Failed(_) => "failed",
+        }
+    }
+}
+
 /// A kernel's control nets ([`crate::OpKind::ControlNets`]).
 pub trait ControlNets: Backend {
     /// The control net of the B-spline surface face `face` of `body` lies on (its index in the
@@ -318,6 +499,24 @@ pub trait ControlNets: Backend {
     /// # Errors
     /// As [`ControlNets::face_net`].
     fn check_net(&self, body: &Self::Form, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused>;
+
+    /// `body` with the control nets of the faces `edits` names edited, each face at most once:
+    /// the same faces, edges, vertices and loops in the same order, each edited face on its new
+    /// surface within `limits.tolerance` of its old one by the kernel's certified bound, and every
+    /// edge of an edited face either taken by its other face, held exactly where it was, or the
+    /// edit refused ([`EdgeEdit`]). The faces that are not edited keep their surfaces; only the
+    /// trims of those beside an edited face are made again. With the result, what was done to
+    /// each face and edge.
+    ///
+    /// A kernel without net edits refuses every edit ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a face the edit does not take, a bound past the tolerance, an edge
+    /// neither taken, held nor shared, a lost continuity, an argument out of range.
+    fn edit_nets(&self, body: &Self::Form, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Self::Form, NetEdited), NetEditRefused> {
+        let _ = (body, edits, limits);
+        Err(NetEditRefused::Unsupported)
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +565,34 @@ mod tests {
         assert_eq!(codes.len(), all.len());
         assert!(NetRefused::NotSpline { kind: "plane" }.to_string().contains("control net"));
         assert!(all.iter().all(|r| !r.to_string().contains("pole")), "the glossary's words");
+    }
+
+    #[test]
+    fn edit_refusals_and_edge_kinds_have_their_own_codes() {
+        let all = [
+            NetEditRefused::Rational { face: 0 },
+            NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
+            NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
+            NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
+            NetEditRefused::SideSplit { face: 0, edge: 1 },
+            NetEditRefused::ContinuityLost { edge: 1, before: 2, after: 0, angle_before_deg: 0.0, angle_after_deg: 3.0 },
+            NetEditRefused::TooManySamples { samples: 10, max: 5 },
+            NetEditRefused::Argument("no face"),
+            NetEditRefused::Unsupported,
+            NetEditRefused::Failed("why".into()),
+        ];
+        let mut codes: Vec<&str> = all.iter().map(NetEditRefused::code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        // a face's net refusal keeps its own code, so a client reads one word for one cause
+        assert_eq!(NetEditRefused::Net { face: 2, why: NetRefused::Trimmed }.code(), "trimmed");
+        assert!(NetEditRefused::PastTolerance { face: 4, bound: 0.25 }.to_string().contains("face 4"));
+        let kinds = [EdgeEdit::Free, EdgeEdit::Seam, EdgeEdit::Inner, EdgeEdit::Followed, EdgeEdit::Held];
+        let mut kind_codes: Vec<&str> = kinds.iter().map(|k| k.code()).collect();
+        kind_codes.sort_unstable();
+        kind_codes.dedup();
+        assert_eq!(kind_codes.len(), kinds.len());
+        assert_eq!(Continuity::default(), Continuity::Keep, "an edit keeps what smoothness it found unless told otherwise");
     }
 }
