@@ -591,6 +591,14 @@ pub struct ViewportState {
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The 3D mouse's cap has turned the view since it left rest: a lost view centre is put right only
+    /// as a turn begins, never during one (`navigation::device`, #32316). It belongs to the cap, not to
+    /// a document, so switching documents doesn't park it: the rest that clears it ends the turn in
+    /// every document.
+    pub device_turning: bool,
+    /// The axis view was grabbed and its drag has not turned the view yet: the first step puts a lost
+    /// view centre right (`navigation::axis_orbit_begins`, #32316).
+    pub axis_orbit_begins: bool,
     /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
     /// the orbit center option: the view turns about it after the selection is cleared, until
     /// something else is selected (`navigation::remember_selection_pivot`).
@@ -15576,12 +15584,17 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
             app.viewport.orbit_pivot_at = None;
             app.viewport.orbit_mark = None;
         }
+        app.viewport.axis_orbit_begins = orbit.grabbed && !custom_cube;
     }
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
         if custom_cube {
             crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
         } else {
+            // After the animation stops, which would otherwise put a lost target back on a later frame.
+            if std::mem::take(&mut app.viewport.axis_orbit_begins) {
+                crate::navigation::axis_orbit_begins(app, rect);
+            }
             // The widget has no model point under the cursor, but an explicit origin pivot still applies.
             let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
             orbit_drag(app, rect, dx, dy, None, snap, around_origin);
