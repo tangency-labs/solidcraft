@@ -1541,3 +1541,24 @@ fn center_style_set_takes_the_break_at_dimensions() {
     assert_eq!((set["changed"].clone(), set["style"]["break_mm"].clone(), s.undo.len()), (json!(["break_mm"]), json!(2.5), steps + 1), "{set}");
     refused_without_change(&mut s, STYLE, json!({"break_mm": -0.5}), "centre style");
 }
+
+/// `drawing.center_style.set` takes the breaks choice too (#32487): until set, the reply shows
+/// today's, a dimension's text and lines and no breaks at notes. Both are set in one undo step and
+/// named in the reply. Set back, the drawing keeps no style and saves as before. A choice the style
+/// doesn't have, or a switch that isn't true or false, is refused with nothing changed.
+#[test]
+fn center_style_set_takes_the_breaks_choice() {
+    let (mut s, _, _) = fixture();
+    let saved = |s: &Session| s.drawing("test").unwrap().to_json().unwrap();
+    let before = saved(&s);
+    let read = run(&mut s, STYLE, json!({}));
+    assert_eq!((read["style"]["breaks"].clone(), read["style"]["break_at_notes"].clone()), (json!("text_and_lines"), json!(false)), "{read}");
+    let steps = s.undo.len();
+    let set = run(&mut s, STYLE, json!({"breaks": "text", "break_at_notes": true}));
+    assert_eq!((set["changed"].clone(), set["own"].clone(), s.undo.len()), (json!(["breaks", "break_at_notes"]), json!(true), steps + 1), "{set}");
+    assert_eq!((set["style"]["breaks"].clone(), set["style"]["break_at_notes"].clone()), (json!("text"), json!(true)), "{set}");
+    let back = run(&mut s, STYLE, json!({"breaks": "text_and_lines", "break_at_notes": false}));
+    assert_eq!((back["own"].clone(), saved(&s)), (json!(false), before), "back to the default: saved as before");
+    refused_without_change(&mut s, STYLE, json!({"breaks": "lines"}), "breaks");
+    refused_without_change(&mut s, STYLE, json!({"break_at_notes": "yes"}), "break_at_notes");
+}

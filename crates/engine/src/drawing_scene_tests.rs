@@ -6080,6 +6080,78 @@ fn a_centre_line_that_crosses_no_dimension_draws_as_before_whatever_the_break() 
     assert_eq!(bytes(&built(&s, sheet).scene), bytes(&before.scene));
 }
 
+/// Whether `got`'s pieces run as `want`'s, each end within 1e-7 mm.
+fn same_pieces(got: &[(f64, f64)], want: &[(f64, f64)]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-7 && (g.1 - w.1).abs() < 1e-7)
+}
+
+/// The lowest and highest y of a text box on the front view of [`post_with_centre_line`], on the
+/// sheet: the view is centred at (150, 150).
+fn sheet_span(corners: &[Vec2; 4]) -> (f64, f64) {
+    corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p.y + 150.0), high.max(p.y + 150.0)))
+}
+
+/// The centre style can break a centre line at a dimension's text only (#32487). The top edge's
+/// dimension text sits on the post's centre line: with text only it breaks the line 1 mm each side
+/// of the text, and the dimension line under it, at y = 165, no longer does. Moved off the line, the
+/// text leaves the line whole. Back to text and lines, today's default, the dimension line breaks it
+/// again as `centre_line_gaps_follow_dimension_edits_and_survive_svg_export` pins. The reply names
+/// each change, and the provider and a one-shot build agree.
+#[test]
+fn text_only_breaks_keep_centre_lines_through_dimension_lines() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let dimension = top_edge(&mut s, front);
+    let reply = run(&mut s, "drawing.center_style.set", json!({"breaks": "text"}));
+    assert_eq!((reply["changed"].clone(), reply["style"]["breaks"].clone()), (json!(["breaks"]), json!("text")), "{reply}");
+    let over = settled(&mut s, sheet);
+    let (low, high) = sheet_span(&s.drawing_scenes.dimensions[&dimension].drawn.layout.text_boxes[0]);
+    let pieces = pieces_along_y(group_of(&over.scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, low - 1.0), (high + 1.0, 185.0)]), "only its text breaks it: {pieces:?}");
+    assert_eq!(bytes(&over.scene), bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "drawing.dimension.edit", json!({"dimension":ids::encode(dimension),"set":{"text":{"at":[20.0,0.0]},"override_text":"1"}}));
+    let beside = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&beside.scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, 185.0)]), "the dimension line leaves it whole: {pieces:?}");
+    assert_eq!(bytes(&beside.scene), bytes(&built(&s, sheet).scene));
+
+    let back = run(&mut s, "drawing.center_style.set", json!({"breaks": "text_and_lines"}));
+    assert_eq!((back["changed"].clone(), back["own"].clone()), (json!(["breaks"]), json!(false)), "{back}");
+    let pieces = pieces_along_y(group_of(&settled(&mut s, sheet).scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, 164.0), (166.0, 185.0)]), "today's breaks: {pieces:?}");
+}
+
+/// The centre style can break centre lines at notes, balloons and GD&T boxes too (#32487), off by
+/// default as before. Up the post's centre line sit a datum box from y = 120 to 127, a note on the
+/// sheet at y = 135 and a note on the front view at y = 175: the line runs whole through all three
+/// until the style asks, then breaks 1 mm each side of each. The provider and a one-shot build agree,
+/// and undo makes the line whole again.
+#[test]
+fn note_text_breaks_a_centre_line_when_asked() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    // A datum box's `at` is the middle of its lower side; the box is 7 mm high at 3.5 mm lettering.
+    run(&mut s, "drawing.gdt.datum.add", json!({"view": ids::encode(front), "controls": {"edge": [20, 0, 20]}, "at": [0, -30]}));
+    run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [150, 135], "content": "SHEET"}));
+    let note = id_in(run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(front)}, "at": [0, 25], "content": "NOTE"})), "note");
+    let whole = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&whole.scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, 185.0)]), "off by default: {pieces:?}");
+
+    let reply = run(&mut s, "drawing.center_style.set", json!({"break_at_notes": true}));
+    assert_eq!((reply["changed"].clone(), reply["style"]["break_at_notes"].clone()), (json!(["break_at_notes"]), json!(true)), "{reply}");
+    let broken = settled(&mut s, sheet);
+    let (low, high) = sheet_span(&s.drawing_scenes.dimensions[&note].drawn.layout.text_boxes[0]);
+    let pieces = pieces_along_y(group_of(&broken.scene, line));
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert!(same_pieces(&pieces[..1], &[(115.0, 119.0)]) && (pieces[1].0 - 128.0).abs() < 1e-7, "the datum box: {pieces:?}");
+    assert!(pieces[1].1 < 135.0 && pieces[2].0 > 135.0, "the sheet's note: {pieces:?}");
+    assert!(same_pieces(&pieces[2..], &[(pieces[2].0, low - 1.0), (high + 1.0, 185.0)]), "the view's note: {pieces:?}");
+    assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&whole.scene), "undo makes it whole");
+}
+
 /// A dimension never breaks the centre annotation it measures (#32487): a distance from the post's
 /// centre line to the block's corner, its text moved onto the line at y = 170, leaves the line
 /// whole. The top edge's dimension still breaks it where its line crosses at y = 165, by the
