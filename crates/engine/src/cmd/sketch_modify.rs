@@ -3959,7 +3959,12 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
     {
         return Err(bad(cmd, "the line is tangent to the circle: there is no corner to round"));
     }
-    let hits = intersections_within(&sa, &sb, TOL * 10.0);
+    // The intersection routine uses supporting circles and infinite lines.
+    // Only crossings on both selected curves can become this corner.
+    let hits: Vec<_> = intersections_within(&sa, &sb, TOL * 10.0)
+        .into_iter()
+        .filter(|hit| on_bounded(&sa, *hit).is_some() && on_bounded(&sb, *hit).is_some())
+        .collect();
     let hit = if far_end { hits.last() } else { hits.first() };
     let Some(hit) = hit.copied() else {
         return Err(bad(cmd, "the circle and the other curve do not meet: there is no corner to round"));

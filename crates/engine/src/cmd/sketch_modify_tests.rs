@@ -4233,6 +4233,7 @@ fn fillet_circle_and_radial_line() {
     let ci = sk.curve_index(&circle).unwrap();
     let li = sk.curve_index(&line).unwrap();
     let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+    // The supporting line crosses at x = ±10, but only +10 is in [5,20].
     // External tangency: |C| = 10 + 2, Cy = 2, hence Cx² = 140.
     let x = 140.0_f64.sqrt();
     let center = sk.center(fi).unwrap();
@@ -4251,6 +4252,7 @@ fn fillet_circle_and_radial_line() {
 
 #[test]
 fn fillet_circle_and_non_meeting_line_is_refused() {
+    // Both supporting-line crossings, x = ±10, lie outside [15,20].
     let mut s = new_sketch();
     let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
     let line = ids(&run(&mut s, "sketch.line", json!({"points":[[15,0],[20,0]]}))["curves"])[0].clone();
