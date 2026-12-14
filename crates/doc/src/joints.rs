@@ -4017,7 +4017,7 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
 fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, analysis: Analysis, start: Start) -> Solution {
     let mut sol = Solution::default();
     // The rigid groups' joints, after the design's own.
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     // Two occurrences that several joints lock together solve as one rigid joint ([`rigid_pairs`]).
     let collapsed = rigid_pairs::collapse(doc, asm, st, held, &held_contents);
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
@@ -4773,6 +4773,9 @@ mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
+#[path = "joints_welded.rs"]
+mod welded;
+pub use welded::weld_joint_name;
 
 #[cfg(test)]
 #[path = "joints_params_tests.rs"]
