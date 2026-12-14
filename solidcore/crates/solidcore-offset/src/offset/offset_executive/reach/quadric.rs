@@ -112,6 +112,19 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
     }
 }
 
+/// [`evaluate`], and for a plane its height `n.(x − o)` over it with its normal as stored
+/// (not unit: the height is zero on the plane whatever its length), for [`meet`]'s
+/// equations: a plane beside a torus, or with one at a corner, is met as a quadric is.
+fn evaluate_or_plane(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
+    match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = Dv::constant(normal);
+            Some((x.sub(Dv::constant(origin)).dot(n), n, Di::constant(1.0)))
+        }
+        _ => evaluate(q, x),
+    }
+}
+
 /// The shared interval value and gradient of a cone, cylinder or sphere.
 pub(super) fn value_and_gradient(q: &Implicit, x: I3) -> Option<(Ivl, I3)> {
     evaluate(q, enclosed(x)).map(|(f, g, _)| (f.v, values(g)))
@@ -659,8 +672,8 @@ impl Section {
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
         let x = self.point.add(d);
-        let (fa, ga, _) = evaluate(a, x)?;
-        let (fb, gb, _) = evaluate(b, x)?;
+        let (fa, ga, _) = evaluate_or_plane(a, x)?;
+        let (fb, gb, _) = evaluate_or_plane(b, x)?;
         Some((
             [fa, fb, self.normal.dot(d) - self.height],
             [ga, gb, self.normal],
@@ -742,7 +755,8 @@ pub(super) fn meet(
     };
     let d = enclosed(root);
     let x = over.point.add(d);
-    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate(a, x), evaluate(b, x)) else {
+    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate_or_plane(a, x), evaluate_or_plane(b, x))
+    else {
         return Ok(None);
     };
     if !(ra.v.lo >= 0.0 && rb.v.lo >= 0.0) {
