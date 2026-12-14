@@ -27506,8 +27506,9 @@ mod grid_plane_tests {
 
     /// #9570: zooming through a switch of the grid's spacing swapped the whole grid at once. At
     /// a nested switch the window now draws both levels at half strength, each on its own
-    /// places; at the switch from 2 to 5, which do not nest, neither level's own lines; and a
-    /// line two levels share with different kinds takes a colour between the two.
+    /// places, and a line two levels share with different kinds takes a colour between the two.
+    /// Every level nests by the radix, so a half height of 50 draws the 1 mm grid, including the
+    /// lines at 2 mm and 5 mm.
     #[test]
     fn the_grid_draws_both_levels_at_a_switch_of_its_spacing() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -27540,12 +27541,11 @@ mod grid_plane_tests {
         // cross-fade at about half strength.
         let a = u16::from(alpha_at(100.0, 5.0));
         assert!(a > full / 4 && a < full * 3 / 4, "the line at 5 mm is drawn at {a} of {full}: both levels cross-fade");
-        // From 2 to 5 mm (not nested) the finer level's own lines are gone before the coarser
-        // level's own lines appear: right at the switch neither is drawn, the shared 10 mm are.
-        for x in [2.0, 5.0] {
-            assert_eq!(alpha_at(50.0, x), 0, "the line at {x} mm is drawn while 2 and 5 swap");
+        // Every level nests by the radix, so there is no 2-to-5 swap. At a half height of 50 the
+        // drawn level is 1 mm: the lines at 2 mm and 5 mm are on screen, and so is the 10 mm major.
+        for x in [2.0, 5.0, 10.0] {
+            assert!(alpha_at(50.0, x) > 0, "the 1 mm grid draws the line at {x} mm");
         }
-        assert!(alpha_at(50.0, 10.0) > 0);
         assert_eq!(grid_blend([0, 0, 0, 0], [200, 100, 50, 255], 0.5), [100, 50, 25, 128]);
         assert_eq!(grid_blend([1, 2, 3, 4], [9, 9, 9, 9], 0.0), [1, 2, 3, 4]);
         assert_eq!(grid_blend([1, 2, 3, 4], [9, 9, 9, 9], f32::NAN), [1, 2, 3, 4]);

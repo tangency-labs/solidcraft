@@ -179,13 +179,20 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     }
     g.at = p;
     let scale = step_scale(&app.session.doc);
-    g.step = g.steps[step_index(&g.steps, g.step0, p.x - g.x0)] * scale;
+    let chosen = g.steps[step_index(&g.steps, g.step0, p.x - g.x0)] * scale;
+    let zoom = g.steps[g.step0] * scale;
     let Some(v) = crate::canvas::along(proj, p, g.base, g.normal) else {
+        g.step = chosen;
         app.viewport.drag_extrude.gesture = Some(g);
         return;
     };
     let free = crate::tool_modifiers::manipulator_free();
     let travelled = v - g.grab;
+    // Sideways motion walks a radix ladder, so a short move can ask for a rung coarser than the
+    // pull. Quantizing with that rung rounds the pull to 0. Keep the zoom rung until the pull
+    // reaches half of the coarser one.
+    let step = if chosen > zoom && travelled.abs() < chosen * 0.5 { zoom } else { chosen };
+    g.step = step;
     let travelled = if free { travelled } else { (travelled / g.step).round() * g.step };
     app.viewport.drag_extrude.last_step = Some(g.step);
     let step = g.step;
@@ -260,7 +267,9 @@ mod tests {
         assert_eq!(crate::length_input::unit(&session.doc), "mm");
         let ladder = GridLadder::DEFAULT;
         let steps = grid_step_ladder(ladder, step_scale(&session.doc));
-        assert!((steps[0] * step_scale(&session.doc) - 0.0001).abs() < 1e-12 || (steps[0] * step_scale(&session.doc) - 0.001).abs() < 1e-9);
+        // Level -4's fine rung: base 1 mm / 10^5.
+        let finest_mm = 1e-5;
+        assert!((steps[0] * step_scale(&session.doc) - finest_mm).abs() < 1e-12);
         let ctx = GridDrawContext::default();
         let near = nearest_step(&steps, manipulator_snap_step(40.0, ctx) / step_scale(&session.doc));
         let far = nearest_step(&steps, manipulator_snap_step(400.0, ctx) / step_scale(&session.doc));
@@ -279,7 +288,7 @@ mod tests {
         session.doc_mut().units = "cm".to_string();
         let scale_cm = step_scale(&session.doc);
         let steps_cm = grid_step_ladder(ladder, scale_cm);
-        assert!((steps_cm[0] * scale_cm - 0.001).abs() < 1e-9);
+        assert!((steps_cm[0] * scale_cm - 1e-5).abs() < 1e-12, "the finest rung is still 1e-5 mm");
     }
 
     #[test]

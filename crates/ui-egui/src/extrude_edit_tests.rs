@@ -930,6 +930,8 @@ fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
 
 /// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
 /// the first the view hears of it, with no hover before it to put the stem's grab under it.
+/// The distance keeps the 0.3 mm: at this view the snap is the grid's 0.1 mm fine lattice, so
+/// 10.3 mm plus the 5 mm the pointer moved lands on 15.3 mm.
 #[test]
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let mut h = make(json!({"distance":10.3}));
@@ -954,7 +956,7 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     h.app.synthetic.extend([button(to, false), egui::Event::PointerGone]);
     h.frames(2);
     assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
-    assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+    assert!((dialog_distance(&h) - 15.3).abs() < 1e-6, "{}", dialog_distance(&h));
 }
 
 #[test]

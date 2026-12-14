@@ -4644,7 +4644,9 @@ mod tests {
     fn snapping_steps_and_formatting() {
         let ctx = solidcraft_engine::view::GridDrawContext::default();
         assert!((snap_step(40.0, ctx) - 0.1).abs() < 1e-12);
-        assert!((snap_step(100.0, ctx) - 0.1).abs() < 1e-12);
+        // Half height 100 is the middle of the 1 mm to 10 mm cross-fade. The lines on screen are
+        // 1 mm apart, and the fine lattice is grid_step's 10 mm minor divided by the radix.
+        assert!((snap_step(100.0, ctx) - 1.0).abs() < 1e-12);
         assert!((snap_step(400.0, ctx) - 1.0).abs() < 1e-12);
         let ladder = solidcraft_engine::view::GridLadder::sanitized(1.0, 5);
         let custom = solidcraft_engine::view::GridDrawContext { ladder, viewport_height_px: 0.0 };
