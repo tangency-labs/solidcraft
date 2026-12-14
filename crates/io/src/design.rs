@@ -6538,8 +6538,8 @@ mod tests {
         assert_eq!(read_design_preview(&within).unwrap().meshes.len(), 3);
         let mut entries = parts(&within);
         let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
-        // Entries: small mesh, its copy, the large mesh. Reorder to large mesh first is not possible
-        // in place, so make the copy the last entry of a file that starts with the large mesh.
+        // The same three slices in another order: the large mesh, the copy (which now names
+        // it), the small mesh.
         let (small, copy, big) = (manifest["meshes"][0].clone(), manifest["meshes"][1].clone(), manifest["meshes"][2].clone());
         let slice = |m: &Value, data: &[u8]| data[m["offset"].as_u64().unwrap() as usize..][..m["length"].as_u64().unwrap() as usize].to_vec();
         let data = entries["cache/preview.bin"].clone();
