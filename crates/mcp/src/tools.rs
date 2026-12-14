@@ -1168,6 +1168,14 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     if ctx.is_cancelled() {
         return text_result(&Value::String(format!("cancelled: `{name}` was cancelled by client")), true, opts);
     }
+    // A caller that did not come through the server's own check (the in-app assistant, a test)
+    // gets its quoted booleans read here.
+    let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
+        let mut args = args.clone();
+        solidcraft_mcp_server::read_quoted_booleans(&tool_definitions_with(opts), name, &mut args);
+        args
+    });
+    let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
@@ -1632,10 +1640,6 @@ fn measure_params(a: &Map<String, Value>) -> Value {
 /// given, so an app from before them is asked as it always was.
 fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value {
     let mut p = pick(a, keys);
-    // Some models quote the flag because `bodies` also takes "names". Keep document.inspect strict.
-    if let Some(flag) = p.get("bodies").and_then(Value::as_str).and_then(|s| s.parse::<bool>().ok()) {
-        p["bodies"] = Value::Bool(flag);
-    }
     p["measure"] = json!(measure);
     p
 }
@@ -2211,6 +2215,29 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
     }
+}
+
+/// `args` as tool `name` takes them, a quoted boolean read as the boolean
+/// ([`solidcraft_mcp_server::read_quoted_booleans`]), when its schema accepts them.
+pub(crate) fn checked_arguments(opts: Options, name: &str, mut args: Value) -> Option<Value> {
+    let defs = tool_definitions_with(opts);
+    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+    solidcraft_mcp_server::check_arguments(&defs, name, &args).ok().map(|()| args)
+}
+
+/// A step that names a tool, with the quoted booleans in its `params` read as that tool's own
+/// call reads them. `None`: the step has none, or names no tool, and goes as it is.
+fn step_with_booleans(step: &Value, opts: Options, defs: &mut Option<Vec<Value>>) -> Option<Value> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
+    let params = step.get("params").filter(|p| solidcraft_mcp_server::has_quoted_boolean(p))?;
+    if tool.contains('.') || !TOOL_STEPS.contains(&tool) {
+        return None;
+    }
+    let mut params = params.clone();
+    solidcraft_mcp_server::read_quoted_booleans(defs.get_or_insert_with(|| tool_definitions_with(opts)), tool, &mut params);
+    let mut step = step.clone();
+    step.as_object_mut()?.insert("params".into(), params);
+    Some(step)
 }
 
 /// A step that names a tool takes that tool's arguments as its `params`, so they are checked
@@ -2859,6 +2886,8 @@ fn batch_run(
     // The tools' schemas, built when the first step names a tool.
     let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
+        let read = step_with_booleans(step, opts, &mut tool_defs);
+        let step = read.as_ref().unwrap_or(step);
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
