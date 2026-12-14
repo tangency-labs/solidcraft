@@ -290,6 +290,25 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
+/// (`drawing_hardware_callout::holes`), for the perf tests.
+pub(crate) mod hardware_holes_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -403,6 +422,76 @@ fn edge_picks_on_the_cut_of_a_split_body_name_both_halves() {
     run(&mut s, "solid.chamfer", json!({"edges": [[20, 15, 10]], "distance": 1, "body": "Box (1)"}));
     let half = |s: &Session, b: &str| s.model.state().body(b).unwrap().measure().unwrap().volume;
     assert!((half(&s, "Box (1)") - 5985.0).abs() < 0.02 && (half(&s, "Box") - 6000.0).abs() < 1e-6, "{} {}", half(&s, "Box"), half(&s, "Box (1)"));
+}
+
+/// #31340: the halves of a split box both have a cut face named `F2:section`. A midplane between
+/// one half's cut face and its outer face was refused as a face that "no longer exists as it was
+/// picked". The face picked on a body is the face of that half, and it stays so after a rebuild,
+/// a reopen and a change that moves the cut.
+#[test]
+fn a_construction_plane_on_the_cut_face_of_a_split_body_finds_its_half() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 10, "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "parameters.add", json!({"name": "cut", "expression": "10 mm"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": ["cut", 0, 0], "normal": [1, 0, 0]}}));
+    let halves: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(halves.len(), 2, "{halves:?}");
+    // the half from x = 0 to the cut, 10 x 40 x 10
+    let state = s.model.state();
+    let body = halves.iter().find(|n| (state.body(n).unwrap().measure().unwrap().volume - 4000.0).abs() < 1e-6).unwrap().clone();
+    drop(state);
+    let mid = run(
+        &mut s,
+        "construct.plane.midplane",
+        json!({"a": {"body": body, "face": [10, 20, 5]}, "b": {"body": body, "face": [0, 20, 5]}, "name": "Mid"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let x = |s: &Session| {
+        let state = s.model.state();
+        let plane = state.construct.iter().find(|c| c.feature == mid).unwrap();
+        let solidcraft_doc::construct::ConstructGeom::Plane(plane) = &plane.geom else { panic!("construction plane") };
+        assert!(plane.normal().cross(cad_values::Vec3::new(1.0, 0.0, 0.0)).len() < 1e-9, "{plane:?}");
+        plane.origin.x
+    };
+    assert!((x(&s) - 5.0).abs() < 1e-9, "{}", x(&s));
+    // Saved, the cut face keeps the half it was picked on; the outer face's name needs none.
+    let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Midplane { a, b, .. } } = &s.doc.feature(mid).unwrap().kind
+    else {
+        panic!("a midplane")
+    };
+    assert!(matches!(&**a, solidcraft_doc::construct::GeoRef::Face { body: Some(on), .. } if *on == body), "{a:?}");
+    assert!(matches!(&**b, solidcraft_doc::construct::GeoRef::Face { body: None, name: Some(_), .. }), "{b:?}");
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert!((x(&reopened) - 5.0).abs() < 1e-9, "{}", x(&reopened));
+    run(&mut s, "parameters.change", json!({"name": "cut", "expression": "16 mm"}));
+    assert!((x(&s) - 8.0).abs() < 1e-9, "{}", x(&s));
+    // A pick on the cut face (now at x = 16) given no body: both halves hold that face there, so
+    // it is refused naming them, not guessed: by an Offset Plane, and by a plane read from two
+    // picks.
+    let err = s.execute("construct.plane.offset", &json!({"base": {"face": [16, 20, 5]}, "offset": 5, "name": "Off"})).unwrap_err().to_string();
+    assert!(err.contains("is ambiguous") && halves.iter().all(|h| err.contains(h.as_str())), "{err}");
+    let err = s
+        .execute("construct.plane.midplane", &json!({"a": {"face": [16, 20, 5]}, "b": {"face": [0, 20, 5]}, "name": "Mid2"}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("faces of several bodies meet at") && err.contains("name one with `body`"), "{err}");
+    assert!(halves.iter().all(|h| err.contains(h.as_str())), "{err}");
+    // With each half's body the plane goes out of that half: 5 past the cut on the side away from it.
+    let other = halves.iter().find(|h| **h != body).unwrap().clone();
+    for (half, want) in [(&body, 21.0), (&other, 11.0)] {
+        let name = format!("Off {half}");
+        // An Offset Plane's exact pick gives the body and its face's index.
+        let index = s.model.state().body(half).unwrap().body.face_at_point(cad_values::Vec3::new(16.0, 20.0, 5.0)).unwrap().unwrap();
+        let base = json!({"face": [16, 20, 5], "body": half, "index": index});
+        let f = run(&mut s, "construct.plane.offset", json!({"base": base, "offset": 5, "name": name}))["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        let plane = state.construct.iter().find(|c| c.feature == f).unwrap();
+        let solidcraft_doc::construct::ConstructGeom::Plane(plane) = &plane.geom else { panic!("construction plane") };
+        assert!(plane.normal().cross(cad_values::Vec3::new(1.0, 0.0, 0.0)).len() < 1e-9, "{half}: {plane:?}");
+        assert!((plane.origin.x - want).abs() < 1e-9, "{half}: {plane:?}");
+    }
 }
 
 /// A box touching a cylinder along the cylinder's seam: the seam is not an edge to blend, so the
@@ -2293,7 +2382,14 @@ fn hostile_params_never_panic() {
         .filter(|spec| {
             !matches!(
                 spec.id,
-                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+                "doc.open"
+                    | "file.save"
+                    | "file.save_as"
+                    | "file.export"
+                    | "file.save_mesh"
+                    | "file.export_face_dxf"
+                    | "sketch.export_dxf"
+                    | "sketch.export_svg"
             )
         }) // file system side effects are covered by their own tests
         .map(|spec| {
@@ -2482,6 +2578,41 @@ fn unknown_commands_suggest_the_closest_ids() {
     assert_eq!(msg("FusionFilletEdgesCommand"), "unknown command `FusionFilletEdgesCommand`");
     let long = "x".repeat(10_000);
     assert_eq!(msg(&long), format!("unknown command `{long}`"));
+    // #31963: an id that is the start of real ids names them, the shortest first.
+    assert_eq!(
+        msg("sketch.rectangle"),
+        "unknown command `sketch.rectangle` (did you mean `sketch.rectangle.center`, `sketch.rectangle.rounded` or `sketch.rectangle.two_point`?)"
+    );
+    assert!(
+        msg("sketch.rectangle.rouded").starts_with("unknown command `sketch.rectangle.rouded` (did you mean `sketch.rectangle.rounded`"),
+        "a typo keeps its nearest id first"
+    );
+    // #31963: an MCP tool that is no command says so, with the commands a script uses in its place.
+    assert_eq!(
+        msg("body_topology"),
+        "unknown command `body_topology` (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})"
+    );
+    assert_eq!(msg("screenshot"), "unknown command `screenshot` (`screenshot` is an MCP tool, not a command)");
+    assert!(msg("set_parameter").contains("`parameters.change`"), "a tool that is one command still names it");
+}
+
+/// #31963: a command that takes an occurrence, given a body's name, says it is a body and how it
+/// becomes an occurrence; a name that is nothing keeps the plain refusal.
+#[test]
+fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
+    let mut s = Session::default();
+    s.execute("solid.box", &solidcraft_derive::json!({"length": 36, "width": 18, "height": 2, "body_name": "Board"})).unwrap();
+    let mut refused = |occurrence: &str| {
+        let p = solidcraft_derive::json!({"occurrence": occurrence, "direction": [0, 0, -1], "from": 0, "to": 25, "step": 1});
+        s.execute("inspect.sweep_clearance", &p).unwrap_err().to_string()
+    };
+    let error = refused("Board");
+    assert!(
+        error.contains("no occurrence `Board`: `Board` is a body; put it in a component (component.create, then component.move_bodies)"),
+        "{error}"
+    );
+    let error = refused("Nothing");
+    assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
 /// Common verbs recover the command in the same namespace, without executing an alias.
@@ -4635,6 +4766,45 @@ fn a_unit_on_import_matches_importing_in_millimetres_then_scaling() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #31568: a Hole at every point of a sketch (no `points` named, as the Hole window's All Sketch
+/// Points sends it) on a sketch with only a line, whose ends are no hole sites, was refused with
+/// "`points` must list 1…10000 sketch point ids", naming a list the caller never gave. The message
+/// says the sketch has nothing to drill at. An explicit empty list is still refused as before, and
+/// a sketch past the history marker or suppressed (not built, so its points are not read) says
+/// which.
+#[test]
+fn a_hole_at_a_sketch_with_no_points_says_the_sketch_has_none() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "Lines"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let hole = json!({"type": "drilled", "depth": "5 mm", "sketch": "Lines", "diameter": "6 mm"});
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch has no points or circle centres to drill at"), "{err}");
+    assert!(!err.contains("`points`"), "{err}");
+    let mut listed = hole.clone();
+    listed["points"] = json!([]);
+    let err = s.execute("solid.hole", &listed).unwrap_err().to_string();
+    assert!(err.contains("`points` must list 1…10000 sketch point ids"), "{err}");
+    assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).count(), 0);
+    // A sketch with a point but past the history marker is not built: it is not said to have none.
+    run(&mut s, "sketch.edit", json!({"sketch": "Lines"}));
+    run(&mut s, "sketch.point", json!({"point": [30, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch is past the history marker"), "{err}");
+    run(&mut s, "timeline.rollback", json!({}));
+    // A suppressed sketch is not built either, and is said to be suppressed, not past the marker.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": true}));
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch is suppressed: unsuppress it"), "{err}");
+    assert!(!err.contains("history marker"), "{err}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": false}));
+    s.execute("solid.hole", &hole).unwrap();
+}
+
 #[test]
 fn holes_at_sketch_points_threads_and_components() {
     let mut s = Session::default();
@@ -6383,6 +6553,31 @@ fn appearance_commands_take_a_face_by_name() {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("no face is named `F99:top`"), "{error}");
     }
+}
+
+/// #31540: the named picks share a lookup even with a point between them. A repeated
+/// face stays in the reply in input order but has just one stored appearance.
+#[test]
+fn appearance_named_face_picks_keep_order_and_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "body_name": "Rod"}));
+    let model = run(&mut s, "model.faces", json!({"body": "Rod"}));
+    let faces = model["faces"].as_array().unwrap();
+    let side = faces.iter().find(|f| f["cylinder"].is_object()).unwrap();
+    let top = faces.iter().find(|f| f["point"][2] == 10.0).unwrap();
+    let bottom = faces.iter().find(|f| f["point"][2] == 0.0).unwrap();
+    let picks = json!([side["name"], bottom["point"], top["name"], side["name"]]);
+    let reply = run(&mut s, "appearance.assign", json!({"body": "Rod", "faces": picks, "color": "#2060c0"}));
+    assert_eq!(reply["faces"][0], reply["faces"][3]);
+    assert_eq!(reply["faces"][1]["point"], bottom["point"]);
+    assert_eq!(reply["faces"][2]["point"], top["point"]);
+    assert_eq!(s.doc.appearances.faces.len(), 3);
+    for face in faces {
+        assert!(s.doc.appearances.faces.iter().any(|f| f.name.as_deref() == face["name"].as_str()));
+    }
+    run(&mut s, "appearance.assign", json!({"faces": [top["name"], side["name"]], "color": null}));
+    assert_eq!(s.doc.appearances.faces.len(), 1);
+    assert_eq!(s.doc.appearances.faces[0].name.as_deref(), bottom["name"].as_str());
 }
 
 #[test]
@@ -13474,7 +13669,7 @@ fn second_choice_metric_threads_are_known_by_name() {
 #[test]
 fn clearance_sizes_are_the_iso_273_table() {
     let sizes = cmd::clearance_sizes();
-    assert_eq!(sizes.len(), 21);
+    assert_eq!(sizes.len(), 30);
     assert_eq!((sizes.first().map(String::as_str), sizes.last().map(String::as_str)), (Some("M1.6"), Some("M64")));
     assert!(sizes.iter().any(|s| s == "M4") && sizes.iter().any(|s| s == "M2"), "{sizes:?}");
     for size in &sizes {
@@ -13487,6 +13682,39 @@ fn clearance_sizes_are_the_iso_273_table() {
     assert_eq!(cmd::clearance_diameter("m4", "loose"), Some(4.8));
     assert_eq!(cmd::clearance_diameter("M7", "normal"), None, "no M7 in ISO 273");
     assert_eq!(cmd::clearance_diameter("M4", "snug"), None, "no such fit");
+}
+
+/// ISO 273 lists the second-choice sizes between its first-choice ones, and a Hole's `clearance`
+/// takes them: M18, M22, M27, M33, M39, M45 and M52 (the sizes the thread series also have), and
+/// M3.5 and M4.5. Each row is the standard's close, normal and loose clearance hole. A hole in a
+/// plate takes the table's diameter: the volume it removes is pi/4 d^2 times the plate's thickness.
+#[test]
+fn clearance_takes_the_iso_273_sizes_between_the_first_choice_ones() {
+    for (size, close, normal, loose) in [
+        ("M3.5", 3.7, 3.9, 4.2),
+        ("M4.5", 4.8, 5.0, 5.3),
+        ("M18", 19.0, 20.0, 21.0),
+        ("M22", 23.0, 24.0, 26.0),
+        ("M27", 28.0, 30.0, 32.0),
+        ("M33", 34.0, 36.0, 38.0),
+        ("M39", 40.0, 42.0, 45.0),
+        ("M45", 46.0, 48.0, 52.0),
+        ("M52", 54.0, 56.0, 62.0),
+    ] {
+        assert_eq!(cmd::clearance_diameter(size, "close"), Some(close), "{size} close");
+        assert_eq!(cmd::clearance_diameter(size, "normal"), Some(normal), "{size} normal");
+        assert_eq!(cmd::clearance_diameter(&size.to_lowercase(), "loose"), Some(loose), "{size} loose");
+    }
+    let sizes = cmd::clearance_sizes();
+    let widths: Vec<f64> = sizes.iter().map(|s| s.trim_start_matches('M').parse().unwrap()).collect();
+    assert!(widths.windows(2).all(|w| w[0] < w[1]), "the sizes run upward: {sizes:?}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    let whole = 80.0 * 80.0 * 10.0;
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "clearance": "M18"}));
+    let removed = whole - run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let want = std::f64::consts::PI / 4.0 * 20.0 * 20.0 * 10.0;
+    assert!((removed - want).abs() < 1e-3 * want, "an M18 clearance hole removed {removed} mm3, a 20 mm hole through 10 mm is {want}");
 }
 
 /// The counterbore `head` makes, as the Hole dialog shows it before running the command: the
@@ -13874,11 +14102,11 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
-pub(crate) fn w23_sheet_of(s: &Session) -> String {
+pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
 
-pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+pub(crate) fn id_of(reply: &Value) -> u64 {
     solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 

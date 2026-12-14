@@ -277,6 +277,20 @@ impl FaceSurface {
         })
     }
 
+    /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the face's (u, v), signed
+    /// positive where the surface bends towards [`Self::normal`]: the exact surface's, so a
+    /// blend's are its definition's, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal at a singular point (a pole, an apex), where the fundamental forms
+    /// degenerate, or of the evaluation.
+    pub fn principal_curvatures(&self, uv: [f64; 2]) -> Result<[f64; 2]> {
+        run("face_surface::principal_curvatures", |k| {
+            fe::principal_curvatures(k, &self.face, uv)
+        })
+    }
+
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box: a bounded Newton iteration
     /// (`face_evaluation::MAX_NEAREST_STEPS` steps).

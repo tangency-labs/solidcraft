@@ -48,13 +48,6 @@ pub mod stderr;
 pub mod step_text;
 pub mod surface_texture;
 pub mod table;
-/// The kernel services' Form maths (cages, stencils, Match, guide curves), for
-/// `solidcraft-feature-forms`, which sits beside the kernel adapter and takes kernel services only
-/// through geom. Each module goes as its maths moves out of solidcore into that crate
-/// (docs/design/kernel-layer.md §12).
-pub mod form_services {
-    pub use solidcraft_kernel_services::{form_cage, form_curves, form_match, form_subdivision, form_symmetry};
-}
 /// The plan evaluator (RFC 0003, item 1.1), solidcore-nurbs' (`solidcore_nurbs::plan`, an open
 /// maths crate on the plain value vector), under its old path.
 pub mod tess {
@@ -119,6 +112,7 @@ pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
+pub use solidcraft_math::chord_step;
 pub use solidcraft_math::cubic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
 
