@@ -1170,9 +1170,37 @@ fn planar_loop_orientation(
     )
 }
 
-/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses
+/// ([`loop_orientation_walk`]). Not upstream: without `uv_bounds` asked for, an answer the walk
+/// gave before for the same content is taken ([`crate::geom::check_memo::loop_walk_key`]); the walk reads
+/// nothing else and changes nothing, so its answer is the same.
 fn loop_orientation_3d(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+    uv_bounds: Option<&mut Extent2d>,
+) -> Result<OrientType> {
+    let key = if uv_bounds.is_none() {
+        crate::geom::check_memo::loop_walk_key(k, b, f, edgeuses)
+    } else {
+        None
+    };
+    if let Some(found) = key.and_then(|key| crate::geom::check_memo::loop_walk(k, key)) {
+        return Ok(found);
+    }
+    #[cfg(test)]
+    tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
+    let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
+    if let Some(key) = key {
+        crate::geom::check_memo::keep_loop_walk(k, key, found);
+    }
+    Ok(found)
+}
+
+/// The defining-geometry walk itself (upstream's).
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn loop_orientation_walk(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -3461,6 +3489,55 @@ mod tests {
         pub(super) static EDGE_USE_WALKS: Cell<u64> = const { Cell::new(0) };
         /// Vertex uses a face's notifications pass the notice to ([`super::notify_loops`]).
         pub(crate) static VERTEX_USE_NOTICES: Cell<u64> = const { Cell::new(0) };
+        /// 3D walks of a face loop run ([`super::loop_orientation_3d`]).
+        pub(super) static LOOP_WALKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A face loop's 3D walk met again with the same content takes the answer the walk gave
+    /// before, without walking: a blend's candidate results, each refused and built again,
+    /// carried the same corner patch, walked again at seconds a time. With the memos off (the
+    /// check's verify mode) it walks every time, to the same answer.
+    #[test]
+    fn a_loop_walked_before_is_not_walked_again() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        let second = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        // A copy of the body, built anew: the same content, the same answer, no walk.
+        let copy = create_planar_faces(&mut k, &curves).unwrap();
+        let copy_face = copy.faces().ids().next().unwrap();
+        let copy_outer = copy.face(copy_face).unwrap().loops[0];
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &copy, copy_face, copy_outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1);
+        // The verify mode walks each time.
+        k.memoize_curve_caches = false;
+        let off = walks();
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - off, 2);
     }
 
     #[derive(Debug)]
