@@ -61,6 +61,70 @@ fn type_matches(t: &str, v: &Value) -> bool {
     }
 }
 
+/// `v` read as a quoted boolean: the text `true` or `false`, in any case, with spaces around it.
+/// Nothing else is one: not `"1"`, `"yes"` or a number.
+pub fn quoted_boolean(v: &Value) -> Option<bool> {
+    let text = v.as_str()?.trim();
+    if text.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if text.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `args` holds a quoted boolean at its top level ([`quoted_boolean`]).
+pub fn has_quoted_boolean(args: &Value) -> bool {
+    args.as_object().is_some_and(|a| a.values().any(|v| quoted_boolean(v).is_some()))
+}
+
+/// Whether an argument's schema takes a boolean: its `type`, or one of its `anyOf` alternatives.
+fn takes_boolean(p: &Value) -> bool {
+    let is = |t: &Value| match t {
+        Value::String(t) => t == "boolean",
+        Value::Array(ts) => ts.iter().any(|t| t == "boolean"),
+        _ => false,
+    };
+    match p["anyOf"].as_array() {
+        Some(alts) => alts.iter().any(|alt| is(&alt["type"])),
+        None => is(&p["type"]),
+    }
+}
+
+/// Some models write a boolean as text. Every argument of tool `name` whose schema takes a
+/// boolean reads `"true"` and `"false"` ([`quoted_boolean`]) as `true` and `false`: `args` is
+/// changed in place, before [`check_arguments`] and the tool see it, so one rule covers every
+/// tool and every such argument, also one that takes a keyword too (`timeline: "summary"`).
+pub fn read_quoted_booleans(defs: &[Value], name: &str, args: &mut Value) {
+    if !has_quoted_boolean(args) {
+        return;
+    }
+    let Some(props) = defs.iter().find(|d| d["name"] == name).and_then(|d| d["inputSchema"]["properties"].as_object()) else { return };
+    let Some(a) = args.as_object_mut() else { return };
+    for (k, v) in a.iter_mut() {
+        if let Some(flag) = quoted_boolean(v)
+            && props.get(k).is_some_and(takes_boolean)
+        {
+            *v = Value::Bool(flag);
+        }
+    }
+}
+
+/// What a value is, for a refusal: its JSON type and the value itself, cut to 64 characters.
+fn got(v: &Value) -> String {
+    let kind = match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let shown: String = v.to_string().chars().take(64).collect();
+    format!("{kind} {shown}")
+}
+
 /// Check `args` against tool `name`'s input schema as `defs` list it (top level): unknown tool,
 /// missing required arguments, unknown arguments, type and enum mismatches.
 pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), String> {
@@ -99,6 +163,11 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
             _ => true,
         });
         if !ok {
+            // A flag says what it takes and shows a call that works: "must be of type boolean"
+            // did not tell a model that its "yes" or 1 was the trouble.
+            if types.len() == 1 && types[0] == "boolean" {
+                return Err(format!("{name}: `{k}` must be true or false (got {}); example: {{\"{k}\": false}}", got(v)));
+            }
             let expected = if types.len() == 1 { types[0].clone() } else { Value::Array(types.into_iter().cloned().collect()) };
             return Err(format!("{name}: argument `{k}` must be of type {expected}"));
         }

@@ -8045,6 +8045,76 @@ mod drafts {
         assert_eq!(b.counts().unwrap()[0], 6);
     }
 
+    /// #32349: a 60 x 40 x 25 block hollowed to walls 3 thick with its top open, then its four
+    /// sides drafted about the bottom, leaning in by `s = (t - w) / c` per unit of height, so
+    /// that at the top they reach `w` short of the inner walls: `w` 0, the walls end in knife
+    /// edges at the top; -0.0001 and -0.01, just past them; -3 (scale 1), from half way down.
+    /// The issue's rows: scales 0.01, 1 and 1000, at the origin and moved to (100000, -200000,
+    /// 50000). The tops of the walls go, and the drafted sides cut the inner walls from the
+    /// height `z* = t / s` up: the block drafted whole, less the cavity where it lies inside it.
+    /// With the section `A(z) = (a - 2 s z)(b - 2 s z)` and `F(p, q)` its integral from `p` to
+    /// `q`, `V = F(0, c) - (a - 2t)(b - 2t)(z* - t) - F(z*, c)`. The draft refused them all: the
+    /// walls as meeting along a line, the top of the walls turned inside out, or the drafted
+    /// face as cutting through the inner wall. Moved far, a coordinate rounds by about
+    /// 1e5 x 2^-52 = 2.2e-11, which over the small block's 1.3 mm2 of faces is 3e-11 mm3, 2.4e-9
+    /// of its volume: the bound is 1e-8 there and 1e-9 elsewhere.
+    #[test]
+    fn a_shelled_blocks_sides_drafted_past_its_walls_cut_them_down() {
+        all_fixes();
+        // (scale, w, atan s): each angle the double nearest atan((t - w) / c)
+        let rows = [
+            (0.01, 0.0, 0.119_428_926_018_338_45),
+            (0.01, -0.0001, 0.119_823_229_106_589_41),
+            (0.01, -0.01, 0.158_655_262_186_401_4),
+            (1.0, 0.0, 0.119_428_926_018_338_45),
+            (1.0, -0.0001, 0.119_432_869_234_138_18),
+            (1.0, -0.01, 0.119_823_229_106_589_41),
+            (1.0, -3.0, 0.235_544_980_720_863_33),
+            (1000.0, 0.0, 0.119_428_926_018_338_45),
+            (1000.0, -0.0001, 0.119_428_929_961_556_13),
+            (1000.0, -0.01, 0.119_429_320_340_086_37),
+        ];
+        for (k, w, angle) in rows {
+            for at in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+                let (a, b, c, t) = (60.0 * k, 40.0 * k, 25.0 * k, 3.0 * k);
+                let s = (t - w) / c;
+                let section = |p: f64, q: f64| {
+                    a * b * (q - p) - (a + b) * s * (q * q - p * p)
+                        + 4.0 / 3.0 * s * s * (q * q * q - p * p * p)
+                };
+                let body = make_box(at, [a, b, c]).unwrap();
+                let o = order(&body);
+                let top = at[2] + c;
+                let open = face(&body, &o, |bx| {
+                    (bx.min().z - top).abs() < 1e-6 && (bx.max().z - top).abs() < 1e-6
+                });
+                crate::offset::shell(&body, &o, &[open], -t).unwrap();
+                let o = order(&body);
+                let sides = [
+                    side(&body, &o, 0, at[0]),
+                    side(&body, &o, 0, at[0] + a),
+                    side(&body, &o, 1, at[1]),
+                    side(&body, &o, 1, at[1] + b),
+                ];
+                let row = format!("scale {k}, w {w}, at {at:?}");
+                draft(&body, &o, &sides, at, Z, Z, angle)
+                    .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                let report = body.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{row}: {}", report.text);
+                assert!(body.is_manifold_solid().unwrap(), "{row}");
+                let z = (t / s).min(c);
+                let want =
+                    section(0.0, c) - (a - 2.0 * t) * (b - 2.0 * t) * (z - t) - section(z, c);
+                let got = volume(&body);
+                let bound = if at[0] == 0.0 { 1e-9 } else { 1e-8 };
+                assert!(
+                    (got - want).abs() <= bound * want,
+                    "{row}: volume {got:.13}, want {want:.13}"
+                );
+            }
+        }
+    }
+
     /// #26520: an 80 x 50 x 8 block, with and without a boss r 9, 5 high, joined on its top,
     /// away from the walls; the front (y = 0) drafted 5 degrees about the bottom, leaning in:
     /// a wedge of a h^2 tan(5 degrees) / 2 comes off and the boss stays. The top is extended
@@ -14792,6 +14862,284 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
     // F(z) = (z * sqrt(r² - z²) + r² * asin(z / r)) / 2 is the recess integral.
     let expected_trimmed = 65.111_450_601_958_3;
     assert!(rel(volume(&trimmed), expected_trimmed) < 1e-8);
+}
+
+/// An `l` x `w` x `h` tray on z = 0, centred on the z axis: a block with its four upright
+/// edges rounded `r` and the eight edges round its bottom chamfered `d` (at most `r`). Each
+/// corner of the chamfer is a cone about the corner round's axis, its small rim (radius
+/// `r - d`) on the bottom, tangent to the flat chamfers either side.
+fn chamfered_tray(l: f64, w: f64, h: f64, r: f64, d: f64) -> Body {
+    let (x, y) = (l / 2.0, w / 2.0);
+    let body = make_box([-x, -y, 0.0], [l, w, h]).unwrap();
+    let upright =
+        [[-x, -y], [x, -y], [x, y], [-x, y]].map(|[a, b]| edge_at(&body, [a, b, h / 2.0]));
+    blend(&body, Blend::Round, &upright, &[r; 4], &[], Corners::Filled).unwrap();
+    let brep = body.lock();
+    let on_bottom = |e: solidcore::EdgeId| {
+        brep.edge(e).unwrap().vertices.iter().all(|&v| {
+            solidcore::topology::vertex::point(&brep, v)
+                .unwrap()
+                .z
+                .abs()
+                < 1e-9
+        })
+    };
+    let bottom: Vec<usize> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| on_bottom(e))
+        .map(|(i, _)| i)
+        .collect();
+    drop(brep);
+    assert_eq!(bottom.len(), 8, "the bottom's four lines and four arcs");
+    blend(
+        &body,
+        Blend::Chamfer,
+        &bottom,
+        &[d; 8],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    body
+}
+
+/// The volume of [`chamfered_tray`]: its section a height `d - s` above the bottom is the
+/// rounded rectangle inset by `s`, of area `(l - 2s)(w - 2s) - (4 - π) max(r - s, 0)²`
+/// (corners of radius `r - s`, square once `s` passes `r`), integrated over the chamfer's
+/// height, under the full section for the rest.
+fn chamfered_tray_volume(l: f64, w: f64, h: f64, r: f64, d: f64) -> f64 {
+    let k = 4.0 - PI;
+    let rim = r - r.min(d);
+    (l * w - k * r * r) * (h - d) + l * w * d - (l + w) * d * d + 4.0 / 3.0 * d * d * d
+        - k * (r * r * r - rim * rim * rim) / 3.0
+}
+
+/// The 60 x 40 x 20 [`chamfered_tray`] turned by `turn` about its top's middle and shelled
+/// `t` inward, open at its top or closed, for each `(r, d, t)`: the misses, as the case and
+/// what went wrong. The hollow is the tray of the walls moved in by `t`: corners of radius
+/// `r - t` and a chamfer of `d - (2 - √2) t`, the bottom risen by `t` and the 45° faces
+/// moved `t` along their normals.
+#[allow(clippy::disallowed_methods)] // picking the test's own top face, not ops geometry
+fn chamfered_tray_shell_misses(
+    turn: Option<&crate::affine::Matrix>,
+    cases: &[(f64, f64, f64)],
+) -> Vec<String> {
+    let (l, w, h) = (60.0, 40.0, 20.0);
+    let mut misses = Vec::new();
+    for &(r, d, t) in cases {
+        for open in [true, false] {
+            let body = chamfered_tray(l, w, h, r, d);
+            let outer = chamfered_tray_volume(l, w, h, r, d);
+            assert!(rel(volume(&body), outer) < 1e-9, "r {r}, d {d}: {outer}");
+            if let Some(m) = turn {
+                body.transform(m).unwrap();
+            }
+            let o = order(&body);
+            let top = face(&body, &o, |bx| {
+                bx.mid().distance(Point3::new(0.0, 0.0, h)) < 1e-3
+            });
+            let floor = if open { t } else { 2.0 * t };
+            let cavity = chamfered_tray_volume(
+                l - 2.0 * t,
+                w - 2.0 * t,
+                h - floor,
+                r - t,
+                d - (2.0 - std::f64::consts::SQRT_2) * t,
+            );
+            let at = format!("r {r}, d {d}, wall {t}, open {open}");
+            let opened = if open { vec![top] } else { Vec::new() };
+            if let Err(e) = shell(&body, &o, &opened, -t) {
+                misses.push(format!("{at}: {e:?}"));
+                continue;
+            }
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            let measured = volume(&body);
+            if !body.is_manifold_solid().unwrap() {
+                misses.push(format!("{at}: not a solid"));
+            } else if report.failures != 0 {
+                misses.push(format!("{at}: {}", report.text));
+            } else if rel(measured, outer - cavity) >= 1e-9 {
+                misses.push(format!("{at}: volume {measured} for {}", outer - cavity));
+            }
+        }
+    }
+    misses
+}
+
+/// solidcraft#31521: a tray whose bottom chamfer nearly reaches its corner radius shells
+/// at walls where the corner cone's small rim, moved straight along the cone's normal,
+/// passes the cone's axis (`t > √2 (r - d)`), while the hollow's cone, cut by the risen
+/// bottom, still has a rim (`t < (r - d) / (√2 - 1)`): the hollow has the tray's faces and
+/// edges. Volumes against the closed form, open and closed, as built and turned.
+#[test]
+fn a_tray_shells_where_its_corner_cones_rim_moves_past_the_axis() {
+    all_fixes();
+    let cases = [
+        (4.0, 3.0, 1.0),
+        (4.0, 3.0, 1.5),
+        (4.0, 3.0, 1.7),
+        (4.0, 3.0, 1.9),
+        (4.0, 3.0, 2.0),
+        (4.0, 3.0, 2.3),
+        (4.0, 3.3, 0.5),
+        (4.0, 3.3, 1.0),
+        (4.0, 3.3, 1.6),
+        (4.0, 3.5, 0.5),
+        (4.0, 3.5, 0.8),
+        (4.0, 3.5, 1.0),
+        (4.0, 3.5, 1.1),
+        (4.0, 3.9, 0.1),
+        (4.0, 3.9, 0.2),
+        (2.0, 1.5, 0.5),
+        (2.0, 1.5, 1.0),
+    ];
+    let misses = chamfered_tray_shell_misses(None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let turn = crate::affine::rotation([0.0, 0.0, 20.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let turned = [(4.0, 3.0, 2.0), (4.0, 3.5, 1.0), (2.0, 1.5, 1.0)];
+    let misses = chamfered_tray_shell_misses(Some(&turn), &turned);
+    assert!(misses.is_empty(), "turned:\n{}", misses.join("\n"));
+}
+
+/// solidcraft#31521: the same trays at walls past `(r - d) / (√2 - 1)`, where the hollow's
+/// bottom passes the corner cone's apex, and any wall on a chamfer as large as the corner
+/// radius, whose cone ends in its apex on the bottom: the hollow's cone ends in its apex, and
+/// from there to the bottom's square corner the two flat chamfers meet in a straight mitre.
+#[test]
+fn a_tray_shells_where_its_hollows_corner_ends_in_a_mitre() {
+    all_fixes();
+    let cases = [
+        (4.0, 3.0, 2.5),
+        (4.0, 3.0, 3.0),
+        (4.0, 3.3, 2.0),
+        (4.0, 3.5, 1.5),
+        (4.0, 3.5, 2.9),
+        (4.0, 3.9, 0.4),
+        (4.0, 3.9, 1.0),
+        (4.0, 3.9, 3.0),
+        (4.0, 4.0, 0.05),
+        (4.0, 4.0, 0.1),
+        (4.0, 4.0, 0.4),
+        (4.0, 4.0, 0.8),
+        (4.0, 4.0, 1.0),
+        (4.0, 4.0, 1.6),
+        (4.0, 4.0, 3.0),
+        (2.0, 1.75, 1.0),
+        (2.0, 2.0, 0.4),
+        (2.0, 2.0, 1.6),
+    ];
+    let misses = chamfered_tray_shell_misses(None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let turn = crate::affine::rotation([0.0, 0.0, 20.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let turned = [(4.0, 4.0, 1.0), (4.0, 3.5, 2.0), (2.0, 2.0, 1.0)];
+    let misses = chamfered_tray_shell_misses(Some(&turn), &turned);
+    assert!(misses.is_empty(), "turned:\n{}", misses.join("\n"));
+}
+
+/// solidcraft#31521: a quarter of a cone as a sheet (radius 4 at z = 3 to 1 at z = 0), whose
+/// rims border no face, offset and thickened toward its axis past its small rim's radius. Its
+/// offset by `s` is the quarter cone of radii `4 - s/√2` to `max(1 - s/√2, 0)`, cut at its
+/// apex: area `π (R² - r²) / (4 sin 45°)`, and the thickened sheet's volume its integral over
+/// `s`. No neighbour cuts the sheet's own cone moved along its axis, which holds a tray
+/// corner's edges: with it the offset would keep rims of radius 4 and 1 (area 16.66).
+#[test]
+fn a_quarter_cone_sheet_offsets_past_its_small_rim_with_its_own_ends() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let sheet = || {
+        let line = Curve::Line {
+            start: [4.0, 0.0, 3.0],
+            end: [1.0, 0.0, 0.0],
+        };
+        revolve(&[line], [0.0; 3], [0.0, 0.0, 1.0], PI / 2.0, false).unwrap()
+    };
+    let radii = |s: f64| {
+        let move_in = s / std::f64::consts::SQRT_2;
+        (4.0 - move_in, (1.0 - move_in).max(0.0))
+    };
+    for t in [1.0, 1.5, 2.3] {
+        let (big, small) = radii(t);
+        let b = sheet();
+        offset_sheet(&b, -t).unwrap();
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+        let area = solidcore::mass::integrator::properties::brep_area(
+            &Kernel::default(),
+            &mut b.lock(),
+            1e-9,
+        )
+        .unwrap();
+        let expected = PI * (big * big - small * small) / (4.0 * std::f64::consts::FRAC_1_SQRT_2);
+        assert!(rel(area, expected) < 1e-7, "{t}: {area} for {expected}");
+
+        // a solid of the sheet's thickness, or a refusal: never another solid
+        let b = sheet();
+        let expected = PI / 6.0 * ((64.0 - big * big * big) - (1.0 - small * small * small));
+        if thicken(&b, -t, false).is_ok() {
+            let v = volume(&b);
+            assert!(rel(v, expected) < 1e-9, "{t}: {v} for {expected}");
+        } else {
+            assert!(t > 1.0, "a wall short of the rim's radius builds");
+        }
+    }
+}
+
+/// solidcraft#31521: the quarter cone of radii 4 (at z = 3) to 1 (at z = 0) with a flat ring
+/// from there in to 0.5, thickened `t` on both sides: past the cone's small rim the ring's
+/// offset toward the axis would turn inside out (`1 - (√2 - 1) t < 0.5`), and the solid built
+/// without the ring (46.411 for 52.868 at `t = 1.5`). Its section is the quadrilateral between
+/// the cone's two offsets, from the ring's outer offset up its inner wall `r = 0.5`; its volume
+/// `π / 2 ∫ r dA` over that. It builds so or is refused.
+#[test]
+fn a_quarter_cone_on_a_ring_never_thickens_without_the_ring() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    for t in [1.0, 1.5, 2.3] {
+        let (out, rise) = (
+            t / std::f64::consts::SQRT_2,
+            (std::f64::consts::SQRT_2 - 1.0) * t,
+        );
+        // the section, once round
+        let rim = 1.0 - rise;
+        let mut section = vec![
+            [4.0 + out, 3.0 - out],
+            [1.0 + rise, -t],
+            [0.5, -t],
+            [0.5, t + (0.5 - rim).max(0.0)],
+        ];
+        if rim > 0.5 {
+            section.push([rim, t]);
+        }
+        section.push([4.0 - out, 3.0 + out]);
+        let twice: f64 = (0..section.len())
+            .map(|i| {
+                let (a, b) = (section[i], section[(i + 1) % section.len()]);
+                (a[0] * b[1] - b[0] * a[1]) * (a[0] + b[0]) / 3.0
+            })
+            .sum();
+        let expected = PI / 4.0 * twice.abs();
+        for side in [1.0, -1.0] {
+            let b = revolve(
+                &[line([4.0, 3.0], [1.0, 0.0]), line([1.0, 0.0], [0.5, 0.0])],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                PI / 2.0,
+                false,
+            )
+            .unwrap();
+            if thicken(&b, 2.0 * t * side, true).is_ok() {
+                let v = volume(&b);
+                assert!(rel(v, expected) < 1e-9, "{t}: {v} for {expected}");
+            } else {
+                assert!(t > 1.0 || side < 0.0, "a wall short of the rim builds");
+            }
+        }
+    }
 }
 
 /// #30902: a planar rectangle sheet built with `Line::from_points` edges (whose lazy NURB is

@@ -558,9 +558,9 @@ pub struct FlangeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
-    /// Base and contour: the sheet metal rule, by name. Default: the active rule. Ignored by an
-    /// edge flange, which takes its sheet's (`k_factor` or `bend_allowance` gives its bends
-    /// another K-factor).
+    /// Base and contour: the sheet metal rule, by name. Default: the active rule. An edge flange
+    /// takes its sheet's: that rule's name is accepted, another is refused (`k_factor` or
+    /// `bend_allowance` gives its bends another K-factor; the rule was ignored before #32315).
     #[serde(default)]
     pub rule: Option<String>,
     /// Base: the thickness goes to the other side of the sketch plane. Contour: the material goes
