@@ -24,7 +24,7 @@ fn coderabbit_review_alignment_accepts_circular_edges_without_a_cylindrical_wall
     app.run("component.activate", json!({"component":"root"})).unwrap();
     let state = app.session.model.state();
     let body = state.body("Body3").unwrap();
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let index = record
         .edges
         .iter()
@@ -102,7 +102,7 @@ fn coderabbit_review_no_cylinder_circle_marker_uses_edge_axis() {
     app.run("component.activate", json!({"component":"root"})).unwrap();
     let state = app.session.model.state();
     let body = state.body("Body3").unwrap();
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let index = record
         .edges
         .iter()

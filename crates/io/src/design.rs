@@ -4499,7 +4499,7 @@ mod tests {
         use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
 
         let per_edge = MAX_ITEMS / 5 + 1;
-        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.record().clone();
+        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.try_record().unwrap().clone();
         for edge in &mut record.edges[..5] {
             edge.curve = Curve::Polyline { points: (0..per_edge).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
         }
@@ -4511,7 +4511,7 @@ mod tests {
         assert_eq!(native_cache::take_last_cache_refusal(), None);
         let reopened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the saved model was dropped"))?;
         assert_eq!(reopened.bodies.len(), 1);
-        let back = reopened.bodies[0].record();
+        let back = reopened.bodies[0].try_record().unwrap();
         assert_eq!(back.faces.len(), 6);
         for edge in &back.edges[..5] {
             assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
