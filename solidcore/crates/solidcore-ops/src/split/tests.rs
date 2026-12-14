@@ -903,3 +903,24 @@ fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() 
     assert!(rel(area(&cut), whole) < 1e-9);
     assert_eq!(copies, 6, "one copy of the face's cache for each strip");
 }
+
+/// The sheet of the test above, split by the same six strips (#26359). Each strip leaves an
+/// edge in the face, so the face's trimmed cache is made again for the next one, and each
+/// of the six built the surface's decomposition from its whole net before implanting the
+/// boundary. The surface keeps the decomposition its second build makes, and the later
+/// caches start from it.
+#[test]
+fn a_face_cut_by_strips_in_turn_builds_the_surfaces_decomposition_twice() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, builds) = crate::session::counted(
+        solidcore::kernel::WorkCounters::derived_cache_tree_builds,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(builds, 2, "the first build is noted, the second kept");
+}
