@@ -103,7 +103,7 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_plac
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib untrim: {what}"), e)
+    crate::smlib_error(format!("SMLib untrim: {what}"), e)
 }
 
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
@@ -118,10 +118,35 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
+/// A point inside each face of `body`, in face order ([`face_point`] for every face, with SMLib's
+/// face points read once for the whole body).
+pub(crate) fn face_points(body: &Body) -> Result<Vec<Vec3>> {
+    let (sb, ob) = smlib_body_ordered(body)?;
+    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
+    // SMLib's index of each body face, as `face_point` finds it.
+    let mut smlib: Vec<usize> = (0..body.face_count()).collect();
+    if let Some(order) = ob.as_ref().filter(|o| !o.faces.is_empty()) {
+        for (i, &f) in order.faces.iter().enumerate().rev() {
+            if let Some(slot) = smlib.get_mut(f) {
+                *slot = i;
+            }
+        }
+    }
+    smlib
+        .iter()
+        .enumerate()
+        .map(|(face, &at)| {
+            let p = pts.get(at).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+            Ok(Vec3::new(p[0], p[1], p[2]))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{extrude, measure};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use solidcraft_geom::prelude::*;
     use std::f64::consts::PI;
@@ -209,7 +234,7 @@ mod tests {
         let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(10.0, 10.0) }];
         let sheet = crate::revolve_sheet(&Plane::XZ, &[line], Vec2::ZERO, Vec2::Y, 0.0, 1.0).unwrap();
         let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, -8.0), Vec3::new(0.0, -0.5, 1.0)).unwrap());
-        let (c, s) = (0.25f64.cos(), 0.25f64.sin());
+        let (c, s) = (0.25f64.det_cos(), 0.25f64.det_sin());
         let cut = crate::trim(&sheet, &tool, Vec3::new(5.0 * c, 5.0 * s, 0.0)).unwrap();
         let face = face_at(&cut, Vec3::new(5.5 * c, 5.5 * s, -1.0));
         let restored = untrim(&cut, face, UntrimHoles::All, true, false).unwrap();

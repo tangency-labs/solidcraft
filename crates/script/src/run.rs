@@ -17,7 +17,7 @@ use serde_json::Value as Json;
 
 use crate::error::{CancelReason, HostError, ProfileError, ScriptError};
 use crate::limits::{Limit, Limits};
-use crate::value::{ValueError, from_dynamic, nests_deeper_than, to_dynamic};
+use crate::value::{ValueError, from_dynamic, over_limit, to_dynamic};
 use crate::{Call, HostFn, Profile, maths};
 
 /// How often (in operations) the progress hook asks the run's Stop and clock.
@@ -290,7 +290,8 @@ impl Runtime {
         // thousands of levels deep recurses that deep. Every value a script builds on comes from
         // reading a variable, so a variable read deeper than the limit ends the run: no value in
         // a run nests deeper than the limit plus the expression depth.
-        // The same read catches a map grown by `m[key] = value`, which Rhai only measures later.
+        // The same read catches a map grown by `m[key] = value`, which Rhai only measures later,
+        // and measures what closures captured, which Rhai never does.
         let s = state.clone();
         let l = limits.clone();
         // Rhai marks on_var volatile (it may change in a later Rhai); the tests below fail if it does.
@@ -303,8 +304,8 @@ impl Runtime {
             if v.as_array_ref().is_ok_and(|a| a.len() > l.array_items) {
                 return Err(s.stop(Stopped::Limit(Limit::ArraySize, l.array_items as u64, None)));
             }
-            if nests_deeper_than(v, l.value_depth) {
-                return Err(s.stop(Stopped::Limit(Limit::ValueDepth, l.value_depth as u64, None)));
+            if let Some((limit, value)) = over_limit(v, &l) {
+                return Err(s.stop(Stopped::Limit(limit, value, None)));
             }
             Ok(None)
         });

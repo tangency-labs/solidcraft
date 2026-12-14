@@ -178,6 +178,15 @@ pub struct ModelDatum {
     pub letters: String,
 }
 
+/// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
+/// none when the name finds no face or several.
+pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
+    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
+        [face] => Some(*face),
+        _ => None,
+    }
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -390,7 +399,7 @@ impl Document {
             }
             PlaneSource::Plane { plane: at } => {
                 let st = model.state();
-                match self.resolve_plane_in(&self.param_values().0, at, 0, plane.component, Some(&st)) {
+                match self.resolve_plane_in(&self.evaluation_values(), at, 0, plane.component, Some(&st)) {
                     Ok(_) => Status::Ok,
                     Err(e) => Status::lost(e.to_string()),
                 }

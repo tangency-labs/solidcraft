@@ -1,12 +1,12 @@
 //! The record evaluator's second derivatives of B-spline and NURBS surfaces
-//! (`SurfaceEval::second`) against finite differences of the surface itself, for degrees 2 to 5:
+//! (`ExactSurface::second`) against finite differences of the surface itself, for degrees 2 to 5:
 //! every curvature the kernel reads (continuity, the G2 fill's frames) comes from them (#763: a G2
 //! boundary surface once measured half the cylinder's curvature it does carry).
 
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 /// A degree-`p` × degree-`q` surface on a net of `p + 3` × `q + 3` points with interior knots each
 /// way, bent in z: its knots and points (`rows[i][j]`, i along u).
@@ -45,7 +45,7 @@ fn second(f: impl Fn(f64) -> Vec3, t: f64) -> Vec3 {
 }
 
 /// The surface's second derivatives along u and v at each `(u, v)` against finite differences.
-fn check(s: &SurfaceEval, at: &[(f64, f64)], what: &str) {
+fn check(s: &ExactSurface, at: &[(f64, f64)], what: &str) {
     for &(u, v) in at {
         let uu = second(|t| s.point([t, v]).unwrap(), u);
         let vv = second(|t| s.point([u, t]).unwrap(), v);
@@ -61,7 +61,7 @@ fn bspline_surface_second_derivatives_match_finite_differences() {
     for p in 2..=5 {
         for q in 2..=5 {
             let (u_knots, v_knots, points) = net(p, q);
-            let s = SurfaceEval::new(&Surface::Spline { u_knots, v_knots, points }).unwrap();
+            let s = ExactSurface::new(&Surface::Spline { u_knots, v_knots, points }).unwrap();
             check(&s, &[(0.0, 0.0), (0.37, 0.0), (0.5, 0.61), (1.0, 0.2), (0.13, 1.0)], &format!("degree ({p}, {q})"));
         }
     }
@@ -85,7 +85,7 @@ fn nurbs_surface_second_derivatives_match_finite_differences() {
                 .collect()
         })
         .collect();
-    let s = SurfaceEval::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap();
+    let s = ExactSurface::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap();
     check(&s, &[(0.0, 0.0), (0.37, 0.0), (0.5, 0.61), (1.0, 0.2)], "rational");
 }
 
@@ -95,7 +95,7 @@ fn nurbs_surface_second_derivatives_match_finite_differences() {
 #[test]
 fn second_derivatives_hold_at_a_boundary_carried_off_by_rounding() {
     let (u_knots, v_knots, points) = net(3, 2);
-    let s = SurfaceEval::new(&Surface::Spline { u_knots, v_knots, points }).unwrap();
+    let s = ExactSurface::new(&Surface::Spline { u_knots, v_knots, points }).unwrap();
     for (u, v) in [(0.4f64, 1.0f64 + 1e-15), (0.4, -1e-16), (1.0 + 4e-16, 0.3), (-1e-15, 0.6)] {
         let (cu, cv) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
         assert_eq!(s.second(u, v), s.second(cu, cv), "({u}, {v})");

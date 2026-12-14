@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
 };
@@ -179,7 +180,7 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
 
 #[test]
 fn revolutions_become_the_same_surface_as_a_rational_spline() {
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     // A quarter-circle profile (rational) away from the axis, so the surface is a torus piece.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
@@ -197,7 +198,7 @@ fn revolutions_become_the_same_surface_as_a_rational_spline() {
             let mut a = Arrays::default();
             surface(&mut a, &rev, domain, true).unwrap();
             let (nurbs, range) = first_nurbs(&a);
-            let (re, ne) = (SurfaceEval::new(&rev).unwrap(), SurfaceEval::new(&nurbs).unwrap());
+            let (re, ne) = (ExactSurface::new(&rev).unwrap(), ExactSurface::new(&nurbs).unwrap());
             let det = {
                 let col = |c: usize| [matrix[c][0], matrix[c][1], matrix[c][2]];
                 dot(cross(col(0), col(1)), col(2))
@@ -275,7 +276,7 @@ fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
 #[test]
 fn a_ring_torus_from_a_revolution_keeps_its_tube_within_one_turn() {
     use std::f64::consts::{FRAC_PI_2, PI};
-    let (c, s) = (PI.cos(), PI.sin());
+    let (c, s) = (PI.det_cos(), PI.det_sin());
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     // 180° about x, as a move builds it (sin π is 1.2e-16, not 0).
     let half_turn = [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [5.0, 7.0, -3.0, 1.0]];
@@ -305,6 +306,52 @@ fn a_ring_torus_from_a_revolution_keeps_its_tube_within_one_turn() {
             assert!(((v1 - v0) - (t1 - t0)).abs() <= 1e-12, "tube [{t0}, {t1}]: v [{v0}, {v1}]");
         }
     }
+}
+
+#[test]
+fn a_full_circle_keeps_its_axis_and_radius_in_the_adapter() {
+    let axis = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let profile = [crate::sweeps::Curve::Arc {
+        center: [0.0, 0.0, 0.0],
+        axis,
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: seam,
+        end: seam + std::f64::consts::TAU,
+    }];
+    let body = crate::Brep::extrude(&profile, axis, 60.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let (built, _) = body.to_native_ordered().unwrap();
+    let import_thread_cylinders = |record: &Record| {
+        let mut arrays = super::arrays(record, true).unwrap();
+        arrays.preserve_thread_cylinders = true;
+        crate::Brep::from_arrays(&arrays).unwrap().to_native_ordered().unwrap().0
+    };
+    let reopened = import_thread_cylinders(&built);
+    let cylinder = |body: &Record| {
+        body.faces
+            .iter()
+            .find_map(|face| match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y, _] = frame.origin;
+                    Some((x, y, *radius))
+                }
+                _ => None,
+            })
+            .expect("analytic cylinder wall")
+    };
+    assert_eq!([cylinder(&built), cylinder(&reopened)], [(0.0, 0.0, 5.0); 2]);
+
+    // A conflicting label must not override the cylinder drawn by the supplied form.
+    let mut conflicting = built;
+    for face in &mut conflicting.faces {
+        if let Surface::Cylinder { radius, .. } = &mut face.surface {
+            *radius = 5.125;
+        }
+    }
+    let recovered = import_thread_cylinders(&conflicting);
+    let (x, y, radius) = cylinder(&recovered);
+    assert!(cad_geom::det::hypot(x, y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
 }
 
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
@@ -354,7 +401,7 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
     let [[a0, a1], [v0, v1]] = f.domain;
     assert!(a0 == 0.0 && (a1 - 2.0 * half).abs() <= 1e-12, "{:?}", f.domain);
     assert!(v0.abs() <= 1e-12 && (v1 - h).abs() <= 1e-12, "{:?}", f.domain);
-    let start = (-half).sin_cos();
+    let start = (-half).det_sin_cos();
     assert!((frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12, "x {:?}", frame.x_axis);
 }
 
@@ -396,8 +443,9 @@ fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
 #[test]
 fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
     let (r, tilt, half) = (12.5_f64, 3e-4_f64, 0.19_f64);
-    let short = r * tilt.sin();
-    let profile = [([0.0, short], 1.0), ([r * half.tan(), short], half.cos()), ([r * (2.0 * half).sin(), short * (2.0 * half).cos()], 1.0)];
+    let short = r * tilt.det_sin();
+    let profile =
+        [([0.0, short], 1.0), ([r * half.det_tan(), short], half.det_cos()), ([r * (2.0 * half).det_sin(), short * (2.0 * half).det_cos()], 1.0)];
     let record = extruded_arc(profile, 50.0);
     let made = analytic::analytic(&record).unwrap();
     assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
@@ -408,8 +456,11 @@ fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
 #[test]
 fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     let (r, half, speed) = (7.0_f64, 50.0_f64.to_radians(), 1.7_f64);
-    let profile =
-        [([r * half.cos(), -r * half.sin()], 1.0), ([r / half.cos(), 0.0], speed * half.cos()), ([r * half.cos(), r * half.sin()], speed * speed)];
+    let profile = [
+        ([r * half.det_cos(), -r * half.det_sin()], 1.0),
+        ([r / half.det_cos(), 0.0], speed * half.det_cos()),
+        ([r * half.det_cos(), r * half.det_sin()], speed * speed),
+    ];
     let record = extruded_arc(profile, 3.0);
     let made = analytic::analytic(&record).unwrap();
     let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
@@ -417,11 +468,35 @@ fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
 }
 
+/// A spline face with a vertex loop stays the spline it is, even on an exact circular arc: an
+/// SMLib cylinder takes no vertex loop, and the loop has no pcurve to bound a cylinder's range.
+/// SMLib's fillet leaves such a loop where a blend closes to a point on a spline face; the
+/// import refused the whole result ("a vertex loop on a cylinder's face"), so every fillet whose
+/// result had one failed, as the base-to-pipe fillet of #30299 did. The same face without the
+/// vertex loop is the cylinder, so the face reaches the cylinder test.
+#[test]
+fn a_spline_face_with_a_vertex_loop_stays_the_spline_it_is() {
+    let (r, half) = (7.0_f64, 50.0_f64.to_radians());
+    let profile = [
+        ([r * half.det_cos(), -r * half.det_sin()], 1.0),
+        ([r / half.det_cos(), 0.0], half.det_cos()),
+        ([r * half.det_cos(), r * half.det_sin()], 1.0),
+    ];
+    let bare = extruded_arc(profile, 3.0);
+    assert!(matches!(analytic::analytic(&bare).unwrap().faces[0].surface, Surface::Cylinder { .. }));
+    let mut record = bare.clone();
+    record.vertices.push(Vertex { point: [r, 1.5, 0.0], tolerance: 1e-6 });
+    record.faces[0].loops.push(Loop::Vertex { vertex: 0 });
+    let made = analytic::analytic(&record).expect("a vertex loop on a spline face is taken");
+    assert!(matches!(made, std::borrow::Cow::Borrowed(_)), "the record goes as it is");
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
+}
+
 /// Equal plane coefficients mean equal parameters. Projecting the domain corners back onto
 /// the same rounded axes instead grows the box on each record import.
 #[test]
 fn a_plane_import_with_identical_axes_keeps_its_domain() {
-    let (s, c) = 0.37_f64.sin_cos();
+    let (s, c) = 0.37_f64.det_sin_cos();
     for sign_u in [-1.0, 1.0] {
         for sign_v in [-1.0, 1.0] {
             let u = scale([c, s, 0.0], sign_u);
@@ -449,4 +524,14 @@ fn a_plane_import_still_maps_scaled_and_skew_axes() {
         // X = 2u (+ v for the skew frame), Y = 3v, so these are the exact corner bounds.
         assert_eq!(a.reals[&flat::FACE_RANGE], range);
     }
+}
+
+#[test]
+fn a_nearly_parallel_plane_keeps_its_original_normal() {
+    let mut a = Arrays::default();
+    plane(&mut a, [7.0, -11.0, 23.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1e-13], [[0.0, 10.0], [0.0, 30.0]], true).unwrap();
+    assert_eq!(a.reals[&flat::FACE_PLANE_AXIS], [0.0, -1.0, 0.0]);
+    assert_eq!(a.reals[&flat::FACE_PLANE_REF_DIRECTION], [1.0, 0.0, 0.0]);
+    assert_eq!(a.reals[&flat::FACE_PLANE_Y_AXIS], [0.0, 0.0, 1.0]);
+    assert_eq!(a.reals[&flat::FACE_RANGE], [0.0, 0.0, 40.0, 30.0 * 1e-13]);
 }

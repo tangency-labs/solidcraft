@@ -7,7 +7,8 @@
 //! (`expr.evaluate`) with a live model preview; Enter or leaving the field applies them.
 //! With "Apply each change as you leave its field" off (a remembered preference, #9279), they
 //! wait instead, without a preview, until Apply or OK sets them in one `parameters.change`.
-//! Escape closes the window and discards pending edits and their preview; Cancel and Escape also
+//! Escape closes the window and discards pending edits and their preview (a larger text field
+//! open over the rows closes first, and the window stays open, #28413); Cancel and Escape also
 //! put back the expressions applied live since the dialog opened, in one undo step (#15377).
 //! Import and export go through `parameters.import` / `parameters.export`.
 //!
@@ -94,14 +95,20 @@ pub struct ParamsDialog {
     /// The cell being typed in (section, parameter, column) and the draft it held before, which
     /// is what the cell holds until the edit commits: `editing` and `comments` show the typing.
     typing: Option<(String, String, usize, Option<String>)>,
-    /// The rows as the engine listed them at one revision of the design (#2723): listing
-    /// evaluates every parameter, so it happens when the design changes, not every frame.
-    listed: Option<(u64, Arc<Vec<Row>>)>,
-    /// The add row's live check, by (revision, unit, expression).
-    new_check: Option<((u64, String, String), Result<String, String>)>,
-    /// How many times the rows were listed and the add row checked (for the tests).
+    /// The rows as the engine listed them at one `(document_id, model_revision)` of the design
+    /// (#2723, #28252): listing evaluates every parameter, so it happens when the design or
+    /// active document changes, not on view-only updates or every frame.
+    listed: Option<((String, u64), Arc<Vec<Row>>)>,
+    /// The add row's live check, by `((document_id, model_revision), unit, expression)`.
+    new_check: Option<(((String, u64), String, String), Result<String, String>)>,
+    /// Cached `expr.evaluate` results while editing expressions, scoped to
+    /// `(document_id, model_revision)` and keyed by `(unit, expression)` (#28252).
+    expr_cache: Option<((String, u64), std::collections::HashMap<(String, String), Result<String, String>>)>,
+    /// How many times the rows were listed, the add row checked, and edit expressions evaluated
+    /// (for the tests).
     pub lists: u32,
     pub checks: u32,
+    pub edit_checks: u32,
     /// Each section band starts open and remembers its state while the dialog is open.
     bands: std::collections::HashMap<String, bool>,
     /// Closed from outside the window (its ribbon button clicked again): the next frame closes it
@@ -255,6 +262,20 @@ pub(super) fn is_unnamed_key(key: &str) -> bool {
     key.starts_with("unnamed:")
 }
 
+/// What driven dimension `kind` measures, as (unit, expression) in the design's unit, or
+/// degrees for an angle; nothing while it measures no finite value.
+pub(crate) fn driven_expression(
+    doc: &solidcraft_engine::doc::Document,
+    kind: &solidcraft_engine::sketch::ConstraintKind,
+) -> Option<(String, String)> {
+    let measured = kind.value().filter(|v| v.is_finite())?;
+    Some(if kind.is_angle() {
+        ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+    } else {
+        doc.design_length(measured)
+    })
+}
+
 /// One read-only row for each driven dimension that has no name yet, so it can be found in the
 /// window and given one (#25214). Their measure and group read as a named one's do.
 fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
@@ -262,12 +283,7 @@ fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &st
     for f in &doc.features {
         let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
         for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
-            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
-            let (unit, expression) = if c.kind.is_angle() {
-                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
-            } else {
-                doc.design_length(measured)
-            };
+            let Some((unit, expression)) = driven_expression(doc, &c.kind) else { continue };
             let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
             rows.push(Row {
                 name: unnamed_key(f.id, &c.id),
@@ -479,6 +495,12 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
     ctx.input_mut(|i| {
         i.raw.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::NONE)));
     });
+    // A larger text field open over the rows owns the first Escape (#28413): it closes, its
+    // typing stays in its cell, and the window stays open with every other draft.
+    if ui_kit::close_larger_cell_editor(ctx) {
+        app.esc_handled = true;
+        return true;
+    }
     // Dropping the dialog discards every draft. The regular preview update clears its scene.
     // What was applied live goes back first; a refused put-back keeps the dialog open to say so.
     if let Some(mut d) = app.params.take() {
@@ -695,9 +717,31 @@ fn check(app: &mut SolveApp, e: &str, unit: &str) -> Result<String, String> {
     }
 }
 
+/// Live check of an expression being edited, cached per `(document_id, model_revision)` and
+/// `(unit, expression)` so unchanged frames and view-only updates do not re-evaluate (#28252).
+pub(super) fn check_cached(app: &mut SolveApp, d: &mut ParamsDialog, e: &str, unit: &str) -> Result<String, String> {
+    let rev_key = (app.session.document_id.clone(), app.session.model_revision());
+    let entry_key = (unit.to_owned(), e.to_owned());
+    if let Some((k, cache)) = &d.expr_cache
+        && *k == rev_key
+        && let Some(cached) = cache.get(&entry_key)
+    {
+        return cached.clone();
+    }
+    let result = check(app, e, unit);
+    d.edit_checks += 1;
+    if d.expr_cache.as_ref().is_none_or(|(k, _)| *k != rev_key) {
+        d.expr_cache = Some((rev_key, std::collections::HashMap::new()));
+    }
+    if let Some((_, cache)) = d.expr_cache.as_mut() {
+        cache.insert(entry_key, result.clone());
+    }
+    result
+}
+
 /// The add row's check of its expression, kept until the design, unit or text changes.
 fn new_check(app: &mut SolveApp, d: &mut ParamsDialog, unit: &str) -> Result<String, String> {
-    let key = (app.session.revision, unit.to_string(), d.new_expr.clone());
+    let key = ((app.session.document_id.clone(), app.session.model_revision()), unit.to_string(), d.new_expr.clone());
     if let Some((k, r)) = &d.new_check
         && *k == key
     {
@@ -846,11 +890,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
             EXPRESSION if r.read_only => Err(String::new()),
+            // An emptied non-text expression means "not typed": revert to the current expression
+            // instead of sending "" to the expression parser (#28157). Text parameters still accept "".
+            EXPRESSION if !is_text_param(r) && text.trim().is_empty() => Ok(()),
             // Applied as you go, an expression is checked before it is handed back, so a wrong one
             // keeps its box open; held for Apply, it is checked when it is held (#9279).
             EXPRESSION if self.app.preferences.parameters_apply_live => {
                 let unit = r.unit.clone();
-                check(self.app, text, &unit).map(|_| ())
+                check_cached(self.app, self.d, text, &unit).map(|_| ())
             }
             _ => Ok(()),
         }
@@ -929,7 +976,12 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         };
         match col {
             EXPRESSION => {
-                let live = (*text != r.expression).then(|| check(self.app, text, &r.unit));
+                let blank_numeric = !is_text_param(&r) && text.trim().is_empty();
+                let live = if blank_numeric {
+                    Some(Ok(String::new()))
+                } else {
+                    (*text != r.expression).then(|| check_cached(self.app, self.d, text, &r.unit))
+                };
                 let (shown, error) = match (&live, &r.error) {
                     (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
                     (Some(Ok(value)), _) => (value.clone(), false),
@@ -938,8 +990,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error));
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
-                if self.app.preferences.parameters_apply_live && response.has_focus() && matches!(live, Some(Ok(_))) {
-                    self.d.preview = Some((r.name.clone(), text.clone()));
+                if self.app.preferences.parameters_apply_live && response.has_focus() {
+                    if blank_numeric {
+                        if self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name) {
+                            self.d.preview = None;
+                        }
+                    } else if matches!(live, Some(Ok(_))) {
+                        self.d.preview = Some((r.name.clone(), text.clone()));
+                    }
                 }
                 self.d.previewing |= self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name);
                 ui_kit::CellEditor { response, taken }
@@ -987,6 +1045,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 }
 
 const ACTIONS: usize = 6;
+
+/// Whether `r` is a text parameter, where empty text is a valid value rather than "not typed" (#28157).
+fn is_text_param(r: &Row) -> bool {
+    r.unit.eq_ignore_ascii_case("text") || r.text.is_some()
+}
 
 /// The unit a Unit cell's text names: its label ("none" for no unit) or the unit itself.
 fn unit_from(text: &str) -> Result<&'static str, String> {
@@ -1099,10 +1162,10 @@ fn band_at(
     let mut live = std::collections::HashMap::new();
     for r in rows {
         if !r.read_only
-            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression)
+            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression && (is_text_param(r) || !e.trim().is_empty()))
         {
             let edited = edited.clone();
-            live.insert(r.name.clone(), check(app, &edited, &r.unit));
+            live.insert(r.name.clone(), check_cached(app, d, &edited, &r.unit));
         }
     }
     let cols = redesign::column_order(d);
@@ -1211,9 +1274,15 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                 let Some(r) = find(name) else { continue };
                 match edit.col() {
                     EXPRESSION if r.read_only => {}
+                    EXPRESSION if !is_text_param(r) && text.trim().is_empty() => {
+                        // An emptied non-text expression keeps the parameter's current value
+                        // instead of sending "" to the expression parser (#28157).
+                        d.editing.remove(&r.name);
+                        d.error = None;
+                    }
                     EXPRESSION if !live => {
                         // Kept in `editing` for Apply or OK, checked now (#9279).
-                        held_error = held_error.or(check(app, text, &r.unit).err());
+                        held_error = held_error.or(check_cached(app, d, text, &r.unit).err());
                         d.editing.insert(r.name.clone(), text.to_owned());
                     }
                     EXPRESSION => {
@@ -1281,7 +1350,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
     let ran = match all.as_slice() {
         [("parameters.change", params)] => change(app, d, params.clone()),
-        _ => run_as_one(app, &all),
+        _ => app.run_as_one(&all),
     };
     match ran {
         Ok(()) => {
@@ -1350,33 +1419,6 @@ fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(),
     Ok(())
 }
 
-/// Run `steps` as one gesture: all of them or none, and one undo step for all. A refused step
-/// takes back the ones before it; afterwards only the design before the first step stays in the
-/// undo history, so one Undo takes the whole paste or fill back.
-fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<(), String> {
-    let before = app.session.doc.clone();
-    let undo = app.session.undo.len();
-    for (index, (command, params)) in steps.iter().enumerate() {
-        if let Err(error) = app.run(command, params.clone()) {
-            if index > 0 {
-                while app.session.undo.len() > undo && !Arc::ptr_eq(&app.session.doc, &before) {
-                    if app.run("edit.undo", json!({})).is_err() {
-                        break;
-                    }
-                }
-                app.session.redo.clear();
-            }
-            return Err(error);
-        }
-    }
-    if steps.len() > 1
-        && let Some(first) = app.session.undo.iter().rposition(|s| Arc::ptr_eq(&s.doc, &before))
-    {
-        app.session.undo.truncate(first + 1);
-    }
-    Ok(())
-}
-
 fn unit_label(u: &str) -> &str {
     if u.is_empty() { solidcraft_ui_text::tr_label("none") } else { u }
 }
@@ -1396,11 +1438,14 @@ fn enter_for(ui: &mut egui::Ui, focused: bool) -> bool {
         })
 }
 
-/// The expression edits waiting for Apply (#9279): each draft that differs from the design.
+/// The expression edits waiting for Apply (#9279): each non-empty draft (or empty text draft)
+/// that differs from the design.
 fn held(d: &ParamsDialog, rows: &[Row]) -> serde_json::Map<String, Value> {
     rows.iter()
         .filter(|r| !r.read_only)
-        .filter_map(|r| d.editing.get(&r.name).filter(|e| **e != r.expression).map(|e| (r.name.clone(), json!(e))))
+        .filter_map(|r| {
+            d.editing.get(&r.name).filter(|e| (is_text_param(r) || !e.trim().is_empty()) && **e != r.expression).map(|e| (r.name.clone(), json!(e)))
+        })
         .collect()
 }
 
@@ -1428,6 +1473,8 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
 /// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
 /// committed in live mode so a subsequent Cancel still puts them back.
 fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
+    let text_params: std::collections::HashSet<&str> = rows.iter().filter(|r| is_text_param(r)).map(|r| r.name.as_str()).collect();
+    d.editing.retain(|name, expr| text_params.contains(name.as_str()) || !expr.trim().is_empty());
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -1492,7 +1539,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
                     steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
                 }
-                if let Err(error) = run_as_one(app, &steps) {
+                if let Err(error) = app.run_as_one(&steps) {
                     d.error = Some(error);
                     return false;
                 }
@@ -2204,6 +2251,41 @@ mod tests {
     }
 
     #[test]
+    fn parameter_expression_cell_focus_outline_is_inset_like_the_name_cell() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        let mut insets = Vec::new();
+        for (col, key) in [(NAME, "name"), (EXPRESSION, "expression")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            insets.push((key, ring.top() - cell.top(), cell.bottom() - ring.bottom()));
+        }
+        assert!(insets[0].1 > 0.0, "name cell outline is inset: {insets:?}");
+        assert_eq!(insets[0].1, insets[1].1, "top inset of the expression outline differs from the name cell's: {insets:?}");
+        assert_eq!(insets[0].2, insets[1].2, "bottom inset of the expression outline differs from the name cell's: {insets:?}");
+    }
+
+    #[test]
     fn params_redesign_used_by_is_plain_text_and_still_opens_readers() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"width","expression":"5 mm"})).unwrap();
@@ -2794,7 +2876,7 @@ mod tests {
         let mut h = escape_dialog();
         h.app.run("parameters.change", json!({"name":"width","expression":"12 mm"})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.step(&json!({"click":{"handle":"params:title"}})).unwrap();
         assert!(!h.app.session.undo.is_empty() && !h.app.session.redo.is_empty());
         let before = escape_state(&h);
@@ -4289,6 +4371,104 @@ mod tests {
         assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "p1" && r.comment == "hello"));
     }
 
+    /// #28252: body visibility, section planes and other view-only revision bumps leave
+    /// `d.listed` (and `d.new_check`) cached, while model edits and switching documents (even at
+    /// the same numeric `model_revision`) invalidate and refresh them.
+    #[test]
+    fn visibility_and_section_changes_keep_listed_while_model_edit_and_doc_switch_refresh() {
+        let mut h = live_dialog();
+        h.app.params.as_mut().unwrap().adding = true;
+        h.app.params.as_mut().unwrap().new_expr = "10 mm".into();
+        h.frames(2);
+        let lists_before = h.app.params.as_ref().unwrap().lists;
+        let checks_before = h.app.params.as_ref().unwrap().checks;
+        let model_rev = h.app.session.model_revision();
+
+        let rev = h.app.session.revision;
+        h.app.run("browser.visibility", json!({"items": ["Body1"], "visible": false})).unwrap();
+        h.frames(5);
+        assert!(h.app.session.revision > rev);
+        assert_eq!(h.app.session.model_revision(), model_rev);
+        assert_eq!(h.app.params.as_ref().unwrap().lists, lists_before, "toggling body visibility leaves d.lists unchanged");
+        assert_eq!(h.app.params.as_ref().unwrap().checks, checks_before, "toggling body visibility leaves new_check cached");
+
+        let rev = h.app.session.revision;
+        h.app.run("inspect.section", json!({"plane": "XY"})).unwrap();
+        h.frames(5);
+        assert!(h.app.session.revision > rev);
+        assert_eq!(h.app.session.model_revision(), model_rev);
+        assert_eq!(h.app.params.as_ref().unwrap().lists, lists_before, "adding a section plane leaves d.lists unchanged");
+        assert_eq!(h.app.params.as_ref().unwrap().checks, checks_before);
+
+        let rev = h.app.session.revision;
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(5);
+        assert!(h.app.session.revision > rev);
+        assert_eq!(h.app.session.model_revision(), model_rev);
+        assert_eq!(h.app.params.as_ref().unwrap().lists, lists_before, "selecting a body leaves d.lists unchanged");
+
+        let rev = h.app.session.revision;
+        h.app.session.invalidate_view(rev);
+        h.frames(5);
+        assert!(h.app.session.revision > rev);
+        assert_eq!(h.app.session.model_revision(), model_rev);
+        assert_eq!(h.app.params.as_ref().unwrap().lists, lists_before, "non-modeling invalidate_view leaves d.lists unchanged");
+
+        h.app.run("parameters.change", json!({"name": "w", "expression": "25 mm"})).unwrap();
+        h.frames(3);
+        let d = h.app.params.as_ref().unwrap();
+        assert!(h.app.session.model_revision() > model_rev);
+        assert_eq!(d.lists, lists_before + 1, "editing a parameter invalidates and refreshes d.listed");
+        assert_eq!(d.checks, checks_before + 1);
+        assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "w" && r.expression == "25 mm"));
+
+        // Switching to another document that happens to sit at the same numeric model_revision must
+        // still invalidate and refresh d.listed.
+        let target_model_rev = h.app.session.model_revision();
+        let mut other_doc = solidcraft_engine::doc::Document::default();
+        other_doc.add_user_param("other_p", "99 mm", None, None).unwrap();
+        let mut other = solidcraft_engine::Session::new(other_doc);
+        while other.model_revision() < target_model_rev {
+            let next = format!("{} mm", 99 + other.model_revision());
+            other.execute("parameters.change", &json!({"name": "other_p", "expression": next})).unwrap();
+        }
+        assert_eq!(other.model_revision(), target_model_rev);
+        assert_ne!(other.document_id, h.app.session.document_id);
+        h.app.session = other;
+        h.frames(3);
+        let d = h.app.params.as_ref().unwrap();
+        assert_eq!(d.lists, lists_before + 2, "switching documents refreshes even at equal model_revision");
+        assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "other_p"));
+        assert!(!d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "w"));
+    }
+
+    /// #28252: editing an expression across unchanged frames (and view-only updates) evaluates
+    /// `expr.evaluate` once per `(document_id, model_revision, unit, expr_text)`.
+    #[test]
+    fn editing_expression_across_unchanged_frames_evaluates_once() {
+        let mut h = live_dialog();
+        assert_eq!(h.app.params.as_ref().unwrap().edit_checks, 0);
+        escape_type(&mut h, "param:w", "w + 5 mm");
+        h.frames(30);
+        assert_eq!(h.app.params.as_ref().unwrap().edit_checks, 1, "unchanged frames while editing evaluate once");
+
+        h.app.run("browser.visibility", json!({"items": ["Body1"], "visible": false})).unwrap();
+        h.frames(5);
+        assert_eq!(h.app.params.as_ref().unwrap().edit_checks, 1, "visibility toggle does not re-evaluate edited expression");
+
+        h.run(&json!([{"key": "A", "cmd": true}, {"text": "w + 10 mm"}])).unwrap();
+        h.frames(10);
+        assert_eq!(h.app.params.as_ref().unwrap().edit_checks, 2, "changing expression text evaluates once for the new text");
+
+        let mut h = held_dialog();
+        hold(&mut h, "w", "30 mm");
+        hold(&mut h, "h", "w * 2");
+        let checks = h.app.params.as_ref().unwrap().edit_checks;
+        assert!(checks >= 2);
+        h.frames(20);
+        assert_eq!(h.app.params.as_ref().unwrap().edit_checks, checks, "held edits do not re-evaluate across unchanged frames");
+    }
+
     /// #25750: a comment cell clips a long comment; resting the pointer on it shows all of it.
     #[test]
     fn resting_on_a_comment_cell_shows_the_whole_comment() {
@@ -4505,17 +4685,91 @@ mod tests {
         assert!(h.app.params.is_some(), "Enter finishes the field without closing Parameters");
     }
 
+    /// #28413: the expanded comment field lies over the rows, so the first Escape closes only
+    /// it. Its typing stays in the cell, still in edit, and Parameters stays open with its other
+    /// drafts. The next Escape is the cell's: it closes Parameters and discards (#21003).
     #[test]
-    fn expanded_comment_escape_discards_draft_and_closes_parameters() {
+    fn expanded_comment_escape_closes_the_field_first_and_the_next_escape_closes_parameters() {
         let mut h = escape_dialog();
         let before = escape_state(&h);
         h.step(&json!({"click":{"handle":"param:comment:width:expand"}})).unwrap();
         h.frames(3);
         h.run(&json!([{"key":"A","cmd":true}, {"text":"Expanded pending comment"}])).unwrap();
         assert_eq!(h.app.params.as_ref().unwrap().comments.get("width").map(String::as_str), Some("Expanded pending comment"));
+        assert!(crate::scenario::rect_of("param:comment:width:popup").is_some());
+        let editor = h.ctx.memory(|m| m.focused()).unwrap();
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        assert!(h.app.params.is_some(), "the expanded field owns the first Escape");
+        assert!(crate::scenario::rect_of("param:comment:width:popup").is_none(), "the first Escape closes the expanded field");
+        assert!(h.ctx.memory(|m| m.has_focus(editor)), "the cell stays in edit");
+        assert_eq!(
+            h.app.params.as_ref().unwrap().comments.get("width").map(String::as_str),
+            Some("Expanded pending comment"),
+            "the typing stays in the cell"
+        );
+        assert_eq!(escape_state(&h), before, "closing the expanded field saves nothing");
         escape_closed(&mut h, &before, "10 mm");
         h.frames(3);
         assert!(crate::scenario::rect_of("param:comment:width:popup").is_none(), "reopening Parameters starts with the compact editor");
+    }
+
+    /// #28413: a long expression opens wide over the cells to its right while it is edited. The
+    /// first Escape puts the field back into its column with its typing, and Parameters stays
+    /// open; the next Escape closes Parameters and discards, as from any cell (#21003).
+    #[test]
+    fn wide_expression_escape_closes_the_field_first_and_the_next_escape_closes_parameters() {
+        let long = "10 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm";
+        let mut h = escape_dialog();
+        let before = escape_state(&h);
+        let cell = crate::scenario::rect_of("param:width").unwrap();
+        escape_type(&mut h, "param:width", long);
+        h.frames(2);
+        let wide = crate::scenario::rect_of("param:width").unwrap();
+        assert!(wide.width() > cell.width() * 1.5, "the edited formula opens wide: {wide:?} vs {cell:?}");
+        assert_eq!(crate::expression_complete::open_state(&h.ctx), (false, false), "no suggestions are open to take the Escape");
+        let editor = h.ctx.memory(|m| m.focused()).unwrap();
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        assert!(h.app.params.is_some(), "the wide field owns the first Escape");
+        let compact = crate::scenario::rect_of("param:width").unwrap();
+        assert!(compact.width() <= cell.width() + 0.5, "the first Escape puts the field back in its column: {compact:?} vs {cell:?}");
+        assert!(h.ctx.memory(|m| m.has_focus(editor)), "the cell stays in edit");
+        assert_eq!(h.app.params.as_ref().unwrap().editing.get("width").map(String::as_str), Some(long), "the typing stays in the cell");
+        assert_eq!(escape_state(&h), before, "closing the wide field applies nothing");
+        escape_closed(&mut h, &before, "10 mm");
+    }
+
+    /// #28413 review: an Escape puts the wide field back in its column for that edit only. Once
+    /// the edit ends, the next edit of the same cell opens wide again.
+    #[test]
+    fn a_wide_expression_closed_by_escape_opens_wide_again_in_the_next_edit() {
+        let long = "10 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm";
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"width","expression":long})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(3);
+        let cell = crate::scenario::rect_of("param:width").unwrap();
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        h.frames(2);
+        let wide = crate::scenario::rect_of("param:width").unwrap();
+        assert!(wide.width() > cell.width() * 1.5, "the edited formula opens wide: {wide:?} vs {cell:?}");
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        let compact = crate::scenario::rect_of("param:width").unwrap();
+        assert!(h.app.params.is_some() && compact.width() <= cell.width() + 0.5, "Escape puts the field back in its column: {compact:?}");
+        // Enter ends the edit; nothing was typed, so nothing is applied.
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, long);
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        h.frames(2);
+        let again = crate::scenario::rect_of("param:width").unwrap();
+        assert!(again.width() > cell.width() * 1.5, "the next edit opens wide again: {again:?} vs {cell:?}");
     }
 
     #[test]
@@ -4870,5 +5124,86 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 1, "document edit invalidates completion cache for an active query");
         assert!(suggestions(&h.ctx, "width_n").iter().any(|s| s.text == "width_new"));
+    }
+
+    /// #28157: clearing an existing parameter's Expression cell while typing or committing must
+    /// not error with `expression: empty expression`; it keeps the parameter's current expression.
+    #[test]
+    fn clearing_parameter_expression_does_not_error_and_keeps_current_value() {
+        for live in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.parameters_apply_live = live;
+            h.app.run("parameters.add", json!({"name": "width", "expression": "25 mm"})).unwrap();
+            h.step(&json!({"start": "parameters.change"})).unwrap();
+            h.frames(3);
+
+            // Start editing `width`'s Expression cell, type a previewed value, then clear it.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "50 mm"})).unwrap();
+            h.frames(2);
+            if live {
+                assert_eq!(
+                    h.app.params.as_ref().unwrap().preview.as_ref().map(|(n, e)| (n.as_str(), e.as_str())),
+                    Some(("width", "50 mm")),
+                    "live mode previews typed valid value"
+                );
+            }
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            assert!(
+                h.app.params.as_ref().unwrap().error.is_none(),
+                "live={live}: clearing expression while typing must not set dialog error: {:?}",
+                h.app.params.as_ref().unwrap().error
+            );
+            assert!(h.app.params.as_ref().unwrap().preview.is_none(), "live={live}: clearing expression must discard any stale live preview");
+
+            // Pressing Enter on the emptied cell keeps the current expression without error.
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            let d = h.app.params.as_ref().unwrap();
+            assert!(d.error.is_none(), "live={live}: committing cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: cleared expression must not remain as an empty draft");
+            let current = rows(&mut h.app).into_iter().find(|r| r.name == "width").expect("width row");
+            assert_eq!(current.expression, "25 mm", "live={live}: parameter keeps its prior expression");
+
+            // Text parameters still accept clearing to empty text in both live and held modes.
+            h.app.run("parameters.add", json!({"name": "label", "expression": "hello", "unit": "text"})).unwrap();
+            h.frames(3);
+            let label_cell = crate::scenario::rect_of("param:label").expect("param:label cell rect");
+            h.step(&json!({"click": [label_cell.center().x, label_cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            if !live {
+                let all = rows(&mut h.app);
+                let mut d = h.app.params.take().unwrap();
+                assert!(apply_held(&mut h.app, &mut d, &all), "held mode applies cleared text parameter");
+                h.app.params = Some(d);
+            }
+            let label = rows(&mut h.app).into_iter().find(|r| r.name == "label").expect("label row");
+            assert_eq!(label.text.as_deref(), Some(""), "live={live}: text parameter can still be cleared to empty text");
+
+            // Also verify switching views while a cell is cleared does not error or block switching.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            let all = rows(&mut h.app);
+            let mut d = h.app.params.take().unwrap();
+            let switched = redesign::finish_view_edit(&mut h.app, &h.ctx, &mut d, &all);
+            assert!(switched, "live={live}: switching views with cleared expression must succeed");
+            assert!(d.error.is_none(), "live={live}: switching views with cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: switching views drops empty draft");
+            h.app.params = Some(d);
+        }
     }
 }
