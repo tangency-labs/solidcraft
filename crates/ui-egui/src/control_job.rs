@@ -128,6 +128,9 @@ const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder
 
 /// Commands that change nothing in the design and write a file: they run on a copy.
 const ANSWERED_ON_A_COPY: &[&str] = &[
+    // Opens, updates and saves the designs above a design, each in a session of its own, never
+    // this one (a dry run, the default, saves none).
+    "assembly.propagate",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -179,6 +182,9 @@ const READ_ON_A_COPY: &[&str] = &[
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
     "inspect.center_of_mass",
+    // Reads the links of every design under a folder, never the design open here: 14 to 21 s
+    // on a large folder.
+    "inspect.where_used",
 ];
 
 /// Exports and readings computing at once; more run here (or wait when copy-read slots are full).

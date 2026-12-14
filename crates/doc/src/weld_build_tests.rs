@@ -216,6 +216,59 @@ fn a_fillet_round_a_stud_away_from_the_origin_builds_from_its_record() {
     assert!((there - here).abs() <= 1e-4 * here, "convex: at the origin {here}, at (650, -550) {there}");
 }
 
+/// #24180 W19 item 2: a fillet built over a hole under its toe names the part the hole is in, by
+/// the name the weld knows it by: a hole through the base under the leg (x from -9 to -5, y from
+/// -5 to 5), legs 5, the parts named "Web" and "Base".
+#[test]
+fn a_fillet_over_a_hole_under_its_toe_names_the_part() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-9.0, -5.0, -1.0], [-5.0, 5.0, 9.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [hole] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(hole.code, "hole_under_toe");
+    assert_eq!(hole.words, [("part", "Base".to_owned())]);
+    assert_eq!(hole.values, [("joint", 1.0)]);
+}
+
+/// #24180 W21: a concave fillet given by its legs that takes the throat below their own is told
+/// for the panel, with the throat built, the size and the band's source: legs 4.5 at 90°, concave
+/// 0.5, build the throat 4.5 / sqrt 2 - 0.5 = 2.68 under 3.18; the weld's own Concavity band
+/// (Q135) silences it.
+#[test]
+fn a_concave_fillet_short_of_its_throat_is_told_for_the_panel() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.5), ("h", 0.5)], vec![("line", line)], |s| {
+        s.face = "concave".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [short] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(short.code, "concavity_past_standard");
+    let value = |name: &str| short.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+    assert_eq!(value("joint"), Some(1.0));
+    assert!(value("throat").is_some_and(|t| (t - (4.5 / 2.0_f64.sqrt() - 0.5)).abs() < 1e-6), "{short:?}");
+    assert!(value("size").is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{short:?}");
+    assert!(short.words.iter().any(|(n, w)| *n == "source" && w.contains("ISO 5817")), "{short:?}");
+    // the weld's own Concavity band (Q135) of 0.6 takes in the 0.5 the dip costs: not told
+    let mut own = s.clone();
+    own.tolerances.insert("concavity".into(), 0.6);
+    let got = build_weld(&own, &[("Web", &web), ("Base", &base)]).unwrap();
+    assert!(!got.notices.iter().filter_map(WeldNotice::told).any(|t| t.code == "concavity_past_standard"), "{:?}", got.notices);
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
@@ -1246,4 +1299,41 @@ fn halves_across_a_gap_are_not_built_yet() {
     let parts = [("tab", &tab), ("plate", &plate)];
     let got = build_weld(&s, &parts);
     assert!(matches!(got, Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"))), "{:?}", got.err());
+}
+
+/// CodeRabbit on #29090: a spot picked on its lower sheet alone finds the tilted upper sheet
+/// itself, and tells its tilt by that sheet's name. Renamed, the sheet is no part the weld picks,
+/// so its beads are kept; its notices name the sheet by its new name, not the old.
+#[test]
+fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
+    use crate::eval::{ModelBody, ModelState};
+    use std::sync::Arc;
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])])], |s| s.spot_look = "marks_pin".into());
+    let doc = crate::Document {
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        ..crate::Document::default()
+    };
+    let state = |upper: &str| {
+        let mut st = ModelState::default();
+        st.bodies = vec![ModelBody::new("lower".into(), lower.clone(), 1), ModelBody::new(upper.into(), tilted.clone(), 2)];
+        Arc::new(st)
+    };
+    let named = |beads: &crate::weld_beads::Beads, base: &Arc<ModelState>| -> Vec<String> {
+        let notices = beads.notices_on(base, 7).unwrap_or_default();
+        notices.iter().filter_map(|n| if let WeldNotice::FitUp { part, .. } = n { Some(part.clone()) } else { None }).collect()
+    };
+    let mut beads = crate::weld_beads::Beads::default();
+    let first = state("upper");
+    beads.lay(&doc, &first);
+    assert_eq!(named(&beads, &first), ["upper", "upper"]);
+    let renamed = state("top");
+    beads.lay(&doc, &renamed);
+    assert_eq!(named(&beads, &renamed), ["top", "top"]);
 }
