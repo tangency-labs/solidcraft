@@ -816,6 +816,12 @@ pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -
     split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
+/// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
+/// the tool missed it).
+pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    split_or_none(body, faces, tool)
+}
+
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {

@@ -1,8 +1,12 @@
-//! Rebuild a planar loop after cancelling one reversed straight overlap.
+//! Rebuild a planar loop after cancelling its reversed straight overlaps.
 //!
-//! A bounded, conservative certificate: exactly one overlapping line pair, and
-//! precisely one unambiguous remaining closed cycle. Curved stretches are retained.
-//! Ambiguous incidence or multiple cycles leaves the face unchanged. No recursion.
+//! A bounded, conservative certificate: every overlapping line pair shares exact
+//! ends, no two overlaps of one edge touch, and what remains closes unambiguously
+//! into simple cycles. Curved stretches are retained. Several cycles are the pieces
+//! the loop falls into where its overlaps pinched it to nothing (a wall of a stepped
+//! box, where the ceiling under the step comes level with the wall's lower edge):
+//! each becomes a face of its own, provided they stay apart and each winds round its
+//! own material. Anything else leaves the face unchanged. No recursion.
 //! Upstream: none (regularized inner offset boundaries).
 
 use super::p1::OffsetExecutive;
@@ -18,16 +22,18 @@ use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::surface::implicit::plane_of_net;
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p5 as bp5;
 use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
 use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::p2 as face;
+use crate::topology::face::p3::uv_loop_orientation;
 use crate::topology::topology;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::spurs";
 
@@ -61,6 +67,8 @@ struct Span {
     interval: Extent1d,
     start: Point3,
     end: Point3,
+    /// The vertices it starts and ends at, `None` at an end its edge is cut at.
+    vertices: [Option<VertexId>; 2],
     /// Five points along the span, in its walking direction: its shape for the
     /// crossing test (exact for a straight span, a polyline for a curved one).
     shape: [Point3; 5],
@@ -75,19 +83,38 @@ fn span(k: &Kernel, b: &Brep, f: FaceId, source: EdgeuseId, lo: f64, hi: f64) ->
     for (point, weight) in shape.iter_mut().zip(SAMPLES) {
         *point = curve.evaluate_point(k, lo + (hi - lo) * weight)?;
     }
-    let (start, end) = if eu::orientation(b, source)? == OrientType::Same {
-        (a, c)
+    let whole = b.edge(e)?.interval;
+    let first = if lo == whole.min() {
+        edge::start_vertex(b, e)?
+    } else {
+        None
+    };
+    let last = if hi == whole.max() {
+        edge::end_vertex(b, e)?
+    } else {
+        None
+    };
+    let (start, end, vertices) = if eu::orientation(b, source)? == OrientType::Same {
+        (a, c, [first, last])
     } else {
         shape.reverse();
-        (c, a)
+        (c, a, [last, first])
     };
     Ok(Span {
         source,
         interval: Extent1d::from_min_max(lo, hi),
         start,
         end,
+        vertices,
         shape,
     })
+}
+
+/// Whether `next` goes on where `s` ends: at one vertex, whose edges' curves may end a
+/// little apart, or at one point where an overlap was cut out.
+fn goes_on(s: &Span, next: &Span, tolerance: f64) -> bool {
+    let ([_, end], [start, _]) = (s.vertices, next.vertices);
+    (end.is_some() && end == start) || coincident(s.end, next.start, tolerance)
 }
 
 /// Whether two segments touch or cross, a contact within `tolerance` of a shared
@@ -132,15 +159,17 @@ fn spans_touch(a: &Span, c: &Span, tolerance: f64) -> bool {
     })
 }
 
-/// Return the single retained cycle, declining every ambiguous arrangement.
+/// The retained cycles, `None` without an overlap and for every ambiguous arrangement.
 #[allow(clippy::too_many_lines)] // one bounded overlap and incidence certificate
-fn plan(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Span>>> {
-    if !b
-        .face(f)?
-        .surface
-        .as_ref()
-        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
-    {
+fn plan(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Vec<Span>>>> {
+    let planar = match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Plane(_)) => true,
+        // A plane whose trims reach past its own domain, by rounding too, was extended
+        // before this as a net on the same plane.
+        Some(SurfaceKind::BSpline(net)) => plane_of_net(net)?.is_some(),
+        _ => false,
+    };
+    if !planar {
         return Ok(None);
     }
     let Some(mut fu) = face::upward_faceuse(b, f)? else {
@@ -158,7 +187,7 @@ fn plan(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Span>>> {
         return Ok(None);
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
-    let mut overlap = None;
+    let mut cuts: Vec<(EdgeuseId, f64, f64)> = Vec::new();
     for (i, &a) in uses.iter().enumerate() {
         k.check_cancelled(OP)?;
         let ea = required(eu::edge(b, a)?, EDGE_MISSING, f)?;
@@ -223,90 +252,84 @@ fn plan(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Span>>> {
                 ) {
                     continue;
                 }
-                if overlap.is_some() {
-                    return Ok(None);
-                }
-                overlap = Some((a, a0.min(a1), a0.max(a1), c, c0.min(c1), c0.max(c1)));
+                cuts.push((a, a0.min(a1), a0.max(a1)));
+                cuts.push((c, c0.min(c1), c0.max(c1)));
             }
         }
     }
-    let Some((a, alo, ahi, c, clo, chi)) = overlap else {
+    if cuts.is_empty() {
         return Ok(None);
-    };
+    }
+    cuts.sort_by(|x, y| x.1.total_cmp(&y.1));
     let mut spans = Vec::new();
     for &source in &uses {
         let e = required(eu::edge(b, source)?, EDGE_MISSING, f)?;
         let domain = b.edge(e)?.interval;
-        let cut = if source == a {
-            Some((alo, ahi))
-        } else if source == c {
-            Some((clo, chi))
-        } else {
-            None
-        };
-        if let Some((lo, hi)) = cut {
-            if lo < domain.min() || hi > domain.max() {
+        let mut from = domain.min();
+        for (n, &(_, lo, hi)) in cuts.iter().filter(|cut| cut.0 == source).enumerate() {
+            // Overlaps that touch or share a stretch leave it unclear what cancels what.
+            if lo < from || hi > domain.max() || (n > 0 && lo == from) {
                 return Ok(None);
             }
-            if lo > domain.min() {
-                spans.push(span(k, b, f, source, domain.min(), lo)?);
+            if lo > from {
+                spans.push(span(k, b, f, source, from, lo)?);
             }
-            if hi < domain.max() {
-                spans.push(span(k, b, f, source, hi, domain.max())?);
-            }
-        } else {
-            spans.push(span(k, b, f, source, domain.min(), domain.max())?);
+            from = hi;
+        }
+        if from < domain.max() {
+            spans.push(span(k, b, f, source, from, domain.max())?);
         }
     }
-    if spans.len() < 2 {
-        return Ok(None);
-    }
-    let Some(first) = spans.pop() else {
+    let Some(chains) = cycles(spans, b.tolerance()) else {
         return Ok(None);
     };
-    let mut chain = vec![first];
-    let bound = spans.len();
-    let mut pool: Vec<Option<Span>> = spans.into_iter().map(Some).collect();
-    for _ in 0..bound {
-        let Some(tail) = chain.last().map(|s| s.end) else {
-            return Ok(None);
-        };
-        let matches: Vec<_> = pool
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                s.as_ref()
-                    .is_some_and(|s| coincident(tail, s.start, b.tolerance()))
-                    .then_some(i)
-            })
-            .collect();
-        let [index] = matches.as_slice() else {
-            return Ok(None);
-        };
-        let Some(next) = pool.get_mut(*index).and_then(Option::take) else {
-            return Ok(None);
-        };
-        chain.push(next);
-    }
-    let Some(last) = chain.last() else {
-        return Ok(None);
-    };
-    if !coincident(last.end, first.start, b.tolerance()) {
-        return Ok(None);
-    }
-    // The endpoint walk shows a closed chain, not a simple one: a retained span
-    // that touches another beyond its neighbours leaves an ambiguous boundary.
-    let count = chain.len();
-    for (i, a) in chain.iter().enumerate() {
+    // The endpoint walk shows closed chains, not simple ones that stay apart: a retained
+    // span that touches another beyond its neighbours leaves an ambiguous boundary.
+    let placed: Vec<(usize, usize, usize, &Span)> = chains
+        .iter()
+        .enumerate()
+        .flat_map(|(c, chain)| {
+            let count = chain.len();
+            chain.iter().enumerate().map(move |(i, s)| (c, i, count, s))
+        })
+        .collect();
+    for (n, &(c, i, count, a)) in placed.iter().enumerate() {
         k.check_cancelled(OP)?;
-        for (j, c) in chain.iter().enumerate().skip(i.saturating_add(1)) {
-            let neighbours = j == i.saturating_add(1) || (i == 0 && j.saturating_add(1) == count);
-            if !neighbours && spans_touch(a, c, b.tolerance()) {
+        for &(d, j, _, other) in placed.iter().skip(n.saturating_add(1)) {
+            let neighbours =
+                c == d && (j == i.saturating_add(1) || (i == 0 && j.saturating_add(1) == count));
+            if !neighbours && spans_touch(a, other, b.tolerance()) {
                 return Ok(None);
             }
         }
     }
-    Ok(Some(chain))
+    Ok(Some(chains))
+}
+
+/// The closed chains `spans` join into end to start, each span in one of them; `None` where
+/// a span's end meets no start or more than one, or a span closes on itself.
+fn cycles(mut spans: Vec<Span>, tolerance: f64) -> Option<Vec<Vec<Span>>> {
+    let mut chains = Vec::new();
+    while let Some(first) = spans.pop() {
+        let mut chain = vec![first];
+        let mut tail = first;
+        while !goes_on(&tail, &first, tolerance) {
+            let (following, rest): (Vec<Span>, Vec<Span>) = spans
+                .into_iter()
+                .partition(|s| goes_on(&tail, s, tolerance));
+            let [next] = following.as_slice() else {
+                return None;
+            };
+            tail = *next;
+            chain.push(tail);
+            spans = rest;
+        }
+        if chain.len() < 2 {
+            return None;
+        }
+        chains.push(chain);
+    }
+    (!chains.is_empty()).then_some(chains)
 }
 
 /// Whether each UV trim of the chain puts a parameter of its span where the 3D edge
@@ -339,6 +362,59 @@ fn parameters_agree(k: &Kernel, b: &Brep, f: FaceId, chain: &[Span]) -> Result<b
     Ok(true)
 }
 
+/// The curves of the face `chain` bounds, trimmed to its spans, on the side
+/// `orientation` of face `f`, with the edge each comes from; and the orientation the
+/// chain winds in UV.
+fn face_of(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    chain: &[Span],
+    orientation: OrientType,
+) -> Result<(FaceCurvesInput, Vec<EdgeId>, OrientType)> {
+    let mut input = FaceCurvesInput {
+        loops: vec![chain.len()],
+        ..FaceCurvesInput::default()
+    };
+    let mut curves = Vec::new();
+    let mut uvs = Vec::new();
+    let mut old_edges = Vec::new();
+    let mut senses = Vec::new();
+    for s in chain {
+        let e = required(eu::edge(b, s.source)?, EDGE_MISSING, f)?;
+        let mut curve = required(b.edge(e)?.curve.as_ref(), CURVE_MISSING, f)?.copy(k)?;
+        let mut interval = s.interval;
+        curve.trim(k, &mut interval, TrimMode::Notify)?;
+        curves.push(Some(curve));
+        eu3::get_or_create_uv_trim_curve(k, b, s.source, false, false, true)?.status?;
+        let mut uv = required(eu::uv_trim_curve(b, s.source)?.0, UV_MISSING, f)?.copy(k)?;
+        let mut interval = s.interval;
+        uv.trim(k, &mut interval, TrimMode::Notify)?;
+        uvs.push(uv);
+        let sense = eu::orientation(b, s.source)?;
+        senses.push(sense == OrientType::Same);
+        input.orientations.push(sense);
+        old_edges.push(e);
+    }
+    let winding = uv_loop_orientation(k, &uvs, &senses, None)?;
+    if orientation == OrientType::Opposite {
+        curves.reverse();
+        uvs.reverse();
+        old_edges.reverse();
+        input.orientations.reverse();
+        for orientation in &mut input.orientations {
+            *orientation = if *orientation == OrientType::Same {
+                OrientType::Opposite
+            } else {
+                OrientType::Same
+            };
+        }
+    }
+    input.curves_3d = Some(curves);
+    input.uv_curves = Some(uvs);
+    Ok((input, old_edges, winding))
+}
+
 pub(super) fn repair(
     exec: &mut OffsetExecutive,
     k: &mut Kernel,
@@ -346,7 +422,7 @@ pub(super) fn repair(
     n: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     for f in bp1::faces(b, None)? {
-        let Some(chain) = plan(k, b, f)? else {
+        let Some(chains) = plan(k, b, f)? else {
             continue;
         };
         let Some(signed_use) = super::cancel::signed_sheet_faceuse(b, f)? else {
@@ -355,48 +431,28 @@ pub(super) fn repair(
         let original_orientation = b.faceuse(signed_use)?.orientation;
         // Span parameters belong to the 3D edges. Independently parameterized
         // UV trims cannot be shortened at those parameters without a mapping.
-        for s in &chain {
+        for s in chains.iter().flatten() {
             eu3::get_or_create_uv_trim_curve(k, b, s.source, false, false, true)?.status?;
         }
-        if !parameters_agree(k, b, f, &chain)? {
+        let mut agree = true;
+        for chain in &chains {
+            agree = agree && parameters_agree(k, b, f, chain)?;
+        }
+        if !agree {
             continue;
         }
-        let mut input = FaceCurvesInput {
-            loops: vec![chain.len()],
-            ..FaceCurvesInput::default()
-        };
-        let mut curves = Vec::new();
-        let mut uvs = Vec::new();
-        let mut old_edges = Vec::new();
-        for s in &chain {
-            let e = required(eu::edge(b, s.source)?, EDGE_MISSING, f)?;
-            let mut curve = required(b.edge(e)?.curve.as_ref(), CURVE_MISSING, f)?.copy(k)?;
-            let mut interval = s.interval;
-            curve.trim(k, &mut interval, TrimMode::Notify)?;
-            curves.push(Some(curve));
-            eu3::get_or_create_uv_trim_curve(k, b, s.source, false, false, true)?.status?;
-            let mut uv = required(eu::uv_trim_curve(b, s.source)?.0, UV_MISSING, f)?.copy(k)?;
-            let mut interval = s.interval;
-            uv.trim(k, &mut interval, TrimMode::Notify)?;
-            uvs.push(uv);
-            input.orientations.push(eu::orientation(b, s.source)?);
-            old_edges.push(e);
+        let mut pieces = Vec::new();
+        let mut islands = true;
+        for chain in &chains {
+            let (input, old_edges, winding) = face_of(k, b, f, chain, original_orientation)?;
+            islands = islands && winding == OrientType::Same;
+            pieces.push((input, old_edges));
         }
-        if original_orientation == OrientType::Opposite {
-            curves.reverse();
-            uvs.reverse();
-            old_edges.reverse();
-            input.orientations.reverse();
-            for orientation in &mut input.orientations {
-                *orientation = if *orientation == OrientType::Same {
-                    OrientType::Opposite
-                } else {
-                    OrientType::Same
-                };
-            }
+        // Cycles side by side are faces of their own; one wound the other way bounds a
+        // hole of another or a piece turned inside out, and is left as it was.
+        if pieces.len() > 1 && !islands {
+            continue;
         }
-        input.curves_3d = Some(curves);
-        input.uv_curves = Some(uvs);
         let surface = required(
             b.face(f)?.surface.as_ref(),
             "a spur face has no surface, though every offset face carries one",
@@ -411,41 +467,47 @@ pub(super) fn repair(
             key_of: n.result_key_of,
         };
         NotifyState::from_kernel_stores(&mut stores).with_kernel_env(k, |k, env| {
-            let mut owners: Vec<Option<EdgeId>> = Vec::new();
             let key_of = env.key_of;
-            let made = make_face_with_curve_owners(
-                k,
-                b,
-                region,
-                input,
-                surface,
-                &domain,
-                original_orientation,
-                None,
-                &|id| key_of(EntityRef::Face(id)),
-                &mut owners,
-                env,
-            )?;
-            let new = required(
-                made.face,
-                "rebuilding a spur face made no face, though its loop of curves is closed",
-                f,
-            )?;
-            exec.replace_face_relations(f, &[new])?;
-            let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(new))];
-            for (&old, new) in old_edges.iter().zip(owners) {
-                let Some(new) = new else { continue };
-                pairs.push((EntityRef::Edge(old), EntityRef::Edge(new)));
-                let old_vertices = [edge::start_vertex(b, old)?, edge::end_vertex(b, old)?];
-                let new_vertices = [edge::start_vertex(b, new)?, edge::end_vertex(b, new)?];
-                for old in old_vertices.into_iter().flatten() {
-                    for new in new_vertices.into_iter().flatten() {
-                        if coincident(b.vertex(old)?.point, b.vertex(new)?.point, b.tolerance()) {
-                            pairs.push((EntityRef::Vertex(old), EntityRef::Vertex(new)));
+            let mut made_faces = Vec::new();
+            let mut pairs = Vec::new();
+            for (input, old_edges) in pieces {
+                let mut owners: Vec<Option<EdgeId>> = Vec::new();
+                let made = make_face_with_curve_owners(
+                    k,
+                    b,
+                    region,
+                    input,
+                    surface.copy(k)?,
+                    &domain,
+                    original_orientation,
+                    None,
+                    &|id| key_of(EntityRef::Face(id)),
+                    &mut owners,
+                    env,
+                )?;
+                let new = required(
+                    made.face,
+                    "rebuilding a spur face made no face, though its loop of curves is closed",
+                    f,
+                )?;
+                made_faces.push(new);
+                pairs.push((EntityRef::Face(f), EntityRef::Face(new)));
+                for (&old, new) in old_edges.iter().zip(owners) {
+                    let Some(new) = new else { continue };
+                    pairs.push((EntityRef::Edge(old), EntityRef::Edge(new)));
+                    let old_vertices = [edge::start_vertex(b, old)?, edge::end_vertex(b, old)?];
+                    let new_vertices = [edge::start_vertex(b, new)?, edge::end_vertex(b, new)?];
+                    for old in old_vertices.into_iter().flatten() {
+                        for new in new_vertices.into_iter().flatten() {
+                            if coincident(b.vertex(old)?.point, b.vertex(new)?.point, b.tolerance())
+                            {
+                                pairs.push((EntityRef::Vertex(old), EntityRef::Vertex(new)));
+                            }
                         }
                     }
                 }
             }
+            exec.replace_face_relations(f, &made_faces)?;
             pairs.sort_unstable();
             pairs.dedup();
             for (source, target) in pairs {

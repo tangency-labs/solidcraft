@@ -99,6 +99,8 @@ pub mod failure;
 mod fair;
 mod fill;
 #[cfg(test)]
+mod fillet_hole_corner_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod rigor;
@@ -110,6 +112,7 @@ pub mod fuzz;
 mod heal;
 mod held;
 mod held_kernel;
+pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
@@ -131,6 +134,8 @@ mod issue_13455_tests;
 mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
+#[cfg(test)]
+mod issue_29693_tests;
 #[cfg(test)]
 mod issue_29710_tests;
 #[cfg(test)]
@@ -417,6 +422,7 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
+pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
@@ -537,6 +543,7 @@ pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
+pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
@@ -661,6 +668,7 @@ pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -695,6 +703,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;

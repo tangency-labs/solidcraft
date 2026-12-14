@@ -1422,8 +1422,7 @@ impl Document {
         if !is_placement(&transform) {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         #[cfg(test)]
         VISITED.with(|v| v.set(v.get() + self.occurrences.len()));
         let cname = self.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
@@ -1500,8 +1499,8 @@ impl Document {
                 return Err(DocError::Invalid("too many occurrences".into()));
             }
             // The identity is a rigid motion, so the placement needs no check.
-            let id = (*next_id).max(1);
-            *next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+            // [`Document::allocate_model_id`], on the counter borrowed apart from the occurrences.
+            let id = Document::take_id(next_id, 1)?;
             let count = counts.entry(component).or_default();
             let next = *count + 1;
             *count = next;
@@ -1623,8 +1622,7 @@ impl OccurrenceBatch {
         if !is_placement(&transform) {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
-        let id = doc.next_id.max(1);
-        doc.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = doc.allocate_model_id()?;
         let next = self.counts.get(&component).copied().unwrap_or(0) + 1;
         let from = self.free_from.get(cname).copied().unwrap_or(1);
         let k = occurrence_number(next, from, |k| self.names.contains_key(&format!("{cname}:{k}")));
