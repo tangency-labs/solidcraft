@@ -907,6 +907,8 @@ pub fn sweep_whole_sides(
 /// history solidcore gives its own, else by the kernel [`which`] names.
 fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, sides: ExtrudeSides<'_>) -> Result<Body> {
     let op = OpKind::Sweep;
+    // Marked whoever makes it: a held kernel's sweep is of the family too.
+    crate::result_versions::mark(op);
     let (path, options) = (adopt::sweep_path(path), adopt::sweep_options(ctl));
     if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep(plane, region, &path, &options)) {
         return made.and_then(adopt::made_from_nothing);
@@ -2050,7 +2052,9 @@ mod tests {
         assert!(want.held_body().is_none(), "solidcore's own with no kernel registered");
         for takes in [true, false] {
             let kernel = Arc::new(Sweeps { takes, asked: Mutex::new(0) });
+            let _ = crate::result_versions::take_used();
             let got = crate::held_kernel::with(kernel.clone(), || sweep_point_path_with(&Plane::XY, &region, &points, &ctl)).unwrap();
+            assert!(crate::result_versions::take_used().has(crate::result_versions::Family::Make), "a sweep is a make, whoever makes it");
             assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
             assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("sweeps")), "held by the kernel that swept it");
             assert_eq!(got.record(), want.record(), "takes: {takes}");
@@ -2105,8 +2109,10 @@ mod tests {
             let kernel = Arc::new(Trims { takes, asked: Mutex::new(0) });
             let held = |b: &Body| Body::held(Arc::new(Stubbed("trims", b.clone())));
             let (a, b) = (held(&floor), held(&wall));
+            let _ = crate::result_versions::take_used();
             let (ta, tb) = crate::held_kernel::with(kernel.clone(), || mutual_trim(&a, &b, keep_a, keep_b, false))
                 .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
+            assert!(crate::result_versions::take_used().has(crate::result_versions::Family::Split), "a mutual trim is a split, whoever makes it");
             assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
             let by = |x: &Body| x.held_body().map(|h| h.backend());
             assert_eq!(
