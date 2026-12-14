@@ -883,6 +883,21 @@ fn polyhedra_shell_and_draft() {
     assert!(rel(measure(&cup).unwrap().volume, PI * (25.0 * 5.0 - 16.0 * 4.0)) < 1e-4, "cup");
 }
 
+#[test]
+fn an_extruded_box_shelled_closed_keeps_a_cavity_two_tolerances_thick() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+    let shelled = shell(&b, &[], 12.49999).unwrap_or_else(|e| panic!("{e}"));
+    let record = shelled.record();
+    assert_eq!(record.shells.len(), 2);
+    assert_eq!(record.faces.len(), 12);
+    assert_eq!(record.edges.len(), 24);
+    assert_eq!(record.vertices.len(), 16);
+    assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
+    let volume = measure(&shelled).unwrap().volume;
+    let expected = 60_000.0 - 35.00002 * 15.00002 * 0.00002;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+}
+
 /// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
 /// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
 /// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
