@@ -119,6 +119,26 @@ fn each_export_replaces_the_file_atomically() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A STEP file the design links, `part.step` beside `part.sc`, is the design's source, not its
+/// export: a save that also writes STEP leaves it as it is and says why.
+#[test]
+fn an_export_never_replaces_a_file_the_design_links() {
+    let dir = folder("linked");
+    let source = dir.join("part.step");
+    save(&mut plate(), "file.export", json!({"path": source.to_string_lossy()}));
+    let bytes = std::fs::read(&source).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = Session::default();
+    save(&mut s, "file.insert_step", json!({"path": source.to_string_lossy()}));
+    assert_eq!(s.doc.links.len(), 1);
+    let design = dir.join("part.sc");
+    let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["stl", "step"]}));
+    assert_eq!(std::fs::read(&source).unwrap_or_else(|e| panic!("{e}")), bytes, "{reply}");
+    let error = reply["also_exported"][1]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("links"), "{reply}");
+    assert!(dir.join("part.stl").is_file(), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design with no bodies has nothing to export: no files and no errors.
 #[test]
 fn a_design_with_no_bodies_writes_no_exports() {

@@ -4824,6 +4824,36 @@ fn joint_sides_take_origin_datums() {
     assert_eq!(r4["conflicts"], json!([]));
 }
 
+/// In an inch design a joint snapped to a construction plane offset `1 - w` (`w` at 0.2 in) sits on
+/// the plane where the rebuild puts it, 0.8 in (20.32 mm) up, not at 1 mm less 5.08 mm.
+#[test]
+fn a_joint_to_a_plane_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "1 - w", "name": "WorkPlane"}))["feature"].as_u64().unwrap();
+    // A state that has not evaluated the plane yet (what a solve made before it sees) reads its offset by the expression.
+    let origin = solidcraft_doc::joints::JointOrigin {
+        occurrence: 0,
+        inside: Vec::new(),
+        snap: solidcraft_doc::joints::Snap::Plane {
+            plane: Box::new(solidcraft_doc::PlaneRef::Construction { feature: plane.into(), placement: None }),
+            pick: None,
+            x: None,
+        },
+    };
+    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &solidcraft_doc::ModelState::default(), &origin).unwrap();
+    let at = solidcraft_doc::apply_point(&m, Vec3::new(0.0, 0.0, 0.0));
+    assert!(near(at, Vec3::new(0.0, 0.0, 20.32)), "{at:?}");
+    let part_a = occ(&s, "PartA");
+    let r = run(&mut s, "joint.create", json!({"type": "planar", "a": {"plane": "WorkPlane"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}}));
+    assert_eq!(r["conflicts"], json!([]));
+    assert!(near(place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(25.0, 5.0, 20.32)), "{:?}", place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)));
+}
+
 #[test]
 fn joint_with_construction_plane_and_axis() {
     let mut s = Session::default();
