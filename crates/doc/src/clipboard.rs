@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds, Suffix};
+use crate::walk::{Ref, Walk};
 use crate::{FeatureKind, PlaneRef};
 
 /// Remap persistent topology tokens without rewriting arbitrary user expressions or labels.
@@ -354,6 +355,122 @@ fn remap_plane(
     Ok(())
 }
 
+/// A plane that lies on the features and bodies of a copied component (a canvas's), moved onto
+/// their copies: `ids` maps the feature ids, `bodies` the body names and `parameters` the user
+/// parameters to the copy's. A plane that lies on anything that was not copied is refused, and
+/// left as it was: the copy would otherwise show it where the original does.
+pub fn remap_plane_clone(
+    plane: &mut PlaneRef,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    parameters: &BTreeMap<String, String>,
+    placements: Option<&ClonePlacements<'_>>,
+) -> crate::Result<()> {
+    check_plane_copied(plane, ids, bodies, 0)?;
+    let mut copy = plane.clone();
+    remap_plane(&mut copy, ids, bodies, 0, PlacementRemap::Clone(placements), &BTreeMap::new(), &BTreeMap::new())?;
+    // Construction features and edge bodies are references `remap_plane` leaves to the walk.
+    copy.walk_refs_mut(&mut |r| match r {
+        Ref::Feature(id) => {
+            if let Some(new) = ids.get(&id.0) {
+                *id = crate::FeatureId(*new);
+            }
+        }
+        Ref::Body(name) => {
+            if let Some(new) = bodies.get(name.as_ref()) {
+                *name = crate::BodyName(new.clone());
+            }
+        }
+        Ref::Sketch(_) | Ref::FeatureName(_) => {}
+    });
+    copy.walk_exprs_mut(&mut |(_, e, _, _)| *e = clone_expression(e, parameters).into());
+    *plane = copy;
+    Ok(())
+}
+
+/// The expressions a plane reads (an offset's distance, an angle), for the parameters a copy brings.
+pub fn plane_expressions(plane: &PlaneRef) -> Vec<String> {
+    let mut out = Vec::new();
+    plane.walk_exprs(&mut |(_, e, _, _)| out.push(e.to_string()));
+    out
+}
+
+fn outside_copy() -> crate::DocError {
+    crate::DocError::Invalid("the plane lies on something outside the copy".into())
+}
+
+/// Refuse a plane that names a sketch, feature, body or face the copy does not have.
+fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) -> crate::Result<()> {
+    if depth > 64 {
+        return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
+    }
+    match plane {
+        PlaneRef::Construction { feature, .. } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        PlaneRef::Sketch { sketch } if !ids.contains_key(&sketch.0) => Err(outside_copy()),
+        PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
+        PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => check_plane_copied(base, ids, bodies, depth + 1),
+        PlaneRef::ThroughPoint { base, point } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            check_geo_copied(point, ids, bodies, depth + 1)
+        }
+        PlaneRef::AtAngle { base, line, pivot, .. } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            for g in [line, pivot].into_iter().flatten() {
+                check_geo_copied(g, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
+        other => {
+            for g in other.clone().refs_mut() {
+                check_geo_copied(g, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_geo_copied(g: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) -> crate::Result<()> {
+    use crate::construct::GeoRef;
+    if depth > 64 {
+        return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
+    }
+    match g {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } if !ids.contains_key(sketch) => {
+            Err(outside_copy())
+        }
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => check_name_copied(name, ids, bodies),
+        GeoRef::PlacedEdge { body, name, .. } => {
+            if !bodies.contains_key(body.as_ref()) {
+                return Err(outside_copy());
+            }
+            check_name_copied(name, ids, bodies)
+        }
+        GeoRef::Vertex { edges: Some(names), .. } => names.iter().try_for_each(|name| check_name_copied(name, ids, bodies)),
+        GeoRef::Plane { plane } => check_plane_copied(plane, ids, bodies, depth + 1),
+        GeoRef::Snap { of, .. } => check_geo_copied(of, ids, bodies, depth + 1),
+        _ => Ok(()),
+    }
+}
+
+/// A face or edge name belongs to the copy when every feature it names, and the body of a body
+/// face, were copied.
+fn check_name_copied(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+    let name = crate::naming::legacy_name(name).unwrap_or(name);
+    if let Some((body, _)) = name.rsplit_once(":face:")
+        && !body.contains('|')
+    {
+        return if bodies.contains_key(body) { Ok(()) } else { Err(outside_copy()) };
+    }
+    let faces = match EdgeName::parse(name) {
+        Ok(edge) => edge.faces,
+        // Text of no known form names nothing that can be checked.
+        Err(_) => return Ok(()),
+    };
+    if faces.iter().flat_map(|face| face.features()).all(|id| ids.contains_key(&id.0)) { Ok(()) } else { Err(outside_copy()) }
+}
+
 /// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
 /// other plane.
 pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
@@ -487,6 +604,12 @@ impl crate::Feature {
         frozen_faces: &BTreeMap<String, Option<String>>,
     ) -> crate::Result<()> {
         use FeatureKind as K;
+        // A revolve To a planar face keeps the face's anchor, as a sketch on that face does.
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &self.kind
+        {
+            checked_plane(plane, 0)?;
+        }
         match &self.kind {
             K::Sketch { plane, sketch } => {
                 checked_plane(plane, 0)?;
@@ -576,6 +699,11 @@ impl crate::Feature {
         }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &mut self.kind
+        {
+            remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+        }
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {

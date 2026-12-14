@@ -1033,7 +1033,7 @@ pub(crate) fn repick_align(
         return Ok(());
     };
     let st = s.model.state_before(id);
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let held = |plane: &Option<solidcraft_doc::PlaneRef>, frame: &Option<AlignFrame>| held_way(&s.doc, &vals, &st, component, plane, frame);
     let way = |n: &Option<Dir>| n.as_ref().map(|d| d.0);
     let (mut from_way, mut to_way) = (way(from_normal), way(to_normal));

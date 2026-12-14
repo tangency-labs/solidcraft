@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far a fitted face may stray, default 0.01 mm). Planes and cylinders move exactly; other faces are fitted. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -1846,6 +1846,63 @@ mod tests {
         box_unchanged(&cold);
     }
 
+    /// Surface Fillet and Chamfer with the second surface in a part moved 7 mm along x, drawn at
+    /// x = -7 so that it is shown at x = 0, standing across the root's sheet A (x, y -10…10).
+    /// Each is built where they are shown, as in one component: two flats of 10 × 20 cut back by
+    /// 2 (8 × 20 each) and a quarter cylinder of radius 2 along 20 (fillet), or a bevel 2 √2
+    /// wide (chamfer), at x 0…10, z 0…10. Then the box of
+    /// `surface_fillet_rounds_a_sheet_standing_on_a_solid_face` in a part moved the same way,
+    /// drawn at x -17…3 so that it is shown at x -10…10 under the root's standing sheet: the
+    /// same 80 + 10 π.
+    #[test]
+    fn surface_fillet_and_chamfer_meet_a_surface_in_a_placed_component_where_it_is_shown() {
+        let flats = 2.0 * 8.0 * 20.0;
+        for (cmd, size, want) in [
+            ("surface.fillet", json!({"radius": 2}), flats + std::f64::consts::FRAC_PI_2 * 2.0 * 20.0),
+            ("surface.chamfer", json!({"distance": 2}), flats + 2.0 * 2.0_f64.sqrt() * 20.0),
+        ] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "BPart", "grounded": false}));
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": -7, "name": "B plane"}));
+            sheet(&mut s, "B plane", "B", [-10.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "BPart:1", "space": "world", "translate": [7, 0, 0]}));
+            let mut p = json!({"a": {"body": "A", "point": [5, 3, 0]}, "b": {"body": "B", "point": [0, 3, 5]}});
+            if let (Some(m), Some(e)) = (p.as_object_mut(), size.as_object()) {
+                m.extend(e.clone());
+            }
+            run(&mut s, cmd, p);
+            let check = |s: &Session| {
+                let got = area(s, "A");
+                assert!((got - want).abs() < 0.01 * want, "{cmd}: {got} vs {want}");
+                let bb = bbox(s, "A");
+                assert!(
+                    bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6,
+                    "{cmd}: {bb:?}"
+                );
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+            // Moving B's part 1 mm further afterwards moves the seam: A's flat is 1 mm shorter.
+            run(&mut s, "occurrence.move", json!({"occurrence": "BPart:1", "space": "world", "translate": [1, 0, 0]}));
+            let (got, moved) = (area(&s, "A"), want - 20.0);
+            assert!((got - moved).abs() < 0.01 * moved, "{cmd}, after moving the part: {got} vs {moved}");
+        }
+        let mut s = Session::default();
+        sheet(&mut s, "YZ", "S", [0.0, -5.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "BoxPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-17, 0, -10], "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 5, 0]}, "radius": 2}));
+        let want = 80.0 + std::f64::consts::FRAC_PI_2 * 2.0 * 10.0;
+        assert!((area(&s, "S") - want).abs() < 1e-3, "{} vs {want}", area(&s, "S"));
+        let bb = bbox(&s, "S");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6, "{bb:?}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
     /// A sheet crossing the box's top face at 45 degrees: the box x -10..10, y -5..5, z -10..0;
     /// the sheet in the plane x = -z (an XZ sketch line, whose v runs along -z, extruded 10 across
     /// y), rising to z = 5 on the -x side: 5 sqrt 2 of it above the face. On the +x side of the
@@ -2168,6 +2225,46 @@ mod tests {
             assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
             assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
         }
+    }
+
+    /// #32056: every face goes to its exact offset, none is fitted, and `tolerance` only says how
+    /// far apart neighbouring offsets' edges may be and still be joined. So a lofted spline face
+    /// offset by 2 is the same face at any tolerance, a sphere of radius 10 offset by 2 is the
+    /// sphere of radius 12, and the help says that and no longer speaks of fitted faces.
+    #[test]
+    fn an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, -4], [30, 3]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0, 0, 30], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}),
+        );
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 5], [12, -3], [22, 7], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}], "body_name": "Skin"}),
+        );
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": [100, 0, 0], "body_name": "Ball"}));
+        let mut skins = Vec::new();
+        for (i, tolerance) in ["0.0001", "0.01", "1", "5"].into_iter().enumerate() {
+            let name = format!("SkinOff{i}");
+            run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "tolerance": tolerance, "body_name": name}));
+            skins.push(area(&s, &name));
+            let ball = format!("BallOff{i}");
+            run(&mut s, "surface.offset", json!({"body": "Ball", "faces": [[110, 0, 0]], "distance": 2, "tolerance": tolerance, "body_name": ball}));
+            let want = 4.0 * std::f64::consts::PI * 144.0;
+            assert!((area(&s, &ball) - want).abs() < 1e-6 * want, "tolerance {tolerance}: {} against {want}", area(&s, &ball));
+        }
+        assert!(skins.iter().all(|a| *a == skins[0]), "one face at every tolerance: {skins:?}");
+
+        let help = crate::cmd::find_command("surface.offset").unwrap().params;
+        assert!(help.contains("joined into one edge") && help.contains("none is fitted"), "{help}");
+        assert!(!help.contains("fitted face may stray") && !help.contains("other faces are fitted"), "{help}");
     }
 
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
@@ -5581,6 +5678,108 @@ mod tests {
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
     }
 
+    /// The L of `mutual_trim_stitches_crossing_sheets_into_an_l`, with the wall in a part moved
+    /// 7 mm along x: the wall is drawn at x = -7 so that it is shown at x = 0, across the root's
+    /// floor. The two are cut where they are shown: stitched, the L of 200 at x 0…10, z 0…10, as
+    /// in one component (read where the wall is drawn, 270). Without stitching, each keeps its
+    /// half (100 each), and the wall's half stays in its part, shown at x = 0 below the floor.
+    #[test]
+    fn mutual_trim_cuts_a_sheet_in_a_placed_component_where_it_is_shown() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "WallPart", "grounded": false}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": -7, "name": "Wall plane"}));
+        sheet(&mut s, "Wall plane", "Wall", [0.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "WallPart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 5, 5], "stitch": true}));
+        let check = |s: &Session| {
+            let st = s.world_state().unwrap();
+            assert!(st.body("Wall").is_none(), "sewn into the floor");
+            let l = &st.body("Floor").unwrap().body;
+            assert_eq!((l.face_count(), l.edge_count()), (2, 7), "one connected sheet");
+            assert!((area(s, "Floor") - 200.0).abs() < 1e-9, "{}", area(s, "Floor"));
+            let bb = bbox(s, "Floor");
+            assert!(bb.min.x.abs() < 1e-9 && bb.min.z.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.max.z - 10.0).abs() < 1e-9, "{bb:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        // Moving the wall's part 2 mm further afterwards cuts the floor there.
+        run(&mut s, "occurrence.move", json!({"occurrence": "WallPart:1", "space": "world", "translate": [2, 0, 0]}));
+        assert!((area(&s, "Floor") - 180.0).abs() < 1e-9, "after moving the part: {}", area(&s, "Floor"));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [-5, 5, 0], "with": "Wall", "keep_with": [0, 5, -5]}));
+        let check = |s: &Session| {
+            assert!((area(s, "Floor") - 100.0).abs() < 1e-9 && (area(s, "Wall") - 100.0).abs() < 1e-9, "{} {}", area(s, "Floor"), area(s, "Wall"));
+            let (floor, wall) = (bbox(s, "Floor"), bbox(s, "Wall"));
+            assert!((floor.min.x + 10.0).abs() < 1e-9 && floor.max.x.abs() < 1e-9, "{floor:?}");
+            assert!(wall.min.x.abs() < 1e-9 && wall.max.x.abs() < 1e-9 && (wall.min.z + 10.0).abs() < 1e-9 && wall.max.z.abs() < 1e-9, "{wall:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+
+    /// Sheets placed by a body offset, as an older design has bodies moved into a component.
+    /// Both carry one that moves them 3 mm along -y, in a part moved 7 mm along x: the L is the
+    /// one they make without it, 3 mm along. Then only the floor carries one, drawn at x -5…15
+    /// and placed at -10…10, with the wall in the moved part.
+    #[test]
+    fn mutual_trim_cuts_sheets_placed_by_a_body_offset_where_they_are_shown() {
+        let offset = |x: f64, y: f64| solidcraft_doc::rigid(cad_values::Vec3::new(x, y, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        let l = |s: &Session, x: [f64; 2], y: [f64; 2], what: &str| {
+            let st = s.world_state().unwrap();
+            let body = &st.body("Floor").unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{what}: one connected sheet");
+            assert!((area(s, "Floor") - 200.0).abs() < 1e-9, "{what}: {}", area(s, "Floor"));
+            let bb = bbox(s, "Floor");
+            let got = [bb.min.x, bb.max.x, bb.min.y, bb.max.y, bb.min.z, bb.max.z];
+            let want = [x[0], x[1], y[0], y[1], 0.0, 10.0];
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{what}: {bb:?}");
+        };
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "Wall", [0.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        for name in ["Floor", "Wall"] {
+            s.doc_mut().body_offsets.insert(name.into(), offset(0.0, -3.0));
+        }
+        s.refresh();
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [12, 3, 0], "with": "Wall", "keep_with": [7, 3, 5], "stitch": true}));
+        l(&s, [7.0, 17.0], [-3.0, 7.0], "both offset, in a moved part");
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-5.0, 0.0], [15.0, 10.0]);
+        s.doc_mut().body_offsets.insert("Floor".into(), offset(-5.0, 0.0));
+        s.refresh();
+        run(&mut s, "component.create", json!({"name": "WallPart", "grounded": false}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": -7, "name": "Wall plane"}));
+        sheet(&mut s, "Wall plane", "Wall", [0.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "WallPart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 5, 5], "stitch": true}));
+        l(&s, [0.0, 10.0], [0.0, 10.0], "floor offset, wall in a moved part");
+    }
+
+    /// `mutual-trim-moved-part-0.62.0.sc`: the stitched trim of
+    /// `mutual_trim_cuts_a_sheet_in_a_placed_component_where_it_is_shown`, saved by SolidCraft
+    /// 0.62.0, which cut the wall where it is modelled: 270. It opens showing what it saved, and
+    /// the rebuild beside the window, which cuts the wall where it is shown, says that the floor
+    /// came out differently; Undo shows the rebuilt L of 200.
+    #[test]
+    fn a_mutual_trim_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mutual-trim-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "shown as saved: {}", area(&s, "Floor"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Floor came out differently"), "{said}");
+        assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "the rebuilt L: {}", area(&s, "Floor"));
+    }
+
     /// Mutual Trim of sheets of several faces (#30995), the issue's steps: a floor (x = -10…10,
     /// y = 0…10) of two faces, by a Law extension 5 past x = 10 or stitched from two patches
     /// parted at x = 5, and the wall x = 0 (y = 0…10, z = -10…10), each keeping its picked side,
@@ -6725,6 +6924,53 @@ mod tests {
             s.execute("surface.blend", &json!({"from": {"body": "Nope", "edges": [[0, 0, 0]]}, "to": {"body": "Seam", "edges": [[20, 20, 10]]}}))
                 .is_err()
         );
+    }
+
+    /// `surface.blend` between a box in the root and a box in a part moved 7 mm along x: the
+    /// part's box is modelled at x -7…3 so that it is shown at x 0…10, facing the root's box
+    /// across a 10 mm gap. Its rim is found where it is shown, and the blend is the flat 10 × 10
+    /// sheet between the two top faces at z = 10, as between two boxes of one component.
+    #[test]
+    fn surface_blend_bridges_to_a_box_in_a_placed_component() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+        run(&mut s, "component.create", json!({"name": "FarPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-7, 20, 0], "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "FarPart:1", "space": "world", "translate": [7, 0, 0]}));
+        let blend = json!({"from": {"body": "A", "edges": [[5, 10, 10]]}, "to": {"body": "B", "edges": [[5, 20, 10]]}, "body_name": "Bridge"});
+        run(&mut s, "surface.blend", blend);
+        assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "{}", area(&s, "Bridge"));
+        let bb = bbox(&s, "Bridge");
+        assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.min.z - 10.0).abs() < 1e-9, "{bb:?}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Bridge") - 100.0).abs() < 1e-6, "{}", area(&cold, "Bridge"));
+        // Moving the far part 2 mm along x afterwards (the pick stays on its rim) takes the
+        // bridge's far end with it: x 0…12, as a fresh evaluation makes it.
+        run(&mut s, "occurrence.move", json!({"occurrence": "FarPart:1", "space": "world", "translate": [2, 0, 0]}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, how) in [(&s, "cached"), (&cold, "fresh")] {
+            let bb = bbox(s, "Bridge");
+            assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 12.0).abs() < 1e-9, "{how}: {bb:?}");
+        }
+    }
+
+    /// `surface-blend-moved-part-0.62.0.sc`: the blend of
+    /// `surface_blend_bridges_to_a_box_in_a_placed_component`, made before the far box's part was
+    /// moved 7 mm along x and saved by SolidCraft 0.62.0, which found that box's rim where it is
+    /// modelled: the bridge at x 0...10, away from the box shown at x 7...17. It opens showing what
+    /// it saved, and the rebuild beside the window, which looks for the rim where the box is shown,
+    /// says the bridge came out differently: the pick lies 2 mm from the shown rim, so the blend
+    /// asks for it to be picked again.
+    #[test]
+    fn a_surface_blend_saved_by_0_62_to_a_box_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-blend-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "shown as saved: {}", area(&s, "Bridge"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Bridge"));
     }
 
     /// `surface.blend` between two tube rims: each rim runs along both halves of its tube's wall
