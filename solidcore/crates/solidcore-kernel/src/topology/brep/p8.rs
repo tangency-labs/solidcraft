@@ -1550,6 +1550,16 @@ pub fn make_faces_with_curves(
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // the piece's own split found a loop point on no piece with a loop: refused
+                // as the first split's is, not a face left out (#31818)
+                Err(e)
+                    if matches!(
+                        e.topology_failure(),
+                        Some(TopologyFailure::LoopPointOffSurface { .. })
+                    ) =>
+                {
+                    return Err(e)
+                }
                 Err(_) => {}
             }
 
@@ -2020,9 +2030,9 @@ mod tests {
             let nl = NlSurface::new(net, 2, 2, u_knots.to_vec(), v_knots.to_vec()).unwrap();
             Surface::from(BSplineSurface::from_nurb(nl, false))
         };
-        // the unit square's four sides in UV, counterclockwise
-        let square = || -> Vec<Curve> {
-            let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        // the four sides of the square from `lo` to `hi` in UV, counterclockwise
+        let square = |lo: f64, hi: f64| -> Vec<Curve> {
+            let corners = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
             (0..4)
                 .map(|i| {
                     let (a, b) = (corners[i], corners[(i + 1) % 4]);
@@ -2034,20 +2044,20 @@ mod tests {
                 })
                 .collect()
         };
-        let input = |point: Point3| FaceCurvesInput {
+        let input = |point: Point3, (lo, hi): (f64, f64)| FaceCurvesInput {
             loops: vec![4],
             curves_3d: None,
-            uv_curves: Some(square()),
+            uv_curves: Some(square(lo, hi)),
             orientations: vec![OrientType::Same; 4],
             loop_points: vec![point],
         };
-        let make = |s: Surface, point: Point3| {
+        let make = |s: Surface, point: Point3, across: (f64, f64)| {
             with_brep(|k, b, fenv| {
                 make_faces_with_curves(
                     k,
                     b,
                     None,
-                    input(point),
+                    input(point, across),
                     s,
                     &unit_box(),
                     OrientType::Same,
@@ -2065,7 +2075,7 @@ mod tests {
                 let k = Kernel::default();
                 let s = surface(u_knots, v_knots);
                 let p = s.evaluate_point(&k, Point2::new(uv[0], uv[1])).unwrap();
-                let (made, mut b) = make(s, p);
+                let (made, mut b) = make(s, p, (0.0, 1.0));
                 let made = made.unwrap_or_else(|e| panic!("{name} at {uv:?}: {e}"));
                 assert!(!made.faces.is_empty(), "{name} at {uv:?}: no face");
                 let nearest = b
@@ -2095,7 +2105,7 @@ mod tests {
         let s = surface(&creased, &plain);
         let on = s.evaluate_point(&k, Point2::new(0.8, 0.5)).unwrap();
         let p = Point3::new(on.x, on.y, on.z + 1.0);
-        let (made, _) = make(s, p);
+        let (made, _) = make(s, p, (0.0, 1.0));
         let e = made.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
         let text = e.to_string();
@@ -2107,6 +2117,14 @@ mod tests {
             text.contains(&format!("({}, {}, {})", p.x, p.y, p.z)),
             "{text}"
         );
+
+        // the loop on one quarter of the surface creased both ways, the point on the quarter
+        // beside it across the V crease, which no loop is on: refused, not a face left out
+        let s = surface(&creased, &creased);
+        let p = s.evaluate_point(&k, Point2::new(0.2, 0.8)).unwrap();
+        let (made, _) = make(s, p, (0.1, 0.4));
+        let e = made.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
     }
 
     #[test]
