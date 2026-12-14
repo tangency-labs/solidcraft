@@ -14,7 +14,9 @@ import os
 import secrets
 import socket
 import socketserver
+import tempfile
 import threading
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -29,7 +31,6 @@ def session_file() -> Path:
 def serve(mcp_args: Sequence[str], path: Path | None = None, cli: str | None = None, ready: threading.Event | None = None) -> None:
     """Serve until a ``stop`` request; ``mcp_args`` go to ``solidcraft-cli mcp``."""
     path = path or session_file()
-    client = Client(mcp_args, cli=cli)
     token = secrets.token_hex(16)
     lock = threading.Lock()
 
@@ -66,25 +67,27 @@ def serve(mcp_args: Sequence[str], path: Path | None = None, cli: str | None = N
         daemon_threads = True
         allow_reuse_address = True
 
-    server = Server(("127.0.0.1", 0), Handler)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"port": server.server_address[1], "token": token, "pid": os.getpid()}, f)
-    os.replace(tmp, path)
-    if ready is not None:
-        ready.set()
-    try:
-        server.serve_forever()
-    finally:
-        server.server_close()
-        client.close()
+    with closing(Client(mcp_args, cli=cli)) as client, Server(("127.0.0.1", 0), Handler) as server:
+        # Keep the rename atomic without taking over a neighbouring file such as session.tmp.
+        tmp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
         try:
-            if json.loads(path.read_text()).get("token") == token:
-                path.unlink()
-        except (OSError, ValueError):
-            pass
+            with tmp:
+                json.dump({"port": server.server_address[1], "token": token, "pid": os.getpid()}, tmp)
+            os.replace(tmp.name, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp.name)
+            raise
+        try:
+            if ready is not None:
+                ready.set()
+            server.serve_forever()
+        finally:
+            with suppress(OSError, ValueError):
+                current = json.loads(path.read_text())
+                if isinstance(current, dict) and current.get("token") == token:
+                    path.unlink()
 
 
 class Remote:
