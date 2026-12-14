@@ -227,6 +227,8 @@ struct Open<K> {
     deadline: Option<(Instant, Duration)>,
     /// This side sent `core.cancel` for it: its answer is still awaited, and expected.
     cancelled: bool,
+    /// It failed by its deadline already: its answer, which still comes, goes to nobody.
+    settled: bool,
 }
 
 /// The requests this side sent: their ids, rising from 1, and what each was, by a `kind` its
@@ -252,12 +254,13 @@ pub struct Expired<K> {
     pub failure: Failure,
 }
 
-/// The answer to an open request: what it was, and whether this side had cancelled it.
+/// The answer to an open request: what it was, whether this side had cancelled it, and whether it
+/// had failed already by its deadline (its answer is then for nobody).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answered<K> {
     pub kind: K,
-    pub method: String,
     pub cancelled: bool,
+    pub settled: bool,
 }
 
 impl<K> Outgoing<K> {
@@ -268,14 +271,14 @@ impl<K> Outgoing<K> {
         let req = self.last;
         let timeout_ms = timeout.map(|after| u32::try_from(after.as_millis()).unwrap_or(u32::MAX));
         let deadline = timeout.map(|after| (Instant::now() + after, after));
-        self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false });
+        self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false, settled: false });
         Request { req, method: method.to_owned(), params, timeout_ms }
     }
 
     /// The answer to `res` came: what that request was. `None`: no such request is open, a
     /// protocol error.
     pub fn answered(&mut self, res: u64) -> Option<Answered<K>> {
-        self.open.remove(&res).map(|open| Answered { kind: open.kind, method: open.method, cancelled: open.cancelled })
+        self.open.remove(&res).map(|open| Answered { kind: open.kind, cancelled: open.cancelled, settled: open.settled })
     }
 
     /// Whether request `req` is still waiting for its answer.
@@ -289,24 +292,35 @@ impl<K> Outgoing<K> {
         self.open.get_mut(&req).is_some_and(|open| !std::mem::replace(&mut open.cancelled, true))
     }
 
-    /// The requests whose deadline has passed at `now`, no longer open.
-    pub fn expired(&mut self, now: Instant) -> Vec<Expired<K>> {
-        let due: Vec<u64> = self.open.iter().filter(|(_, open)| open.deadline.is_some_and(|(at, _)| now >= at)).map(|(req, _)| *req).collect();
-        let mut expired: Vec<Expired<K>> = due
-            .into_iter()
-            .filter_map(|req| {
-                let open = self.open.remove(&req)?;
-                let after = open.deadline.map_or(Duration::ZERO, |(_, after)| after);
-                Some(Expired { req, kind: open.kind, failure: Failure::timeout(&open.method, after) })
+    /// The requests whose deadline has passed at `now`, each with its `Timeout` failure. Each stays
+    /// open, cancelled and settled: the other side still answers it once, and that answer goes to
+    /// nobody.
+    pub fn expired(&mut self, now: Instant) -> Vec<Expired<K>>
+    where
+        K: Clone,
+    {
+        let mut expired: Vec<Expired<K>> = self
+            .open
+            .iter_mut()
+            .filter_map(|(req, open)| {
+                let (at, after) = open.deadline?;
+                if now < at {
+                    return None;
+                }
+                open.deadline = None;
+                open.cancelled = true;
+                open.settled = true;
+                Some(Expired { req: *req, kind: open.kind.clone(), failure: Failure::timeout(&open.method, after) })
             })
             .collect();
         expired.sort_by_key(|expired| expired.req);
         expired
     }
 
-    /// Forget every open request (the session ended), returning them, oldest first.
+    /// Forget every open request (the session ended), returning those not settled yet, oldest
+    /// first.
     pub fn drain(&mut self) -> Vec<(u64, K)> {
-        let mut open: Vec<(u64, K)> = self.open.drain().map(|(req, open)| (req, open.kind)).collect();
+        let mut open: Vec<(u64, K)> = self.open.drain().filter(|(_, open)| !open.settled).map(|(req, open)| (req, open.kind)).collect();
         open.sort_by_key(|(req, _)| *req);
         open
     }
@@ -371,19 +385,21 @@ mod tests {
     }
 
     /// Ids rise from 1; an answer closes its request once; a request past its deadline expires with
-    /// a `Timeout` failure.
+    /// a `Timeout` failure, once, and its late answer is still taken.
     #[test]
     fn requests_are_numbered_answered_once_and_expire() {
         let mut outgoing = Outgoing::default();
         let first = outgoing.request('a', "document.save", json!({}), None);
         let second = outgoing.request('b', "design.open", json!({}), Some(Duration::ZERO));
         assert_eq!((first.req, second.req, second.timeout_ms), (1, 2, Some(0)));
-        assert_eq!(outgoing.answered(1), Some(Answered { kind: 'a', method: "document.save".to_owned(), cancelled: false }));
+        assert_eq!(outgoing.answered(1), Some(Answered { kind: 'a', cancelled: false, settled: false }));
         assert_eq!(outgoing.answered(1), None);
         let expired = outgoing.expired(Instant::now());
         assert_eq!(expired.len(), 1);
         assert_eq!((expired[0].req, expired[0].kind, expired[0].failure.class), (2, 'b', Class::Timeout));
-        assert!(!outgoing.is_open(2));
+        assert!(outgoing.expired(Instant::now()).is_empty(), "a request expires once");
+        // Its late answer still comes, and is taken as for nobody.
+        assert_eq!(outgoing.answered(2), Some(Answered { kind: 'b', cancelled: true, settled: true }));
     }
 
     /// A cancel is sent once per open request, and its answer says it was cancelled; an incoming

@@ -10,7 +10,8 @@
 //! methods and notes come typed through [`Message`], and the fields a feature adds to the
 //! handshake stay JSON for that feature to read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,41 @@ pub fn speaks(features: &Features, feature: (&str, u32)) -> bool {
     features.get(feature.0).is_some_and(|version| *version >= feature.1)
 }
 
+/// A sender of one feature's notes for another thread (a guest's GPU waiter, which sends each frame
+/// once the GPU has drawn it), gated as [`Peer::note`] is: nothing goes once the session has ended,
+/// nor a note of a feature not agreed.
+pub struct NoteSender<S> {
+    tx: S,
+    agreed: Features,
+    gate: Arc<Mutex<bool>>,
+}
+
+impl<S: MessageSender> NoteSender<S> {
+    /// Send `note`, when the session runs and its feature was agreed. Returns whether it was sent.
+    pub fn note<N: Message>(&mut self, note: &N) -> Result<bool> {
+        if !speaks(&self.agreed, note.requires()) {
+            return Ok(false);
+        }
+        let envelope = Envelope::Note(Note { note: note.name().to_owned(), params: note.params()? });
+        // Held while sending: the session closes it only between notes.
+        let gate = self.gate.lock().map_err(|_| Error("the session's gate was poisoned".into()))?;
+        if !*gate {
+            return Ok(false);
+        }
+        self.tx.send(&envelope, Vec::new())?;
+        drop(gate);
+        Ok(true)
+    }
+}
+
+impl<S: MessageSender + Clone, K> Peer<S, K> {
+    /// A [`NoteSender`] on this session's channel, once it runs.
+    pub fn note_sender(&self) -> Option<NoteSender<S>> {
+        let agreed = self.agreed.clone()?;
+        Some(NoteSender { tx: self.tx.clone(), agreed, gate: self.gate.clone() })
+    }
+}
+
 /// The failure of a request left open when the session ended for `reason`.
 pub fn ended(reason: &str) -> Failure {
     Failure::new(envelope::Class::Unavailable, ENDED, format!("the session ended before the answer: {reason}"))
@@ -205,19 +241,57 @@ pub struct Peer<S, K> {
     /// The features both sides speak, once agreed.
     agreed: Option<Features>,
     ended: bool,
+    /// Open while the session runs: a [`NoteSender`] sends only while it holds it open, so none
+    /// sends once it is closed.
+    gate: Arc<Mutex<bool>>,
     outgoing: Outgoing<K>,
     incoming: Incoming,
+    /// When `core.progress` was last sent about each request this side works on.
+    progress_sent: HashMap<u64, Instant>,
 }
+
+/// The shortest time between two `core.progress` notes about one request.
+const PROGRESS_EVERY: Duration = Duration::from_millis(1000 / envelope::PROGRESS_PER_SECOND as u64);
 
 impl<S: MessageSender, K> Peer<S, K> {
     /// A host's side, waiting for the guest's `session.hello`.
     pub fn awaiting_hello(tx: S) -> Self {
-        Self { tx, agreed: None, ended: false, outgoing: Outgoing::default(), incoming: Incoming::default() }
+        Self {
+            tx,
+            agreed: None,
+            ended: false,
+            gate: Arc::new(Mutex::new(false)),
+            outgoing: Outgoing::default(),
+            incoming: Incoming::default(),
+            progress_sent: HashMap::new(),
+        }
     }
 
-    /// A guest's side, its hello answered with `agreed`: `outgoing` holds its numbering so far.
-    pub fn agreed(tx: S, agreed: Features, outgoing: Outgoing<K>) -> Self {
-        Self { tx, agreed: Some(agreed), ended: false, outgoing, incoming: Incoming::default() }
+    /// A guest's side: say `hello`, remembered as `kind`, and wait for the host's answer, which
+    /// `next` delivers. Returns the side, agreed, and the host's welcome; or why the host refused it
+    /// or the handshake broke.
+    pub fn hello<H>(tx: S, kind: K, hello: &Hello, mut next: impl FnMut() -> Option<Received<Envelope, H>>) -> Result<(Self, Welcome)> {
+        let mut peer = Self::awaiting_hello(tx);
+        let params = serde_json::to_value(hello).map_err(|e| Error(format!("session.hello did not write: {e}")))?;
+        let request = peer.outgoing.request(kind, HELLO, params, None);
+        let req = request.req;
+        peer.tx.send(&Envelope::Request(request), Vec::new())?;
+        // The host sends nothing before its answer.
+        let outcome = match next() {
+            Some(Received::Message(Envelope::Response(Response { res, outcome }), _)) if res == req => outcome,
+            Some(Received::Message(..)) => {
+                let _ = peer.protocol_error::<(), (), H>("a message before the answer to session.hello");
+                return Err(Error("the host sent something before it answered session.hello".into()));
+            }
+            Some(Received::Malformed(reason) | Received::Closed(reason)) => return Err(Error(format!("the host is gone: {reason}"))),
+            None => return Err(Error("the channel's reader stopped".into())),
+        };
+        peer.outgoing.answered(req);
+        let welcome = outcome.map_err(|failure| Error(format!("the host refused this guest: {failure}")))?;
+        let welcome: Welcome = serde_json::from_value(welcome).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
+        peer.agreed = Some(welcome.features.clone());
+        peer.set_gate(true);
+        Ok((peer, welcome))
     }
 
     /// Whether the session agreed `feature` at its version or a later one.
@@ -228,10 +302,6 @@ impl<S: MessageSender, K> Peer<S, K> {
     /// Whether the session runs: agreed and not ended.
     pub fn is_running(&self) -> bool {
         self.agreed.is_some() && !self.ended
-    }
-
-    pub fn has_ended(&self) -> bool {
-        self.ended
     }
 
     /// Read what the transport delivered.
@@ -268,6 +338,8 @@ impl<S: MessageSender, K> Peer<S, K> {
                 }
             }
             Envelope::Response(Response { res, outcome }) => match self.outgoing.answered(res) {
+                // A request failed by its deadline: its late answer goes to nobody.
+                Some(answered) if answered.settled => None,
                 Some(answered) => Some(Inbound::Response { req: res, kind: answered.kind, cancelled: answered.cancelled, outcome }),
                 None => Some(self.protocol_error(&format!("an answer to request {res}, which is not open"))),
             },
@@ -327,6 +399,7 @@ impl<S: MessageSender, K> Peer<S, K> {
     pub fn agree(&mut self, req: u64, agreed: Features, welcome: &Welcome) -> Result<()> {
         let welcome = serde_json::to_value(welcome).map_err(|e| Error(format!("the welcome did not write: {e}")))?;
         self.agreed = Some(agreed);
+        self.set_gate(true);
         self.answer(req, Ok(welcome)).map(|_| ())
     }
 
@@ -347,6 +420,7 @@ impl<S: MessageSender, K> Peer<S, K> {
         if self.ended || !self.incoming.answer(req) {
             return Ok(false);
         }
+        self.progress_sent.remove(&req);
         self.tx.send(&Envelope::response(req, outcome), Vec::new())?;
         Ok(true)
     }
@@ -406,12 +480,19 @@ impl<S: MessageSender, K> Peer<S, K> {
     }
 
     /// Say how far this side is with the other side's open request `progress.req`
-    /// (`core.progress`). Returns whether it was sent.
+    /// (`core.progress`), at most [`envelope::PROGRESS_PER_SECOND`] times a second for one request.
+    /// Returns whether it was sent: one sooner than that is not, and the caller sends its newest
+    /// again later.
     pub fn progress(&mut self, progress: &Progress) -> Result<bool> {
         if self.ended || !self.incoming.is_open(progress.req) {
             return Ok(false);
         }
+        let now = Instant::now();
+        if self.progress_sent.get(&progress.req).is_some_and(|at| now < *at + PROGRESS_EVERY) {
+            return Ok(false);
+        }
         self.send_core(envelope::PROGRESS, progress)?;
+        self.progress_sent.insert(progress.req, now);
         Ok(true)
     }
 
@@ -421,9 +502,21 @@ impl<S: MessageSender, K> Peer<S, K> {
         Ok(())
     }
 
+    /// Open or close the gate of this session's [`NoteSender`]s; closing waits for a note they are
+    /// sending.
+    fn set_gate(&self, open: bool) {
+        match self.gate.lock() {
+            Ok(mut gate) => *gate = open,
+            Err(poisoned) => *poisoned.into_inner() = open,
+        }
+    }
+
     /// The requests past their deadline at `now`, each cancelled on the other side and handed back
     /// with its `Timeout` failure.
-    pub fn expire(&mut self, now: Instant) -> Vec<Expired<K>> {
+    pub fn expire(&mut self, now: Instant) -> Vec<Expired<K>>
+    where
+        K: Clone,
+    {
         let expired = self.outgoing.expired(now);
         for gone in &expired {
             if let Err(e) = self.send_core(envelope::CANCEL, &Cancel { req: gone.req }) {
@@ -435,9 +528,9 @@ impl<S: MessageSender, K> Peer<S, K> {
 
     /// The guest closes by itself (`session.goodbye`), which ends the session.
     pub fn goodbye(&mut self, reason: Reason) {
-        if self.is_running()
-            && let Err(e) = self.send_core(GOODBYE, &Goodbye { reason })
-        {
+        let running = self.is_running();
+        self.set_gate(false);
+        if running && let Err(e) = self.send_core(GOODBYE, &Goodbye { reason }) {
             log::info!("session.goodbye was not sent: {e}");
         }
         self.ended = true;
@@ -445,6 +538,8 @@ impl<S: MessageSender, K> Peer<S, K> {
 
     /// The other side broke the protocol: say what was wrong (`session.error`) and end.
     pub fn protocol_error<R, N, H>(&mut self, reason: &str) -> Inbound<R, N, K, H> {
+        // No note from another thread follows the error.
+        self.set_gate(false);
         if !self.ended
             && let Err(e) = self.send_core(ERROR, &SessionError { message: reason.to_owned() })
         {
@@ -456,6 +551,7 @@ impl<S: MessageSender, K> Peer<S, K> {
     /// End the session for `reason`: every request still open is handed back unanswered.
     pub fn end<R, N, H>(&mut self, reason: &str) -> Inbound<R, N, K, H> {
         self.ended = true;
+        self.set_gate(false);
         Inbound::Ended { reason: reason.to_owned(), unanswered: self.outgoing.drain() }
     }
 }

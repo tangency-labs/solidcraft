@@ -11,17 +11,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::envelope::{Envelope, Failure, Note, Outgoing, Response};
+use crate::envelope::{Envelope, Failure};
 use crate::input::Translator;
 use crate::protocol::{
     AdapterId, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest,
     LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, Run, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS,
     TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
 };
-use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, Message, Peer, Reason, Welcome};
+use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
-use crate::transport::{MessageReceiver, MessageSender, Received};
+use crate::transport::{MessageReceiver, Received};
 use crate::{Error, Result};
 
 /// What the host asked for since the last call to [`Guest::wait`].
@@ -82,7 +82,7 @@ pub enum GuestEvent {
 /// `WgpuSetupCreateNew::device_descriptor` holds, so an app passes its window's own.
 pub type DeviceDescriptor = std::sync::Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>;
 
-/// The channel's sending half, shared by the guest's loop and its GPU waiter.
+/// The channel's sending half, shared by the guest's session and its GPU waiter's [`NoteSender`].
 type Shared = Arc<Mutex<Sender>>;
 
 /// One surface's shared textures and the size the host shows it at.
@@ -219,7 +219,7 @@ impl Guest {
         parts: Vec<Part>,
         device: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
     ) -> Result<Guest> {
-        let (mut tx, receiver) = desktop::connect_to_host()?;
+        let (tx, receiver) = desktop::connect_to_host()?;
         let (forward, rx) = mpsc::channel();
         receiver.listen(move |received: Received<Envelope, Fd>| {
             if let Received::Closed(reason) | Received::Malformed(reason) = &received {
@@ -233,33 +233,18 @@ impl Guest {
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
         let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
-        let mut outgoing = Outgoing::default();
-        let hello = serde_json::to_value(hello).map_err(|e| Error(format!("session.hello did not write: {e}")))?;
-        let request = outgoing.request((), session::HELLO, hello, None);
-        let hello_req = request.req;
-        tx.send(&Envelope::Request(request), Vec::new())?;
-        // The host sends nothing before its answer.
-        let welcome = match rx.recv() {
-            Ok(Received::Message(Envelope::Response(Response { res, outcome }), _)) if res == hello_req => outcome,
-            Ok(Received::Message(other, _)) => return Err(Error(format!("the host sent {other:?} before it answered session.hello"))),
-            Ok(Received::Malformed(reason) | Received::Closed(reason)) => return Err(Error(format!("the host is gone: {reason}"))),
-            Err(_) => return Err(Error("the channel's reader stopped".into())),
-        };
-        outgoing.answered(hello_req);
-        let welcome = welcome.map_err(|failure| Error(format!("the host refused this guest: {failure}")))?;
-        let Welcome { features: agreed, fields, .. } =
-            serde_json::from_value(welcome).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
+        let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), (), &hello, || rx.recv().ok())?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
         let (instance, adapter, device, queue) = open_device(&wanted, device)?;
 
-        let tx = Arc::new(Mutex::new(tx));
         let gpu_time_us = Arc::new(AtomicU64::new(0));
-        let gpu_waiter = spawn_gpu_waiter(device.clone(), tx.clone(), gpu_time_us.clone())?;
+        let notes = peer.note_sender().ok_or_else(|| Error("the session did not start".into()))?;
+        let gpu_waiter = spawn_gpu_waiter(device.clone(), notes, gpu_time_us.clone())?;
 
         let mut guest = Guest {
-            peer: Peer::agreed(tx, agreed, outgoing),
+            peer,
             gpu_waiter,
             gpu_time_us,
             rx,
@@ -336,7 +321,7 @@ impl Guest {
     /// Remove textures `ids` from the host, after the frames queued in them.
     fn remove_textures(&self, ids: Vec<u32>) -> Result<()> {
         for id in ids {
-            let removed = note_envelope(&GuestNote::TextureRemoved(TextureId { id }))?;
+            let removed = GuestNote::TextureRemoved(TextureId { id });
             self.gpu_waiter.send(Queued::Note(removed)).map_err(|_| Error("the GPU waiter thread has stopped".into()))?;
         }
         Ok(())
@@ -626,7 +611,7 @@ impl Guest {
         };
         *slot = true;
         let ready = FrameReady { surface, texture: *id, size: Size { width: pool.width, height: pool.height }, size_for: pool.size_for, camera };
-        let frame = Queued::Frame { submission, at: Instant::now(), ready: note_envelope(&GuestNote::FrameReady(ready))? };
+        let frame = Queued::Frame { submission, at: Instant::now(), ready: GuestNote::FrameReady(ready) };
         self.gpu_waiter.send(frame).map_err(|_| Error("the GPU waiter thread has stopped".into()))
     }
 
@@ -758,29 +743,24 @@ impl Guest {
     }
 }
 
-/// `note` as it travels, for the GPU waiter to send in its turn.
-fn note_envelope(note: &GuestNote) -> Result<Envelope> {
-    Ok(Envelope::Note(Note { note: note.name().to_owned(), params: note.params()? }))
-}
-
 /// What the GPU waiter sends, in order.
 enum Queued {
     /// A frame on its way through the GPU: `ready` once `submission` is done.
-    Frame { submission: wgpu::SubmissionIndex, at: Instant, ready: Envelope },
+    Frame { submission: wgpu::SubmissionIndex, at: Instant, ready: GuestNote },
     /// A note that must follow the frames queued before it (a texture's removal).
-    Note(Envelope),
+    Note(GuestNote),
 }
 
 /// The thread that waits for each presented frame's GPU work and then sends its `frame.ready`, in
 /// the order the frames were presented (the queue finishes them in that order), and sends each note
 /// queued after them once they are sent. It ends when the guest goes away.
-fn spawn_gpu_waiter(device: wgpu::Device, mut tx: Shared, gpu_time_us: Arc<AtomicU64>) -> Result<mpsc::Sender<Queued>> {
+fn spawn_gpu_waiter(device: wgpu::Device, mut notes: NoteSender<Shared>, gpu_time_us: Arc<AtomicU64>) -> Result<mpsc::Sender<Queued>> {
     let (queue, arrived) = mpsc::channel::<Queued>();
     std::thread::Builder::new()
         .name("craft-dock GPU waiter".into())
         .spawn(move || {
             for queued in arrived {
-                let envelope = match queued {
+                let note = match queued {
                     Queued::Frame { submission, at, ready } => {
                         let wait = wgpu::PollType::Wait { submission_index: Some(submission), timeout: None };
                         if let Err(e) = device.poll(wait) {
@@ -792,7 +772,7 @@ fn spawn_gpu_waiter(device: wgpu::Device, mut tx: Shared, gpu_time_us: Arc<Atomi
                     }
                     Queued::Note(note) => note,
                 };
-                if let Err(e) = tx.send(&envelope, Vec::new()) {
+                if let Err(e) = notes.note(&note) {
                     log::info!("the host stopped listening for frames: {e}");
                     break;
                 }
