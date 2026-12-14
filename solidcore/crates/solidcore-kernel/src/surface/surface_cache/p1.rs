@@ -206,6 +206,7 @@ const OP_HALFSPACE: &str = "surface::surface_cache::p1::check_bounding_plane_sep
 const OP_COPY: &str = "surface::surface_cache::p1::AltSrfCache::copy_of_curves";
 const OP_AUX: &str = "surface::surface_cache::p1::SurfaceCache::aux";
 const OP_POLAR: &str = "surface::surface_cache::p1::SurfaceCache::build_polar_box";
+const OP_BASE_TREE: &str = "surface::surface_cache::p1::SurfaceCache::build_tree_for_derived_cache";
 const OP_FIND: &str = "surface::surface_cache::p1::SurfaceCache::find_unmarked_leaf_node";
 const OP_CONT: &str = "surface::surface_cache::p1::SurfaceCache::surface_continuity";
 const OP_REGION: &str = "surface::surface_cache::p1::SurfaceCache::connected_region";
@@ -1989,13 +1990,18 @@ impl BaseTreeScalars {
 
 /// What a build of a trimmed cache's base tree reads besides the surface's value: the
 /// kernel inputs ([`LazyPolarInputs`], with the owner zone tolerance of the cache's
-/// surface), the face that surface reaches and the cache's own settings as the build
-/// finds them ([`BaseTreeScalars`]). The cache is otherwise as it was made
+/// surface), the face that surface reaches, the cache's own settings as the build
+/// finds them ([`BaseTreeScalars`]), and what the surface says of its net besides its
+/// value: whether it holds a definition and whether the net is fitted. Copies that share
+/// the memo can differ in those two (an evaluation copy drops the definition, an exact
+/// copy keeps it), and the build reads them for the tree's
+/// [`Tree::boxes_hold_pieces`]. The cache is otherwise as it was made
 /// ([`SurfaceCache::base_tree_key`]).
 type BaseTreeKey = (
     LazyPolarInputs,
     Option<object::ObjectRef>,
     BaseTreeScalarBits,
+    [bool; 2],
 );
 
 /// What a build of a trimmed cache's base tree writes: the tree, the patches with their
@@ -2449,6 +2455,8 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             .as_ref()
             .and_then(|(key, _)| self.surface.base_tree_memo().get(key));
         if let (Some((_, handle)), Some(BaseTreeKept::Parts(parts))) = (&key, &kept) {
+            // the build polls; a kept tree answers a cancelled kernel no more than it does
+            k.check_cancelled(OP_BASE_TREE)?;
             return self.restore_base_tree(parts, *handle);
         }
         k.work_counters.add_derived_cache_tree_build();
@@ -2469,12 +2477,19 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
 
     /// The key of this cache's base tree in its surface's [`BaseTreeMemo`], with the
     /// surface handle; `None` when the build must not be memoised: the memo is off
-    /// ([`Kernel::memoize_curve_caches`]) or a proof is counting work, the surface is
-    /// not a pure value ([`polar_memo_kind`]) or has no handle, or the cache is not as
-    /// [`SurfaceCache::new`] left it in something the key does not hold.
+    /// ([`Kernel::memoize_curve_caches`]), a proof is counting work or the kernel's
+    /// cancel token counts its polls (the build's polls would be made or not by what
+    /// the memo holds), the surface is not a pure value ([`polar_memo_kind`]) or has
+    /// no handle, or the cache is not as [`SurfaceCache::new`] left it in something
+    /// the key does not hold.
     fn base_tree_key(&self, k: &Kernel) -> Option<(BaseTreeKey, O)> {
         let handle = self.surface_handle?;
-        if k.context.proof_work().is_some() || !polar_memo_kind(&self.surface) {
+        if k.context.proof_work().is_some()
+            || k.cancel
+                .as_ref()
+                .is_some_and(crate::kernel::CancelToken::counts_polls)
+            || !polar_memo_kind(&self.surface)
+        {
             return None;
         }
         let as_made = self.tree.is_none()
@@ -2502,6 +2517,10 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 inputs,
                 self.surface.reached_face(),
                 self.base_tree_scalars().bits(),
+                [
+                    self.surface.procedural_definition().is_some(),
+                    self.surface.net_is_fitted(),
+                ],
             ),
             handle,
         ))

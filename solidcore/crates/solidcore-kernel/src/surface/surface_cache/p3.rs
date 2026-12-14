@@ -1576,6 +1576,21 @@ mod tests {
         let copy = surface.clone();
         let _ = make_trim_srf_cache::<i64>(&k, &copy, Some(7)).unwrap();
         assert_eq!(built(), 3);
+        // a cancelled kernel gets no kept tree
+        let mut cancelled = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        cancelled.cancel = Some(token);
+        let refused = make_trim_srf_cache::<i64>(&cancelled, &surface, Some(7));
+        assert!(refused.is_err_and(|e| e.is_cancelled()));
+        // a token that counts its polls sees the build's polls, whatever is kept
+        let mut counting = Kernel::default();
+        let token = crate::kernel::CancelToken::after_polls(u64::MAX);
+        counting.cancel = Some(token.clone());
+        let fresh = make_trim_srf_cache::<i64>(&counting, &surface, Some(7)).unwrap();
+        assert_eq!(counting.work_counters.derived_cache_tree_builds(), 1);
+        assert!(token.polls().is_some_and(|n| n > 0));
+        assert_eq!(format!("{fresh:?}"), third);
     }
 
     fn translated_plane(x: f64) -> Surface {
