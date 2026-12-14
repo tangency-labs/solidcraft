@@ -13,7 +13,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::f64::consts::{PI, TAU};
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec2;
@@ -23,11 +22,10 @@ use crate::model::{CurveKind, Sketch};
 use crate::solver::{Analysis, Hold, SolveReport, held_points, solve_with};
 use crate::union_find::{find, union};
 
-/// Most line and arc pieces [`Sketch::closed_loops`] traces: a larger drawing gives no loops
-/// (and so no loop is checked).
+/// Most line and arc pieces [`Sketch::closed_loops`] traces before refusing verification.
 const MAX_PIECES: usize = 20_000;
 /// Most steps [`Sketch::closed_loops`] spends searching for loops (a shortest-way search from
-/// every piece): a drawing that needs more gives no loops.
+/// every piece): a drawing that needs more cannot be verified.
 const MAX_LOOP_WORK: usize = 2_000_000;
 /// A loop of more pieces is not searched for crossing sides or corners that fell together (the
 /// search takes the square of the count); its area is still checked.
@@ -36,6 +34,10 @@ const MAX_PAIRWISE: usize = 1_000;
 /// where it was traced (the diagonal of its corners' box). Far below any drawn feature and far
 /// above the solver's residual on a part a few metres across.
 const SAME_POINT: f64 = 1e-7;
+
+/// The connected drawing exceeds the budget for verifying all its closed loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopSearchLimit;
 
 /// One closed loop of drawn lines and arcs: its curves in the order the loop runs through them,
 /// each walked from its start to its end or the other way, and its shape where it was traced.
@@ -122,8 +124,7 @@ impl Piece {
         let c = sk.point(c)?;
         let CurveKind::Arc { a, b, .. } = sk.curves.get(self.curve)?.kind else { return None };
         let (start, end) = (sk.point(a)?, sk.point(b)?);
-        let sweep = ((end - c).angle() - (start - c).angle()).rem_euclid(TAU);
-        Some((start - c).len() * sweep)
+        Some(planar::arc_length(c.into(), start.into(), end.into()))
     }
 }
 
@@ -287,9 +288,9 @@ impl Sketch {
     /// from its end back to its start not along itself, so a polygon sharing a side or a corner
     /// with another, or crossing it, is a loop of its own sides whatever the other is; loops
     /// found from several pieces are kept once, and loops that bound no area are left out.
-    /// Empty when the curves joined to `through` are more than [`MAX_PIECES`], or the search
-    /// would take more than [`MAX_LOOP_WORK`] steps.
-    pub fn closed_loops(&self, through: &[usize]) -> Vec<ClosedLoop> {
+    /// Refused when the curves joined to `through` are more than [`MAX_PIECES`], or the search
+    /// would take more than [`MAX_LOOP_WORK`] steps: no loop may silently escape verification.
+    pub fn closed_loops(&self, through: &[usize]) -> Result<Vec<ClosedLoop>, LoopSearchLimit> {
         let roots = self.joined_points();
         let root = |p: usize| roots.get(p).copied().unwrap_or(p);
         // Each piece once forward; its half-edges are 2k (forward) and 2k + 1 (backward).
@@ -321,7 +322,7 @@ impl Sketch {
         }
         pieces.retain(|(p, _)| joined.contains(&root(p.from)));
         if pieces.len() > MAX_PIECES {
-            return Vec::new();
+            return Err(LoopSearchLimit);
         }
         // Prune what leads nowhere: a corner of one piece only.
         let mut alive = vec![true; pieces.len()];
@@ -370,7 +371,7 @@ impl Sketch {
             while let Some(Reverse(Near(d, v))) = queue.pop() {
                 work += 1;
                 if work > MAX_LOOP_WORK {
-                    return Vec::new();
+                    return Err(LoopSearchLimit);
                 }
                 if best.get(&v).is_some_and(|&(b, _)| d > b) {
                     continue;
@@ -430,7 +431,7 @@ impl Sketch {
             let Some(curves) = walked.iter().map(|p| self.curves.get(p.curve).map(|c| c.id.clone())).collect::<Option<Vec<_>>>() else { continue };
             loops.push(ClosedLoop { curves, reversed: walk.iter().map(|h| h % 2 == 1).collect(), shape });
         }
-        loops
+        Ok(loops)
     }
 }
 
@@ -468,24 +469,8 @@ impl HeldTurn {
     /// turn (the shorter way round, at most half a turn) plus the shorter way from that to its
     /// own, so two corners half a turn round do not set off opposite ways.
     fn at(&self, t: f64) -> Vec<(usize, Vec2)> {
-        let wrap = |a: f64| {
-            let a = a.rem_euclid(TAU);
-            if a > PI { a - TAU } else { a }
-        };
-        let raw = |from: Vec2, to: Vec2| (to - self.centre).angle() - (from - self.centre).angle();
-        let common = self.moves.first().map_or(0.0, |&(_, from, to)| wrap(raw(from, to)));
-        self.moves
-            .iter()
-            .map(|&(p, from, to)| {
-                if t >= 1.0 {
-                    return (p, to);
-                }
-                let turn = common + wrap(raw(from, to) - common);
-                let (r0, r1) = ((from - self.centre).len(), (to - self.centre).len());
-                let angle = (from - self.centre).angle() + turn * t;
-                (p, self.centre + Vec2::from_angle(angle) * (r0 + (r1 - r0) * t))
-            })
-            .collect()
+        let moves: Vec<([f64; 2], [f64; 2])> = self.moves.iter().map(|&(_, from, to)| (from.into(), to.into())).collect();
+        self.moves.iter().zip(planar::polar_turn_step(self.centre.into(), &moves, t)).map(|(&(p, _, _), at)| (p, at.into())).collect()
     }
 }
 

@@ -1823,6 +1823,57 @@ pub fn arc_twice_area_2d(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f6
     line_twice_area_2d(centre, sub_2d(end, start)) + r2 * sweep
 }
 
+/// Not upstream: the length of the counter-clockwise arc about `centre` from `start` to `end`,
+/// with its sweep in `[0, 2 pi)` and its radius taken from `start`.
+#[must_use]
+pub fn arc_length_2d(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    let (s, e) = (sub_2d(start, centre), sub_2d(end, centre));
+    let sweep = (det::atan2(e[1], e[0]) - det::atan2(s[1], s[0])).rem_euclid(TWO_PI);
+    length_2d(s) * sweep
+}
+
+/// Not upstream: one step (0 to 1) of points turning about `centre` from each move's first
+/// position to its second. Radius and turn change linearly. Each point takes the first point's
+/// shortest turn plus its own shortest difference from that turn, so opposite corners making
+/// half a turn move the same way. At or past 1 the exact destinations are returned.
+#[must_use]
+pub fn polar_turn_step_2d(
+    centre: [f64; 2],
+    moves: &[([f64; 2], [f64; 2])],
+    t: f64,
+) -> Vec<[f64; 2]> {
+    let wrap = |a: f64| {
+        let a = a.rem_euclid(TWO_PI);
+        if a > PI {
+            a - TWO_PI
+        } else {
+            a
+        }
+    };
+    let raw = |from: [f64; 2], to: [f64; 2]| {
+        let (from, to) = (sub_2d(from, centre), sub_2d(to, centre));
+        det::atan2(to[1], to[0]) - det::atan2(from[1], from[0])
+    };
+    let common = moves.first().map_or(0.0, |&(from, to)| wrap(raw(from, to)));
+    moves
+        .iter()
+        .map(|&(from, to)| {
+            if t >= 1.0 {
+                return to;
+            }
+            let turn = common + wrap(raw(from, to) - common);
+            let (from, to) = (sub_2d(from, centre), sub_2d(to, centre));
+            let (r0, r1) = (length_2d(from), length_2d(to));
+            let angle = det::atan2(from[1], from[0]) + turn * t;
+            let radius = r0 + (r1 - r0) * t;
+            [
+                centre[0] + det::cos(angle) * radius,
+                centre[1] + det::sin(angle) * radius,
+            ]
+        })
+        .collect()
+}
+
 /// Not upstream: whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an
 /// end of one lies within `tol` of the other. A segment no longer than `tol` counts as a point
 /// on the other's line.
@@ -4350,6 +4401,34 @@ mod cad_geom_pins {
             line_twice_area_2d([1.0, 0.0], [0.0, 1.0]),
             -line_twice_area_2d([0.0, 1.0], [1.0, 0.0])
         );
+    }
+
+    /// Counter-clockwise quarter and reflex arcs of radius 2 have lengths pi and 3 pi.
+    #[test]
+    fn arc_lengths_keep_the_counter_clockwise_sweep() {
+        assert!((arc_length_2d([0.0, 0.0], [2.0, 0.0], [0.0, 2.0]) - PI).abs() < 1e-12);
+        assert!((arc_length_2d([3.0, -2.0], [5.0, -2.0], [3.0, -4.0]) - 3.0 * PI).abs() < 1e-12);
+    }
+
+    /// A quarter-turn halfway from radius 2 to radius 4 is at radius 3 and angle pi/4.
+    /// Opposite corners making half a turn both go counter-clockwise, including across -pi.
+    #[test]
+    fn polar_turn_steps_interpolate_radius_and_share_the_first_points_turn() {
+        let centre = [3.0, -2.0];
+        let moves = [([5.0, -2.0], [3.0, 2.0])];
+        let start = polar_turn_step_2d(centre, &moves, 0.0);
+        assert_eq!(start, vec![moves[0].0]);
+        let middle = polar_turn_step_2d(centre, &moves, 0.5);
+        let diagonal = 3.0 / det::sqrt(2.0);
+        assert!((middle[0][0] - (3.0 + diagonal)).abs() < 1e-12);
+        assert!((middle[0][1] - (-2.0 + diagonal)).abs() < 1e-12);
+        assert_eq!(polar_turn_step_2d(centre, &moves, 1.0), vec![moves[0].1]);
+        let opposite = [([1.0, 0.0], [-1.0, 0.0]), ([-1.0, 0.0], [1.0, 0.0])];
+        let half = polar_turn_step_2d([0.0, 0.0], &opposite, 0.5);
+        for (point, expected) in half.iter().zip([[0.0, 1.0], [0.0, -1.0]]) {
+            assert!((point[0] - expected[0]).abs() < 1e-12);
+            assert!((point[1] - expected[1]).abs() < 1e-12);
+        }
     }
 
     /// Crossing segments meet, as do one touching another's end or lying along it within the

@@ -807,7 +807,12 @@ impl Drawing {
         // refused: the lines and relations stay (#24100).
         for record in &mut d.sketches {
             if !record.sketch.polygons.is_empty() {
-                Arc::make_mut(record).sketch.prune_polygons();
+                for id in Arc::make_mut(record).sketch.prune_polygons() {
+                    d.load_warnings.push(format!(
+                        "Sketch \"{}\": polygon {id} no longer matched its lines, so it is plain lines and relations now",
+                        record.name
+                    ));
+                }
             }
         }
         d.feature_frames.put_in_order();

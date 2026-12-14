@@ -2669,7 +2669,10 @@ fn polygon_item(app: &SolveApp, sketch: u64) -> Option<Item> {
     let mut polygons = sk.polygons.iter().filter(|polygon| {
         app.session.selection.iter().any(|sel| {
             let id = match sel {
-                Sel::SketchCurve { id, .. } | Sel::SketchMidpoint { id } if app.session.active_sketch == Some(sketch) => id,
+                Sel::SketchCurve { id, sketch: owner } if app.session.active_sketch == Some(sketch) && owner.is_none_or(|owner| owner == sketch) => {
+                    id
+                }
+                Sel::SketchMidpoint { id } if app.session.active_sketch == Some(sketch) => id,
                 Sel::ExternalSketchCurve { sketch: owner, id, .. } if *owner == sketch => id,
                 _ => return false,
             };
@@ -4236,6 +4239,26 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn polygon_edit_menu_does_not_match_a_curve_owned_by_another_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let first = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let drawn = h.app.run("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 10, "sides": 4})).unwrap();
+        let side = drawn["curves"][0].as_str().unwrap().to_owned();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let other = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": [side]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch": first})).unwrap();
+        for owner in [None, Some(first)] {
+            h.app.session.selection = vec![Sel::SketchCurve { id: side.clone(), sketch: owner }];
+            assert!(polygon_item(&h.app, first).is_some(), "the polygon's own side remains editable");
+        }
+        h.app.session.selection = vec![Sel::SketchCurve { id: side, sketch: Some(other) }];
+        assert!(polygon_item(&h.app, first).is_none(), "another sketch's side has the same local id");
+    }
 
     /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
     /// from the plane's own menu and from its Features row menu.

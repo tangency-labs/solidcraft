@@ -42,13 +42,18 @@ fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, 
             None => points.push(sk.add_point(*at, None)?),
         }
     }
+    let construction = !kept.lines.is_empty() && kept.lines.iter().all(|&i| sk.curves.get(i).is_some_and(|curve| curve.construction));
     let mut lines = Vec::with_capacity(n);
     for i in 0..n {
         match kept.lines.get(i) {
             Some(&index) => lines.push(index),
             None => {
                 let (Some(a), Some(b)) = (points.get(i), points.get((i + 1) % n)) else { continue };
-                lines.push(sk.add_line_pts(*a, *b, None)?);
+                let line = sk.add_line_pts(*a, *b, None)?;
+                if let Some(curve) = sk.curves.get_mut(line) {
+                    curve.construction = construction;
+                }
+                lines.push(line);
             }
         }
     }
@@ -310,7 +315,7 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if req.rotation.is_some_and(|rotation| !rotation.is_finite()) {
         return Err(bad(EDIT, "rotation must be finite"));
     }
-    let sketch = sketch_store::read_stored(s, p, EDIT)?;
+    let sketch = sketch_store::read_for_command(s, p, EDIT)?;
     let old = sketch.polygons.iter().find(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
     let sides = sides.unwrap_or(old.sides);
     let mode = req.mode.map(PolygonMode::from).unwrap_or(old.mode);
@@ -321,10 +326,12 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     // The drawing's closed loops as it is solved now: the edit leaves every one it moves its shape.
     let through: Vec<usize> =
         old.curves.iter().filter_map(|id| sketch.curves.get(sketch.curve_index(id)?)).flat_map(|curve| curve.kind.point_ids()).collect();
-    let loops = sketch.closed_loops(&through);
+    let loops = sketch.closed_loops(&through).map_err(|_| {
+        bad(EDIT, "too many connected curves to verify joined profiles: detach the polygon or simplify the connected sketch to edit it")
+    })?;
     let model = !s.sheet_sketching();
     let params_before: Vec<String> = s.doc.params.iter().map(|param| param.name.clone()).collect();
-    let ((polygon, mut removed, detached, settled), info) = edit(s, p, EDIT, true, |sk, doc| {
+    let ((polygon, mut removed, detached, settled), info) = edit(s, p, EDIT, true, |sk, _doc| {
         let index = sk.polygons.iter().position(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
         // Remove the record before its old outline so ordinary deletion does not retire it.
         let old = sk.polygons.remove(index);
@@ -348,6 +355,25 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let keep_corner_circle = mode == PolygonMode::Circumscribed;
+        if let Some(id) = &old.corner_circle {
+            let index = sk.curve_index(id).ok_or_else(|| bad(EDIT, "missing polygon corner circle"))?;
+            let circle = sk.curves.get(index).ok_or_else(|| bad(EDIT, "missing polygon corner circle"))?;
+            let CurveKind::Circle { c, r } = circle.kind else { return Err(bad(EDIT, "the polygon corner circle is not a circle")) };
+            let radius_held = sk.curve_locked(index);
+            let centre_held = corner_hold(sk, c).is_some();
+            let changes_held = if keep_corner_circle {
+                let support = sk.curve_index(&old.support_circle).ok_or_else(|| bad(EDIT, "missing polygon support circle"))?;
+                let radius = sk.radius(support).ok_or_else(|| bad(EDIT, "missing polygon support circle radius"))?;
+                let centre = sk.center(support).ok_or_else(|| bad(EDIT, "missing polygon centre"))?;
+                let reach = SketchPolygon::corner_radius(radius, sides, mode);
+                (radius_held && (reach - r).abs() > 1e-9) || (centre_held && sk.point(c).is_some_and(|at| at.dist(centre) > 1e-9))
+            } else {
+                radius_held || centre_held
+            };
+            if changes_held {
+                return Err(bad(EDIT, format!("corner circle `{id}` is held in place: free it to edit the polygon")));
+            }
+        }
         let obsolete: Vec<String> =
             old.curves.iter().skip(kept_sides).chain(old.corner_circle.iter().filter(|_| !keep_corner_circle)).cloned().collect();
         // The polygon's own relations are made again for the new outline.
@@ -441,21 +467,18 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         // The loops as the edit leaves them, for the check after the store's own solve.
         let settled: Vec<ClosedLoop> = loops.iter().map(|l| l.retraced(sk).unwrap_or_else(|| l.clone())).collect();
         sk.polygons.insert(index.min(sk.polygons.len()), polygon.clone());
-        if model {
-            doc.prune_model_params();
-        }
         Ok((polygon, removed, detached, settled))
     })?;
     // Relations a person put on the sides or corners can hold the polygon turned as it was (a
     // side made horizontal): the solve then turns it back, and the edit did not do what it says.
-    let stored = sketch_store::read_stored(s, p, EDIT)?;
-    if stored.polygons.iter().find(|record| record.id == polygon.id).and_then(|record| record.turned_as_recorded(stored, 1e-6)) == Some(false) {
+    let stored = sketch_store::read_for_command(s, p, EDIT)?;
+    if stored.polygons.iter().find(|record| record.id == polygon.id).and_then(|record| record.turned_as_recorded(&stored, 1e-6)) == Some(false) {
         return Err(bad(EDIT, "other relations on the polygon's sides or corners hold it turned as it was: remove them to turn it"));
     }
     // Nor may the solve after the edit fold, collapse or turn over a loop the edit placed.
-    let broken = misshapen(stored, &settled);
+    let broken = misshapen(&stored, &settled);
     if !broken.is_empty() {
-        return Err(bad(EDIT, misshapen_refusal(stored, &settled, &broken)));
+        return Err(bad(EDIT, misshapen_refusal(&stored, &settled, &broken)));
     }
     // A parameter only a removed dimension used goes with it, as `sketch.delete` does.
     if model && !removed.dimensions.is_empty() {

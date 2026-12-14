@@ -5706,20 +5706,20 @@ fn closed_loops_are_the_outlines_of_whole_curves() {
     let mut sk = Sketch::new();
     let square = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
     let CurveKind::Line { a: first, .. } = sk.curves[square[0]].kind else { panic!("a line") };
-    let loops = sk.closed_loops(&[first]);
+    let loops = sk.closed_loops(&[first]).unwrap();
     assert_eq!(loops.len(), 1, "{loops:?}");
     assert_eq!(loops[0].curves.len(), 4);
     let other = rect(&mut sk, [v(10.0, 10.0), v(20.0, 10.0), v(20.0, 20.0), v(10.0, 20.0)]);
     let CurveKind::Line { a: corner, .. } = sk.curves[other[0]].kind else { panic!("a line") };
     let CurveKind::Line { b: shared, .. } = sk.curves[square[1]].kind else { panic!("a line") };
     sk.add_constraint(ConstraintKind::Coincident { p: corner, q: shared }, None).unwrap();
-    let loops = sk.closed_loops(&[first]);
+    let loops = sk.closed_loops(&[first]).unwrap();
     assert_eq!(loops.len(), 2, "{loops:?}");
     assert!(loops.iter().all(|l| l.curves.len() == 4), "{loops:?}");
     let (b, c) = (sk.add_point(v(15.0, 5.0), None).unwrap(), sk.add_point(v(-5.0, 15.0), None).unwrap());
     let triangle = [sk.add_line_pts(first, b, None).unwrap(), sk.add_line_pts(b, c, None).unwrap(), sk.add_line_pts(c, first, None).unwrap()];
     let ids: Vec<String> = triangle.iter().map(|&l| sk.curves[l].id.clone()).collect();
-    let loops = sk.closed_loops(&[first]);
+    let loops = sk.closed_loops(&[first]).unwrap();
     assert_eq!(loops.len(), 3, "{loops:?}");
     assert!(
         loops.iter().any(|l| {
@@ -5732,9 +5732,51 @@ fn closed_loops_are_the_outlines_of_whole_curves() {
         "{loops:?}"
     );
     let apart = rect(&mut sk, [v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0), v(50.0, 10.0)]);
-    assert_eq!(sk.closed_loops(&[first]).len(), 3);
+    assert_eq!(sk.closed_loops(&[first]).unwrap().len(), 3);
     let CurveKind::Line { a: far, .. } = sk.curves[apart[0]].kind else { panic!("a line") };
-    assert_eq!(sk.closed_loops(&[far]).len(), 1);
+    assert_eq!(sk.closed_loops(&[far]).unwrap().len(), 1);
+}
+
+/// A loaded sketch can have more curves than the default drawing limit. Reaching the loop
+/// search budget must refuse verification, rather than silently dropping even its square.
+#[test]
+fn closed_loop_search_reports_exhaustion_instead_of_no_profiles() {
+    let mut sk = Sketch::new();
+    let square = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    let CurveKind::Line { a: first, .. } = sk.curves[square[0]].kind else { panic!("a line") };
+    let point = sk.points[first].clone();
+    let line = sk.curves[square[0]].clone();
+    let mut previous = first;
+    // Construct the loaded data directly, without changing the global preferred sketch limit.
+    for i in 0..20_005 {
+        let next = sk.points.len();
+        let mut p = point.clone();
+        p.id = format!("chain_point_{i}");
+        p.pos = v(-(i as f64) - 1.0, 0.0);
+        sk.points.push(p);
+        let mut c = line.clone();
+        c.id = format!("chain_line_{i}");
+        c.kind = CurveKind::Line { a: previous, b: next };
+        sk.curves.push(c);
+        previous = next;
+    }
+    assert_eq!(sk.closed_loops(&[first]), Err(LoopSearchLimit));
+}
+
+/// Each of 1,500 sides searches the other 1,499 sides of this ring. The 2,250,000 visited
+/// corners exceed the work budget, although its piece count fits and it bounds a real profile.
+#[test]
+fn closed_loop_search_reports_work_exhaustion_instead_of_no_profiles() {
+    let mut sk = Sketch::new();
+    let first = {
+        let mut batch = sk.batch();
+        let points: Vec<usize> = (0..1_500).map(|i| batch.add_point(Vec2::from_angle(2.0 * PI * i as f64 / 1_500.0) * 10.0, None).unwrap()).collect();
+        for i in 0..points.len() {
+            batch.add_curve(CurveKind::Line { a: points[i], b: points[(i + 1) % points.len()] }, None).unwrap();
+        }
+        points[0]
+    };
+    assert_eq!(sk.closed_loops(&[first]), Err(LoopSearchLimit));
 }
 
 /// Two squares sharing a side, each drawn with its own copy of it (joined by coincident
@@ -5757,7 +5799,7 @@ fn a_loop_through_a_shared_side_runs_round_the_square_it_bounds() {
     sk.add_constraint(ConstraintKind::Coincident { p: q, q: r }, None).unwrap();
     let ids = |sk: &Sketch, ls: &[usize]| -> Vec<String> { ls.iter().map(|&l| sk.curves[l].id.clone()).collect() };
     let (left, right) = (ids(&sk, &left), ids(&sk, &right));
-    let loops = sk.closed_loops(&[p]);
+    let loops = sk.closed_loops(&[p]).unwrap();
     assert!(!loops.is_empty());
     for l in &loops {
         let (round_left, round_right) = (l.runs_round(&sk, &left), l.runs_round(&sk, &right));

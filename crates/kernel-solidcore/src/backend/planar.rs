@@ -72,6 +72,14 @@ impl Planar for Solidcore {
         sketch_arc::arc_twice_area(centre, start, end)
     }
 
+    fn arc_length(&self, centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+        sketch_arc::arc_length(centre, start, end)
+    }
+
+    fn polar_turn_step(&self, centre: [f64; 2], moves: &[([f64; 2], [f64; 2])], t: f64) -> Vec<[f64; 2]> {
+        sketch_arc::polar_turn_step(centre, moves, t)
+    }
+
     fn segments_meet(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
         sketch_arc::segments_meet(a, b, c, d, tol)
     }

@@ -201,7 +201,10 @@ pub fn shorter_piece_middle(c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) 
 #[must_use]
 pub fn line_twice_area(p: [f64; 2], q: [f64; 2]) -> f64 {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.line_twice_area(p, q),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::line_twice_area", f64::NAN),
     }
 }
 
@@ -210,7 +213,33 @@ pub fn line_twice_area(p: [f64; 2], q: [f64; 2]) -> f64 {
 #[must_use]
 pub fn arc_twice_area(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_twice_area(centre, start, end),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::arc_twice_area", f64::NAN),
+    }
+}
+
+/// The length of the counter-clockwise arc about `centre` from `start` to `end`.
+#[must_use]
+pub fn arc_length(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.arc_length(centre, start, end),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::arc_length", f64::NAN),
+    }
+}
+
+/// A step (0 to 1) of points turning about `centre`, each move its starting and ending point.
+/// Radius changes linearly and turns follow the first point's shortest turn.
+#[must_use]
+pub fn polar_turn_step(centre: [f64; 2], moves: &[([f64; 2], [f64; 2])], t: f64) -> Vec<[f64; 2]> {
+    match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.polar_turn_step(centre, moves, t),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::polar_turn_step", Vec::new()),
     }
 }
 
@@ -219,7 +248,10 @@ pub fn arc_twice_area(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
 #[must_use]
 pub fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.segments_meet(a, b, c, d, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::segments_meet", false),
     }
 }
 
@@ -229,7 +261,10 @@ pub fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f6
 #[must_use]
 pub fn regular_polygon_on_edge(a: [f64; 2], b: [f64; 2], sides: usize) -> Option<([f64; 2], f64, f64)> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.regular_polygon_on_edge(a, b, sides),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

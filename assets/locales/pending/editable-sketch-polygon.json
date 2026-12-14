@@ -19,7 +19,7 @@
   "de": {
     "cmd.sketch.polygon.edit": "Polygon bearbeiten",
     "sketch.polygon.browser_row": "Polygon {number}",
-    "sketch.polygon.circumscribed_mode": "Umkreisend",
+    "sketch.polygon.circumscribed_mode": "Umbeschrieben",
     "sketch.polygon.edge_mode": "Nach Seitenlänge",
     "sketch.polygon.edit_warning": "Beim Ändern des Polygons können Bemaßungen oder Beziehungen an seinen Seiten entfernt werden.",
     "sketch.polygon.inscribed_mode": "Einbeschrieben",

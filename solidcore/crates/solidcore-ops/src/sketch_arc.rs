@@ -155,6 +155,19 @@ pub fn arc_twice_area(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
     math::arc_twice_area_2d(centre, start, end)
 }
 
+/// The length of the counter-clockwise arc about `centre` from `start` to `end`.
+#[must_use]
+pub fn arc_length(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    math::arc_length_2d(centre, start, end)
+}
+
+/// A step (0 to 1) of points turning about `centre`, each move its starting and ending point.
+/// Radius changes linearly and turns follow the first point's shortest turn.
+#[must_use]
+pub fn polar_turn_step(centre: [f64; 2], moves: &[([f64; 2], [f64; 2])], t: f64) -> Vec<[f64; 2]> {
+    math::polar_turn_step_2d(centre, moves, t)
+}
+
 /// Whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an end of one
 /// lies within `tol` of the other.
 #[must_use]

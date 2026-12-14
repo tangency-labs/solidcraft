@@ -1081,7 +1081,7 @@ pub struct PolygonEditParams {
     pub polygon: String,
     /// Number of sides, a whole number between 3 and 200.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "f64", range(min = 3, max = 200), transform = omit_null_default)]
+    #[schemars(with = "u32", range(min = 3, max = 200), transform = omit_null_default)]
     pub sides: Option<f64>,
     /// Inscribed or edge polygons have vertices on the support circle. A circumscribed polygon
     /// has the midpoint of each side on the support circle.

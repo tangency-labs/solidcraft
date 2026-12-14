@@ -71,6 +71,11 @@ pub trait Planar: Backend {
     /// Twice the signed area the arc about `centre` from `start` counter-clockwise to `end` sweeps
     /// about the origin: its term of a closed loop's area sum. Run from `end` to `start` it negates.
     fn arc_twice_area(&self, centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64;
+    /// The length of the counter-clockwise arc about `centre` from `start` to `end`.
+    fn arc_length(&self, centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64;
+    /// A step (0 to 1) of points turning about `centre`, each move its starting and ending point.
+    /// Radius changes linearly and turns follow the first point's shortest turn.
+    fn polar_turn_step(&self, centre: [f64; 2], moves: &[([f64; 2], [f64; 2])], t: f64) -> Vec<[f64; 2]>;
     /// Whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an end of one
     /// lies within `tol` of the other.
     fn segments_meet(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool;

@@ -47,6 +47,19 @@ fn schemas_and_the_key_check_agree() {
 }
 
 #[test]
+fn polygon_edit_schema_requires_a_whole_side_count() {
+    let schema = input_schema_for::<super::PolygonEditParams>();
+    for sides in [json!(3), json!(200)] {
+        let params = json!({"polygon": "pg1", "sides": sides});
+        assert!(conforms(schema.as_value(), schema.as_value(), &params), "{params}");
+    }
+    for sides in [json!(2), json!(3.5), json!(201)] {
+        let params = json!({"polygon": "pg1", "sides": sides});
+        assert!(!conforms(schema.as_value(), schema.as_value(), &params), "{params}");
+    }
+}
+
+#[test]
 fn equal_rectangle_options_are_typed_and_false_preserves_the_default() {
     for (id, p) in [
         ("sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15], "connect": false})),

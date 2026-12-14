@@ -1300,7 +1300,15 @@ fn polygon_edit_turns_a_polygon_on_its_side_at_every_rotation() {
 /// edited polygon where its record puts it (`SketchPolygon::corners` of its centre, radius,
 /// count, mode and rotation), the other regular, counter-clockwise and on the side they share,
 /// and undo putting the design back exactly (an edit to the polygon as it is changes nothing).
-fn resize_went_wrong(s: &mut Session, a: &str, b: &str, sides: usize, neighbour: usize, before: &str) -> Vec<String> {
+fn resize_went_wrong(
+    s: &mut Session,
+    a: &str,
+    b: &str,
+    requested: (usize, solidcraft_sketch::PolygonMode, f64),
+    original: (usize, solidcraft_sketch::PolygonMode, f64),
+    neighbour: usize,
+    before: &str,
+) -> Vec<String> {
     use std::f64::consts::TAU;
     let mut bad = Vec::new();
     let sk = sketch(s);
@@ -1308,7 +1316,11 @@ fn resize_went_wrong(s: &mut Session, a: &str, b: &str, sides: usize, neighbour:
     let (ra, rb) = (record(a), record(b));
     let circle = |r: &solidcraft_sketch::SketchPolygon| sk.curve_index(&r.support_circle).unwrap();
     let (ca, cb) = (sk.center(circle(&ra)).unwrap(), sk.center(circle(&rb)).unwrap());
-    let expected = solidcraft_sketch::SketchPolygon::corners(ca, sk.radius(circle(&ra)).unwrap(), sides, ra.mode, ra.rotation);
+    let (sides, mode, rotation) = requested;
+    let expected = solidcraft_sketch::SketchPolygon::corners(ca, sk.radius(circle(&ra)).unwrap(), sides, mode, rotation);
+    if (ra.sides, ra.mode, ra.rotation) != requested {
+        bad.push("requested settings were not kept".into());
+    }
     let (mine, theirs) = (polygon_corner_points(s, a), polygon_corner_points(s, b));
     let placed = mine.len() == sides && mine.iter().zip(&expected).all(|(p, e)| p.dist(*e) < 1e-6);
     let r = theirs[0].dist(cb);
@@ -1321,7 +1333,7 @@ fn resize_went_wrong(s: &mut Session, a: &str, b: &str, sides: usize, neighbour:
     if !placed || !regular || !shared || (area - regular_area).abs() > 1e-6 * regular_area {
         bad.push(format!("placed {placed}, regular {regular}, shared {shared}, area {area}"));
     }
-    if s.doc.to_json() != before {
+    if requested != original {
         run(s, "edit.undo", json!({}));
         if s.doc.to_json() != before {
             bad.push("undo".into());
@@ -1360,6 +1372,15 @@ fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
                     let (out, a) = hexagon(&mut s);
                     let (_, b) = polygon_on_side(&mut s, &out, neighbour);
                     let before = s.doc.to_json();
+                    let requested = (
+                        sides,
+                        match mode {
+                            "circumscribed" => solidcraft_sketch::PolygonMode::Circumscribed,
+                            "edge" => solidcraft_sketch::PolygonMode::Edge,
+                            _ => solidcraft_sketch::PolygonMode::Inscribed,
+                        },
+                        solidcraft_sketch::SketchPolygon::wrapped_rotation(rotation.unwrap_or(0.0)),
+                    );
                     let mut edit = json!({"polygon": a, "sides": sides, "mode": mode});
                     if let Some(r) = rotation {
                         edit["rotation"] = json!(r);
@@ -1367,9 +1388,11 @@ fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
                     let case = (neighbour, sides, mode, rotation);
                     match s.execute("sketch.polygon.edit", &edit) {
                         Err(e) => bad.push(format!("{case:?}: {e}")),
-                        Ok(_) => {
-                            bad.extend(resize_went_wrong(&mut s, &a, &b, sides, neighbour, &before).into_iter().map(|w| format!("{case:?}: {w}")))
-                        }
+                        Ok(_) => bad.extend(
+                            resize_went_wrong(&mut s, &a, &b, requested, (6, solidcraft_sketch::PolygonMode::Inscribed, 0.0), neighbour, &before)
+                                .into_iter()
+                                .map(|w| format!("{case:?}: {w}")),
+                        ),
                     }
                 }
             }
@@ -1384,10 +1407,13 @@ fn polygon_edit_resizes_a_polygon_on_its_side_for_every_count_and_mode() {
             let a = out["created"]["polygons"][0].as_str().unwrap().to_string();
             let (_, b) = polygon_on_side(&mut s, &out, 3);
             let before = s.doc.to_json();
+            let previous = sketch(&s).polygons.iter().find(|p| p.id == a).unwrap().clone();
+            let original = (previous.sides, previous.mode, previous.rotation);
+            let requested = (sides, solidcraft_sketch::PolygonMode::Circumscribed, solidcraft_sketch::SketchPolygon::wrapped_rotation(rotation));
             let case = ("edge triangle", sides, rotation);
             match s.execute("sketch.polygon.edit", &json!({"polygon": a, "sides": sides, "mode": "circumscribed", "rotation": rotation})) {
                 Err(e) => bad.push(format!("{case:?}: {e}")),
-                Ok(_) => bad.extend(resize_went_wrong(&mut s, &a, &b, sides, 3, &before).into_iter().map(|w| format!("{case:?}: {w}"))),
+                Ok(_) => bad.extend(resize_went_wrong(&mut s, &a, &b, requested, original, 3, &before).into_iter().map(|w| format!("{case:?}: {w}"))),
             }
         }
     }
@@ -1411,12 +1437,18 @@ fn polygon_edit_at_half_a_turn_saves_and_keeps_a_dimension_to_outside_geometry()
         (s, out, a, b)
     };
     let edit = |a: &str| json!({"polygon": a, "sides": 12, "mode": "circumscribed", "rotation": 3.14159});
+    let settings = |s: &Session, id: &str| {
+        let record = sketch(s).polygons.into_iter().find(|p| p.id == id).unwrap();
+        (record.sides, record.mode, record.rotation)
+    };
+    let requested = (12, solidcraft_sketch::PolygonMode::Circumscribed, 3.14159);
 
     // Saved and opened again.
     let (mut s, _, a, b) = setup();
     let before = s.doc.to_json();
+    let original = settings(&s, &a);
     run(&mut s, "sketch.polygon.edit", edit(&a));
-    assert!(resize_went_wrong(&mut s, &a, &b, 12, 3, &before).is_empty());
+    assert!(resize_went_wrong(&mut s, &a, &b, requested, original, 3, &before).is_empty());
     run(&mut s, "edit.redo", json!({}));
     let (mine, theirs) = (polygon_corner_points(&s, &a), polygon_corner_points(&s, &b));
     let mut reopened =
@@ -1428,8 +1460,9 @@ fn polygon_edit_at_half_a_turn_saves_and_keeps_a_dimension_to_outside_geometry()
     assert!(same(&polygon_corner_points(&reopened, &a), &mine), "{:?}", polygon_corner_points(&reopened, &a));
     assert!(same(&polygon_corner_points(&reopened, &b), &theirs), "{:?}", polygon_corner_points(&reopened, &b));
     let saved = reopened.doc.to_json();
+    let original = settings(&reopened, &a);
     run(&mut reopened, "sketch.polygon.edit", json!({"polygon": a, "sides": 8, "rotation": 3.0}));
-    assert!(resize_went_wrong(&mut reopened, &a, &b, 8, 3, &saved).is_empty());
+    assert!(resize_went_wrong(&mut reopened, &a, &b, (8, solidcraft_sketch::PolygonMode::Circumscribed, 3.0), original, 3, &saved).is_empty());
 
     // A distance from the kept second side to a free point outside both polygons.
     let (mut s, out, a, b) = setup();
@@ -1438,13 +1471,14 @@ fn polygon_edit_at_half_a_turn_saves_and_keeps_a_dimension_to_outside_geometry()
     let dim = run(&mut s, "sketch.dimension", json!({"entities": [side, "q"], "value": "15 mm"}));
     let dim = dim["created"]["dimensions"][0].as_str().unwrap_or_else(|| panic!("{dim}")).to_string();
     let before = s.doc.to_json();
+    let original = settings(&s, &a);
     run(&mut s, "sketch.polygon.edit", edit(&a));
     let sk = sketch(&s);
     let corners = polygon_corner_points(&s, &a);
     let (p, d) = (sk.point(sk.point_index("q").unwrap()).unwrap(), corners[2] - corners[1]);
     let distance = d.cross(p - corners[1]).abs() / d.len();
     assert!((distance - 15.0).abs() < 1e-6, "the dimension `{dim}` holds: {distance}");
-    assert!(resize_went_wrong(&mut s, &a, &b, 12, 3, &before).is_empty());
+    assert!(resize_went_wrong(&mut s, &a, &b, requested, original, 3, &before).is_empty());
 
     // The same distance to a fixed point holds the polygon: refused, naming the dimension.
     let (mut s, out, a, _) = setup();
@@ -4292,4 +4326,106 @@ fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
         assert!(s.doc.features.is_empty(), "{given}");
     }
     run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
+}
+
+#[test]
+fn polygon_edit_keeps_an_expression_centre_after_sides_mode_and_rotation_change() {
+    for draw in ["sketch.polygon.inscribed", "sketch.polygon.circumscribed"] {
+        for mode in ["inscribed", "circumscribed", "edge"] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name":"L", "expression":"80 mm"}));
+            run(&mut s, "sketch.create", json!({"plane":"XY"}));
+            let made = run(&mut s, draw, json!({"center":["-L/4",0],"radius":10,"sides":6,"connect":false}));
+            let polygon = made["created"]["polygons"][0].as_str().unwrap();
+            run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":8,"mode":mode,"rotation":0.4}));
+            run(&mut s, "parameters.change", json!({"name":"L","expression":"120 mm"}));
+            let state = s.model.state();
+            let sk = &state.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+            let support = sk.curve_index(made["support_circle"].as_str().unwrap()).unwrap();
+            assert!(sk.center(support).unwrap().dist(v(-30.0, 0.0)) < 1e-6, "{draw} -> {mode}");
+            assert_eq!(sk.polygons[0].sides, 8);
+        }
+    }
+}
+
+#[test]
+fn polygon_edit_cannot_resize_or_delete_a_fixed_corner_circle() {
+    for edit in [json!({"sides":4}), json!({"mode":"inscribed"}), json!({"mode":"edge"})] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.polygon.circumscribed", json!({"center":[0,0],"radius":10,"sides":6,"connect":false}));
+        let sk = sketch(&s);
+        let polygon = sk.polygons[0].clone();
+        let circle = polygon.corner_circle.unwrap();
+        let radius = sk.radius(sk.curve_index(&circle).unwrap()).unwrap();
+        assert!((radius - 11.547005383792516).abs() < 1e-6);
+        run(&mut s, "sketch.constraint.fix", json!({"entity":circle,"fixed":true}));
+        let before = s.doc.to_json();
+        let mut request = edit;
+        request["polygon"] = json!(polygon.id);
+        let result = s.execute("sketch.polygon.edit", &request);
+        assert!(result.as_ref().is_err_and(|e| e.to_string().contains(&circle)), "{request}: {result:?}");
+        assert_eq!(s.doc.to_json(), before);
+        let sk = sketch(&s);
+        assert!((sk.radius(sk.curve_index(&circle).unwrap()).unwrap() - radius).abs() < 1e-6);
+        run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon.id,"rotation":0.4}));
+        let sk = sketch(&s);
+        let record = sk.polygons.iter().find(|p| p.id == polygon.id).unwrap();
+        assert!((record.rotation - 0.4).abs() < 1e-12);
+        assert_eq!(record.turned_as_recorded(&sk, 1e-6), Some(true));
+    }
+}
+
+#[test]
+fn polygon_edit_rotation_preserves_an_unrelated_unused_parameter() {
+    let mut s = new_sketch();
+    let (_, polygon) = hexagon(&mut s);
+    run(&mut s, "parameters.add", json!({"name":"unused","expression":"5 mm"}));
+    // An orphaned model dimension parameter may predate this unrelated edit. User
+    // parameters are never pruned, so use the model flag to exercise the faulty path.
+    s.doc_mut().params.iter_mut().find(|p| p.name == "unused").unwrap().model = true;
+    run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"rotation":0.4}));
+    assert!(s.doc.params.iter().any(|p| p.name == "unused"));
+}
+
+#[test]
+fn polygon_edit_adds_construction_sides_to_a_construction_polygon() {
+    let mut s = new_sketch();
+    let made = run(&mut s, "sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":4,"connect":false}));
+    let polygon = made["created"]["polygons"][0].as_str().unwrap();
+    run(&mut s, "sketch.construction", json!({"curves":made["curves"],"value":true}));
+    run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":6}));
+    let sk = sketch(&s);
+    assert_eq!(sk.polygons[0].curves.len(), 6);
+    assert!(sk.polygons[0].curves.iter().all(|id| sk.curves[sk.curve_index(id).unwrap()].construction));
+}
+
+#[test]
+fn polygon_edit_refuses_when_connected_profile_search_exceeds_its_budget() {
+    use solidcraft_sketch::CurveKind;
+    let mut s = new_sketch();
+    let (_, polygon) = hexagon(&mut s);
+    let id = s.active_sketch.unwrap();
+    // Loaded sketches can exceed the interactive drawing limit. A chain attached to a
+    // polygon still exceeds the profile search's 20,000-piece budget before leaf pruning.
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    let mut from = sk.curves[0].kind.point_ids()[0];
+    let point = sk.points[from].clone();
+    let curve = sk.curves[0].clone();
+    for i in 0..20_005 {
+        let to = sk.points.len();
+        let mut next = point.clone();
+        next.id = format!("chain_point_{i}");
+        next.fixed = true;
+        next.pos = v(20.0 + i as f64, 20.0);
+        sk.points.push(next);
+        let mut line = curve.clone();
+        line.id = format!("chain_line_{i}");
+        line.kind = CurveKind::Line { a: from, b: to };
+        sk.curves.push(line);
+        from = to;
+    }
+    let before = s.doc.to_json();
+    let result = s.execute("sketch.polygon.edit", &json!({"polygon":polygon,"rotation":0.4}));
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("too many connected curves")), "{result:?}");
+    assert_eq!(s.doc.to_json(), before);
 }
