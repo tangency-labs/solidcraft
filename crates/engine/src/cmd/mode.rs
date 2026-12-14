@@ -251,6 +251,11 @@ pub(crate) fn fold(s: &mut Session, label: &str) -> usize {
         s.undo.truncate(start + 1);
         if let Some(step) = s.undo.get_mut(start) {
             step.label = label.to_string();
+            // Holding the mode's later steps too, it is a new step: it no longer keeps the
+            // number of the first one, which an app may have recorded (#25482).
+            if steps > 1 {
+                step.serial = crate::next_step_serial();
+            }
             if step.section.is_none() {
                 step.section = section;
             }
