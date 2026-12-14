@@ -2114,7 +2114,8 @@ fn insertion_levels(p: usize, q: usize) -> usize {
 /// The `n` of [`off_surface_bound`]'s `γ_n`: `8 L + 16`, `L` the [`insertion_levels`]
 /// (eight roundings a level, one for the size's feedback, eight for the coefficients'
 /// scale, the rest spare).
-fn rounding_index(p: usize, q: usize) -> usize {
+#[must_use]
+pub fn rounding_index(p: usize, q: usize) -> usize {
     insertion_levels(p, q).saturating_mul(8).saturating_add(16)
 }
 
@@ -2122,7 +2123,8 @@ fn rounding_index(p: usize, q: usize) -> usize {
 /// origin `origin`: `(max |H|∞ + |O|∞ W_max, W_max)` over its homogeneous points `H`
 /// (stored weighted when rational) and weights `W` (1 when not rational); `None` when a
 /// value is not finite.
-fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64, f64)> {
+#[must_use]
+pub fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64, f64)> {
     let mut hmax = 0.0_f64;
     let mut wmax = 0.0_f64;
     for c in net.rows().flatten() {

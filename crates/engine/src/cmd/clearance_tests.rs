@@ -1190,6 +1190,7 @@ fn memory_policy_scales_concurrency_chunks_and_refuses_below_headroom_floor() {
     assert!(err.contains("not enough available memory") && err.contains("42 of 200 pairs remaining"), "{err}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Placed component occurrences checked by `inspect.clearance` share their definition's display
 /// mesh (never caching deep-cloned moved meshes on each occurrence), keep lazy B-rep records
 /// unmaterialized for bodies pruned before exact checks, and release transient SMLib/ops kernel
@@ -1285,6 +1286,7 @@ fn chunked_clearance_across_many_close_pairs_matches_exact_results() {
     assert!((f(&r["nearest"]["M2"][0]["distance_mm"]) - 1.0).abs() < 1e-6, "{r}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Under severe host memory pressure, `inspect.clearance` returns a structured error instead of
 /// proceeding into an allocation abort, leaving the session intact for subsequent calls.
 #[test]

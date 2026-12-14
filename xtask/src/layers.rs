@@ -695,19 +695,21 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
 /// the kernel; `cad-geom` until it folds into it), and `solidcore-failure`, the plain data of a
 /// failure (its kinds, codes and classes) that a kernel interface names and `cad-refusals` folds
-/// into (RFC 0024 §14.2), and `solidcore-par`, the one way threads that a call waits for are started
-/// (a browser build can install its worker pool there). They hold no body, topology, record or kernel
-/// error, so they are not solidcore dependencies for the seam, adapter or coupling rules.
+/// into (RFC 0024 §14.2), `solidcore-weld-values`, a weld bead operation's plain values, and
+/// `solidcore-par`, the one way threads that a call waits for are started (a browser build can
+/// install its worker pool there). They hold no body, topology, record or kernel error, so they are
+/// not solidcore dependencies for the seam, adapter or coupling rules.
 pub const NEUTRAL_CRATES: &[&str] = &[
     "cad-values",
     "cad-mesh",
     "cad-geom",
     "cad-refusals",
     "solidcore-failure",
-    "solidcore-numerics",
     "solidcore-geom",
+    "solidcore-numerics",
     "solidcore-nurbs",
     "solidcore-par",
+    "solidcore-weld-values",
 ];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
