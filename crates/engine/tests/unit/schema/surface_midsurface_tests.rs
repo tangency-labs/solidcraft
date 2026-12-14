@@ -726,20 +726,51 @@ fn a_hollow_sphere_and_torus_give_their_exact_mid_surfaces() {
     }
 }
 
+/// Points along each open edge of the body `name` (its ends and seven between on each edge), one
+/// list an edge, and its vertices.
+fn sheet_ends(s: &Session, name: &str) -> (Vec<Vec<Vec3>>, Vec<Vec3>) {
+    use solidcraft_kernel::query::Query;
+    let state = s.model.state();
+    let body = &state.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+    let q = Query::of(body);
+    let ends = (0..body.record().edges.len())
+        .filter(|e| q.edge_faces(*e).len() == 1)
+        .map(|e| {
+            let [t0, t1] = q.edge_interval(e).unwrap();
+            (0..=8).map(|k| q.edge_at(e, t0 + (t1 - t0) * f64::from(k) / 8.0).unwrap().0).collect()
+        })
+        .collect();
+    let vertices = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    (ends, vertices)
+}
+
+/// Each end of a sheet about the z axis lies on one of `circles` (a level and a radius) within
+/// 1e-6, every circle holds one, and every vertex lies within `z` (1e-6 over).
+fn ends_on_circles(s: &Session, circles: &[(f64, f64)], z: [f64; 2]) {
+    let (ends, vertices) = sheet_ends(s, "Mid");
+    let mut held = vec![false; circles.len()];
+    for end in &ends {
+        let on = |(level, r): (f64, f64)| end.iter().all(|p| (p.z - level).abs() <= 1e-6 && ((p.x * p.x + p.y * p.y).sqrt() - r).abs() <= 1e-6);
+        let k = circles.iter().position(|c| on(*c)).unwrap_or_else(|| panic!("an end off the circles {circles:?}: {end:?}"));
+        held[k] = true;
+    }
+    assert!(held.iter().all(|h| *h), "{circles:?}: {held:?}");
+    for v in &vertices {
+        assert!(v.z >= z[0] - 1e-6 && v.z <= z[1] + 1e-6, "{v:?} outside {z:?}");
+    }
+}
+
 /// #24341: a shelled frustum (radii 20 and 10, height 30, ends open, wall t of 2 and of 4) is a
-/// wall between coaxial cones of one half-angle a (tan a = 1/3): its sheet is the cone halfway
-/// between, the offset of one face by t/2 along its normal. That keeps the face's slant length
-/// L = sqrt(1000) and moves each end's radius by (t/2) cos a, so its area is
-/// pi (r_bottom + r_top) L with the sum 30 - t cos a (the outer face moved in) or
-/// 30 - 2t / cos a + t cos a (the inner face, whose ends are t / cos a in, moved out). Known
-/// limit: its ends stand (t/2) sin a off the end planes along the generator (the rims cross the
-/// wall at a slant), so the sheet's ends are not the true mid cone's (30 - t / cos a), which lies
-/// between the two.
+/// wall between coaxial cones of one half-angle a (tan a = 1/3), its end rings square to the axis
+/// crossing it at a slant. Its sheet is the cone halfway between, ending where that cone meets the
+/// end rings: every vertex within 0 <= z <= 30, the ends on the circles of radius 20 - (t/2)/cos a
+/// at z = 0 and 10 - (t/2)/cos a at z = 30, and its area pi (r_bottom + r_top) L, L = sqrt(1000)
+/// the slant length, the sum 30 - t/cos a. The face's offset alone would stand (t/2) sin a off
+/// both end planes, one end outside the part: the sheet is the whole mid cone cut at the rings,
+/// and the warning says so.
 #[test]
 fn a_shelled_frustum_gives_the_cone_halfway_between() {
     use std::f64::consts::PI;
-    // 4 thick, the balls from near one face's slanted end touch the other's surface past its edge
-    // (by about t sin α): the rim allowance keeps the wall whole
     for t in [2.0_f64, 4.0] {
         let mut s = design(&[
             ("solid.cone", json!({"radius": 20, "top_radius": 10, "height": 30, "body_name": "P"})),
@@ -749,13 +780,56 @@ fn a_shelled_frustum_gives_the_cone_halfway_between() {
         let cos = 3.0 / 10.0_f64.sqrt();
         one_exact_wall(&pairs, t, 1e-9);
         assert_eq!(leftovers_with(&a, "rim"), 2, "{t}: {a}");
-        let (area, _) = midsurface_area(&mut s, "P", json!({}));
-        let slant = 1000.0_f64.sqrt();
-        let from = |sum: f64| PI * sum * slant;
-        let (outer, inner, true_mid) = (from(30.0 - t * cos), from(30.0 - 2.0 * t / cos + t * cos), from(30.0 - t / cos));
-        assert!((area - outer).abs() <= 1e-6 * outer || (area - inner).abs() <= 1e-6 * inner, "{t}: {area}: {outer} or {inner}");
-        assert!(area > inner.min(outer) - 1e-6 && area < inner.max(outer) + 1e-6 && (area - true_mid).abs() < 0.01 * t * true_mid, "{t}: {area}");
+        let (area, warning) = midsurface_area(&mut s, "P", json!({}));
+        let true_mid = PI * (30.0 - t / cos) * 1000.0_f64.sqrt();
+        assert!((area - true_mid).abs() <= 1e-6 * true_mid, "{t}: {area} against {true_mid}");
+        assert!(warning.contains("its whole surface cut where it meets faces"), "{t}: {warning}");
+        ends_on_circles(&s, &[(0.0, 20.0 - 0.5 * t / cos), (30.0, 10.0 - 0.5 * t / cos)], [0.0, 30.0]);
     }
+}
+
+/// A sphere's and a torus's rims cut off their centres cross the wall at a slant, as a frustum's
+/// end rings do, and their sheets are made the same way: the whole mid-surface cut at the rims.
+/// A sphere of radius 20 cut at z = 5 and shelled 2 there (the inner sphere radius 18): the true
+/// mid-surface is the sphere of radius 19, and the rim is the plane z = 5, so the sheet's end is
+/// the circle where they meet, of radius sqrt(19^2 - 5^2) = sqrt(336) at z = 5 (the outer face's
+/// offset alone would end at z = 5 * 19/20 = 4.75, outside the part). Its area is the zone of the
+/// sphere of radius 19 from z = 5 to the top, 2 pi 19 (19 - 5). A torus (major 30, minor 8) cut
+/// at z = 3 and shelled 2 there: the true mid-surface is the torus of minor radius 7, met by the
+/// plane z = 3 where 7 sin(phi) = 3 on the tube, at the circles of radius 30 -+ sqrt(7^2 - 3^2)
+/// = 30 -+ sqrt(40). Its area over phi from asin(3/7) to pi - asin(3/7), with
+/// dA = 7 (30 + 7 cos(phi)) dphi dtheta, is 2 pi 7 30 (pi - 2 asin(3/7)) (the cos terms cancel).
+#[test]
+fn a_sphere_and_torus_cut_off_centre_end_their_sheets_on_their_rims_mid_lines() {
+    use std::f64::consts::PI;
+    let sphere = [
+        ("solid.sphere", json!({"radius": 20, "body_name": "P"})),
+        ("solid.box", json!({"length": 60, "width": 60, "height": 30, "center": [0, 0, -10], "operation": "cut", "targets": ["P"]})),
+        ("solid.shell", json!({"body": "P", "faces": [[0, 0, 5]], "thickness": 2})),
+    ];
+    let mut s = design(&sphere);
+    let (pairs, _) = analysed(&mut s, "P", json!({}));
+    one_exact_wall(&pairs, 2.0, 1e-9);
+    let (area, warning) = midsurface_area(&mut s, "P", json!({}));
+    let want = 2.0 * PI * 19.0 * 14.0;
+    assert!((area - want).abs() <= 1e-6 * want, "{area} against {want}");
+    assert!(warning.contains("its whole surface cut where it meets faces"), "{warning}");
+    ends_on_circles(&s, &[(5.0, 336.0_f64.sqrt())], [5.0, 19.0]);
+
+    let torus = [
+        ("solid.torus", json!({"major": 30, "minor": 8, "body_name": "P"})),
+        ("solid.box", json!({"length": 100, "width": 100, "height": 30, "center": [0, 0, -12], "operation": "cut", "targets": ["P"]})),
+        ("solid.shell", json!({"body": "P", "faces": [[30, 0, 3]], "thickness": 2})),
+    ];
+    let mut s = design(&torus);
+    let (pairs, _) = analysed(&mut s, "P", json!({}));
+    one_exact_wall(&pairs, 2.0, 1e-9);
+    let (area, warning) = midsurface_area(&mut s, "P", json!({}));
+    let want = 2.0 * PI * 7.0 * 30.0 * (PI - 2.0 * (3.0_f64 / 7.0).det_asin());
+    assert!((area - want).abs() <= 1e-6 * want, "{area} against {want}");
+    assert!(warning.contains("its whole surface cut where it meets faces"), "{warning}");
+    let r = 40.0_f64.sqrt();
+    ends_on_circles(&s, &[(3.0, 30.0 - r), (3.0, 30.0 + r)], [3.0, 7.0]);
 }
 
 /// The loft of two cubic splines, thickened 2 (#24360's case): the wall between the loft and its

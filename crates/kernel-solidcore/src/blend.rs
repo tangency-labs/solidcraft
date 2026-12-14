@@ -3482,6 +3482,11 @@ mod tests {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
             }
+            // stopped work is passed on as a stop, in the same words
+            if let solidcraft_smlib::Error::Cancelled(_) = e {
+                assert_eq!(made, KernelError::Stopped(format!("{CALL}: {e}")));
+                continue;
+            }
             assert!(
                 matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && *error == crate::call_error(&e) && note.is_empty()),
                 "{made:?}"

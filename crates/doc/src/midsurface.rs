@@ -27,6 +27,7 @@
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
@@ -39,8 +40,8 @@ use solidcraft_kernel::midsurface::{
     plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
-    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, stitch,
+    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
@@ -265,6 +266,14 @@ pub struct Free {
     /// The wall's thickness at points of its mid-surface, as the balls touching both faces read it:
     /// a point and the thickness there. At most 256, spread over both faces.
     pub field: Vec<([f64; 3], f64)>,
+    /// The wall's rims: the faces that close it between its two faces' edges (a frustum's end
+    /// rings, a hole's wall through it), where its true mid-surface ends ([`free_ends`]). Empty
+    /// for a closed wall (a hollow sphere or torus).
+    pub rims: Vec<usize>,
+    /// The rims the sheet is cut at: every rim of an analytic wall, whose sheet is its whole
+    /// mid-surface cut by them ([`analytic_sheet`]). Empty for any other wall, whose sheet face's
+    /// offset ends on its rims, or for one with none.
+    pub cut_at: Vec<usize>,
 }
 
 /// What made a flat pair's `stepped` or `blocked` note.
@@ -725,7 +734,15 @@ fn stops(e: &MidRefused) -> bool {
 /// ([`stopped`]) and passes a stop on rather than listing it as a joint not made.
 fn ops_error(what: impl std::fmt::Display, e: MidRefused) -> DocError {
     let words = format!("midsurface: {what}: {e}");
-    if stops(&e) { DocError::Kernel(solidcraft_kernel::KernelError::Failed(words)) } else { DocError::Invalid(words) }
+    if stops(&e) { DocError::Kernel(KernelError::Stopped(words)) } else { DocError::Invalid(words) }
+}
+
+/// The kernel's error `e` from a step of the freeform walls, or `refused(e)` when it is not work
+/// that was stopped: a cancelled or out-of-fuel call passes on as the kernel's
+/// ([`DocError::Kernel`], as [`ops_error`] passes on a stop), never as a note, a point not held or
+/// a refusal of the wall.
+fn stop_or(e: KernelError, refused: impl FnOnce(KernelError) -> DocError) -> DocError {
+    if matches!(e, KernelError::Stopped(_)) { DocError::Kernel(e) } else { refused(e) }
 }
 
 /// Whether `e`, from the sheets' construction, is work that was stopped ([`ops_error`]): the only
@@ -1245,10 +1262,10 @@ fn met_share(w: &OffsetWall) -> f64 {
 /// when every point read met, their holes match, nothing lies between them, and one face is
 /// proved the other's offset within twice the wall's tolerance. Its sheet is then one face offset
 /// halfway into the material, as a round wall's is, within the tolerance of the true mid-surface.
-fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
-    let Look { body, opts, .. } = *look;
+fn free_pair(look: &Look, w: &OffsetWall) -> Result<FreeRead> {
+    let Look { body, opts, tol, .. } = *look;
     if let Some(why) = &w.refused {
-        return FreeRead::Refused(why.clone());
+        return Ok(FreeRead::Refused(why.clone()));
     }
     let faces = w.faces;
     let [sa, sb] = &w.sides;
@@ -1256,18 +1273,18 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
     let (Some([mean, least, most]), [Some(pa), Some(pb)]) = (w.thickness, w.inside) else {
         // No point met: a face across that the balls touched square but too steep, thin or thick
         // (the kernel's nearest is only such a ball), else nothing across.
-        return match w.nearest {
+        return Ok(match w.nearest {
             Some(gap) if sa.steep > 0 && sa.steep >= sa.too_thin + sa.too_thick => FreeRead::Missed { gap, steep: Some(draft) },
             Some(gap) => FreeRead::Missed { gap, steep: None },
             None => FreeRead::NoWall,
-        };
+        });
     };
     let whole = w.whole();
     // Points of each face met on less than a coarse cell's share (a ninth) of both faces: a touch
     // between two faces (a void's face near a wall's face), not a wall to review.
     let share = |m: usize, of: usize| if of == 0 { 0.0 } else { m as f64 / of as f64 };
     if !whole && share(sa.met, sa.interior).max(share(sb.met, sb.interior)) < FREE_LEAST_SHARE {
-        return FreeRead::NoWall;
+        return Ok(FreeRead::NoWall);
     }
     let (relation, exact) = match w.relation {
         WallRelation::Exact { thickness, bound } => (Some((thickness, bound)), true),
@@ -1301,6 +1318,22 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
             sa.met, sa.interior, faces[0], sb.met, sb.interior, faces[1], sa.edges_met, sa.edges, sb.edges_met, sb.edges
         ));
     }
+    // Where the sheet ends: on the wall's rims. An analytic sheet is its whole surface cut by
+    // them, made here so that a wall it cannot be made for is left for review.
+    let mut ends = if whole { free_ends(look, faces, thickness, fit, exact && analytic) } else { Ok(FreeEnds::default()) };
+    if let Ok(e) = &ends
+        && !e.cut_at.is_empty()
+        && let Err(why) = analytic_sheet(body, look.q, faces[0], pa, thickness, &e.rims, tol)?
+    {
+        ends = Err(why);
+    }
+    let ends = match ends {
+        Ok(ends) => Some(ends),
+        Err(why) => {
+            notes.push(why);
+            None
+        }
+    };
     if whole && deviation.is_none() {
         notes.push(format!(
             "varying: the wall runs from {least:.4} to {most:.4} mm thick where it was read, and one face is not proved the other's offset closely enough for a sheet of one thickness to lie within the tolerance ({:.4} mm) of the true mid-surface; it is not built (see its thickness field)",
@@ -1329,7 +1362,7 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
     }
     let confidence = if notes.is_empty() { Confidence::High } else { Confidence::Review };
     let origin = w.field.first().map_or(pa, |(p, _)| *p);
-    FreeRead::Pair(Box::new(Pair {
+    Ok(FreeRead::Pair(Box::new(Pair {
         faces,
         points: [pa, pb],
         thickness,
@@ -1354,17 +1387,94 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
         out: Vec3::new(0.0, 0.0, 0.0),
         shared: Vec::new(),
         wall: Wall::Flat { face: OutwardPlane { point: origin, outward: [0.0, 0.0, 1.0] }, thickness },
-        round: Some(Round { sheet_face: faces[0], whole: whole && deviation.is_some(), full: false, holes: ha }),
-        free: Some(Free { exact, deviation, half_bound: relation.map(|(_, bound)| 0.5 * bound), tolerance: w.tolerance, field: w.field.clone() }),
+        round: Some(Round { sheet_face: faces[0], whole: whole && deviation.is_some() && ends.is_some(), full: false, holes: ha }),
+        free: Some(Free {
+            exact,
+            deviation,
+            half_bound: relation.map(|(_, bound)| 0.5 * bound),
+            tolerance: w.tolerance,
+            field: w.field.clone(),
+            rims: ends.as_ref().map(|e| e.rims.clone()).unwrap_or_default(),
+            cut_at: ends.map(|e| e.cut_at).unwrap_or_default(),
+        }),
         chords: false,
-    }))
+    })))
+}
+
+/// Where a freeform wall's sheet ends ([`free_ends`]).
+#[derive(Default)]
+struct FreeEnds {
+    /// The wall's rims ([`Free::rims`]).
+    rims: Vec<usize>,
+    /// The rims its sheet is cut at ([`Free::cut_at`]).
+    cut_at: Vec<usize>,
+}
+
+/// Points read along each edge where a sheet's end is checked on its rim: its ends and seven
+/// between, as a rim's points are read ([`edge_points`]).
+const END_POINTS: u32 = 8;
+
+/// The rims of the wall between `faces` (`thickness` thick) and which of them its sheet must be
+/// cut at. The true mid-surface ends where it meets the faces that close the wall (its rims), so
+/// the sheet does too. The sheet is the first face offset halfway into the material: at each
+/// edge of that face, the face across it must close the wall (it also meets the second face, so
+/// it is a rim), and the edge's offset is read on it at points along the edge (within `fit`, the
+/// sheet's own fit, or the analysis' slack). A thickened or shelled wall's sides run along the
+/// normals, so its offset ends on them. A rim crossing the wall at a slant (a frustum's end
+/// ring square to the axis, a sphere's cut off its centre) holds no such point, and such a
+/// sheet is not built. An `analytic` sheet is not read so: it is its whole surface cut by every
+/// rim ([`analytic_sheet`]), all of them in `cut_at`. An edge that is not a rim (the face across it does not meet the
+/// second face: another wall joins there) leaves where the sheet ends undecided: not built
+/// either. `Err` is the pair's note, why.
+fn free_ends(look: &Look, faces: [usize; 2], thickness: f64, fit: f64, analytic: bool) -> std::result::Result<FreeEnds, String> {
+    let Look { q, tol, .. } = *look;
+    let [a, b] = faces;
+    let accept = fit.max(tol);
+    let mut ends = FreeEnds::default();
+    for e in face_edges(q, a) {
+        let across: Vec<usize> = q.edge_faces(e).into_iter().filter(|f| *f != a).collect();
+        // a seam of the face, or an edge of a sheet: no face across
+        let Some(&rim) = across.first() else { continue };
+        if rim == b {
+            return Err(format!("ends: faces {faces:?} meet along an edge, so the wall closes to nothing there; it is not built"));
+        }
+        if !face_edges(q, rim).iter().any(|r| q.edge_faces(*r).contains(&b)) {
+            return Err(format!(
+                "ends: face {a} meets face {rim}, which does not reach face {b}: no rim closes the wall there, so where its sheet ends is not decided; it is not built"
+            ));
+        }
+        if !ends.rims.contains(&rim) {
+            ends.rims.push(rim);
+        }
+        if analytic {
+            continue;
+        }
+        let Some([t0, t1]) = q.edge_interval(e) else {
+            return Err(format!("ends: the edge of face {a} at face {rim} could not be read; it is not built"));
+        };
+        let on = (0..=END_POINTS).all(|k| {
+            let t = t0 + (t1 - t0) * (f64::from(k) / f64::from(END_POINTS));
+            q.edge_at(e, t)
+                .and_then(|(p, _)| Some((p, q.face_normal(a, q.face_uv(a, p, tol)?)?)))
+                .is_some_and(|(p, n)| q.face_contains(rim, p - n * (0.5 * thickness), accept))
+        });
+        if !on {
+            return Err(format!(
+                "ends: face {rim} crosses the wall at a slant, so face {a}'s offset ends off the wall's mid-line there; a freeform sheet is not carried to its rim yet, so it is not built"
+            ));
+        }
+    }
+    if analytic {
+        ends.cut_at = ends.rims.clone();
+    }
+    Ok(ends)
 }
 
 /// The proved bound on how far the sheet `made`, face `face` of `body` offset by `depth` into its
 /// material, lies from that face's exact offset (mm), within `budget`: 0 for an analytic face (its
 /// offset is analytic, exact), otherwise the kernel's proof of each of its faces against the
 /// offset ([`Body::offset_sheet_bound`]). `None` where any is not proved within `budget`.
-fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, solidcraft_kernel::KernelError> {
+fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, KernelError> {
     use solidcraft_kernel::api::record::brep::Surface as S;
     let mut most = 0.0_f64;
     for (i, f) in made.record().faces.iter().enumerate() {
@@ -1380,6 +1490,154 @@ fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -
         }
     }
     Ok(Some(most))
+}
+
+/// Points along each open edge of the sheet `sheet` ([`END_POINTS`] spans each): its ends. `None`
+/// where an edge cannot be read.
+fn open_edge_points(sheet: &Body) -> Option<Vec<Vec<Vec3>>> {
+    let q = Query::of(sheet);
+    let mut out = Vec::new();
+    for e in 0..sheet.record().edges.len() {
+        if q.edge_faces(e).len() != 1 {
+            continue;
+        }
+        let [t0, t1] = q.edge_interval(e)?;
+        let points = (0..=END_POINTS).map(|k| q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / f64::from(END_POINTS))).map(|(p, _)| p));
+        out.push(points.collect::<Option<Vec<_>>>()?);
+    }
+    Some(out)
+}
+
+/// The analytic surface halfway through the wall whose face `face` has the surface `s`, through
+/// `m`, a point halfway across: the concentric sphere, the coaxial cone of the same half-angle
+/// (its apex moved along the axis), or the torus of the same ring. `None` for any other surface.
+fn analytic_mid(s: FaceSurface, m: Vec3) -> Option<FaceSurface> {
+    match s {
+        FaceSurface::Sphere { center, .. } => Some(FaceSurface::Sphere { center, radius: (m - center).len() }),
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            let a: Vec3 = *axis;
+            let d = m - apex;
+            let along = d.dot(a);
+            let tan = half_angle.det_tan();
+            (tan > 0.0).then(|| FaceSurface::Cone { apex: apex + a * (along - (d - a * along).len() / tan), axis, half_angle })
+        }
+        FaceSurface::Torus { center, axis, major, .. } => {
+            let a: Vec3 = *axis;
+            let d = m - center;
+            let h = d.dot(a);
+            let from_ring = (d - a * h).len() - major;
+            Some(FaceSurface::Torus { center, axis, major, minor: (from_ring * from_ring + h * h).sqrt() })
+        }
+        _ => None,
+    }
+}
+
+/// `b`, made about the z axis through the origin, moved so that axis runs along `axis` from `at`.
+fn upright(b: &Body, at: Vec3, axis: Vec3) -> std::result::Result<Body, KernelError> {
+    let turn = Vec3::Z.cross(axis);
+    let angle = Vec3::Z.dot(axis).clamp(-1.0, 1.0).det_acos();
+    let turn = if turn.len() > 1e-12 { turn } else { Vec3::X };
+    solidcraft_kernel::transform(b, at, Vec3::ZERO, turn, angle)
+}
+
+/// The whole of the analytic surface `mid` as a surface body: the whole sphere or torus, or the
+/// cone between the distances `span` from its apex along its axis (from the apex itself where
+/// the span starts at it).
+fn whole_surface(mid: &FaceSurface, span: [f64; 2], tol: f64) -> std::result::Result<Body, KernelError> {
+    let solid = match *mid {
+        FaceSurface::Sphere { center, radius } => solidcraft_kernel::sphere(center, radius)?,
+        FaceSurface::Torus { center, axis, major, minor } => upright(&solidcraft_kernel::torus(Vec3::ZERO, major, minor)?, center, *axis)?,
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            let tan = half_angle.det_tan();
+            let [s0, s1] = span;
+            let section = if s0 > 1e-9 {
+                vec![Vec2::new(0.0, s0), Vec2::new(s0 * tan, s0), Vec2::new(s1 * tan, s1), Vec2::new(0.0, s1)]
+            } else {
+                vec![Vec2::ZERO, Vec2::new(s1 * tan, s1), Vec2::new(0.0, s1)]
+            };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            let region = Region2 { outer: Loop2::polygon(&section), holes: Vec::new() };
+            let mut made = solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?;
+            let cone = made.pop().filter(|_| made.is_empty()).ok_or_else(|| KernelError::Failed("the cone was not one body".into()))?;
+            upright(&cone, apex, *axis)?
+        }
+        _ => return Err(KernelError::Invalid("not a sphere, cone or torus".into())),
+    };
+    let kind = std::mem::discriminant(mid);
+    let face = (0..solid.face_count())
+        .find(|f| face_surface(&solid, *f).is_some_and(|s| std::mem::discriminant(&s) == kind))
+        .ok_or_else(|| KernelError::Failed("the surface has no face of its kind".into()))?;
+    offset_surface(&solid, &[face], 0.0, tol)
+}
+
+/// The sheet of the analytic wall whose first face is `face` (`thickness` thick, `inside` a
+/// point of that face): the whole surface halfway through it ([`analytic_mid`], exact) cut by
+/// copies of its rims `rims`, and the piece that holds the point halfway across from `inside`
+/// kept. It ends where the true mid-surface meets the rims, at a slant or not, holes included:
+/// one construction for a cone, a sphere and a torus. Every open edge of the piece must then
+/// lie on a rim at the points read along it. `Ok(Err(why))` where it cannot be made or fails
+/// that check: the wall's "ends" note, never a sheet that ends off the mid-line; `Err` is work
+/// that was stopped.
+fn analytic_sheet(
+    body: &Body,
+    q: &Query,
+    face: usize,
+    inside: [f64; 3],
+    thickness: f64,
+    rims: &[usize],
+    tol: f64,
+) -> Result<std::result::Result<Body, String>> {
+    let not = |why: String| Ok(Err(format!("ends: {why}; it is not built")));
+    let kernel = |e: KernelError, what: &str| match e {
+        e @ KernelError::Stopped(_) => Err(DocError::Kernel(e)),
+        e => Ok(Err(format!("ends: {what} ({e}); it is not built"))),
+    };
+    let at = vec3(inside);
+    let Some((s, n)) = face_surface(body, face).zip(q.face_uv(face, at, tol).and_then(|uv| q.face_normal(face, uv))) else {
+        return not(format!("face {face}'s surface could not be read"));
+    };
+    let m = at - n * (0.5 * thickness);
+    let Some(mid) = analytic_mid(s, m) else { return not(format!("face {face} is not a sphere, cone or torus")) };
+    // A cone's span: past the wall's faces and rims by a thickness each way, not past its apex.
+    let span = match mid {
+        FaceSurface::Cone { apex, axis, .. } => {
+            let a: Vec3 = *axis;
+            let mut along: Vec<f64> = Vec::new();
+            for f in [face].iter().chain(rims) {
+                let Some(points) = edge_points(q, *f) else { return not(format!("the edges of face {f} could not be read")) };
+                along.extend(points.into_iter().map(|p| (vec3(p) - apex).dot(a)));
+            }
+            let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+            if !(lo.is_finite() && hi.is_finite()) {
+                return not("the cone's extent could not be read".into());
+            }
+            [(lo - thickness).max(0.0), hi + thickness]
+        }
+        _ => [0.0, 0.0],
+    };
+    let whole = match whole_surface(&mid, span, tol) {
+        Ok(w) => w,
+        Err(e) => return kernel(e, "the whole surface halfway through the wall could not be made"),
+    };
+    let cutter = match offset_surface(body, rims, 0.0, tol) {
+        Ok(c) => c,
+        Err(e) => return kernel(e, &format!("rim faces {rims:?} could not be copied to cut it")),
+    };
+    let parts = match split_sheet_where_it_cuts(&whole, &cutter) {
+        Ok(Some(parts)) => parts,
+        Ok(None) => return not(format!("rim faces {rims:?} do not cut the surface halfway through the wall")),
+        Err(e) => return kernel(e, &format!("the surface halfway through the wall could not be cut at rim faces {rims:?}")),
+    };
+    let accept = tol.max(1e-6);
+    let mut holding = parts.into_iter().filter(|part| !Query::of(part).faces_at(m, accept * 100.0).is_empty());
+    let (Some(sheet), None) = (holding.next(), holding.next()) else {
+        return not(format!("rim faces {rims:?} do not cut one piece of the surface halfway through the wall"));
+    };
+    let on_rim = |x: &Vec3| rims.iter().any(|r| q.face_contains(*r, *x, accept));
+    match open_edge_points(&sheet) {
+        Some(ends) if ends.iter().all(|points| points.iter().all(on_rim)) => Ok(Ok(sheet)),
+        _ => not(format!("the sheet cut at rim faces {rims:?} does not end on them all round")),
+    }
 }
 
 /// The tolerance a freeform wall's sheet is fitted within (mm): a quarter of the wall's, within
@@ -1570,7 +1828,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             Ok(walls) => {
                 for w in &walls {
                     let [f, g] = w.faces;
-                    match free_pair(&look, w) {
+                    match free_pair(&look, w)? {
                         FreeRead::Pair(p) => pairs.push(*p),
                         // A plane or a cylinder has its own reason from its own pass: the miss is
                         // the freeform face's (both, when both are).
@@ -1595,6 +1853,8 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                     }
                 }
             }
+            // Work that was stopped stops the analysis.
+            Err(e @ KernelError::Stopped(_)) => return Err(DocError::Kernel(e)),
             // The rest of the body is still analysed: the freeform faces say why they are not.
             Err(e) => {
                 for f in &freeform {
@@ -1846,15 +2106,22 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
     }
     let slack = tol * 100.0;
     // A freeform wall's material is read on its two faces by the kernel, all the points at once
-    // first: a wall that holds them all is asked no more. A point it cannot read is not held.
-    let holds_all: Vec<bool> = near
-        .iter()
-        .map(|i| {
-            pairs
-                .get(*i)
-                .is_some_and(|pair| pair.free.is_some() && body.offset_wall_holds(pair.faces, pair.thickness, &points, slack).unwrap_or(false))
-        })
-        .collect();
+    // first: a wall that holds them all is asked no more. A point it cannot read is not held;
+    // work that was stopped stops.
+    let free_holds = |pair: &Pair, points: &[[f64; 3]]| -> Result<bool> {
+        match body.offset_wall_holds(pair.faces, pair.thickness, points, slack) {
+            Ok(h) => Ok(h),
+            Err(e @ KernelError::Stopped(_)) => Err(DocError::Kernel(e)),
+            Err(_) => Ok(false),
+        }
+    };
+    let mut holds_all: Vec<bool> = Vec::with_capacity(near.len());
+    for i in &near {
+        holds_all.push(match pairs.get(*i) {
+            Some(pair) if pair.free.is_some() => free_holds(pair, &points)?,
+            _ => false,
+        });
+    }
     let mut held_by: Vec<Vec<usize>> = Vec::new();
     for p in &points {
         let mut holders = Vec::new();
@@ -1864,7 +2131,7 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
             let holds = if holds_all.get(n).copied().unwrap_or(false) {
                 true
             } else if pair.free.is_some() {
-                body.offset_wall_holds(pair.faces, pair.thickness, std::slice::from_ref(p), slack).unwrap_or(false)
+                free_holds(pair, std::slice::from_ref(p))?
             } else {
                 match ms::wall_holds(&pair.wall, std::slice::from_ref(p), slack) {
                     Ok(h) => h,
@@ -3320,8 +3587,13 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             // a cylinder. A freeform wall's is fitted within a quarter of its tolerance: with half
             // the proved bound on its thickness, its deviation from the true mid-surface.
             let fit = p.free.as_ref().map_or(1e-3, |f| free_fit(f.tolerance));
-            let made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), fit)
-                .map_err(|e| bad(format!("the {what} wall of faces {:?}: {e}", p.faces)))?;
+            // An analytic wall with rims: its whole mid-surface cut by them ([`analytic_sheet`]).
+            let made = match &p.free {
+                Some(free) if !free.cut_at.is_empty() => analytic_sheet(body, &q, round.sheet_face, p.points[0], p.thickness, &free.rims, tol)?
+                    .map_err(|why| bad(format!("the {what} wall of faces {:?}: {why}", p.faces)))?,
+                _ => offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), fit)
+                    .map_err(|e| stop_or(e, |e| bad(format!("the {what} wall of faces {:?}: {e}", p.faces))))?,
+            };
             // A freeform sheet's own deviation from the true mid-surface: half the wall's proved
             // bound, and the sheet's proved distance from the exact offset it stands for.
             let sheet_deviation = match &p.free {
@@ -3329,7 +3601,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
                     let budget = tolerance - half;
                     let proved = if budget > 0.0 {
                         sheet_bound(body, round.sheet_face, &made, p.thickness * 0.5, budget)
-                            .map_err(|e| bad(format!("the sheet of the freeform wall of faces {:?}: {e}", p.faces)))?
+                            .map_err(|e| stop_or(e, |e| bad(format!("the sheet of the freeform wall of faces {:?}: {e}", p.faces))))?
                     } else {
                         None
                     };
@@ -3347,9 +3619,17 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             // Its ends at flat walls square to its axis, carried along the axis (the cylinder
             // continued, exactly) to their halfway planes ([`carry_ends`]).
             let (made, mut notes, not_reached) = carry(made, &ends, pairs, i, &joined_to, tol);
-            if let (Some(Free { exact, .. }), Some(d)) = (&p.free, sheet_deviation) {
+            if let (Some(Free { exact, rims, cut_at, .. }), Some(d)) = (&p.free, sheet_deviation) {
                 let how = if *exact { "one face is the other's offset exactly" } else { "one face is proved within the bound of the other's offset" };
-                let note = format!("a freeform wall ({how}): the sheet lies within {d:.6} mm of its true mid-surface");
+                // Where it ends: nowhere (a closed wall), or on its rims' mid-line ([`free_ends`]).
+                let ends = if rims.is_empty() {
+                    String::new()
+                } else if cut_at.is_empty() {
+                    format!(", and it ends on the mid-line of rim faces {rims:?}, read at points along its ends")
+                } else {
+                    format!(", and it ends on the mid-line of rim faces {rims:?}, its whole surface cut where it meets faces {cut_at:?}")
+                };
+                let note = format!("a freeform wall ({how}): the sheet lies within {d:.6} mm of its true mid-surface{ends}");
                 if !notes.contains(&note) {
                     notes.push(note);
                 }
@@ -4127,7 +4407,11 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
             .notes
             .iter()
             .filter(|n| {
-                n.starts_with("partial") || n.starts_with("opening") || n.starts_with("varying") || (p.free.is_some() && n.starts_with("blocked"))
+                n.starts_with("partial")
+                    || n.starts_with("opening")
+                    || n.starts_with("varying")
+                    || n.starts_with("ends")
+                    || (p.free.is_some() && n.starts_with("blocked"))
             })
             .map(String::as_str)
             .collect();
@@ -6708,6 +6992,43 @@ mod tests {
         assert_eq!(listed.len(), 1, "{listed:?}");
         let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
         assert_eq!(listed[0], FlatJoint { pairs: vec![0, 1], kind: FlatJointKind::Unread(curved_why(&[a.pairs[floor].faces])) });
+    }
+
+    /// #24360: a cancel during the freeform pass is the kernel's stop, passed on as the kernel's
+    /// error, never a note on the faces, a point not held or a refusal of the wall. Two
+    /// concentric spheres are a freeform wall alone, so the analysis' kernel work is that pass
+    /// (the walls read, the rims tested) and the build's the sheet's offset and its proof. Stopped
+    /// at once, or part way at each of a few counts of the kernel's checks: whatever a run gives
+    /// is the full answer or the stop.
+    #[test]
+    fn a_cancel_during_the_freeform_pass_is_the_kernels_stop() {
+        let hollow = cut(&solidcraft_kernel::sphere(Vec3::ZERO, 20.0).unwrap(), &solidcraft_kernel::sphere(Vec3::ZERO, 18.0).unwrap());
+        let o = opts(5.0);
+        let a = analyze(&hollow, &o).unwrap();
+        assert!(a.pairs.len() == 1 && a.pairs[0].free.is_some(), "{a:?}");
+        let built = sheets(&hollow, &a.pairs).unwrap();
+        let is_stop = |e: &DocError| matches!(e, DocError::Kernel(KernelError::Stopped(_)));
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        let e = stop.within(|| analyze(&hollow, &o)).unwrap_err();
+        assert!(is_stop(&e), "{e:?}");
+        let e = stop.within(|| sheets(&hollow, &a.pairs)).unwrap_err();
+        assert!(is_stop(&e), "{e:?}");
+        let mut spent = 0;
+        for polls in [1, 10, 100, 1000] {
+            match solidcraft_kernel::within_polls(polls, || analyze(&hollow, &o)) {
+                (Err(e), true) => assert!(is_stop(&e), "{polls}: {e:?}"),
+                (r, stopped) => assert!(!stopped && r.as_ref() == Ok(&a), "{polls}: {r:?}"),
+            }
+            match solidcraft_kernel::within_polls(polls, || sheets(&hollow, &a.pairs)) {
+                (Err(e), true) => {
+                    assert!(is_stop(&e), "{polls}: {e:?}");
+                    spent += 1;
+                }
+                (r, stopped) => assert!(!stopped && r.as_ref().is_ok_and(|s| s.len() == built.len()), "{polls}: {r:?}"),
+            }
+        }
+        assert!(spent > 0, "no build was stopped part way");
     }
 
     #[test]
