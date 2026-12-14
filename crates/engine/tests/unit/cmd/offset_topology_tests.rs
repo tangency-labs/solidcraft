@@ -16,7 +16,7 @@ fn run(session: &mut Session, command: &str, params: Value) -> Value {
 fn breaking_offset_preserves_downstream_material_history_and_source_independence() {
     for distance in [0.2, 1.4] {
         let (mut session, sketch, radius) = rounded_source();
-        let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":distance,"side":[0,0]}));
+        let offset = run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":distance,"side":[0,0]}));
         let association = offset["association"].as_str().unwrap().to_string();
         let curves = session.model.state().sketch(sketch).unwrap().sketch.offset_boundary(&association).unwrap();
         run(&mut session, "sketch.finish", json!({}));
@@ -58,7 +58,7 @@ fn rounded_source() -> (Session, u64, String) {
 #[test]
 fn inset_past_corner_radius_creates_a_real_boundary_and_saved_profile_identity() {
     let (mut session, sketch, _) = rounded_source();
-    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":1.4,"side":[0,0]}));
+    let offset = run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":1.4,"side":[0,0]}));
     assert_eq!(offset["curves"].as_array().unwrap().len(), 4);
     let state = session.model.state();
     let solved = state.sketch(sketch).unwrap();
@@ -126,7 +126,7 @@ fn an_outline_outside_a_dog_bone_meets_outside_both_notches() {
     run(&mut session, "sketch.line", json!({"points":[[10,10],[-10,10]]}));
     run(&mut session, "sketch.arc.center_point", json!({"center":[-20,10],"start":[-10,10],"end":[-20,0]}));
     run(&mut session, "sketch.arc.center_point", json!({"center":[-20,-10],"start":[-20,0],"end":[-10,-10]}));
-    run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":2,"side":[0,-40]}));
+    run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":2,"side":[0,-40]}));
     let state = session.model.state();
     let sk = &state.sketch(sketch).unwrap().sketch;
     let record = sk.offsets.last().unwrap();
@@ -167,7 +167,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
     run(&mut session, "sketch.line", json!({"points":[[10,10],[-10,10]]}));
     run(&mut session, "sketch.arc.center_point", json!({"center":[-20,10],"start":[-10,10],"end":[-20,0]}));
     run(&mut session, "sketch.arc.center_point", json!({"center":[-20,-10],"start":[-20,0],"end":[-10,-10]}));
-    run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":2,"side":[0,0]}));
+    run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":2,"side":[0,0]}));
     let check = |session: &Session| {
         let state = session.model.state();
         let sk = &state.sketch(sketch).unwrap().sketch;
@@ -211,7 +211,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
 #[test]
 fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
     let (mut session, sketch, _) = rounded_source();
-    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":"3 mm","side":[0,-50]}));
+    let offset = run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":"3 mm","side":[0,-50]}));
     let first = offset["curves"][0].as_str().unwrap().to_string();
     let param = offset["param"].as_str().unwrap().to_string();
     let corner = |session: &Session| {

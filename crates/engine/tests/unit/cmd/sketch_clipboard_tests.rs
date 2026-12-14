@@ -876,7 +876,7 @@ fn assert_moved_copies(sk: &Sketch, originals: &[String], copies: &[String], t: 
 fn offset_line(s: &mut Session, distance: Value) -> String {
     run(s, "sketch.create", json!({"plane": "XY"}));
     run(s, "sketch.line", json!({"points": [[10, 10], [30, 10]]}));
-    strs(&run(s, "sketch.offset", json!({"curves": ["l1"], "distance": distance}))["curves"])[0].clone()
+    strs(&run(s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": distance}))["curves"])[0].clone()
 }
 
 /// The issue's case (#31484): a line and its offset 5 mm above it, copied and pasted 30 mm up, then
@@ -918,7 +918,7 @@ fn a_pasted_closed_outline_offset_keeps_its_one_dimension() {
         (0..6).map(|k| (f64::from(k) * 60.0).to_radians()).map(|a| [20.0 * cad_geom::det::cos(a), 20.0 * cad_geom::det::sin(a)]).collect();
     let hexagon = strs(&run(&mut s, "sketch.line", json!({"points": corners, "closed": true}))["curves"]);
     assert_eq!(hexagon.len(), 6);
-    let inner = strs(&run(&mut s, "sketch.offset", json!({"curves": [hexagon[0]], "distance": 3, "side": [0, 0]}))["curves"]);
+    let inner = strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [hexagon[0]], "distance": 3, "side": [0, 0]}))["curves"]);
     let all = [hexagon.clone(), inner.clone()].concat();
     run(&mut s, "sketch.copy", json!({"entities": all}));
     let pasted = strs(&run(&mut s, "sketch.paste", json!({"translate": [60, 0]}))["curves"]);
@@ -998,7 +998,10 @@ fn a_pasted_offset_of_an_offset_follows_its_pasted_source() {
     let mut s = crate::session();
     let middle = offset_line(&mut s, json!(5));
     let sid = s.active_sketch.unwrap();
-    let last = strs(&run(&mut s, "sketch.offset", json!({"curves": [middle], "distance": 2, "side": [20, 40], "chain": false}))["curves"])[0].clone();
+    let last =
+        strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [middle], "distance": 2, "side": [20, 40], "chain": false}))["curves"])
+            [0]
+        .clone();
     let gap = left_of(sketch(&s, sid), &middle, &last);
     assert!((gap.abs() - 2.0).abs() < 1e-9);
     run(&mut s, "sketch.copy", json!({"entities": ["l1", middle, last]}));
@@ -1033,7 +1036,7 @@ fn pasted_offsets_of_round_and_spline_curves_follow_their_distance() {
             run(&mut s, "sketch.create", json!({"plane": "XY"}));
             let sid = s.active_sketch.unwrap();
             let source = strs(&run(&mut s, command, params.clone())["curves"])[0].clone();
-            let outputs = strs(&run(&mut s, "sketch.offset", json!({"curves": [source], "distance": distance}))["curves"]);
+            let outputs = strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [source], "distance": distance}))["curves"]);
             let all = [vec![source], outputs.clone()].concat();
             run(&mut s, "sketch.copy", json!({"entities": all}));
             let t = Vec2::new(100.0, 50.0);
@@ -1061,7 +1064,7 @@ fn a_pasted_outline_offset_brings_its_own_corner_arcs_back() {
     let sid = s.active_sketch.unwrap();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
     run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": 2}));
-    let outputs = strs(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [0, 0]}))["curves"]);
+    let outputs = strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 3, "side": [0, 0]}))["curves"]);
     assert_eq!(outputs.len(), 4, "no corner arcs");
     let all: Vec<String> = sketch(&s, sid).curves.iter().map(|c| c.id.clone()).collect();
     run(&mut s, "sketch.copy", json!({"entities": all}));
@@ -1098,7 +1101,7 @@ fn an_outline_offset_is_copied_as_shown_after_its_distance_changes() {
             let sid = s.active_sketch.unwrap();
             run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
             run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": 2}));
-            let outputs = strs(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": from, "side": [0, 0]}))["curves"]);
+            let outputs = strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": from, "side": [0, 0]}))["curves"]);
             let name = offset_param(&s, sid, &outputs);
             run(&mut s, "parameters.change", json!({"name": name, "expression": to.to_string()}));
             let sk = s.model.state().sketch(sid).unwrap().sketch.clone();
@@ -1141,7 +1144,7 @@ fn part_of_an_offset_pastes_as_plain_geometry() {
     let offset = offset_line(&mut s, json!(5));
     let sid = s.active_sketch.unwrap();
     let rect = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [80, 20]}))["curves"]);
-    let inner = strs(&run(&mut s, "sketch.offset", json!({"curves": [rect[0]], "distance": 3, "side": [65, 10]}))["curves"]);
+    let inner = strs(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [rect[0]], "distance": 3, "side": [65, 10]}))["curves"]);
     assert_eq!(inner.len(), 4);
     let parts = [vec![offset], [&rect[..], &inner[..3]].concat(), [&rect[1..], &inner[..]].concat()];
     for (i, part) in parts.iter().enumerate() {

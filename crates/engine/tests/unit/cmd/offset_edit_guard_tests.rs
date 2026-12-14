@@ -20,7 +20,7 @@ fn rounded() -> (Session, u64, String) {
     (s, sketch, fillet["param"].as_str().unwrap().into())
 }
 fn offset(s: &mut Session, curve: &str, distance: f64) -> (String, Vec<String>) {
-    let result = run(s, "sketch.offset", json!({"curves":[curve],"distance":distance,"side":[0,0]}));
+    let result = run(s, "sketch.offset", json!({"linked": true, "curves":[curve],"distance":distance,"side":[0,0]}));
     (result["association"].as_str().unwrap().into(), result["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().into()).collect())
 }
 fn solved(s: &Session, id: u64) -> Sketch {
@@ -60,7 +60,7 @@ fn offset_guard_retired_parent_refuses_new_child_without_destroying_redo() {
     run(&mut s, "sketch.point", json!({"point":[100,100]}));
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.redo.is_empty());
-    let error = refuses_atomically(&mut s, "sketch.offset", json!({"curves":[outputs[0]],"distance":0.2,"side":[0,0]}));
+    let error = refuses_atomically(&mut s, "sketch.offset", json!({"linked": true, "curves":[outputs[0]],"distance":0.2,"side":[0,0]}));
     assert!(error.contains("retired corner") && error.contains("break its offset association"), "{error}");
 }
 
@@ -191,7 +191,7 @@ fn compact_offset() -> (Session, u64, String) {
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let sketch = s.active_sketch.unwrap();
     run(&mut s, "sketch.spline.fit_point", json!({"points":[[0,0],[10,5],[20,-3],[30,4],[40,0]],"ids":["s1"]}));
-    let result = run(&mut s, "sketch.offset", json!({"curves":["s1"],"distance":"2 mm","chain":true}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["s1"],"distance":"2 mm","chain":true}));
     let output: String = result["curves"][0].as_str().unwrap().into();
     let sk = solved(&s, sketch);
     assert!(sk.freeform_offsets.is_empty(), "not a linked offset");
@@ -328,7 +328,7 @@ fn offset_guard_unfix_refuses_offset_pinned_point_until_broken() {
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let sketch = s.active_sketch.unwrap();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]}));
-    let off = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [0, 25]}));
+    let off = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 5, "side": [0, 25]}));
     let out_curve = off["curves"][0].as_str().unwrap().to_string();
     let sk = solved(&s, sketch);
     let CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&out_curve).unwrap()].kind else { panic!("offset line") };

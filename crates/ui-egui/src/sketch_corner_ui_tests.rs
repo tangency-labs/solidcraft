@@ -123,6 +123,7 @@ fn offset_window_distance_and_flip_offset_an_ellipse_exactly_and_undo_restores()
     h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5})).unwrap();
     h.settle();
     let sid = h.app.session.active_sketch.unwrap();
+    let base: Vec<String> = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect();
     h.step(&json!({"start":"sketch.offset"})).unwrap();
     // Major tip is also a source handle: Offset must choose the actual curve.
     h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
@@ -132,10 +133,18 @@ fn offset_window_distance_and_flip_offset_an_ellipse_exactly_and_undo_restores()
     h.step(&json!({"click":{"handle":"dialog:Flip"}})).unwrap();
     offset_distance(&mut h, "1 mm");
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    // The offset is a plain curve (owner, 2026-12-13): found by what it added, not by a record.
+    let made = |sk: &solidcraft_engine::sketch::Sketch, before: &[String]| -> Vec<String> {
+        sk.curves.iter().map(|c| c.id.clone()).filter(|id| !before.contains(id)).collect()
+    };
+    let tip = |sk: &solidcraft_engine::sketch::Sketch, id: &str| sk.exact_segs(sk.curve_index(id).unwrap()).unwrap()[0].point_at(0.0);
     let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
-    assert_eq!(sk.freeform_offsets.len(), 1, "{:?}", h.app.status);
-    assert!((sk.freeform_offsets[0].distance + 1.0).abs() < 1e-4, "{:?}", sk.freeform_offsets[0].distance);
-    let first = sk.freeform_offsets[0].output.clone();
+    assert!(sk.freeform_offsets.is_empty(), "plain geometry");
+    let first = made(&sk, &base);
+    assert_eq!(first.len(), 1, "{first:?} {:?}", h.app.status);
+    let first = first[0].clone();
+    assert!(tip(&sk, &first).dist(Vec2::new(11.0, 0.0)) < 1e-4, "{:?}", tip(&sk, &first));
+    let before: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     let saved = h.app.session.doc.to_json();
     h.step(&json!({"start":"sketch.offset"})).unwrap();
     h.step(&json!({"click":{"world":[11,0,0]}})).unwrap();
@@ -143,12 +152,10 @@ fn offset_window_distance_and_flip_offset_an_ellipse_exactly_and_undo_restores()
     h.step(&json!({"click":{"handle":"dialog:Flip"}})).unwrap();
     offset_distance(&mut h, "0.5 mm");
     let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
-    assert_eq!(sk.freeform_offsets.len(), 2, "{:?}", h.app.status);
-    assert!((sk.freeform_offsets[1].distance + 0.5).abs() < 1e-4, "{:?}", sk.freeform_offsets[1].distance);
-    assert!(sk.freeform_offsets.iter().all(|r| r.certificate == 2));
+    let last = made(&sk, &before);
+    assert_eq!(last.len(), 1, "{last:?} {:?}", h.app.status);
     assert_eq!(solidcraft_engine::sketch::find_profiles(&sk).len(), 3);
-    let last = sk.curve_index(&sk.freeform_offsets[1].output).unwrap();
-    assert!(sk.exact_segs(last).unwrap()[0].point_at(0.0).dist(Vec2::new(11.5, 0.0)) < 1e-4);
+    assert!(tip(&sk, &last[0]).dist(Vec2::new(11.5, 0.0)) < 1e-4, "{:?}", tip(&sk, &last[0]));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.to_json(), saved);
 }
@@ -192,7 +199,7 @@ fn derived_offset_context_action_releases_geometry_and_undo_restores() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5})).unwrap();
-    let out = h.app.run("sketch.offset", json!({"curves":["e1"],"distance":-1,"chain":false})).unwrap();
+    let out = h.app.run("sketch.offset", json!({"linked":true,"curves":["e1"],"distance":-1,"chain":false})).unwrap();
     let id = out["curves"][0].as_str().unwrap().to_string();
     h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: id.clone(), sketch: None }];
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);

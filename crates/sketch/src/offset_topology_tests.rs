@@ -197,6 +197,7 @@ fn convex_dependency_preflight_and_disappearing_region_are_atomic() {
         distance: 1.,
         closed: false,
         topology: None,
+        linked: false,
     });
     assert!(sk.validate_offset_topologies().unwrap_err().to_string().contains("work limit"));
 }
@@ -248,7 +249,7 @@ mod analytic_lookup {
             let (p, q) = (sk.add_point(at(i), None).unwrap(), sk.add_point(at(i + 1), None).unwrap());
             sk.add_line_pts(p, q, Some(output)).unwrap();
         }
-        sk.offsets.push(OffsetChain { sources, outputs: outputs.clone(), distance: 2., closed: true, topology: None });
+        sk.offsets.push(OffsetChain { sources, outputs: outputs.clone(), distance: 2., closed: true, topology: None, linked: false });
         outputs
     }
 

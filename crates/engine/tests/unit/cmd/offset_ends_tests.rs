@@ -19,7 +19,7 @@ fn offset_spline(s: &mut Session) -> (u64, String) {
     run(s, "sketch.create", json!({"plane":"XY"}));
     let sketch = s.active_sketch.unwrap();
     run(s, "sketch.spline.fit_point", json!({"points":[[0,0],[10,5],[20,0],[30,5]],"ids":["s1"]}));
-    let result = run(s, "sketch.offset", json!({"curves":["s1"],"distance":"2 mm","chain":true}));
+    let result = run(s, "sketch.offset", json!({"linked": true, "curves":["s1"],"distance":"2 mm","chain":true}));
     (sketch, result["curves"][0].as_str().unwrap().into())
 }
 fn coincident(sk: &Sketch, a: usize, b: usize) -> bool {

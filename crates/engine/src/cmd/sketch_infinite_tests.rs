@@ -636,7 +636,7 @@ fn an_offset_of_it_is_infinite_too() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["inf"]}));
     run(&mut s, "sketch.infinite", json!({"curves": ["inf"]}));
-    let r = run(&mut s, "sketch.offset", json!({"curves": ["inf"], "distance": 5, "side": [5, 5]}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["inf"], "distance": 5, "side": [5, 5]}));
     let made = r["curves"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
     let sk = sketch(&s);
     assert!(!made.is_empty() && made.iter().all(|id| curve(&sk, id).infinite), "{r}");

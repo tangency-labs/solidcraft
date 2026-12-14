@@ -32,7 +32,7 @@ fn inset(s: &Session, curves: &[String]) -> (f64, f64) {
 #[test]
 fn param_names_the_offset_dimension() {
     let mut s = rectangle();
-    let r = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":"wall","side":[10,5],"param":"w_in"}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":"wall","side":[10,5],"param":"w_in"}));
     assert_eq!(r["param"], "w_in");
     assert_eq!(r["sides"][0]["param"], "w_in");
     assert_eq!(s.doc.param("w_in").unwrap().expr, "wall");
@@ -52,7 +52,7 @@ fn param_names_the_offset_dimension() {
 #[test]
 fn param2_names_the_second_side() {
     let mut s = rectangle();
-    let r = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":1,"distance2":2,"param":"inner","param2":"outer"}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":1,"distance2":2,"param":"inner","param2":"outer"}));
     assert_eq!(r["param"], "inner");
     assert_eq!(r["param2"], "outer");
     assert_eq!(s.doc.param("inner").unwrap().expr, "1 mm");
@@ -85,7 +85,7 @@ fn a_bad_param_name_is_refused() {
 #[test]
 fn param2_may_take_the_first_generated_name() {
     let mut s = rectangle();
-    let r = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":1,"distance2":2,"param2":"d1"}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":1,"distance2":2,"param2":"d1"}));
     assert_eq!(r["param2"], "d1");
     assert_eq!(s.doc.param("d1").unwrap().expr, "2 mm");
     let first = r["param"].as_str().unwrap();

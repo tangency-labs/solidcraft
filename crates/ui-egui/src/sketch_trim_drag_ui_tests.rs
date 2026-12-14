@@ -298,7 +298,7 @@ fn trimming_construction_source_and_offsets_by_click_or_drag_is_independent() {
         h.app.home.open = false;
         run(&mut h, "sketch.create", json!({"plane":"XY"}));
         run(&mut h, "sketch.line", json!({"points":[[0,0],[40,40]],"construction":true,"infer":false,"connect":false,"ids":["source"]}));
-        let out = run(&mut h, "sketch.offset", json!({"curves":["source"],"distance":2,"symmetric":true,"chain":false}));
+        let out = run(&mut h, "sketch.offset", json!({"linked":true,"curves":["source"],"distance":2,"symmetric":true,"chain":false}));
         let parameter = out["param"].as_str().unwrap().to_string();
         let mut curves = vec!["source".to_string()];
         curves.extend(out["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));

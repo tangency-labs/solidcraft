@@ -58,6 +58,9 @@ pub struct FreeformOffset {
     pub closed: bool,
     pub tolerance: f64,
     pub certificate: u8,
+    /// See [`crate::OffsetChain::linked`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 /// A trimmed offset of a chain that includes a free-form curve: ordinary curves, kept with
@@ -71,6 +74,9 @@ pub struct FreeformChainOffset {
     pub outputs: Vec<String>,
     /// The signed distance the offset runs at.
     pub distance: f64,
+    /// See [`crate::OffsetChain::linked`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -627,7 +633,7 @@ impl Sketch {
             .iter()
             .map(|index| self.curves.get(*index).ok_or_else(|| bad("offset output vanished")).map(|curve| curve.id.clone()))
             .collect::<Result<Vec<_>>>()?;
-        self.freeform_chain_offsets.push(FreeformChainOffset { sources, outputs, distance });
+        self.freeform_chain_offsets.push(FreeformChainOffset { sources, outputs, distance, linked: false });
         Ok(())
     }
 
@@ -677,6 +683,7 @@ impl Sketch {
             closed,
             tolerance: OFFSET_TOLERANCE,
             certificate: if closed { 2 } else { 1 },
+            linked: false,
         });
         *self = candidate;
         Ok(output)

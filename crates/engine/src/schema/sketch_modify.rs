@@ -728,8 +728,9 @@ impl ChamferDistanceAngleParams {
 /// Offset a chain of sketch curves by a distance, as new curves driven by one dimension (a
 /// parameter, `param`). The chain is the connected curves through the ones picked (`chain`).
 /// A corner is trimmed back to the crossing when the offset runs past it, and extended until the
-/// offset curves intersect when the corner falls short. Each side is its own offset association,
-/// listed in the reply's `sides`. One undo step.
+/// offset curves intersect when the corner falls short. The offset curves are plain geometry:
+/// moving them or the curves picked moves only that one, unless `linked` asks otherwise. Each side
+/// is listed in the reply's `sides`. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = offset_required)]
 pub struct OffsetParams {
@@ -737,7 +738,7 @@ pub struct OffsetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub curves: Option<Vec<String>>,
-    /// The distance: a number in mm or a length expression (it creates an editable dimension).
+    /// The distance: a number in mm or a length expression (with `linked`, an editable dimension).
     /// Positive is left of the chain, or toward `side`; negative is the other way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
@@ -776,7 +777,12 @@ pub struct OffsetParams {
     /// false.
     #[serde(default)]
     pub construction: Option<bool>,
-    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// Keep the offset following the curves picked, each side its own offset association driven
+    /// by an editable distance dimension. For scripts: the Offset tool makes plain geometry.
+    /// Default: false.
+    #[serde(default)]
+    pub linked: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives a `linked` offset. Default: a
     /// generated name.
     #[serde(default)]
     pub param: Option<String>,
@@ -848,10 +854,26 @@ impl OffsetParams {
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
         let construction = flag(p, "construction")?;
+        let linked = flag(p, "linked")?;
         let param = name_or_null(p, "param")?;
         let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
+        Ok(OffsetParams {
+            curves,
+            distance,
+            side,
+            chain,
+            flip,
+            direction,
+            symmetric,
+            distance2,
+            instances,
+            construction,
+            linked,
+            param,
+            param2,
+            sketch,
+        })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a

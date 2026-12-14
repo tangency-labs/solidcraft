@@ -1229,11 +1229,14 @@ fn validate_freeform_offsets_from_summary(records: &Value, curves_periodic: &[(S
     let mut outputs = BTreeSet::new();
     for record in records {
         let object = record.as_object().ok_or_else(invalid)?;
-        if object.len() != 9
+        // `linked` (a script's offset kept following its source) is saved only when true.
+        let linked = object.get("linked");
+        if object.len() != 9 + usize::from(linked.is_some())
+            || linked.is_some_and(|v| v.as_bool() != Some(true))
             || object.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "source" | "output" | "forward" | "distance" | "divisions" | "pieces" | "closed" | "tolerance" | "certificate"
+                    "source" | "output" | "forward" | "distance" | "divisions" | "pieces" | "closed" | "tolerance" | "certificate" | "linked"
                 )
             })
         {
@@ -3375,7 +3378,11 @@ fn validate_freeform_chain_offsets_str(s: &str) -> Result<()> {
                 let Some(object) = record.as_object() else {
                     return Err(de::Error::custom("record must be an object"));
                 };
-                if object.len() != 3 || object.keys().any(|key| !matches!(key.as_str(), "sources" | "outputs" | "distance")) {
+                let linked = object.get("linked");
+                if object.len() != 3 + usize::from(linked.is_some())
+                    || linked.is_some_and(|v| v.as_bool() != Some(true))
+                    || object.keys().any(|key| !matches!(key.as_str(), "sources" | "outputs" | "distance" | "linked"))
+                {
                     return Err(de::Error::custom("unexpected record keys"));
                 }
                 let Some(sources) = record.get("sources").and_then(Value::as_array) else {

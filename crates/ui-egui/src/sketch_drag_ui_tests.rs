@@ -297,7 +297,10 @@ fn associated_spline_offset_hides_fit_nodes_and_follows_a_source_drag_live() {
             "periodic":true
         }),
     );
-    let output = h.app.run("sketch.offset", json!({"curves":["s1"],"distance":2,"chain":true})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let output = h.app.run("sketch.offset", json!({"linked":true,"curves":["s1"],"distance":2,"chain":true})).unwrap()["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 65.0;
     h.frames(3);

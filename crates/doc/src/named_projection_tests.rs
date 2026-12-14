@@ -1123,6 +1123,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         distance: 0.5,
         closed: true,
         topology: None,
+        linked: false,
     });
     sketch.refresh_offsets().unwrap();
     for _ in 0..2 {
@@ -1228,6 +1229,7 @@ fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
             distance: -1.0,
             closed: false,
             topology: None,
+            linked: false,
         });
     }
     let lug = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: lug }, None).unwrap();

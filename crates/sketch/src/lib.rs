@@ -35,6 +35,7 @@ mod nurbs;
 mod offset;
 mod offset_copy;
 mod offset_topology;
+mod offset_unlink;
 mod paper_text;
 mod pattern;
 mod periodic;

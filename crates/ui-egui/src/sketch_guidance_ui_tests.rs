@@ -96,7 +96,7 @@ fn sketch_dialog_patterns_update_counts_and_place_an_unsnapped_centre() {
 }
 
 #[test]
-fn sketch_dialog_offset_precise_distance_flip_and_editable_dimension() {
+fn sketch_dialog_offset_precise_distance_flip_and_plain_geometry() {
     let mut h = fixture();
     // The floating browser shifts the dialog over the source curve at the default camera.
     step(&mut h, json!({"call":"ui.camera","params":{"target":[-40,0,0],"distance":150}}));
@@ -109,13 +109,17 @@ fn sketch_dialog_offset_precise_distance_flip_and_editable_dimension() {
     }
     h.frames(3);
     preview(&mut h, 1);
+    let before = h.app.session.world_state().unwrap().sketch(1).unwrap().sketch.curves.len();
+    let params = h.app.session.doc.params.len();
     step(&mut h, json!({"click":{"handle":"dialog:OK"}}));
-    let param = h.app.session.doc.params.iter().find(|p| p.name.starts_with('d')).unwrap().name.clone();
-    step(&mut h, json!({"call":"engine.execute","params":{"command":"parameters.change","params":{"name":param,"expression":"3 mm"}}}));
+    // The offset is plain geometry (owner, 2026-12-13): no association, dimension or parameter
+    // ties it to its source.
     let state = h.app.session.world_state().unwrap();
     let sk = &state.sketch(1).unwrap().sketch;
-    assert_eq!(sk.offsets[0].distance, -3.0);
-    assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::OffsetDistance { .. })));
+    assert_eq!(sk.curves.len(), before + 1, "one offset curve");
+    assert!(sk.offsets.is_empty());
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::OffsetDistance { .. })));
+    assert_eq!(h.app.session.doc.params.len(), params, "no distance parameter");
 }
 
 #[test]

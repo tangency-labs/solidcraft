@@ -4842,8 +4842,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let output =
-            h.app.run("sketch.offset", json!({"curves":[source],"distance":2,"chain":false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        let output = h.app.run("sketch.offset", json!({"linked":true,"curves":[source],"distance":2,"chain":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
         h.app.run("sketch.line", json!({"points":[[10,-5],[10,5]],"connect":false,"infer":false})).unwrap();
         let sid = h.app.session.active_sketch.unwrap();
         let state = crate::open_meshing::session_world(&h.app.session);
@@ -5109,7 +5111,7 @@ mod tests {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
         let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
-        let offset = h.app.run("sketch.offset", json!({"curves":lines,"distance":3,"chain":true})).unwrap();
+        let offset = h.app.run("sketch.offset", json!({"linked":true,"curves":lines,"distance":3,"chain":true})).unwrap();
         let outputs: Vec<String> = offset["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
         let sid = h.app.session.active_sketch.unwrap();
         let state = h.app.session.world_state().unwrap();

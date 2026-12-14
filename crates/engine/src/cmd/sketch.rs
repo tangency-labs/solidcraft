@@ -603,10 +603,22 @@ pub(super) fn edit_solved<T>(
         .live_links
         .as_ref()
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
+    // Offsets no longer follow their sources (owner, 2026-12-13). A sketch saved while they did
+    // is unlinked by its next edit, where its curves are: features that picked a convex offset's
+    // boundary by its association keep the curves it has now.
+    let linked = sketch_store::read(&doc, id)?.clone();
+    for association in linked.offset_boundary_associations() {
+        super::sketch_modify::freeze_offset_profiles(&mut doc, id, &linked, &association)?;
+    }
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
+    // An edit that made an offset (or pasted one) leaves it plain geometry too.
+    let unlinked = sk.unlink_offsets()?;
     let rep = steps.finish(&doc, &mut sk, left, analysis)?;
     sketch_store::write(&mut doc, id, sk)?;
+    if linked.has_released_offset_links() || unlinked {
+        doc.prune_model_params();
+    }
     s.set_doc(doc);
     Ok((out, rep))
 }
@@ -627,6 +639,7 @@ pub(super) fn preview_edit<T>(
     let id = sketch_store::target(s, p, cmd)?;
     let (mut sk, steps) = EditSteps::start(s, doc, id, false, false)?;
     let Some(out) = f(&mut sk, doc)? else { return Ok(None) };
+    sk.unlink_offsets()?;
     let rep = steps.finish(doc, &mut sk, Left::Unsolved, Analysis::Freedom)?;
     Ok(Some((out, rep.as_ref().map_or(Value::Null, report_json))))
 }
@@ -662,6 +675,8 @@ impl EditSteps {
     fn start(s: &Session, doc: &solidcraft_doc::Document, id: u64, strict: bool, links_fresh: bool) -> Result<(Sketch, EditSteps)> {
         let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
         let mut sk = sketch_store::read(doc, id)?.clone();
+        // Where its offsets are now, as plain geometry (see `edit_solved`).
+        sk.unlink_offsets()?;
         if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
             doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
         }

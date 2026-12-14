@@ -87,10 +87,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("O")
         .enabled(in_sketch)
         .params(concat!(
-            "curves: [ids], distance: number in mm or length expression (creates an editable dimension; positive = left of the chain, or toward `side`), side?: [x,y], chain?: bool (default true: the connected chain, including ends that only coincide). A corner is trimmed back to the crossing when the offset runs past it, and extended until the offset curves intersect when the corner falls short; ",
+            "curves: [ids], distance: number in mm or length expression (positive = left of the chain, or toward `side`). The offset curves are plain geometry: they don't follow the curves picked, and moving either one moves only that one; linked?: bool (default false; scripts only): the offset keeps following its sources, driven by an editable distance dimension, side?: [x,y], chain?: bool (default true: the connected chain, including ends that only coincide). A corner is trimmed back to the crossing when the offset runs past it, and extended until the offset curves intersect when the corner falls short; ",
             "direction?: one_side|symmetric (default one_side) or symmetric?: bool (the same distance each way; no `side`, whose job it takes over), ",
-            "distance2?: positive length expression (Two Sides: an independent distance the other way, as for `solid.extrude`). Each side is its own offset association, listed in `sides`; flip?: bool reverses the primary side; `param`/`param2` name the driving dimensions; ",
-            "instances?: whole number or unitless expression, 1…100 (default 1): each instance after the first offsets the instance before it by the same distance again, so instance n stands n distances from the curves picked. Every instance of a side is driven by that side's own dimension, and each entry of `sides` names its `instance`; an instance the shape cannot take refuses the whole command; construction?: bool (default false): the offset curves are construction geometry",
+            "distance2?: positive length expression (Two Sides: an independent distance the other way, as for `solid.extrude`). Each side is listed in `sides` (with `linked`, as its own offset association); flip?: bool reverses the primary side; `param`/`param2` name the driving dimensions of a linked offset; ",
+            "instances?: whole number or unitless expression, 1…100 (default 1): each instance after the first offsets the instance before it by the same distance again, so instance n stands n distances from the curves picked. Each entry of `sides` names its `instance` (a linked instance is driven by its side's own dimension); an instance the shape cannot take refuses the whole command; construction?: bool (default false): the offset curves are construction geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -98,7 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_BREAK_CONTRACT)
         .output(output_schema_for::<OffsetBreakResult>).icon("sketch_break")
         .enabled(in_sketch)
-        .params(concat!("curve: derived offset curve id (retains geometry and makes its points editable)", sketch_target_doc!())),
+        .params(concat!("curve: offset curve id (retains geometry and makes its points editable). Offsets are plain geometry now and a design's older linked offsets are released by any edit, so a curve that no longer follows anything is left as it is", sketch_target_doc!())),
     CommandSpec::new("sketch.trim", "Trim", crate::checked!("sketch.trim", trim))
         .in_sketch_part()
         .contract(&TRIM_CONTRACT)
@@ -5005,7 +5005,14 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     }
     let outputs = ids_of(sk, &made);
     if pieces.iter().all(|p| !matches!(p, Piece::Free(_))) {
-        sk.offsets.push(solidcraft_sketch::OffsetChain { sources: sources.to_vec(), outputs: outputs.clone(), distance: d, closed, topology: None });
+        sk.offsets.push(solidcraft_sketch::OffsetChain {
+            sources: sources.to_vec(),
+            outputs: outputs.clone(),
+            distance: d,
+            closed,
+            topology: None,
+            linked: false,
+        });
         sk.refresh_offsets()?;
     }
     Ok(Side { distance: d, curves: outputs, constraints: cons, association: None, param: None })
@@ -5143,6 +5150,7 @@ fn offset_group(
                 distance: r - nr,
                 closed: true,
                 topology: None,
+                linked: false,
             });
             sides.push(Side { distance: r - nr, curves: outputs, constraints: Vec::new(), association: None, param: None });
         }
@@ -5384,6 +5392,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
     let side = p.get("side").and_then(vec2);
     let use_chain = bool_(p, "chain").unwrap_or(true);
+    let linked = bool_(p, "linked").unwrap_or(false);
     // Both sides at once: `symmetric` is
     // one distance applied each way, `distance2` is an independent distance the other way.
     let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
@@ -5440,6 +5449,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             (param, expression2.as_ref().map(|e| make(name2, e)).transpose()?)
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
+        let params_made = made.clone();
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         while !pending.is_empty() {
@@ -5455,7 +5465,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         // Construction offsets (#29333). A rebuild keeps a live output's line type. An output
         // with no curve yet (a corner arc a smaller distance brings back) takes its role's
         // flags, so the roles of these offsets are construction too.
-        let made: std::collections::HashSet<&String> = sides.iter().flat_map(|(_, side)| side.curves.iter()).collect();
+        let made: std::collections::HashSet<String> = sides.iter().flat_map(|(_, side)| side.curves.iter().cloned()).collect();
         let outputs: Vec<usize> = made.iter().filter_map(|id| sk.curve_index(id)).collect();
         mark_construction(sk, &outputs, p);
         if bool_(p, "construction").unwrap_or(false) {
@@ -5467,6 +5477,18 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        // The offset is plain geometry from here (owner, 2026-12-13): no association follows
+        // the sources, so no dimension, Parallel or parameter ties it to them.
+        // The parameters it made are pruned with the dimensions (`edit_solved`). A script that
+        // asks for `linked` keeps the association, its dimension and its parameter.
+        let sides: Vec<(usize, Side)> = if linked {
+            sk.keep_offsets_linked();
+            sides
+        } else {
+            sk.unlink_offsets()?;
+            doc.params.retain(|p| !params_made.contains(&p.name));
+            sides.into_iter().map(|(instance, side)| (instance, Side { association: None, param: None, constraints: Vec::new(), ..side })).collect()
+        };
         // Parameters made for distances that only trimmed (unlinked) offsets used drive nothing.
         let used = |name: &String| sides.iter().any(|(_, side): &(usize, Side)| side.param.as_ref() == Some(name));
         let param = used(&param).then_some(param);
@@ -5523,6 +5545,11 @@ fn break_offset(s: &mut Session, p: &Value) -> Result<Value> {
         let analytic = sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == output));
         let chain = sk.freeform_chain_offsets.iter().position(|record| record.outputs.iter().any(|id| id == output));
         if record.is_none() && !topology && !analytic && chain.is_none() {
+            // Every edit releases a design's older linked offsets (owner, 2026-12-13), this one
+            // included, so a curve of one is already free: nothing is left to break.
+            if sk.curve_index(output).is_some() {
+                return Ok((output.to_string(), None));
+            }
             return Err(bad(cmd, "curve is not an offset output"));
         }
         // A parameter edit may have changed the evaluated source without
@@ -5620,7 +5647,7 @@ fn break_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A broken logical boundary becomes ordinary geometry. Keep downstream features
 /// on that exact current boundary while other associations retain their full roles.
-fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, boundary: &Sketch, association: &str) -> Result<()> {
+pub(super) fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, boundary: &Sketch, association: &str) -> Result<()> {
     let cmd = "sketch.offset.break";
     let mut groups = std::collections::BTreeMap::new();
     let mut work = 0usize;

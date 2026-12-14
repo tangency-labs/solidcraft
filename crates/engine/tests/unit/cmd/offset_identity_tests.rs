@@ -21,7 +21,7 @@ fn rounded_offset(radius: f64) -> (Session, u64, String, String) {
     // centres at (+/-37,+/-32), independently of the corner radius.
     let centers = fillet["curves"].as_array().unwrap().iter().map(|id| format!("{}.center", id.as_str().unwrap())).collect::<Vec<_>>();
     run(&mut session, "sketch.constraint.fix", json!({"entities":centers,"fixed":true}));
-    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":1.4,"side":[0,0]}));
+    let offset = run(&mut session, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":1.4,"side":[0,0]}));
     run(&mut session, "sketch.finish", json!({}));
     (session, sketch, fillet["param"].as_str().unwrap().into(), offset["association"].as_str().unwrap().into())
 }

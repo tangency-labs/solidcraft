@@ -12,6 +12,11 @@ pub struct OffsetChain {
     pub closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<crate::offset_topology::OffsetTopology>,
+    /// Asked for by `sketch.offset`'s `linked` (a script's choice; the Offset tool never asks):
+    /// the output keeps following its sources. Without it a record is one an older Offset saved,
+    /// which the sketch's next edit turns into plain geometry (owner, 2026-12-13).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 impl OffsetChain {

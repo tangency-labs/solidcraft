@@ -132,7 +132,7 @@ fn arch() -> (Session, [String; 5]) {
 /// The sources of the one chain an offset of `picks` follows, sorted, and whether it is closed.
 fn arch_offset(picks: &[&String]) -> (Vec<String>, bool) {
     let (mut s, _) = arch();
-    let r = run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 1}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": picks, "distance": 1}));
     assert_eq!(r["sides"].as_array().unwrap().len(), 1, "{picks:?}: {r}");
     let made = ids(&r["curves"]);
     let sk = sketch(&s);
@@ -180,7 +180,7 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     let mut s = new_sketch();
     let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
     run(&mut s, "sketch.line", json!({"points": [[-10, -10], [10, 10]], "construction": true, "ids": ["diagonal"]}));
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0], "diagonal"], "distance": 1}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [sides[0], "diagonal"], "distance": 1}));
     let sk = sketch(&s);
     let chains: Vec<(usize, bool)> = sk.offsets.iter().map(|o| (o.sources.len(), o.closed)).collect();
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
@@ -193,7 +193,11 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
 fn offset_with_construction_makes_construction_curves_that_stay_after_a_distance_change() {
     let mut s = new_sketch();
     let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2, "distance2": 3, "instances": 2, "construction": true}));
+    let r = run(
+        &mut s,
+        "sketch.offset",
+        json!({"linked": true, "curves": [sides[0]], "distance": 2, "distance2": 3, "instances": 2, "construction": true}),
+    );
     let made = ids(&r["curves"]);
     assert_eq!(made.len(), 16, "{r}");
     let all_construction = |s: &Session| {
@@ -210,7 +214,7 @@ fn offset_with_construction_makes_construction_curves_that_stay_after_a_distance
 
     let mut s = new_sketch();
     let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [sides[0]], "distance": 2}));
     let sk = sketch(&s);
     assert!(ids(&r["curves"]).iter().all(|id| !sk.curves[sk.curve_index(id).unwrap()].construction), "{r}");
 }
@@ -225,7 +229,7 @@ fn construction_offset_corner_arcs_that_come_back_are_construction() {
     for i in 0..4 {
         run(&mut s, "sketch.fillet", json!({"a": sides[i], "b": sides[(i + 1) % 4], "radius": 2}));
     }
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 3, "side": [0, 0], "construction": true}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [sides[0]], "distance": 3, "side": [0, 0], "construction": true}));
     let live = |s: &Session| {
         let sk = sketch(s);
         let topology = sk.offsets.iter().find_map(|o| o.topology.clone()).expect("a topology offset");
@@ -2506,7 +2510,7 @@ fn offset_of_lines_drawn_one_by_one_stays_a_closed_shape() {
     for pts in [[[0, 0], [20, 0]], [[20, 0], [20, 10]], [[0, 10], [20, 10]], [[0, 0], [0, 10]]] {
         run(&mut s, "sketch.line", json!({"points": pts}));
     }
-    let r = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 2}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2", "l3", "l4"], "distance": 2}));
     let made: Vec<String> = r["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
     assert_eq!(made.len(), 4, "{r}");
     let sk = sketch(&s);
@@ -2541,7 +2545,7 @@ fn offset_of_trimmed_circle_and_fillet_chains_coincident_ends() {
     let fillet = run(&mut s, "sketch.fillet", json!({"a": "c1", "b": "l1", "radius": 1}));
     let arc = ids(&fillet["curves"])[0].clone();
     assert_eq!(profiles(&s).len(), 1);
-    let r = run(&mut s, "sketch.offset", json!({"curves": ["c1", "l1", arc], "distance": -0.5}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["c1", "l1", arc], "distance": -0.5}));
     assert_eq!(r["sides"].as_array().unwrap().len(), 1, "{r}");
     let made = ids(&r["curves"]);
     assert_eq!(made.len(), 3, "{r}");
@@ -2568,7 +2572,7 @@ fn offset_of_separately_drawn_fillet_and_chamfer_stays_closed() {
     run(&mut s, "sketch.chamfer.equal_distance", json!({"a": "l3", "b": "l4", "distance": 1}));
     let sources: Vec<_> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
     assert_eq!(profiles(&s).len(), 1);
-    let r = run(&mut s, "sketch.offset", json!({"curves": sources, "distance": 1}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": sources, "distance": 1}));
     assert_eq!(r["sides"].as_array().unwrap().len(), 1, "{r}");
     let made = ids(&r["curves"]);
     assert_eq!(made.len(), 6, "{r}");
@@ -2590,13 +2594,13 @@ fn offset_chain_mirror_patterns_move_scale() {
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     let l = ids(&r["curves"]);
     // Outward offset by 2 (toward a point outside).
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 2, "side": [20, -10]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 2, "side": [20, -10]}));
     assert_eq!(ids(&o["curves"]).len(), 4, "{o}");
     let a = profiles(&s);
     assert!(close(a[1], 44.0 * 34.0 - 1200.0) || close(a.iter().sum::<f64>(), 44.0 * 34.0), "{a:?}");
     // Circle offset inward.
     let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}))["curves"])[0].clone();
-    run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 3, "side": [100, 0]}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": 3, "side": [100, 0]}));
     // Mirror a circle about a vertical line.
     let m = ids(&run(&mut s, "sketch.line", json!({"points": [[120, -50], [120, 50]]}))["curves"])[0].clone();
     let r = run(&mut s, "sketch.mirror", json!({"entities": [c], "line": m}));
@@ -3691,7 +3695,7 @@ fn a_reversed_spline_runs_the_other_way_along_the_same_path() {
     assert_eq!(sketch(&s), before, "undo restores the spline");
 
     let line = before.curves.iter().find(|c| matches!(c.kind, CurveKind::Line { .. })).unwrap().id.clone();
-    let made = ids(&run(&mut s, "sketch.offset", json!({"curves": [cv], "distance": 2, "side": [10, 40]}))["curves"]);
+    let made = ids(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [cv], "distance": 2, "side": [10, 40]}))["curves"]);
     let unchanged = sketch(&s);
     for id in [&line, &cv, &made[0]] {
         assert!(s.execute("sketch.spline.reverse", &json!({"curve": id})).is_err(), "{id} is refused");
@@ -4363,7 +4367,7 @@ fn chamfer_two_lines_drawn_to_meet_at_a_point() {
 fn offset_free_form_curves() {
     let mut s = new_sketch();
     let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0], [30, 6]]}))["curves"])[0].clone();
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sp], "distance": 2, "side": [10, 20]}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [sp], "distance": 2, "side": [10, 20]}));
     let made = ids(&r["curves"]);
     assert_eq!(made.len(), 1, "{r}");
     let sk = sketch(&s);
@@ -4383,7 +4387,7 @@ fn offset_free_form_curves() {
     }
     // An ellipse grows by the offset all round.
     let e = ids(&run(&mut s, "sketch.ellipse", json!({"center": [100, 0], "major": [110, 0], "minor_radius": 5}))["curves"])[0].clone();
-    let r = run(&mut s, "sketch.offset", json!({"curves": [e], "distance": 1, "side": [100, 20]}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [e], "distance": 1, "side": [100, 20]}));
     assert_eq!(ids(&r["curves"]).len(), 1, "{r}");
 }
 
@@ -4402,7 +4406,7 @@ fn irregular_closed_spline_offset_certificate_edits_undoes_and_reopens() {
     );
     let original = sketch(&s);
     let before = s.doc.to_json();
-    let result = run(&mut s, "sketch.offset", json!({"curves":["s1"],"distance":2.0,"chain":true}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["s1"],"distance":2.0,"chain":true}));
     let output = result["curves"][0].as_str().unwrap().to_string();
     let parameter = result["param"].as_str().unwrap().to_string();
     let output_index = sketch(&s).curve_index(&output).unwrap();
@@ -4454,7 +4458,7 @@ fn certified_offset_follows_dimension_drag_reopen_break_and_undo() {
     let ellipse = ids(&run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5,"connect":false}))["curves"])[0].clone();
     run(&mut s, "sketch.dimension", json!({"entities":[ellipse],"type":"major","value":10}));
     let before = s.doc.to_json();
-    let out = run(&mut s, "sketch.offset", json!({"curves":[ellipse],"distance":-1,"chain":false}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves":[ellipse],"distance":-1,"chain":false}));
     let output = out["curves"][0].as_str().unwrap().to_string();
     assert_eq!(sketch(&s).freeform_offsets.len(), 1);
     run(&mut s, "edit.undo", json!({}));
@@ -4496,7 +4500,7 @@ fn certified_offset_follows_dimension_drag_reopen_break_and_undo() {
 fn certified_offset_delete_output_undo_reopen_and_refuse_dependent_source() {
     let mut s = new_sketch();
     run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}));
-    let out = run(&mut s, "sketch.offset", json!({"curves":["e1"],"distance":-1,"chain":false}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["e1"],"distance":-1,"chain":false}));
     let id = out["curves"][0].as_str().unwrap().to_string();
     let attached = s.doc.to_json();
     let history = s.undo.len();
@@ -4532,9 +4536,11 @@ fn periodic_closed_offset_chain_break_drag_reopen_and_material_volume() {
     run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}));
     run(&mut s, "sketch.dimension", json!({"entities":["e1"],"type":"major","value":10}));
     let source = sketch(&s).points.clone();
-    let a = run(&mut s, "sketch.offset", json!({"curves":["e1"],"distance":-1,"chain":false}))["curves"][0].as_str().unwrap().to_string();
+    let a =
+        run(&mut s, "sketch.offset", json!({"linked": true, "curves":["e1"],"distance":-1,"chain":false}))["curves"][0].as_str().unwrap().to_string();
     let before_second = s.doc.to_json();
-    let b = run(&mut s, "sketch.offset", json!({"curves":[a],"distance":-0.5,"chain":false}))["curves"][0].as_str().unwrap().to_string();
+    let b =
+        run(&mut s, "sketch.offset", json!({"linked": true, "curves":[a],"distance":-0.5,"chain":false}))["curves"][0].as_str().unwrap().to_string();
     assert_eq!(&sketch(&s).points[..source.len()], source.as_slice());
     let check = |session: &Session| {
         let sk = sketch(session);
@@ -4642,7 +4648,7 @@ fn periodic_fit_creator_keeps_legacy_and_refuses_hostile_intent_atomically() {
 fn analytic_offset_partial_delete_releases_survivors_preserves_source_and_undo() {
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]}));
-    let out = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":-1}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":-1}));
     let outputs = ids(&out["curves"]);
     assert_eq!(outputs.len(), 4);
     let before = s.doc.to_json();
@@ -4665,8 +4671,9 @@ fn periodic_offset_extrusion_survives_post_extrude_span_changes_and_cold_reopen(
     let mut s = new_sketch();
     run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}));
     run(&mut s, "sketch.dimension", json!({"entities":["e1"],"type":"major","value":10}));
-    let a = run(&mut s, "sketch.offset", json!({"curves":["e1"],"distance":-1,"chain":false}))["curves"][0].as_str().unwrap().to_string();
-    run(&mut s, "sketch.offset", json!({"curves":[a],"distance":-0.5,"chain":false}));
+    let a =
+        run(&mut s, "sketch.offset", json!({"linked": true, "curves":["e1"],"distance":-1,"chain":false}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves":[a],"distance":-0.5,"chain":false}));
     let sk_id = s.active_sketch.unwrap();
     let initial = solidcraft_sketch::find_profiles(&sketch(&s));
     let (index, ring) = initial.iter().enumerate().min_by(|(_, a), (_, b)| a.area.total_cmp(&b.area)).unwrap();
@@ -4775,7 +4782,7 @@ fn offset_symmetric_puts_the_same_distance_on_both_sides_of_a_chain() {
     let l = ids(&r["curves"]);
     // A 40 by 30 rectangle offset symmetrically by 5: one chain 5 inside (5,5)-(35,25), a
     // 30 by 20 rectangle, and one 5 outside (-5,-5)-(45,35), a 50 by 40 rectangle.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 5, "symmetric": true}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 5, "symmetric": true}));
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
     assert_eq!(ids(&o["curves"]).len(), 8, "{o}");
     let (a, b) = (side_curves(&o, 0), side_curves(&o, 1));
@@ -4801,7 +4808,7 @@ fn offset_two_sides_takes_an_independent_distance_the_other_way() {
     let l = ids(&r["curves"]);
     // `side` sends `distance` 5 inward, so `distance2` 3 goes outward: (5,5)-(35,25), a 30 by
     // 20 rectangle, and (-3,-3)-(43,33), a 46 by 36 one.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 5, "distance2": 3, "side": [20, 15]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 5, "distance2": 3, "side": [20, 15]}));
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
     let sk = sketch(&s);
     assert!(box_is(&sk, &side_curves(&o, 0), [5.0, 5.0], [35.0, 25.0]), "{:?}", bounds(&sk, &side_curves(&o, 0)));
@@ -4815,7 +4822,7 @@ fn offset_two_sides_of_one_curve_follows_the_sign_of_the_distance() {
     let l = ids(&r["curves"]);
     // The bottom edge runs (0,0)-(40,0). Chain off, distance -5 and distance2 3: one line at
     // y = -5 and one at y = 3, each 40 long.
-    let f = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": -5, "distance2": 3, "chain": false}));
+    let f = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": -5, "distance2": 3, "chain": false}));
     assert_eq!(f["sides"].as_array().map(Vec::len), Some(2), "{f}");
     let sk = sketch(&s);
     let (one, two) = (bounds(&sk, &side_curves(&f, 0)), bounds(&sk, &side_curves(&f, 1)));
@@ -4840,7 +4847,7 @@ fn offset_instances_stack_one_behind_another_at_the_same_distance() {
     let l = ids(&r["curves"]);
     // Three instances outward by 5 from a 40 by 30 rectangle: rings 5, 10 and 15 out, each the
     // offset of the one before it.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 5, "side": [20, -10], "instances": 3}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 5, "side": [20, -10], "instances": 3}));
     assert_eq!(o["instances"], 3, "{o}");
     let sides = o["sides"].as_array().unwrap().clone();
     assert_eq!(sides.len(), 3, "{o}");
@@ -4862,7 +4869,7 @@ fn offset_instances_go_the_way_the_first_one_went() {
     let l = ids(&r["curves"]);
     // Inward by 5: rings at (5,5)-(35,25) and (10,10)-(30,20). A later instance reads its side
     // from the ring it follows, so it never doubles back over the one before it.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 5, "side": [20, 15], "instances": 2}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 5, "side": [20, 15], "instances": 2}));
     let sk = sketch(&s);
     assert!(box_is(&sk, &side_curves(&o, 0), [5.0, 5.0], [35.0, 25.0]), "{:?}", bounds(&sk, &side_curves(&o, 0)));
     assert!(box_is(&sk, &side_curves(&o, 1), [10.0, 10.0], [30.0, 20.0]), "{:?}", bounds(&sk, &side_curves(&o, 1)));
@@ -4879,7 +4886,7 @@ fn offset_instances_stop_where_the_shape_runs_out() {
     assert!(error.contains("instance 3 of 3"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused instance leaves the design alone");
     // Two of them still work on the same shape.
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [20, 15], "instances": 2}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 5, "side": [20, 15], "instances": 2}));
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
@@ -4898,7 +4905,7 @@ fn offset_instances_from_an_arc_stop_where_the_arc_runs_out() {
     let error = s.execute("sketch.offset", &json!({"curves": ["a1"], "distance": 2, "side": [10, 0], "instances": 3})).unwrap_err().to_string();
     assert!(error.contains("instance 3 of 3"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused instance leaves the design alone");
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 2, "side": [10, 0], "instances": 2}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 2, "side": [10, 0], "instances": 2}));
     let sk = sketch(&s);
     let radii: Vec<f64> = o["sides"]
         .as_array()
@@ -4929,7 +4936,7 @@ fn offset_side_is_read_off_the_picked_curve() {
     assert!(error.contains("instance 2 of 2"), "{error}");
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 1e8], [20, 1e8]]}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.000001, "side": [10, 99999999]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 0.000001, "side": [10, 99999999]}));
     let sk = sketch(&s);
     let out = o["curves"][0].as_str().unwrap();
     let CurveKind::Line { a, .. } = sk.curves[sk.curve_index(out).unwrap()].kind else { panic!("{out} is no line") };
@@ -4949,11 +4956,11 @@ fn offset_side_of_a_chain_starting_with_a_fillet_arc_means_the_outline_not_the_a
     run(&mut s, "sketch.line", json!({"points": [[0, 27], [0, 3]]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [3, 3], "start": [0, 3], "end": [3, 0]}));
     run(&mut s, "sketch.line", json!({"points": [[3, 0], [37, 0]]}));
-    let inward = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 2, "side": [20, 15]}));
+    let inward = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 2, "side": [20, 15]}));
     let sk = sketch(&s);
     let made = ids(&inward["curves"]);
     assert!(box_is(&sk, &made, [2.0, 2.0], [38.0, 28.0]), "inward: {:?}", bounds(&sk, &made));
-    let outward = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 2, "side": [100, 100]}));
+    let outward = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 2, "side": [100, 100]}));
     let sk = sketch(&s);
     let made = ids(&outward["curves"]);
     assert!(box_is(&sk, &made, [-2.0, -2.0], [42.0, 32.0]), "outward: {:?}", bounds(&sk, &made));
@@ -4967,11 +4974,11 @@ fn offset_side_of_an_open_chain_is_read_off_the_nearest_piece() {
     run(&mut s, "sketch.arc.center_point", json!({"center": [5, 5], "start": [0, 5], "end": [5, 0]}));
     run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 5]]}));
     run(&mut s, "sketch.line", json!({"points": [[5, 0], [20, 0]]}));
-    let inward = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 2, "side": [11, 11]}));
+    let inward = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 2, "side": [11, 11]}));
     let sk = sketch(&s);
     let made = ids(&inward["curves"]);
     assert!(box_is(&sk, &made, [2.0, 2.0], [20.0, 20.0]), "inward: {:?}", bounds(&sk, &made));
-    let outward = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 2, "side": [-3, -3]}));
+    let outward = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 2, "side": [-3, -3]}));
     let sk = sketch(&s);
     let made = ids(&outward["curves"]);
     assert!(box_is(&sk, &made, [-2.0, -2.0], [20.0, 20.0]), "outward: {:?}", bounds(&sk, &made));
@@ -4989,7 +4996,7 @@ fn offset_instances_count_must_be_a_whole_number_within_the_cap() {
     for count in [json!(null), json!(1), json!("1")] {
         let mut s = new_sketch();
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
-        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 1, "side": [20, -10], "instances": count}));
+        let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 1, "side": [20, -10], "instances": count}));
         assert_eq!(o["instances"], 1, "{o}");
         assert_eq!(o["sides"].as_array().map(Vec::len), Some(1), "{o}");
         assert_eq!(ids(&o["curves"]).len(), 4, "{o}");
@@ -5013,7 +5020,7 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
             .collect()
     };
     // Inward by 3 from a 10 mm circle: rings at 7, 4 and 1 mm.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [c.clone()], "distance": 3, "side": [0, 0], "instances": 3}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c.clone()], "distance": 3, "side": [0, 0], "instances": 3}));
     let got = radii(&s, &o);
     assert!(got.iter().zip([7.0, 4.0, 1.0]).all(|(a, b)| close(*a, b)), "{got:?}");
     let before = s.doc.to_json();
@@ -5025,7 +5032,7 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
     assert!(error.contains("no size"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused instance leaves the design alone");
     // Outward is unaffected: every ring is one distance larger than the last.
-    let out = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 3, "side": [40, 0], "instances": 3}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": 3, "side": [40, 0], "instances": 3}));
     let got = radii(&s, &out);
     assert!(got.iter().zip([13.0, 16.0, 19.0]).all(|(a, b)| close(*a, b)), "{got:?}");
 }
@@ -5045,7 +5052,7 @@ fn offset_of_a_circle_inward_by_its_radius_or_more_is_refused_not_silent() {
         assert_eq!(s.doc.to_json(), before, "{distance}: a refused offset adds nothing");
     }
     assert_eq!(sketch(&s).curves.len(), 1);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 1.9, "side": [0, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": 1.9, "side": [0, 0]}));
     let sk = sketch(&s);
     let copy = sk.curve_index(&ids(&o["curves"])[0]).unwrap();
     assert!(matches!(sk.curves[copy].kind, CurveKind::Circle { r, .. } if close(r, 0.1)), "{o}");
@@ -5057,7 +5064,7 @@ fn offset_instances_follow_each_side_of_a_symmetric_offset() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     // Symmetric by 5, two instances: both ways get a second ring a further 5 out, so the four
     // rings are 5 and 10 inside and 5 and 10 outside.
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "symmetric": true, "instances": 2}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 5, "symmetric": true, "instances": 2}));
     let sides = o["sides"].as_array().unwrap().clone();
     assert_eq!(sides.len(), 4, "{o}");
     assert_eq!(sides.iter().filter(|side| side["instance"] == 2).count(), 2, "{o}");
@@ -5083,7 +5090,7 @@ fn offset_both_sides_of_a_rounded_boundary_keep_separate_associations() {
     run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "1 mm"}));
     // A 76 by 66 boundary with 1 mm corners, offset symmetrically by 0.2: 75.6 by 65.6 with
     // 0.8 mm corners inside, and 76.4 by 66.4 with 1.2 mm corners outside.
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.2, "symmetric": true}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 0.2, "symmetric": true}));
     let sides = o["sides"].as_array().unwrap().clone();
     assert_eq!(sides.len(), 2, "{o}");
     // Each side is its own offset association; a single side still reports the one it always did.
@@ -5124,7 +5131,7 @@ fn offset_both_sides_of_a_circle_are_concentric() {
     let mut s = new_sketch();
     let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
     // Symmetric by 3 on a 10 mm circle: a 7 mm circle and a 13 mm one, both about the centre.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 3, "symmetric": true}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": 3, "symmetric": true}));
     let sk = sketch(&s);
     let radius = |id: &str| match sk.curves.get(sk.curve_index(id).unwrap()).unwrap().kind {
         CurveKind::Circle { c, r } => (sk.point(c).unwrap(), r),
@@ -5149,7 +5156,7 @@ fn an_offset_circle_takes_its_radius_from_the_source() {
     let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": "origin", "radius": 25}))["curves"])[0].clone();
     let d = run(&mut s, "sketch.dimension", json!({"entities": [c], "type": "diameter", "value": "d = 50"}));
     assert_eq!(d["sketch"]["dof"], 0, "{d}");
-    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 5, "side": [40, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": 5, "side": [40, 0]}));
     assert_eq!(o["sketch"]["dof"], 0, "the offset circle's radius follows its source: {o}");
     let out = ids(&o["curves"])[0].clone();
     run(&mut s, "parameters.change", json!({"name": "d", "expression": "60"}));
@@ -5181,7 +5188,7 @@ fn offset_refuses_the_combinations_that_would_be_guesswork() {
     assert!(e.contains("larger than the shape allows"), "{e}");
     assert_eq!(sketch(&s).curves.len(), 4, "a refused offset leaves the sketch alone");
     // `direction: symmetric` is the word `solid.extrude` uses, and it means the same here.
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 5, "direction": "symmetric"}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 5, "direction": "symmetric"}));
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
@@ -5203,17 +5210,17 @@ fn offset_refuses_an_outline_that_would_loop_over_itself() {
     let e = s.execute("sketch.offset", &json!({"curves": ["a1"], "distance": 3.71, "side": [0, 0]})).unwrap_err().to_string();
     assert!(e.contains("would cross"), "{e}");
     assert_eq!(sketch(&s).curves.len(), curves, "a refused offset leaves the sketch alone");
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 1, "side": [0, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["a1"], "distance": 1, "side": [0, 0]}));
     assert_eq!(ids(&o["curves"]).len(), 7, "{o}");
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 20], [20, 0], [0, 20]], "closed": true}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 1, "side": [10, -5]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 1, "side": [10, -5]}));
     assert_eq!(ids(&o["curves"]).len(), 4, "{o}");
     // The same bow tie split where it crosses itself only touches itself there: it too keeps
     // its offset.
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 10], [20, 20], [20, 0], [0, 20]], "closed": true}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 1, "side": [10, -5]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 1, "side": [10, -5]}));
     assert_eq!(ids(&o["curves"]).len(), 5, "{o}");
     // A dumbbell whose neck is 2 high: inward by exactly 1 the neck's two sides land on one
     // another, which is no outline either; a little less is made.
@@ -5231,7 +5238,7 @@ fn offset_one_side_still_reports_one_set_of_curves_and_its_association() {
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-38, -33], "p1": [38, 33]}));
     run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "1 mm"}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.2, "side": [0, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 0.2, "side": [0, 0]}));
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(1), "{o}");
     let association = o["association"].as_str().unwrap().to_string();
     assert_eq!(o["sides"][0]["association"].as_str(), Some(association.as_str()), "{o}");
@@ -5244,7 +5251,7 @@ fn offset_driver_edits_reopens_and_undoes_without_moving_sources() {
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]}));
     let original = sketch(&s).points.clone();
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":"2 mm","side":[20,-10]}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":"2 mm","side":[20,-10]}));
     let param = result["param"].as_str().unwrap().to_string();
     let outputs = ids(&result["curves"]);
     let check = |s: &Session, distance: f64| {
@@ -5287,7 +5294,7 @@ fn tangent_chain_offset() -> (Session, String) {
     run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
     run(&mut s, "sketch.constraint.fix", json!({"entity": "l1", "fixed": true}));
     run(&mut s, "sketch.constraint.fix", json!({"entity": "a1", "fixed": true}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "a1"], "distance": 3, "chain": false, "side": [20, 5]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "a1"], "distance": 3, "chain": false, "side": [20, 5]}));
     assert_eq!(ids(&o["curves"]), ["l2", "a2"], "{o}");
     let dimension = offset_dimension(&sketch(&s));
     (s, dimension)
@@ -5376,7 +5383,8 @@ fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 5, "operation": "new", "name": "block"}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [15, 10, 5]}, "name": "around"}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 2, "chain": false, "side": [-50, -50]}));
+    let o =
+        run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2", "l3", "l4"], "distance": 2, "chain": false, "side": [-50, -50]}));
     let outputs = ids(&o["curves"]);
     let k = offset_dimension(&sketch(&s));
     let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
@@ -5397,7 +5405,7 @@ fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
 fn a_splines_offset_keeps_its_distance_driving() {
     let mut s = new_sketch();
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0], [30, 5]], "connect": false}));
-    run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": [10, 0]}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["s1"], "distance": 1, "side": [10, 0]}));
     let k = offset_dimension(&sketch(&s));
     let e = s.execute("sketch.toggle_driven", &json!({"constraint": k, "driven": true})).unwrap_err().to_string();
     assert!(e.contains("can have a driven distance"), "{e}");
@@ -5415,7 +5423,7 @@ fn an_offset_leaves_its_source_lines_free_to_turn() {
         let d = run(&mut s, "sketch.dimension", json!({"entities": pair, "type": "angle"}));
         angle = d["param"].as_str().unwrap().to_string();
     }
-    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": [5, 5]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 2, "side": [5, 5]}));
     assert_eq!(o["sketch"]["dof"], 8, "the offset follows its source and takes no freedom away: {o}");
     let outputs = ids(&o["curves"]);
     let line = |sk: &solidcraft_sketch::Sketch, id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
@@ -5442,7 +5450,7 @@ fn an_offset_leaves_its_source_lines_free_to_turn() {
     // A rounded boundary takes the convex path, whose lines pair with the association's roles.
     let polygon = run(&mut s, "sketch.line", json!({"points": [[100, 0], [130, 5], [125, 30], [105, 25]], "closed": true}));
     let corners = run(&mut s, "sketch.fillet", json!({"points": polygon["created"]["points"], "radius": "1 mm"}));
-    let o = run(&mut s, "sketch.offset", json!({"curves": [ids(&polygon["curves"])[0]], "distance": 1, "side": [115, 15]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [ids(&polygon["curves"])[0]], "distance": 1, "side": [115, 15]}));
     assert!(o["association"].is_string(), "{o}");
     assert_eq!(o["sketch"]["dof"], corners["sketch"]["dof"], "{o}");
 }
@@ -5460,7 +5468,7 @@ fn an_offset_slot_still_moves_with_the_dimension_that_places_it() {
         run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "a = 10"}));
         let slot = run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 10], "p1": [8, 10], "width": 3}));
         let dof = if offset {
-            run(&mut s, "sketch.offset", json!({"curves": ["l2"], "distance": 1, "side": [4, 5]}))["sketch"]["dof"].clone()
+            run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l2"], "distance": 1, "side": [4, 5]}))["sketch"]["dof"].clone()
         } else {
             slot["sketch"]["dof"].clone()
         };
@@ -5654,7 +5662,7 @@ fn offset_driver_covers_disconnected_selections_and_refuses_bad_values_atomicall
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}));
     run(&mut s, "sketch.circle.center", json!({"center":[30,0],"radius":10}));
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1","c1"],"distance":"2 mm","chain":false}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1","c1"],"distance":"2 mm","chain":false}));
     assert_eq!(result["curves"].as_array().unwrap().len(), 2);
     let param = result["param"].as_str().unwrap();
     run(&mut s, "parameters.change", json!({"name":param,"expression":"3 mm"}));
@@ -5681,7 +5689,7 @@ fn offset_driver_delete_and_break_remove_annotation_and_preserve_geometry() {
             run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[20,0],"minor_radius":10}));
             "e1"
         };
-        let result = run(&mut s, "sketch.offset", json!({"curves":[id],"distance":1}));
+        let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":[id],"distance":1}));
         let outputs = ids(&result["curves"]);
         let param = result["param"].as_str().unwrap();
         run(&mut s, "sketch.offset.break", json!({"curve":outputs[0]}));
@@ -5700,7 +5708,7 @@ fn offset_driver_uses_design_units_and_dimension_delete_freezes_current_distance
     let mut s = new_sketch();
     run(&mut s, "document.units", json!({"units":"in"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[100,0]]}));
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":"0.1","chain":false}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":"0.1","chain":false}));
     let param = result["param"].as_str().unwrap();
     assert!((sketch(&s).offsets[0].distance - 2.54).abs() < 1e-8);
     run(&mut s, "parameters.change", json!({"name":param,"expression":"0.2 in"}));
@@ -5719,7 +5727,7 @@ fn offset_driver_arc_first_retires_breaks_undoes_and_reopens() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-20,-15],"p1":[20,15]}));
     let fillet = run(&mut s, "sketch.fillet", json!({"points":["l1.start","l1.end","l2.end","l3.end"],"radius":"2 mm"}));
     let arc = fillet["curves"][0].as_str().unwrap();
-    let result = run(&mut s, "sketch.offset", json!({"curves":[arc],"distance":"1 mm"}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":[arc],"distance":"1 mm"}));
     let param = result["param"].as_str().unwrap();
     run(&mut s, "parameters.change", json!({"name":param,"expression":"3 mm"}));
     let sk = sketch(&s);
@@ -5750,7 +5758,7 @@ fn offset_driver_symmetric_disconnected_sources_share_one_distance() {
     run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}));
     run(&mut s, "sketch.line", json!({"points":[[20,20],[30,20]]}));
     let source = sketch(&s).points.clone();
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1","l2"],"distance":"2 mm","symmetric":true,"chain":false}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1","l2"],"distance":"2 mm","symmetric":true,"chain":false}));
     assert_eq!(ids(&result["curves"]).len(), 4);
     assert_eq!(result["sides"].as_array().unwrap().len(), 4);
     let param = result["param"].as_str().unwrap();
@@ -5772,7 +5780,7 @@ fn offset_driver_symmetric_disconnected_sources_share_one_distance() {
 fn offset_driver_two_sides_edit_independently_and_reopen() {
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]}));
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":"2 mm","distance2":"1 mm","side":[20,15]}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":"2 mm","distance2":"1 mm","side":[20,15]}));
     let primary = result["param"].as_str().unwrap();
     let secondary = result["param2"].as_str().unwrap();
     assert_ne!(primary, secondary);
@@ -5803,7 +5811,7 @@ fn offset_driver_later_groups_never_walk_outputs_created_by_earlier_groups() {
     run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}));
     run(&mut s, "sketch.line", json!({"points":[[10,2],[20,2]]}));
     // The first offset ends exactly on the second source; it must not join its chain.
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1","l2"],"distance":2}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1","l2"],"distance":2}));
     assert_eq!(ids(&result["curves"]).len(), 2);
     let sk = sketch(&s);
     assert_eq!(sk.offsets.len(), 2);
@@ -5815,7 +5823,7 @@ fn offset_driver_later_groups_never_walk_outputs_created_by_earlier_groups() {
 fn offset_driver_format18_offsets_keep_fixed_distances_on_upgrade() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}));
-    let result = run(&mut s, "sketch.offset", json!({"curves":["l1"],"distance":2}));
+    let result = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["l1"],"distance":2}));
     let param = result["param"].as_str().unwrap();
     let mut doc = (*s.doc).clone();
     doc.sketch_mut(1).unwrap().constraints.retain(|c| !matches!(c.kind, ConstraintKind::OffsetDistance { .. }));
@@ -6052,7 +6060,9 @@ fn trim_hover_made_once_and_extend_previews_per_end_answer_as_afresh() {
 fn extend_and_break_refuse_an_offsets_ends_until_its_association_is_broken() {
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
-    let out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}))["curves"]);
+    let out = ids(
+        &run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}))["curves"],
+    );
     assert_eq!(out, ["l5", "l6", "l7", "l8"]);
     run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 10]]}));
     let before = serde_json::to_value(sketch(&s)).unwrap();
@@ -6086,7 +6096,7 @@ fn fillet_releases_an_offsets_corners_keeping_its_distance() {
     // Fully dimensioned (its first corner is on the origin), so each released line has a known place.
     run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "40 mm"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "30 mm"}));
-    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}));
+    let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}));
     let out = ids(&offset["curves"]);
     assert_eq!(out, ["l5", "l6", "l7", "l8"]);
     let distance = offset["param"].as_str().unwrap().to_string();
@@ -6128,7 +6138,7 @@ fn fillet_releases_an_offsets_corners_keeping_its_distance() {
     // A chamfer releases an offset the same way.
     let mut s = new_sketch();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
-    run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}));
     let c = run(&mut s, "sketch.chamfer.equal_distance", json!({"point": "l6.end", "distance": 1}));
     assert_eq!(c["sketch"]["solved"], json!(true), "{c}");
     assert_eq!(ids(&c["offset_released"]).len(), 4, "{c}");
@@ -6142,7 +6152,8 @@ fn fillet_releases_an_offsets_corners_keeping_its_distance() {
 fn fillet_still_refuses_a_corner_on_a_circle_offset() {
     let mut s = new_sketch();
     let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
-    let output = ids(&run(&mut s, "sketch.offset", json!({"curves": [circle], "distance": "2 mm", "side": [20, 0]}))["curves"])[0].clone();
+    let output =
+        ids(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": [circle], "distance": "2 mm", "side": [20, 0]}))["curves"])[0].clone();
     let line = ids(&run(&mut s, "sketch.line", json!({"points": [[12, 0], [30, 0]]}))["curves"])[0].clone();
     let before = serde_json::to_value(sketch(&s)).unwrap();
     let e = s.execute("sketch.fillet", &json!({"a": line, "b": output, "radius": "2 mm"})).unwrap_err().to_string();
@@ -6162,7 +6173,7 @@ fn fillet_releases_an_offset_with_an_arc() {
     let source_arc = ids(&rounded["curves"])[0].clone();
     let sk = sketch(&s);
     let chain: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
-    let offset = run(&mut s, "sketch.offset", json!({"curves": chain, "distance": "2 mm", "side": [-5, -5]}));
+    let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": chain, "distance": "2 mm", "side": [-5, -5]}));
     let out = ids(&offset["curves"]);
     let sk = sketch(&s);
     let output_arc = out.iter().find(|id| matches!(sk.curves[sk.curve_index(id).unwrap()].kind, CurveKind::Arc { .. })).unwrap().clone();
@@ -6262,7 +6273,7 @@ fn a_leading_equals_sign_works_inside_the_expression_a_command_builds() {
     let mut s = new_sketch();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
     let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"]);
-    run(&mut s, "sketch.offset", json!({"curves": line, "distance": "=-w"}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": line, "distance": "=-w"}));
 
     // A turned angle keeps its formula and gains the turn.
     let mut s = new_sketch();
@@ -6379,7 +6390,7 @@ fn freeform_offsets_trim_folds_and_round_chain_corners_into_an_extrudable_wall()
     run(&mut s, "sketch.spline.fit_point", json!({"points": cookie, "periodic": true}));
     let source_dof = run(&mut s, "sketch.inspect", json!({}))["dof"].as_u64().unwrap();
     let (before, params) = (s.doc.to_json(), s.doc.params.len());
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": 1.26}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["s1"], "distance": 1.26}));
     let curves = ids(&out["curves"]);
     assert!(!curves.is_empty(), "{out}");
     assert!(out["param"].is_string(), "the trimmed offset is driven by its distance: {out}");
@@ -6412,7 +6423,7 @@ fn freeform_offsets_trim_folds_and_round_chain_corners_into_an_extrudable_wall()
         let sources = sketch(&s).curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
         assert_eq!(sources.len(), 5);
         // Picking every curve of the chain makes one offset, not one per curve.
-        let out = run(&mut s, "sketch.offset", json!({"curves": sources, "distance": distance}));
+        let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": sources, "distance": distance}));
         let curves = ids(&out["curves"]);
         let sk = sketch(&s);
         assert!(
@@ -6470,7 +6481,7 @@ fn freeform_chain_offsets_take_the_straight_pieces_of_the_chain_along() {
         let kinds = sk.curves.iter().map(|c| matches!(c.kind, CurveKind::Line { .. })).collect::<Vec<_>>();
         assert_eq!(kinds, [true, false, true, true], "lines and one Bézier curve");
         let line = sk.curves[0].id.clone();
-        let out = run(&mut s, "sketch.offset", json!({"curves": [line], "distance": d}));
+        let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [line], "distance": d}));
         let curves = ids(&out["curves"]);
         assert!(!curves.is_empty(), "{out}");
         assert_eq!(sketch(&s).curves.len(), 4 + curves.len());
@@ -6492,7 +6503,7 @@ fn freeform_chain_offsets_take_the_straight_pieces_of_the_chain_along() {
             && sk.curves.iter().any(|c| sk.shape(sk.curve_index(&c.id).unwrap()).is_none())
     );
     let line = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::Line { .. })).unwrap().id.clone();
-    let out = run(&mut s, "sketch.offset", json!({"curves": [line], "distance": distance}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [line], "distance": distance}));
     let curves = ids(&out["curves"]);
     assert!(!curves.is_empty(), "{out}");
     certified(&s, &curves);
@@ -6508,7 +6519,7 @@ fn sketch_inspect_names_each_curve_of_a_free_form_loop_once() {
     let drawn: std::collections::BTreeSet<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
     assert_eq!(drawn.len(), 5, "three lines and two Bézier curves: {drawn:?}");
     let line = sketch(&s).curves[0].id.clone();
-    let out = run(&mut s, "sketch.offset", json!({"curves": [line], "distance": 1, "side": [100, 100]}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [line], "distance": 1, "side": [100, 100]}));
     let made: std::collections::BTreeSet<String> = ids(&out["curves"]).into_iter().collect();
     assert!(!made.is_empty() && made.is_disjoint(&drawn), "{out}");
 
@@ -7359,14 +7370,14 @@ fn offset_corners_trim_the_overlap_and_extend_the_gap() {
     assert_eq!(profiles(&s).len(), 1, "the four arcs are one profile");
 
     // Chain off copies the one arc, source angle and all, so the corner stays open.
-    let alone = run(&mut s, "sketch.offset", json!({"curves": ["top"], "distance": -3, "chain": false}));
+    let alone = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["top"], "distance": -3, "chain": false}));
     assert_eq!(ids(&alone["curves"]).len(), 1);
     let radial = tl.normalized().unwrap() * (big + 3.0);
     let (_, _, _, _, open_end) = arc_ends(&sketch(&s), &ids(&alone["curves"])[0]);
     assert!(open_end.dist(radial) < 1e-4, "untrimmed end {open_end:?}, radial {radial:?}");
     run(&mut s, "edit.undo", json!({}));
 
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["top"], "distance": -3}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["top"], "distance": -3}));
     assert_eq!(ids(&out["curves"]).len(), 4, "{out}");
     assert_eq!(out["sides"].as_array().unwrap().len(), 1);
     let sk = sketch(&s);
@@ -7433,7 +7444,7 @@ fn offset_corners_trim_the_overlap_and_extend_the_gap() {
         run(&mut s, "sketch.line", json!({"points": [[20.0, 0.0], [20.0, 20.0]], "connect": false, "infer": false}));
         let sk = sketch(&s);
         assert_ne!(sk.resolve_point("l1.end").unwrap(), sk.resolve_point("l2.start").unwrap());
-        let out = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": distance}));
+        let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": distance}));
         assert_eq!(ids(&out["curves"]).len(), 2, "distance {distance}: {out}");
         let sk = sketch(&s);
         let (first, second) = (&sk.offsets[0].outputs[0], &sk.offsets[0].outputs[1]);
@@ -7451,7 +7462,7 @@ fn offset_corners_trim_the_overlap_and_extend_the_gap() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [20.0, 0.0]], "connect": false, "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[20.0, 0.0], [20.0, 20.0]], "connect": false, "infer": false}));
-    let alone = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": -3, "chain": false}));
+    let alone = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": -3, "chain": false}));
     assert_eq!(ids(&alone["curves"]).len(), 1);
     let (_, _, _, end) = line_ends(&sketch(&s), &ids(&alone["curves"])[0]);
     assert!(end.dist(Vec2::new(20.0, -3.0)) < 1e-6, "chain off leaves the gap, end {end:?}");
@@ -7470,7 +7481,7 @@ fn offset_corners_trim_the_overlap_and_extend_the_gap() {
     run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
     run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "vertical"}));
     run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": -3}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": -3}));
     assert_eq!(ids(&out["curves"]).len(), 2, "{out}");
     let sk = sketch(&s);
     let (_, _, _, end) = line_ends(&sk, &sk.offsets[0].outputs[0]);
@@ -7613,7 +7624,7 @@ fn trim_source_and_two_offsets_independently_in_any_order() {
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points": [[0,0],[40,40]], "construction": true, "connect": false, "infer": false, "ids": ["source"]}));
-        let out = run(&mut s, "sketch.offset", json!({"curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
+        let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
         let mut curves = vec!["source".to_string()];
         curves.extend(ids(&out["curves"]));
         assert_eq!(curves.len(), 3);
@@ -7651,11 +7662,12 @@ fn trimming_one_offset_line_keeps_its_source_sibling_and_other_offsets() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0,0],[40,40]], "connect": false, "infer": false, "ids": ["source"]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["source"]}));
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
     let outputs = ids(&out["curves"]);
     run(&mut s, "sketch.line", json!({"points": [[-20,20],[60,20]], "connect": false, "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[100,100],[120,100]], "connect": false, "infer": false, "ids": ["other"]}));
-    let unrelated = ids(&run(&mut s, "sketch.offset", json!({"curves": ["other"], "distance": 3, "chain": false}))["curves"])[0].clone();
+    let unrelated =
+        ids(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["other"], "distance": 3, "chain": false}))["curves"])[0].clone();
     let before = sketch(&s);
     let document = s.doc.to_json();
     let solidcraft_sketch::Shape::Line { a, .. } = before.shape(before.curve_index(&outputs[0]).unwrap()).unwrap() else { panic!("line") };
@@ -7683,7 +7695,7 @@ fn trim_offset_after_deleting_its_dimension_keeps_the_stored_distance() {
                 let mut s = new_sketch();
                 run(&mut s, "sketch.line", json!({"points": [[0,0],[20,0]], "connect": false, "infer": false, "ids": ["source"]}));
                 run(&mut s, "sketch.constraint.fix", json!({"entities": ["source"]}));
-                let out = run(&mut s, "sketch.offset", json!({"curves": ["source"], "distance": distance, "chain": false}));
+                let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["source"], "distance": distance, "chain": false}));
                 let output = ids(&out["curves"])[0].clone();
                 let parameter = out["param"].as_str().unwrap().to_string();
                 run(&mut s, "parameters.change", json!({"name": parameter, "expression": "4 mm"}));
@@ -7750,7 +7762,7 @@ fn trim_offset_after_deleting_its_dimension_keeps_the_stored_distance() {
 fn trim_path_cuts_source_and_two_offsets_at_their_own_crossings() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0,0],[40,40]], "construction": true, "connect": false, "infer": false, "ids": ["source"]}));
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
     let mut curves = vec!["source".to_string()];
     curves.extend(ids(&out["curves"]));
     run(&mut s, "sketch.line", json!({"points": [[-20,20],[60,20]], "connect": false, "infer": false}));
@@ -7776,10 +7788,10 @@ fn trim_path_cuts_source_and_two_offsets_at_their_own_crossings() {
 fn trim_whole_source_keeps_its_offsets_and_unrelated_associations() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0,0],[40,40]], "connect": false, "infer": false, "ids": ["source"]}));
-    let out = run(&mut s, "sketch.offset", json!({"curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
+    let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["source"], "distance": 2, "symmetric": true, "chain": false}));
     let outputs = ids(&out["curves"]);
     run(&mut s, "sketch.line", json!({"points": [[100,100],[120,100]], "connect": false, "infer": false, "ids": ["unrelated"]}));
-    let other = run(&mut s, "sketch.offset", json!({"curves": ["unrelated"], "distance": 3, "chain": false}));
+    let other = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["unrelated"], "distance": 3, "chain": false}));
     let before = sketch(&s);
     let doc_before = s.doc.to_json();
     let r = run(&mut s, "sketch.trim", json!({"curve": "source", "at": [10,10]}));
@@ -7822,7 +7834,7 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
         for trim_copy_first in [false, true] {
             let mut s = new_sketch();
             let src = ids(&run(&mut s, source["command"].as_str().unwrap(), source["params"].clone())["curves"])[0].clone();
-            let offset = run(&mut s, "sketch.offset", json!({"curves": [src], "distance": "2 mm", "side": [0, 30], "chain": false}));
+            let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [src], "distance": "2 mm", "side": [0, 30], "chain": false}));
             let copy = ids(&offset["curves"])[0].clone();
             let parameter = offset["param"].as_str().unwrap().to_string();
             assert!((radius(&s, &copy) - 12.0).abs() < 1e-7, "{source}: the copy is outside");
@@ -7863,8 +7875,8 @@ fn trim_removes_a_whole_curve_that_feeds_a_line_and_arc_offset() {
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points": [[10, 10], [0, 10], [0, -10], [10, -10]], "ids": ["l1", "l2", "l3"]}));
         run(&mut s, "sketch.arc.center_point", json!({"center": [10, 0], "start": [10, -10], "end": [10, 10]}));
-        let first = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": [30, 0]}))["curves"]);
-        run(&mut s, "sketch.offset", json!({"curves": [first[0]], "distance": 2, "side": [30, 0]}));
+        let first = ids(&run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": 2, "side": [30, 0]}))["curves"]);
+        run(&mut s, "sketch.offset", json!({"linked": true, "curves": [first[0]], "distance": 2, "side": [30, 0]}));
         assert!(sketch(&s).curve_index(curve).is_some(), "{curve}: {first:?}");
         let before = s.doc.to_json();
         let r = run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
@@ -7903,7 +7915,7 @@ fn trim_cuts_a_piece_of_an_offset_copy_made_from_several_curves() {
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["l1", "l2"]}));
         // Fixed, so the released copy has one place for each distance (free sources could turn).
         run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2"]}));
-        let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10]}));
+        let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10]}));
         let out = ids(&offset["curves"]);
         assert_eq!(out, ["l3", "l4"], "{offset}");
         let parameter = offset["param"].as_str().unwrap().to_string();
@@ -7946,7 +7958,7 @@ fn trim_cuts_a_piece_of_an_offset_copy_made_from_several_curves() {
     let rounded = run(&mut s, "sketch.fillet", json!({"point": "l2.end", "radius": "5 mm"}));
     let source_arc = ids(&rounded["curves"])[0].clone();
     let chain: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
-    let offset = run(&mut s, "sketch.offset", json!({"curves": chain, "distance": "2 mm", "side": [-5, -5]}));
+    let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": chain, "distance": "2 mm", "side": [-5, -5]}));
     let out = ids(&offset["curves"]);
     let parameter = offset["param"].as_str().unwrap().to_string();
     let sk = sketch(&s);
@@ -7978,7 +7990,7 @@ fn trim_offset_circle_and_source_releases_association_and_cuts() {
     let mut s = new_sketch();
     let circle = run(&mut s, "sketch.circle.two_point", json!({"p0": [0, 0], "p1": [20, 0]}));
     let c = ids(&circle["curves"])[0].clone();
-    let offset = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": "2 mm"}));
+    let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [c], "distance": "2 mm"}));
     let copy = ids(&offset["curves"])[0].clone();
     run(&mut s, "sketch.line", json!({"points": [[-10, 5], [30, 5]], "connect": false, "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[-10, -5], [30, -5]], "connect": false, "infer": false}));
@@ -7994,7 +8006,7 @@ fn trim_topology_offset_copy_and_source_releases_association_and_cuts() {
     let mut s = new_sketch();
     let rect = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [10, 10]}));
     let rect_curves = ids(&rect["curves"]);
-    let offset = run(&mut s, "sketch.offset", json!({"curves": rect_curves, "distance": "2 mm"}));
+    let offset = run(&mut s, "sketch.offset", json!({"linked": true, "curves": rect_curves, "distance": "2 mm"}));
     let copy = ids(&offset["curves"])[0].clone();
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "connect": false, "infer": false}));
     let r = s.execute("sketch.trim", &json!({"curve": copy, "at": [12, 5]}));
@@ -8008,7 +8020,7 @@ fn trim_topology_offset_copy_and_source_releases_association_and_cuts() {
     let rect = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [10, 10]}));
     let rect_curves = ids(&rect["curves"]);
     let src = rect_curves[0].clone();
-    run(&mut s, "sketch.offset", json!({"curves": rect_curves, "distance": "2 mm"}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": rect_curves, "distance": "2 mm"}));
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "connect": false, "infer": false}));
     let r = s.execute("sketch.trim", &json!({"curve": src, "at": [10, 5]}));
     assert!(r.is_ok(), "trimming offset source succeeds: {r:?}");
@@ -8046,7 +8058,7 @@ fn trim_keeps_offset_distances_driving_after_trims_drag_and_reopen() {
     ] {
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points":[[0,0],[40,40]],"construction":true,"connect":false,"infer":false,"ids":["source"]}));
-        let out = run(&mut s, "sketch.offset", json!({"curves":["source"],"distance":2,"symmetric":true,"chain":false}));
+        let out = run(&mut s, "sketch.offset", json!({"linked": true, "curves":["source"],"distance":2,"symmetric":true,"chain":false}));
         let parameter = out["param"].as_str().unwrap().to_string();
         let cutter =
             run(&mut s, "sketch.line", json!({"points":[[-20,20],[60,20]],"connect":false,"infer":false}))["curves"][0].as_str().unwrap().to_string();
@@ -8298,7 +8310,7 @@ fn a_chain_offset_with_a_spline_follows_its_distance_parameter() {
     run(&mut s, "parameters.add", json!({"name": "wall", "expression": "1 mm"}));
     let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[-20, 0], [-10, 15], [10, 15], [20, 0]]}))["curves"])[0].clone();
     let line = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 0], [-20, 0]]}))["curves"])[0].clone();
-    let r = run(&mut s, "sketch.offset", json!({"curves": [sp], "distance": "wall", "side": [0, 5], "param": "w_in"}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [sp], "distance": "wall", "side": [0, 5], "param": "w_in"}));
     // The offset gets the dimension its distance names.
     assert_eq!(r["param"], "w_in", "{r}");
     let curves = ids(&r["curves"]);
@@ -8316,7 +8328,7 @@ fn a_chain_offset_with_a_spline_follows_its_distance_parameter() {
         .iter()
         .map(|p| ids(&run(&mut s, "sketch.line", json!({"points": p}))["curves"])[0].clone())
         .collect();
-    let r = run(&mut s, "sketch.offset", json!({"curves": lines, "distance": "wall", "side": [10, 5]}));
+    let r = run(&mut s, "sketch.offset", json!({"linked": true, "curves": lines, "distance": "wall", "side": [10, 5]}));
     assert!(r["param"].is_string(), "{r}");
 }
 
@@ -8691,7 +8703,7 @@ fn offset_dimension_edited_negative_flips_side_and_keeps_sketch() {
     let mut s = new_sketch();
     let r = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 15]}));
     let l = ids(&r["curves"]);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 2, "side": [0, -25]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 2, "side": [0, -25]}));
     let out = ids(&o["curves"]);
     let param = o["param"].as_str().unwrap().to_string();
     let curve_count = sketch(&s).curves.len();
@@ -8723,7 +8735,7 @@ fn offset_dimension_edited_negative_flips_side_and_keeps_sketch() {
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let r = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 15]}));
     let l = ids(&r["curves"]);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 2, "side": [0, -25]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 2, "side": [0, -25]}));
     let out = ids(&o["curves"]);
     let param = o["param"].as_str().unwrap().to_string();
     let curve_count = sketch(&s).curves.len();
@@ -8747,7 +8759,7 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     run(&mut s, "parameters.add", json!({"name": "off", "expression": "2 mm"}));
     let r = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 15]}));
     let l = ids(&r["curves"]);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": "off", "side": [0, -25]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": "off", "side": [0, -25]}));
     let out = ids(&o["curves"]);
     assert!(box_is(&sketch(&s), &out, [-22.0, -17.0], [22.0, 17.0]));
     let r_neg = run(&mut s, "parameters.change", json!({"name": "off", "expression": "-2 mm"}));
@@ -8777,7 +8789,7 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     let mut s = new_sketch();
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     let l = ids(&r["curves"]);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 2, "symmetric": true}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 2, "symmetric": true}));
     let (a, b) = (side_curves(&o, 0), side_curves(&o, 1));
     let param = o["param"].as_str().unwrap().to_string();
     let a_was_inner = box_is(&sketch(&s), &a, [2.0, 2.0], [38.0, 28.0]);
@@ -8796,7 +8808,7 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     let mut s = new_sketch();
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     let l = ids(&r["curves"]);
-    let o = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 2, "side": [20, -10], "instances": 3}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [l[0]], "distance": 2, "side": [20, -10], "instances": 3}));
     let param = o["param"].as_str().unwrap().to_string();
     offset_rings(&sketch(&s), &o, &[2.0, 4.0, 6.0]);
     let changed = run(&mut s, "parameters.change", json!({"name": param, "expression": "-2"}));
@@ -8813,7 +8825,7 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     let mut s = new_sketch();
     let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
     let dim_r = run(&mut s, "sketch.dimension", json!({"entities": [circle], "type": "radius", "value": 10}))["param"].as_str().unwrap().to_string();
-    let o = run(&mut s, "sketch.offset", json!({"curves": [circle], "distance": 2, "side": [0, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"linked": true, "curves": [circle], "distance": 2, "side": [0, 0]}));
     let dim_off = o["param"].as_str().unwrap().to_string();
     let before = s.doc.to_json();
     let e_combined = s.execute("parameters.change", &json!({"changes": {dim_r.clone(): "3 mm", dim_off: "5 mm"}})).unwrap_err().to_string();
@@ -10168,7 +10180,7 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     drawn(&[], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": "1 - w"}));
     drawn(&square, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 - w"}));
     // The offset went 4.08 mm outward; it is 20.32 mm inward.
-    let s = drawn(&square, "sketch.offset", json!({"curves": ["l1"], "distance": "1 - w", "chain": true}));
+    let s = drawn(&square, "sketch.offset", json!({"linked": true, "curves": ["l1"], "distance": "1 - w", "chain": true}));
     let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
     let state = s.model.state();
     let points = &state.sketch(id).expect("evaluated").sketch.points;
@@ -10177,4 +10189,115 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         "{:?}",
         points.iter().map(|p| p.pos).collect::<Vec<_>>()
     );
+}
+
+/// Where each named curve's ends are.
+fn curve_ends(s: &Session, curves: &[String]) -> Vec<(Vec2, Vec2)> {
+    let sk = sketch(s);
+    curves
+        .iter()
+        .map(|id| {
+            let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+            (sk.point(a).unwrap(), sk.point(b).unwrap())
+        })
+        .collect()
+}
+
+fn same_ends(a: &[(Vec2, Vec2)], b: &[(Vec2, Vec2)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0.dist(y.0) < 1e-6 && x.1.dist(y.1) < 1e-6)
+}
+
+/// Offsets are plain geometry (owner, 2026-12-13): moving the source leaves the offset where it
+/// is, and moving the offset leaves the source.
+#[test]
+fn an_offset_and_its_source_move_on_their_own() {
+    // A lone line, and a rectangle (a closed chain whose corners the offset meets), away from
+    // the origin, whose point is fixed.
+    for rectangle in [false, true] {
+        let mut s = new_sketch();
+        let sources = if rectangle {
+            ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [25, 15]}))["curves"])
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[5, 5], [25, 5]], "ids": ["base"], "connect": false, "infer": false}));
+            vec!["base".to_string()]
+        };
+        let params = s.doc.params.len();
+        let out = run(&mut s, "sketch.offset", json!({"curves": [sources[0]], "distance": 2, "side": [15, 10]}));
+        assert_eq!(s.doc.params.len(), params, "no distance parameter");
+        let offset = ids(&out["curves"]);
+        assert!(!offset.is_empty());
+        assert!(out["association"].is_null() && out["param"].is_null(), "{out}");
+        let sk = sketch(&s);
+        assert!(!sk.has_offset_links(), "no association follows the sources");
+        assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. })), "no offset dimension");
+        assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. })), "no Parallel ties them");
+
+        // Drag the source: the offset stays.
+        let (source_before, offset_before) = (curve_ends(&s, &sources), curve_ends(&s, &offset));
+        let corner = source_before[0].0;
+        run(
+            &mut s,
+            "sketch.drag",
+            json!({"entity": format!("{}.start", sources[0]), "from": [corner.x, corner.y], "to": [corner.x - 3.0, corner.y - 4.0]}),
+        );
+        assert!(!same_ends(&curve_ends(&s, &sources), &source_before), "the source moved");
+        assert!(same_ends(&curve_ends(&s, &offset), &offset_before), "the offset stayed where it was");
+
+        // Drag the offset: the source stays.
+        let (source_before, offset_before) = (curve_ends(&s, &sources), curve_ends(&s, &offset));
+        let end = offset_before[0].1;
+        run(&mut s, "sketch.drag", json!({"entity": format!("{}.end", offset[0]), "from": [end.x, end.y], "to": [end.x + 5.0, end.y + 6.0]}));
+        assert!(curve_ends(&s, &offset)[0].1.dist(Vec2::new(end.x + 5.0, end.y + 6.0)) < 1e-6, "the offset moved");
+        assert!(same_ends(&curve_ends(&s, &sources), &source_before), "the source stayed where it was");
+    }
+}
+
+/// A design saved while offsets followed their sources opens with its curves where they were,
+/// and its next edit unlinks them there: then the source moves without the offset.
+#[test]
+fn a_saved_linked_offset_is_released_by_the_next_edit_where_it_is() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[5, 0], [20, 0]], "ids": ["base"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [20, 5]], "ids": ["copy"], "connect": false, "infer": false}));
+    // The record an older Offset saved: `copy` follows `base` 5 to its left, its ends held.
+    let id = s.active_sketch.unwrap();
+    let mut doc = (*s.doc).clone();
+    let sk = doc.sketch_mut(id).unwrap();
+    sk.offsets.push(solidcraft_sketch::OffsetChain {
+        sources: vec![("base".into(), true)],
+        outputs: vec!["copy".into()],
+        distance: 5.0,
+        closed: false,
+        topology: None,
+        linked: false,
+    });
+    let (a, b) = sk.curves[sk.curve_index("copy").unwrap()].kind.ends().unwrap();
+    for point in [a, b] {
+        if let Some(p) = sk.points.get_mut(point) {
+            p.fixed = true;
+        }
+    }
+    s.set_doc(doc);
+    let copy = vec!["copy".to_string()];
+    let before = vec![(Vec2::new(5.0, 5.0), Vec2::new(20.0, 5.0))];
+    // Its offset still rebuilds the copy where it already is, so nothing moves before an edit.
+    let mut opened = s.doc.sketch(id).unwrap().clone();
+    opened.refresh_offsets().unwrap();
+    let (a, b) = opened.curves[opened.curve_index("copy").unwrap()].kind.ends().unwrap();
+    assert!(same_ends(&[(opened.point(a).unwrap(), opened.point(b).unwrap())], &before), "opening moves nothing");
+
+    run(&mut s, "sketch.drag", json!({"entity": "base.end", "from": [20, 0], "to": [20, -7]}));
+    let sk = sketch(&s);
+    assert!(!sk.has_offset_links(), "the edit released the offset");
+    assert!(sk.point(sk.resolve_point("base.end").unwrap()).unwrap().dist(Vec2::new(20.0, -7.0)) < 1e-6, "the source moved");
+    assert!(same_ends(&curve_ends(&s, &copy), &before), "the offset stayed where it was");
+    assert!(
+        sk.curves[sk.curve_index("copy").unwrap()].kind.ends().is_some_and(|(a, b)| !sk.points[a].fixed && !sk.points[b].fixed),
+        "its ends are free"
+    );
+
+    // And the old offset now moves alone.
+    run(&mut s, "sketch.drag", json!({"entity": "copy.start", "from": [5, 5], "to": [-2, 8]}));
+    assert!(sketch(&s).point(sketch(&s).resolve_point("copy.start").unwrap()).unwrap().dist(Vec2::new(-2.0, 8.0)) < 1e-6);
+    assert!(sketch(&s).point(sketch(&s).resolve_point("base.end").unwrap()).unwrap().dist(Vec2::new(20.0, -7.0)) < 1e-6);
 }

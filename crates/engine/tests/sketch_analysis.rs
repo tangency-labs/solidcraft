@@ -152,7 +152,7 @@ fn document_analysis_levels_survive_parameter_application_and_offset_retries() {
         } else {
             s.doc.sketch(id).unwrap().curves[0].id.clone()
         };
-        s.execute("sketch.offset", &json!({"curves": [curve], "distance": -1, "chain": false})).unwrap();
+        s.execute("sketch.offset", &json!({"linked": true, "curves": [curve], "distance": -1, "chain": false})).unwrap();
         let sk = s.doc.sketch(id).unwrap();
         assert!(if freeform { !sk.freeform_offsets.is_empty() } else { !sk.offsets.is_empty() });
         compare_document_levels(&s.doc, id, true);

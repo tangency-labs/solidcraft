@@ -4319,6 +4319,7 @@ fn a_saved_offset_of_a_shelled_major_arc_reopens_with_its_sources() {
                     distance: 0.8,
                     closed: true,
                     topology: None,
+                    linked: false,
                 });
                 outputs
             };
@@ -6538,7 +6539,7 @@ fn multi_loop_projected_face_follows_large_batch_parameter_jump() {
         })
         .collect();
     assert_eq!(outer_ids.len(), 4);
-    run(&mut s, "sketch.offset", json!({"curves": outer_ids, "distance": 2.0, "side": [20, 0]}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": outer_ids, "distance": 2.0, "side": [20, 0]}));
     run(&mut s, "sketch.finish", json!({}));
 
     let ext2 = run(

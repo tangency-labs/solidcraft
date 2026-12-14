@@ -2,7 +2,7 @@
  {"note": "#2424: lines close the gap between an open spline and its associated offset. A click near the offset's end snaps to it; the line gets its own point there, coincident with the offset's end, and follows it when the source spline moves."},
  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
  {"call": "engine.execute", "params": {"command": "sketch.spline.fit_point", "params": {"points": [[5,-5],[15,0],[25,-5],[35,0]], "ids": ["s1"]}}},
- {"call": "engine.execute", "params": {"command": "sketch.offset", "params": {"curves": ["s1"], "distance": "2 mm", "chain": true}}},
+ {"call": "engine.execute", "params": {"command": "sketch.offset", "params": {"curves": ["s1"], "distance": "2 mm", "chain": true, "linked": true}}},
  {"call": "ui.view", "params": {"view": "top"}},
  {"call": "ui.view", "params": {"view": "fit"}},
  {"start": "sketch.line"},

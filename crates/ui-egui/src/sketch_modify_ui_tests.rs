@@ -958,8 +958,7 @@ fn offset_takes_two_separate_rectangles_and_a_circle_into_one_offset() {
     assert_eq!(curve_ids(&h).len(), own + 9, "both rectangles and the circle have a copy");
     let state = h.app.session.model.state();
     let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
-    let chains: Vec<(usize, bool)> = sketch.offsets.iter().map(|o| (o.sources.len(), o.closed)).collect();
-    assert_eq!(chains, [(4, true), (4, true), (1, true)], "each shape is one closed chain");
+    assert!(sketch.offsets.is_empty(), "the copies are plain geometry, not linked to their shapes");
 }
 
 /// Exercise the real viewport picker on closed curved boundaries, both before opening
@@ -978,6 +977,7 @@ fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
                 ("sketch.circle.center", json!({"center": [-30, 0], "radius": 5}), [-35, 0], 1)
             };
             h.app.run(command, params).unwrap();
+            let own = curve_ids(&h).len();
             h.call("ui.view", json!({"view": "top"}));
             h.call("ui.camera", json!({"target": [-40, 0, 0], "distance": 150}));
             h.settle();
@@ -1000,9 +1000,8 @@ fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
             assert!(h.app.dialog.is_none(), "slot={slot}, preselect={preselect}: {:?}", h.app.status);
             let state = h.app.session.model.state();
             let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
-            assert_eq!(sk.offsets.len(), 1);
-            assert_eq!(sk.offsets[0].sources.len(), count, "Chain includes the whole closed boundary");
-            assert!(sk.offsets[0].closed);
+            assert!(sk.offsets.is_empty(), "plain geometry");
+            assert_eq!(curve_ids(&h).len(), own + count, "Chain includes the whole closed boundary");
         }
     }
 }

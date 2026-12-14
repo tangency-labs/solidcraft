@@ -307,7 +307,7 @@ fn a_pick_with_an_offset_output_is_saved_span_by_span_as_before() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 8], [0, 10], [5, 8], [10, 0]]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
-    run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": [0, 0], "chain": false}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["s1"], "distance": 1, "side": [0, 0], "chain": false}));
     run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 15]], "ids": ["west"]}));
     run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 15]], "ids": ["east"]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -328,7 +328,7 @@ fn a_pick_with_an_analytic_offset_output_is_saved_span_by_span_as_before() {
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
     run(&mut s, "sketch.line", json!({"points": [[-12, 5], [12, 5]], "ids": ["base"]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["base"]}));
-    run(&mut s, "sketch.offset", json!({"curves": ["base"], "distance": 1, "side": [0, 7], "chain": false}));
+    run(&mut s, "sketch.offset", json!({"linked": true, "curves": ["base"], "distance": 1, "side": [0, 7], "chain": false}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Arch", "profiles": [{"point": [0, 5.5]}], "distance": 2}));
     let saved = saved_loop(&s);
