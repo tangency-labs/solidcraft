@@ -5298,6 +5298,39 @@ fn a_saved_traced_whole_body_profile_rebuilds_with_the_exact_projection() {
     assert_rebuilt(&reopened);
 }
 
+/// #29588: a refreshed projection can have points the saved sketch has never had.
+#[test]
+fn copy_takes_the_points_and_curves_of_the_rebuilt_projection() {
+    let (saved, sketch, _) = saved_traced_cylinder_projection();
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    let state = s.model.state();
+    let shown = &state.sketch(sketch).unwrap().sketch;
+    let stored = s.doc.sketch(sketch).unwrap();
+    let i = shown.points.iter().position(|p| p.link.is_some() && stored.resolve_point(&p.id).is_none()).unwrap();
+    let point = &shown.points[i].id;
+    // Pick a separate curve so the point has to be copied in its own right.
+    let curve = shown.curves.iter().find(|c| !c.kind.point_ids().contains(&i)).unwrap();
+    let before = s.doc.to_json();
+    let copied = run(&mut s, "sketch.copy", json!({"entities": [point, curve.id]}));
+    assert_eq!(copied["points"], 1);
+    assert_eq!(copied["curves"], 1);
+    assert_eq!(s.doc.to_json(), before);
+    let error = s.execute("sketch.copy", &json!({"entities": [point, "p999999"]})).unwrap_err();
+    assert!(error.to_string().contains("unknown sketch entity `p999999`"), "{error}");
+
+    // A refused selection leaves the previous copy intact. Paste into another sketch at the
+    // original coordinates, with the projected geometry now independent of the source.
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let pasted = run(&mut s, "sketch.paste", json!({}));
+    let result = s.doc.sketch(target).unwrap();
+    let j = result.resolve_point(pasted["points"][0].as_str().unwrap()).unwrap();
+    assert_eq!(result.point(j), shown.point(i));
+    assert_eq!(result.curves.len(), 1);
+    assert!(result.links.is_empty());
+}
+
 #[test]
 fn a_saved_projection_profile_that_is_split_is_not_guessed() {
     let (saved, sketch, _) = saved_traced_cylinder_projection();

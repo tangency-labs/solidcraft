@@ -3862,6 +3862,10 @@ pub struct FeatureResult {
     /// A live preview's build, not checked yet ([`UncheckedBuild`]).
     #[serde(skip)]
     unchecked: Option<Arc<UncheckedBuild>>,
+    /// A fast-preview refusal that was not retried certified (`Model::set_preview`): a later
+    /// certified preview or OK run may still build the feature (#29568).
+    #[serde(skip)]
+    pub unretried: bool,
 }
 
 impl FeatureResult {
@@ -4040,10 +4044,11 @@ pub struct Model {
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
-    /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
-    /// geometry" off is not run again certified, and that refusal is not cached unless the
-    /// certified run would not change it (`proofs_cannot_change`).
-    preview: bool,
+    /// A live preview's rigor mode ([`Model::set_preview`], [`Model::set_preview_certified`]):
+    /// `FastOnly` stops on a fast-run refusal without retrying certified (holding it out of the
+    /// cache unless `proofs_cannot_change` settles it); `CertifiedDirect` skips the already-failed
+    /// fast pass and runs certified directly (#29568).
+    preview: PreviewRigor,
     /// Under `Validation::Off`, record each feature's steps for a later check
     /// ([`Model::set_records_unchecked`]).
     records_unchecked: bool,
@@ -9741,6 +9746,19 @@ fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
     }
 }
 
+/// How a live preview runs features when "Certify geometry" is off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PreviewRigor {
+    /// Normal evaluation: a fast-run refusal retries certified unless `proofs_cannot_change`.
+    #[default]
+    Off,
+    /// Live preview's fast pass (T-4536): does not retry certified on refusal.
+    FastOnly,
+    /// Live preview's certified pass after a `FastOnly` unretried refusal (#29568): runs
+    /// straight at `Rigor::Certified` without repeating the failed fast pass.
+    CertifiedDirect,
+}
+
 impl Model {
     pub fn new() -> Self {
         Model::default()
@@ -9766,7 +9784,20 @@ impl Model {
     /// that refusal is the feature's result, cached as any other. A result that builds is the
     /// same either way, and is cached as before.
     pub fn set_preview(&mut self, on: bool) {
-        self.preview = on;
+        self.preview = if on { PreviewRigor::FastOnly } else { PreviewRigor::Off };
+    }
+
+    /// Evaluate a live preview directly at `Rigor::Certified` when "Certify geometry" is off,
+    /// skipping the fast pass that already failed with an unretried refusal (#29568). The design's
+    /// cache context stays that of "Certify geometry" off, so OK still accepts its recorded
+    /// unchecked build ([`Model::set_records_unchecked`]).
+    pub fn set_preview_certified(&mut self, on: bool) {
+        self.preview = if on { PreviewRigor::CertifiedDirect } else { PreviewRigor::Off };
+    }
+
+    /// Whether this model is configured for a live preview's certified pass (#29568).
+    pub fn is_preview_certified(&self) -> bool {
+        self.preview == PreviewRigor::CertifiedDirect
     }
 
     /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
@@ -10877,7 +10908,9 @@ impl Model {
                     poses.insert(f.id, pose);
                 }
                 let posed = pose.is_none_or(|pose| self.poses.get(&f.id) == Some(&pose));
-                let current = |old: &&FeatureResult| old.id == f.id && old.fingerprint == fp && !old.stale && posed;
+                let current = |old: &&FeatureResult| {
+                    old.id == f.id && old.fingerprint == fp && !old.stale && posed && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
                 let unkept = reuse && self.results.get(i).filter(current).is_some_and(|old| old.unkept);
@@ -10949,6 +10982,7 @@ impl Model {
                         unkept_error: false,
                         state: state.clone(),
                         unchecked: None,
+                        unretried: false,
                     });
                     continue;
                 }
@@ -10988,6 +11022,7 @@ impl Model {
                         unkept_error: false,
                         state: state.clone(),
                         unchecked: None,
+                        unretried: false,
                     });
                     continue;
                 }
@@ -11118,6 +11153,7 @@ impl Model {
                         unkept_error: false,
                         state: state.clone(),
                         unchecked: c.unchecked,
+                        unretried: false,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_cache, &state);
@@ -11243,6 +11279,7 @@ impl Model {
                             unkept_error: false,
                             state: state.clone(),
                             unchecked: None,
+                            unretried: false,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
                             s.advance(&mut resolved_joints, vals, f, before_taken, &state);
@@ -11401,10 +11438,16 @@ impl Model {
                         let first = feature_rigor(doc, f);
                         // The notes it starts with: the state it starts from is made again only
                         // for a retry, not copied ahead of every feature.
-                        // A preview shows the fast run's refusal ([`Model::set_preview`]).
-                        let retry = (first == kernel::rigor::Rigor::Fast && !self.preview).then(|| warning.clone());
-                        unretried = first == kernel::rigor::Rigor::Fast && self.preview;
-                        let mut at = first;
+                        // A fast preview shows the fast run's refusal ([`Model::set_preview`]);
+                        // a certified preview skips the failed fast pass ([`Model::set_preview_certified`]).
+                        let (retry, start_at) = match (first, self.preview) {
+                            (kernel::rigor::Rigor::Fast, PreviewRigor::Off) => (Some(warning.clone()), first),
+                            (kernel::rigor::Rigor::Fast, PreviewRigor::FastOnly) => (None, first),
+                            (kernel::rigor::Rigor::Fast, PreviewRigor::CertifiedDirect) => (None, kernel::rigor::Rigor::Certified),
+                            (rigor, _) => (None, rigor),
+                        };
+                        unretried = first == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::FastOnly;
+                        let mut at = start_at;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
@@ -11749,6 +11792,7 @@ impl Model {
                     reuse = true;
                 }
                 component_keys.insert(f.id, key.reached);
+                let unretried = unretried && error.is_some();
                 out.push(FeatureResult {
                     id: f.id,
                     name: f.name.clone(),
@@ -11768,6 +11812,7 @@ impl Model {
                     unkept_error: false,
                     state: state.clone(),
                     unchecked,
+                    unretried,
                 });
             }
             // Every check still running ends before the results stand, unless they are left to end
