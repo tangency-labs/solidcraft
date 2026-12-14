@@ -3980,6 +3980,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Stitch { form_seam: None, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved stitches in a design with placed bodies, which sewed a body of another, moved
+        // component where it is modelled rather than where it is shown, rebuild once.
+        "stitch-shown-frame".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
@@ -8673,6 +8678,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     Some(path) => reads.paths.push(path.clone()),
                     None => reads.placed_body(st, tool),
                 }
+            }
+        }
+        // A Stitch sews each body where it is shown from its first body's frame.
+        FeatureKind::Stitch { bodies, form_seam: None, .. } => {
+            frame = bodies.first().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+            for body in bodies {
+                reads.placed_body(st, body);
             }
         }
         // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
@@ -28088,10 +28100,16 @@ fn replay_planned(
             let tol = val(vals, tolerance, Kind::Length)?;
             let Some((first, others)) = bodies.split_first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
             let before = inputs.before(sources, src)?;
+            // Each body is copied from where the Stitch sewed it: placed from the first body.
+            let kept = before.body(first).ok_or_else(|| DocError::Unknown(format!("body `{first}`, sewn by {}", src.name)))?;
+            let baked = (kept.transferred || kept.component != src.component) && doc.model_body_offset(kept).is_some();
             let sewn_in: Vec<ModelBody> = others
                 .iter()
                 .map(|n| {
                     let mut b = before.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`, sewn by {}", src.name)))?;
+                    if let Some(m) = surface::shown_from(doc, kept, &b, baked)? {
+                        b.body = kernel::transform_matrix(&b.body, m)?;
+                    }
                     // Each copy's faces are named after the body's, with the instance.
                     b.made = crate::lineage::Made::Before;
                     Ok(b)
