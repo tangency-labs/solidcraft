@@ -518,6 +518,28 @@ fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
         .collect())
 }
 
+/// Not upstream (#20432): whether the leader is at least `continuity` times continuously
+/// differentiable at every knot strictly inside the `s` the box `[ua, ub] x [va, vb]` of the
+/// definition's `(u, v)` sweeps ([`knot_cuts`]); `false` for a box past its knots. The
+/// definition's station plane turns with the leader's tangent, so the definition is one order
+/// less smooth in `s` than its leader there.
+///
+/// # Errors
+///
+/// Those of the box's `(s, t)`.
+pub(crate) fn leader_continuous_over(
+    d: &GnDefFace<'_>,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    continuity: usize,
+) -> Result<bool> {
+    let (s, _) = box_st(d, ua, ub, va, vb)?;
+    let l = &d.leader;
+    Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, continuity).is_ok())
+}
+
 /// `sm_DefinitionPartialsNaive`: the definition's partials over the box
 /// `[ua, ub] x [va, vb]` of its `(u, v)`, to total order `lk`, enclosed: `P[a][b]` holds
 /// `d^(a+b) S / du^a dv^b` at every point of the box (at a station inside it, where the

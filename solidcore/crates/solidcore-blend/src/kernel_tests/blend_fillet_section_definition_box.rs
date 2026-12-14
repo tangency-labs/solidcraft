@@ -547,6 +547,89 @@ fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
     assert_eq!(held, 12);
 }
 
+/// tangency-labs/solidcraft#20432: the gap check of a shell's loops bounds a curve against the
+/// offset of a chamfer, which evaluates by its definition. Before, `NetSurface::of_exact` refused
+/// such an offset (the blend's net is only within a bound of the definition's positions, which
+/// says nothing of its normals), so a bridge lying on it had no bound and the shell was refused
+/// ("a gap in its offset's loops cannot be bridged"). The curve here interpolates 33 points of
+/// the offset by 0.5 of `wr698`'s chamfer along a line of its middle `v`: its bound within
+/// `1e-3` is proved from the definition. The same points on the offset by `0.5 + 2e-3`, a
+/// parallel sheet `2e-3` away, are not within `1e-3`, so the bound tells the two apart.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_curve_on_a_chamfers_offset_is_bounded_from_its_definition() {
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{Point2, Point3};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    use crate::nurbs::knots::Side;
+    use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+    use crate::surface::offset_surface::OffsetSurface;
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| d.order() == 0 && (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the chamfer, a chord on the pipe and the plate")
+        .clone();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: true,
+    };
+    let tol = 1.0e-3;
+    let bound_on = |d: f64| {
+        let offset: Surface = OffsetSurface::new(&k, d, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        let ts: Vec<f64> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+        let points: Vec<Point3> = ts
+            .iter()
+            .map(|t| {
+                let u = u0 + (0.40 + 0.05 * t) * (u1 - u0);
+                let v = 0.5 * (v0 + v1);
+                let p = offset.evaluate(&k, Point2::new(u, v), 0, 0, flags).unwrap()[0][0];
+                Point3::new(p.x, p.y, p.z)
+            })
+            .collect();
+        let curve = BSplineCurve::interpolate_points(
+            &points,
+            Some(&ts),
+            3,
+            None,
+            None,
+            false,
+            ParamMethod::ChordLength,
+        )
+        .unwrap();
+        let on: Surface = OffsetSurface::new(&k, 0.5, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        curve_surface_gap_bound_within(&k, &on, &domain, &curve, [0.0, 1.0], 0.0, [tol, tol], true)
+            .unwrap()
+    };
+    let on = bound_on(0.5);
+    assert!(
+        on.is_some_and(|g| g <= tol),
+        "a curve on the chamfer's offset is bounded within {tol}: {on:?}"
+    );
+    let apart = bound_on(0.5 + 2.0 * tol);
+    assert!(
+        !apart.is_some_and(|g| g <= tol),
+        "a curve 2 tol off the offset is not within {tol}: {apart:?}"
+    );
+}
+
 /// tangency-labs/solidcraft#31252 review: a chamfer held to one setback in the local wedge at
 /// every station has offsets that follow the faces' normals, so the chord's enclosure, built on
 /// the definition's fixed offsets, does not hold it. `wr698`'s chamfer is enclosed as a chord;
