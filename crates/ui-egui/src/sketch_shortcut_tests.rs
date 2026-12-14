@@ -302,7 +302,8 @@ fn brush_3d_escape_respects_the_finish_sketch_preference() {
 }
 
 /// #1804: Escape puts down the sketch tool. Another Escape, on its own, does not leave the
-/// sketch; only a quick second press does (and finishes it, keeping it).
+/// sketch. By default a quick second press stays too; with "Double Esc finishes the sketch" on,
+/// it finishes the sketch, keeping it.
 #[test]
 fn a_second_escape_stays_in_the_sketch() {
     // Presses further apart than the double-press window.
@@ -329,7 +330,13 @@ fn a_second_escape_stays_in_the_sketch() {
     press(&mut h, "Escape");
     assert_eq!(h.app.session.active_sketch, sketch, "Escape after clearing the selection stays in the sketch");
     press(&mut h, "Escape");
-    assert!(h.app.session.active_sketch.is_none(), "a quick second Escape finishes the sketch");
+    assert_eq!(h.app.session.active_sketch, sketch, "by default a quick second Escape stays in the sketch too");
+    // With the preference on, a quick double press finishes the sketch.
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    pause(&mut h);
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(h.app.session.active_sketch.is_none(), "on: a quick second Escape finishes the sketch");
     assert_eq!(h.app.session.doc.features.len(), 1, "and keeps it");
 }
 
