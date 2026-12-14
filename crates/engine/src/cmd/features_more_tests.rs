@@ -4331,6 +4331,7 @@ fn knife_edge_part() -> Session {
     s
 }
 
+#[cfg(feature = "solidcore")]
 /// The volume of the session's bodies through the display plan (the measure's mesh cuts across
 /// the concave arc). It holds to about 1e-3 of what a blend removes here; the bounds below are
 /// about twice what each test reads.
@@ -4367,6 +4368,7 @@ fn round_along(length: impl Fn(f64) -> f64) -> f64 {
         / 3.0
 }
 
+#[cfg(feature = "solidcore")]
 /// Its edges are stored the other way round from their curves, which once chained the arc
 /// with the front edge across their corner. Rounding the arc at the bottom and the top removes
 /// the round's section along it, cut off at the tip by the back face's plane: ρ asin(21 / ρ).
@@ -4382,6 +4384,7 @@ fn fillet_an_arc_that_runs_into_a_knife_edge_tip() {
     assert!(rel(before - after, 2.0 * removed) < 2e-3, "removed {} vs {}", before - after, 2.0 * removed);
 }
 
+#[cfg(feature = "solidcore")]
 /// The part's front corner (the front face into the arc) rounded with 2 first, then the bottom
 /// run (front edge, the corner round's arc, the arc) with 2 as well: a round on a round of the
 /// same radius. Along the front edge a straight round; at the corner the ball turns about one
@@ -4404,6 +4407,7 @@ fn fillet_a_run_over_a_corner_rounded_with_the_same_radius() {
     assert!(rel(before - after, removed) < 1e-3, "removed {} vs {removed}", before - after);
 }
 
+#[cfg(feature = "solidcore")]
 /// Straight edges of the part ending at its arc wall: the long front edge at the top (the wall
 /// cuts the round off at x = 62.17 − √(21² − d²), d from the front face) and the back edge at
 /// the top, which runs into the knife-edge tip (x = 62.17 − √(21² − (21 − d)²), d from the back
@@ -4424,6 +4428,7 @@ fn fillet_straight_edges_that_end_at_the_arc_wall() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Rounds of the edges at the arc's top front corner, two or all three together (r 2): they meet
 /// in creases (with all three, a piece of sphere fills the corner). Each set takes off its rounds
 /// alone, less what each alone takes in a box about the corner, plus what they take there
@@ -4452,6 +4457,7 @@ fn fillet_edges_meeting_at_the_front_corner_of_the_arc() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// The long top front edge rounded, then the small front-left upright as a fillet of its own
 /// (as in the app). The upright's tangent chain (the Fillet default, since 84bd2daad) runs on
 /// through the first round's end, the quarter circle on the left face, to the top-left edge, so
@@ -4471,6 +4477,7 @@ fn fillet_the_long_edge_then_the_small_left_edge() {
     assert!(rel(one_by_one, together) < 2e-4, "one by one {one_by_one} vs together {together}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The long top front edge and the front-left vertical edge rounded together (r 2): the long
 /// round ends at the arc wall, the two meet at the top-left corner (the top-left edge sharp).
 /// Each removes its own round (the long one cut off by the wall), less what both would take at
@@ -6430,6 +6437,7 @@ fn slotted_ball() -> Session {
     s
 }
 
+#[cfg(feature = "solidcore")]
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
     use solidcraft_kernel::api::eval::CurveEval as _;
@@ -6443,6 +6451,7 @@ fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usiz
     i
 }
 
+#[cfg(feature = "solidcore")]
 /// The reporter's two picks on the slotted ball: one half of the seam-split x = +5 arc and the
 /// middle of the whole x = -5 arc. The half is one edge with its other half, the mirror arc
 /// alone; rounding either arc from one pick removes the same material.
@@ -8061,6 +8070,7 @@ fn square_to_circle_params(cmd: &str, extra: Value) -> Value {
     p
 }
 
+#[cfg(feature = "solidcore")]
 /// The loft `cmd` from the square to the circle with `extra`, on a copy of `s`: its volume (a
 /// solid's) or area (a sheet's), its face count and what is wrong with it (of a sheet, which
 /// encloses nothing: the faces that do not mesh).
@@ -8077,6 +8087,7 @@ fn square_to_circle(s: &Session, cmd: &str, extra: Value) -> Result<(f64, usize,
     Ok((m.volume, body.face_count(), body.validity()))
 }
 
+#[cfg(feature = "solidcore")]
 /// With no connector and no end angle given, or given empty, Loft and Surface Loft build the
 /// square-to-circle loft exactly as without the keys; one connector that pairs the middle of
 /// `s1` with the circle 45 degrees on turns the walls into a valid body of another size (#16528).
@@ -8094,6 +8105,7 @@ fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// An end angle of 20 degrees at the square turns the walls outwards where they leave it: a
 /// valid solid that holds more than the plain loft (#16528).
 #[test]
@@ -8461,6 +8473,7 @@ fn a_redefine_that_swaps_the_sections_refuses_to_reapply_the_connectors() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// The square-to-circle loft given last section first, with its connector's points and its
 /// one-sided end angle given in that order, is the same body as the loft given first section
 /// first: the loft is built in one order either way (#16528).
@@ -8610,6 +8623,7 @@ fn parts() -> Vec<Body> {
     own.into_iter().chain(copies).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// `count` copies of a 10 x 6 x 4 box, each placed lazily by its own turn, 30 apart on a grid
 /// of ten columns; the corner at the origin of copy `i` goes to [`grid_corner`]`(i)`.
 fn grid(count: usize) -> Vec<Body> {
@@ -8647,6 +8661,7 @@ fn near_one_of(points: &[Vec3], rng: &mut Rng, reach: f64) -> Vec3 {
     p + rng.point(-reach, reach)
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn every_sampled_point_lies_in_its_edge_box_and_beyond_its_floor() {
     let mut rng = Rng(0x2821_2001);
@@ -8800,6 +8815,7 @@ fn edge_mid_with_no_body_or_one() {
     assert_eq!(counts, (1, 12));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn far_placed_copies_are_neither_sampled_nor_moved() {
     let st = state(grid(60));
@@ -8818,6 +8834,7 @@ fn far_placed_copies_are_neither_sampled_nor_moved() {
     same_as_before(&st, at);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn edge_mid_samples_a_tenth_of_the_bodies_or_fewer() {
     let st = state(grid(200));
@@ -8852,6 +8869,7 @@ fn edge_mid_in_an_assembly_snaps_where_the_full_scan_did() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 #[ignore = "bench: prints the bodies and edges edge_mid samples, before and after #28212"]
 fn bench_edge_mid_sampled_bodies() {

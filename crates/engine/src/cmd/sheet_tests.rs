@@ -13578,6 +13578,7 @@ fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, Vec3)> {
         .collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// Every named face (`f`), edge (`e`) and vertex (`v`) of the sheet's body, with where it is: a
 /// face's centroid, an edge's middle, a vertex's point.
 fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, Vec3)> {
@@ -13633,6 +13634,7 @@ fn a_profile_flanges_hole_and_slot_walls_are_named_after_their_profile_curves() 
     assert!(walls.iter().filter(|w| in_hole(w.2)).all(|w| curve_of(&w.0).as_deref() == curves.first().map(String::as_str)), "{walls:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #3516: an edit upstream of a profile flange's walls renames nothing it did not make: a hole
 /// added to the profile sketch, and a hole cut through the base before the flange. Every face,
 /// edge and vertex the part had keeps its name, compared where each is (a face the hole cuts

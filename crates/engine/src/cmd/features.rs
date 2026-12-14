@@ -9404,6 +9404,7 @@ mod corner_tests {
         assert!(err.contains("not supported yet") && err.contains("(40.000, 20.000, 20.000)") && err.contains("all convex or all concave"), "{err}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// `solid.fillet overflow?: keep_edges|roll_past` (#30466): the top front edge of a 40 x 30 x 10
     /// box (y = 0, z = 10) rounded r 15, bigger than the 10 mm front face. In the section (y, z):
     /// - keep_edges, a new fillet's default: the ball is tangent to the top and passes through
@@ -9513,6 +9514,7 @@ mod corner_tests {
         assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a
     /// 40 x 30 x 10 plate, r 1: at each upright boss edge the two rounds turn round it. Each base
     /// edge gains the spandrel A = (1 - π/4) r² along its 10, and the corners the rounds' part

@@ -1,0 +1,1 @@
+boolean: a point that lies on the moved curve keeps its face as Kept in the face history, where a failed closest-point solve had marked it Modified, so later features may name the face differently (#11615)
