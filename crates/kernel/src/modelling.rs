@@ -670,7 +670,7 @@ pub(crate) fn held_as<M, T>(
 /// `sheet` as kernel `k` holds it for a split: its own body, or imported (solidcore's, or
 /// another kernel's) as an operand is (`held_kernel::operand`); `None` when it imports nothing
 /// or failed to (logged): the kernel is not asked then, and solidcore splits, counted.
-fn held_sheet<'a>(sheet: &'a Body, k: &dyn HeldKernel) -> Option<crate::held_kernel::Operand<'a>> {
+pub(crate) fn held_sheet<'a>(sheet: &'a Body, k: &dyn HeldKernel) -> Option<crate::held_kernel::Operand<'a>> {
     crate::held_kernel::operand(sheet, k, OpKind::Split.name()).ok().flatten()
 }
 
@@ -2217,6 +2217,110 @@ mod tests {
             assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("offsets")), "held by the kernel that offset them");
             assert_eq!(got.record(), want.record(), "takes: {takes}");
             assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !takes, "the body's record made only when solidcore offsets");
+        }
+    }
+
+    /// A clearance tool grown from a body a kernel holds (a stub with no solidcore form, not the
+    /// loopback) is that kernel's, asked with the picks and numbers as given: held by it, the
+    /// same record as solidcore's, and no record of the body made. A kernel that does not take
+    /// it has solidcore grow it from the record: the same tool.
+    #[test]
+    fn a_registered_kernel_grows_a_clearance_tool_from_the_body_it_holds() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
+        use std::sync::{Arc, Mutex};
+        type Asked = (Option<Vec<Vec3>>, f64, Option<f64>);
+        #[derive(Debug)]
+        struct Tools {
+            takes: bool,
+            asked: Mutex<Vec<Asked>>,
+        }
+        impl HeldKernel for Tools {
+            fn backend(&self) -> BackendId {
+                BackendId("tools")
+            }
+            fn offset_tool(
+                &self,
+                body: &dyn HeldBody,
+                faces: Option<&[Vec3]>,
+                distance: f64,
+                round: Option<f64>,
+            ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+                self.asked.lock().unwrap().push((faces.map(<[Vec3]>::to_vec), distance, round));
+                if !self.takes {
+                    return None;
+                }
+                let own = &body.as_any().downcast_ref::<Stubbed>().expect("its own body").1;
+                let made = solidcraft_kernel_solidcore::offset_tool(own, faces, distance, round);
+                Some(made.map(|b| Arc::new(Stubbed("tools", b)) as Arc<dyn HeldBody>).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        let bar = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let picks = [Vec3::new(40.0, 5.0, 5.0)];
+        let want = crate::offset_tool(&bar, Some(&picks), 1.5, None).unwrap();
+        for takes in [true, false] {
+            let kernel = Arc::new(Tools { takes, asked: Mutex::new(Vec::new()) });
+            let held = Body::held(Arc::new(Stubbed("tools", bar.clone())));
+            let got = crate::held_kernel::with(kernel.clone(), || crate::offset_tool(&held, Some(&picks), 1.5, None))
+                .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
+            assert_eq!(*kernel.asked.lock().unwrap(), [(Some(picks.to_vec()), 1.5, None)], "takes: {takes}");
+            assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("tools")), "held by the kernel that grew it");
+            assert_eq!(got.record(), want.record(), "takes: {takes}");
+            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !takes, "the body's record made only when solidcore grows it");
+        }
+    }
+
+    /// A surface a kernel holds (a stub with no solidcore form, not the loopback) split where
+    /// another sheet it holds cuts it is split by that kernel: its parts, solidcore's pieces, and
+    /// no record of either sheet made. A kernel that does not take it has solidcore split them
+    /// from their records: the same pieces.
+    #[test]
+    fn a_registered_kernel_splits_the_surface_it_holds_where_a_sheet_cuts_it() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
+        use std::sync::{Arc, Mutex};
+        type Parts = Option<Vec<Arc<dyn HeldBody>>>;
+        #[derive(Debug)]
+        struct Splits {
+            takes: bool,
+            asked: Mutex<usize>,
+        }
+        impl HeldKernel for Splits {
+            fn backend(&self) -> BackendId {
+                BackendId("splits")
+            }
+            fn split_sheet_where_it_cuts(&self, body: &dyn HeldBody, sheet: &dyn HeldBody) -> Option<std::result::Result<Parts, BackendError>> {
+                *self.asked.lock().unwrap() += 1;
+                if !self.takes {
+                    return None;
+                }
+                let own = |h: &dyn HeldBody| h.as_any().downcast_ref::<Stubbed>().expect("its own sheet").1.clone();
+                let made = solidcraft_kernel_solidcore::split_sheet_where_it_cuts(&own(body), &own(sheet));
+                let held = |b: Body| Arc::new(Stubbed("splits", b)) as Arc<dyn HeldBody>;
+                Some(made.map(|parts| parts.map(|p| p.into_iter().map(held).collect())).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        let rect = |plane: &Plane, [u0, v0, u1, v1]: [f64; 4]| {
+            let outer = Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]);
+            solidcraft_kernel_solidcore::patch_region(plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = rect(&Plane::XY, [-10.0, 0.0, 10.0, 10.0]);
+        let wall = rect(&Plane::YZ, [0.0, -10.0, 10.0, 10.0]);
+        let want = crate::split_sheet_where_it_cuts(&floor, &wall).unwrap().expect("the wall cuts the floor");
+        assert_eq!(want.len(), 2, "two halves of the floor");
+        for takes in [true, false] {
+            let kernel = Arc::new(Splits { takes, asked: Mutex::new(0) });
+            let held = |b: &Body| Body::held(Arc::new(Stubbed("splits", b.clone())));
+            let (a, b) = (held(&floor), held(&wall));
+            let got = crate::held_kernel::with(kernel.clone(), || crate::split_sheet_where_it_cuts(&a, &b))
+                .unwrap_or_else(|e| panic!("takes {takes}: {e}"))
+                .expect("the wall cuts the floor");
+            assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.held_body().map(|h| h.backend()), takes.then_some(BackendId("splits")), "held by the kernel that split it");
+                assert_eq!(g.record(), w.record(), "takes: {takes}");
+            }
+            let made = |p: &Body| p.held_record_reads().is_some_and(|(made, _)| made);
+            assert_eq!((made(&a), made(&b)), (!takes, !takes), "the sheets' records made only when solidcore splits them");
         }
     }
 }
