@@ -143,15 +143,20 @@ pub struct StyleParams {
     /// The break each side of a dimension's line or text that a centre mark or line crosses.
     #[serde(default)]
     pub break_mm: Option<f64>,
+    /// The text a new pitch circle dimension starts with, `{value}` standing for its measured
+    /// diameter or radius; `null` for the default, `{value} PCD`. Placed dimensions keep their own.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub pitch_text: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StyleResult {
-    /// The style the drawing's centre marks and lines are drawn in now, each length in millimetres.
+    /// The style the drawing's centre marks and lines are drawn in now, each length in millimetres,
+    /// and `pitch_text`, the text a new pitch circle dimension starts with.
     pub style: Value,
     /// Whether the drawing keeps a style of its own; false: the default, saved as nothing.
     pub own: bool,
-    /// The lengths this call changed.
+    /// The lengths, and `pitch_text`, this call changed.
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

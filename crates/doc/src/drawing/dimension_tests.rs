@@ -1448,3 +1448,81 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
+
+/// A pitch circle dimension saves its circle by id, and `diameter` only when true, and reads back as
+/// saved; a drawing without one saves byte for byte as before. Its circle deleted, it still reads
+/// (lost, not damaged); its circle on another view is refused. The drawing's text for new ones is
+/// saved only when it isn't the default `{value} PCD`, goes into a template, and keeps the rules of
+/// a dimension's own text; a dimension placed before keeps its own copy.
+#[test]
+fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
+    use crate::drawing::centre_circle::{CentreCircle, DEFAULT_PITCH_TEXT};
+    use crate::drawing::template;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("pitch"), "{before}");
+    assert_eq!(Drawing::from_json(&before).unwrap().to_json().unwrap(), before, "an older drawing saves as it was");
+
+    let mut id_source = IdSource::seeded(SEED + 2);
+    let view = d.views[0].id;
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front"].map(edge).to_vec();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind: DimensionKind::Pitch { circle, diameter: true },
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: Some(d.pitch_text().into()),
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, pitch_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &pitch_id)["kind"], json!({"pitch": {"circle": circle_id, "diameter": true}}));
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD");
+    assert_eq!(v.get("pitch_text"), None, "the default text is saved as nothing");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &pitch_id)["kind"]["pitch"].as_object_mut().unwrap().remove("diameter");
+    let radius = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&DimensionKind::Pitch { circle, diameter: false }));
+    assert_eq!(dim(&mut file(&radius), &pitch_id)["kind"]["pitch"].get("diameter"), None, "a radius, not written");
+
+    let mut deleted = d.clone();
+    deleted.centre_circles.retain(|c| c.id != circle);
+    deleted.validate().unwrap();
+    assert_eq!(Drawing::from_json(&deleted.to_json().unwrap()).unwrap(), deleted, "a deleted circle leaves it lost, not damaged");
+    let lost = Document::default().resolve_dimensions(&Model::default(), &deleted, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer exists")));
+    assert_eq!((lost[0].number.as_deref(), lost[0].label), (None, None), "nothing measured to show");
+
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    d.validate().unwrap();
+    let elsewhere = format!("damaged drawing: dimension {pitch_id}: pitch circle {circle_id} is on another view");
+    let circle_record = |v: &mut Value| v["centre_circles"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, circle_record), elsewhere);
+    assert!(refused(&d, |v| dim(v, &pitch_id)["kind"]["pitch"]["circle"] = json!("view")).starts_with("damaged drawing: "));
+
+    d.set_pitch_text("{value} B.C.");
+    let mut v = file(&d);
+    assert_eq!(v["pitch_text"], "{value} B.C.");
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD", "a dimension placed before keeps its own text");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().pitch_text(), "{value} B.C.");
+    assert_eq!(template::from_drawing(&d).unwrap().pitch_text(), "{value} B.C.", "the template keeps it");
+    let sized = "damaged drawing: the text of a new pitch circle dimension is 1 to 1024 bytes";
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("")), sized);
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("x".repeat(MAX_TEXT_BYTES + 1))), sized);
+    assert!(refused(&d, |v| v["pitch_text"] = json!("{count} PCD")).contains("`{count}` is not something a dimension's text can show"));
+    d.set_pitch_text(DEFAULT_PITCH_TEXT);
+    assert_eq!(d.pitch_text, None, "back to the default: saved as nothing");
+}

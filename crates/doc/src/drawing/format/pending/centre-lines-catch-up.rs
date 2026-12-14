@@ -26,3 +26,16 @@
 //! each aligned mark as one it doesn't understand and keeps it as it was saved, through a save,
 //! without drawing it. Until it is updated it won't delete the view such a mark is on
 //! (`crates/doc/src/newer_file.rs`, `drawing/newer.rs`).
+//!
+//! A drawing's dimension can measure a pitch circle: kind `pitch`, the circle by its id, with
+//! `diameter` saved only when true, as a radial dimension saves it. It finds the circle again by
+//! that id, so it follows the holes the circle goes through, and is lost while the circle is
+//! deleted. Every other dimension saves as before, byte for byte. A drawing can also save
+//! `pitch_text`, the text a new pitch circle dimension starts with, only when it isn't the default
+//! `{value} PCD`; each dimension keeps its own copy as its `override_text`. An older drawing has
+//! neither, so nothing in it is rewritten. The last release (v0.64.0) warns about the newer drawing
+//! format and opens the drawing. It reads dimensions one record at a time, so it lists each pitch
+//! circle dimension as one it doesn't understand and keeps it as it was saved, through a save,
+//! without drawing it. It keeps `pitch_text` the same way, as a field it doesn't understand. Until
+//! it is updated it won't delete the pitch circle or the view such a dimension names, as the
+//! dimension refers to them (`drawing/newer.rs`).

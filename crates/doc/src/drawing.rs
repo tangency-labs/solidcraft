@@ -219,6 +219,10 @@ pub struct Drawing {
     /// carry a style into every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_style: Option<CentreStyle>,
+    /// The text a new pitch circle dimension starts with ([`Drawing::pitch_text`]), copied into it so
+    /// each one's text stays its own. None: the default, `{value} PCD`. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_text: Option<String>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -307,6 +311,7 @@ const RECORD_FIELDS: &[&str] = &[
     "text_height",
     "tangent_edges",
     "centre_style",
+    "pitch_text",
     "view_letters",
     "sheets",
     "views",
@@ -599,6 +604,7 @@ impl Drawing {
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             centre_style: None,
+            pitch_text: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1105,6 +1111,7 @@ impl Drawing {
         self.check_tables()?;
         self.check_balloons()?;
         self.check_centre_style()?;
+        self.check_pitch_text()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1400,6 +1407,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     centre_style: Option<CentreStyle>,
     #[serde(default)]
+    pitch_text: Option<String>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1468,6 +1477,7 @@ impl DrawingWire<'_> {
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             centre_style: self.centre_style,
+            pitch_text: self.pitch_text,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1605,6 +1615,8 @@ impl Drawing {
                     name(&mut a.face.body, old, new);
                     name(&mut b.face.body, old, new);
                 }
+                // Its circle's holes follow the rename with the circle.
+                K::Pitch { .. } => {}
             }
         }
         for b in self.balloons.iter_mut() {

@@ -67,7 +67,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "view: a saved view's id; kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: straight edges, reading?, \
              other_side?}}, {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
-             half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
+             half a turn or more}}, {pitch: {circle: a pitch circle's id on the same view, diameter?: true (default, its PCD) or false: \
+             it follows the holes, is lost while the circle is deleted, and its text starts as the drawing's pitch_text}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
@@ -190,6 +191,15 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
+        KindParam::Pitch { circle, diameter } => {
+            let named = record.centre_circle(circle.0).map(|c| c.view);
+            match named {
+                None => return Err(bad(ADD, format!("the drawing has no pitch circle {}", ids::encode(circle.0)))),
+                Some(on) if on != view => return Err(bad(ADD, format!("pitch circle {} is on another view", ids::encode(circle.0)))),
+                // A pitch circle is dimensioned by its diameter, the PCD, unless asked otherwise.
+                Some(_) => DimensionKind::Pitch { circle: circle.0, diameter: diameter.unwrap_or(true) },
+            }
+        }
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
         KindParam::Cone { face: f } => DimensionKind::Cone { face: face(&f)? },
@@ -228,8 +238,17 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if drag.is_some() && (request.offset_mm.is_some() || request.text.is_some()) {
         return Err(bad(ADD, "a drag sets `offset_mm` and `text` itself: give the drag or them"));
     }
-    let fit_sheet =
-        drag.is_none() && (is_overall || matches!(kind, DimensionKind::Radial { .. } | DimensionKind::Chain { .. } | DimensionKind::Baseline { .. }));
+    let fit_sheet = drag.is_none()
+        && (is_overall
+            || matches!(
+                kind,
+                DimensionKind::Radial { .. } | DimensionKind::Pitch { .. } | DimensionKind::Chain { .. } | DimensionKind::Baseline { .. }
+            ));
+    // A pitch circle's dimension starts with the drawing's text for new ones, as its own copy.
+    let override_text = match kind {
+        DimensionKind::Pitch { .. } => request.override_text.or_else(|| Some(record.pitch_text().to_owned())),
+        _ => request.override_text,
+    };
     let units = s.doc.drawing_units(&record).to_string();
     let tolerance = request.tolerance.map(|tol| convert_tolerance(tol, &kind, &units, ADD)).transpose()?;
     // Its own length format (#27833), read as `drawing.set` reads the drawing's: a fraction alone
@@ -243,7 +262,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         offset_mm: request.offset_mm,
         text: request.text,
         decimals: request.decimals,
-        override_text: request.override_text,
+        override_text,
         text_height: request.text_height,
         length_format,
         tolerance,
@@ -593,6 +612,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         }
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
+        DimensionKind::Pitch { .. } => None,
     };
     found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
 }
@@ -618,6 +638,7 @@ fn slots(kind: &DimensionKind) -> String {
         }
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
+        DimensionKind::Pitch { .. } => "none: it measures a pitch circle by its id, so undo the circle's delete or dimension the circle again".into(),
     }
 }
 
@@ -890,7 +911,8 @@ fn change(
     if let Some(tol) = tolerance {
         dimension.tolerance = tol;
     }
-    if set.diameter.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. }) {
+    // A pitch circle's dimension is radial too: its circle's radius or diameter.
+    if set.diameter.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. } | DimensionKind::Pitch { .. }) {
         return Err(bad(EDIT, "`diameter` is a radial dimension's"));
     }
     match &mut dimension.kind {
@@ -911,6 +933,12 @@ fn change(
         DimensionKind::Radial { diameter, .. } => {
             if set.direction.is_some() || set.reading.is_some() || set.other_side.is_some() {
                 return Err(bad(EDIT, "a radial dimension has only `diameter`: it reads its circle as the view sees it face on"));
+            }
+            *diameter = set.diameter.unwrap_or(*diameter);
+        }
+        DimensionKind::Pitch { diameter, .. } => {
+            if set.direction.is_some() || set.reading.is_some() || set.other_side.is_some() {
+                return Err(bad(EDIT, "a pitch circle's dimension has only `diameter`: it reads the circle as its view draws it"));
             }
             *diameter = set.diameter.unwrap_or(*diameter);
         }
@@ -967,7 +995,7 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
             (Some(*direction), Some(*reading), false, false)
         }
         DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
-        DimensionKind::Radial { diameter, .. } => (None, None, false, *diameter),
+        DimensionKind::Radial { diameter, .. } | DimensionKind::Pitch { diameter, .. } => (None, None, false, *diameter),
         DimensionKind::Chain { direction, .. }
         | DimensionKind::Baseline { direction, .. }
         | DimensionKind::Ordinate { direction, .. }

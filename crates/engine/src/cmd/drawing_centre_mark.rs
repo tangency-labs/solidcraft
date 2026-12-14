@@ -11,6 +11,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::centre_circle::DEFAULT_PITCH_TEXT;
 use solidcraft_doc::drawing::centre_mark::{CentreMark, CentreStyle, MAX_CENTRE_MARKS};
 use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, Status};
 use solidcraft_doc::ids;
@@ -47,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("mark: id → removed mark. One undo step."),
     CommandSpec::new(STYLE, "Set Center Mark Style", crate::checked!("drawing.center_style.set", style))
         .icon("edit").in_drawing().doc_only().contract(&STYLE_CONTRACT).output(output_schema_for::<StyleResult>)
-        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap; break_mm?: the break each side of a dimension's line or text that a centre mark or line crosses. Each 0 to 5000 mm; one left out keeps its value → {style: {extension_mm, gap_mm, mark_mm, break_mm}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths]}. A manual mark or line keeps its own overshoot. With no length it changes nothing and answers the style. One undo step if changed."),
+        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap; break_mm?: the break each side of a dimension's line or text that a centre mark or line crosses. Each 0 to 5000 mm; one left out keeps its value. pitch_text?: the text a new pitch circle dimension starts with, {value} being its number (null: the default, {value} PCD); placed ones keep their own → {style: {extension_mm, gap_mm, mark_mm, break_mm, pitch_text}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths and pitch_text]}. A manual mark or line keeps its own overshoot. With no length it changes nothing and answers the style. One undo step if changed."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -180,15 +181,22 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`Drawing::set_centre_style`]: solidcraft_doc::drawing::Drawing::set_centre_style
 fn style(s: &mut Session, p: &Value) -> Result<Value> {
     let request: StyleParams = crate::schema::read(STYLE, p)?;
-    let before = s.drawing(STYLE)?.centre_style();
+    let record = s.drawing(STYLE)?;
+    let before = record.centre_style();
     let after = CentreStyle {
         extension_mm: request.extension_mm.unwrap_or(before.extension_mm),
         gap_mm: request.gap_mm.unwrap_or(before.gap_mm),
         mark_mm: request.mark_mm.unwrap_or(before.mark_mm),
         break_mm: request.break_mm.unwrap_or(before.break_mm),
     };
+    let text_before = record.pitch_text().to_owned();
+    let text_after = match &request.pitch_text {
+        None => text_before.clone(),
+        Some(text) => text.as_deref().unwrap_or(DEFAULT_PITCH_TEXT).to_owned(),
+    };
     s.edit_drawing(STYLE, |d| {
         d.set_centre_style(after);
+        d.set_pitch_text(&text_after);
         Ok(())
     })?;
     let lengths = [
@@ -197,9 +205,16 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
         ("mark_mm", before.mark_mm, after.mark_mm),
         ("break_mm", before.break_mm, after.break_mm),
     ];
-    let changed = lengths.into_iter().filter(|(_, was, now)| was != now).map(|(name, ..)| name.to_owned()).collect();
-    let own = s.drawing(STYLE)?.centre_style.is_some();
-    let style = serde_json::to_value(after).map_err(EngineError::from)?;
+    let mut changed: Vec<String> = lengths.into_iter().filter(|(_, was, now)| was != now).map(|(name, ..)| name.to_owned()).collect();
+    if text_before != text_after {
+        changed.push("pitch_text".into());
+    }
+    let record = s.drawing(STYLE)?;
+    let own = record.centre_style.is_some() || record.pitch_text.is_some();
+    let mut style = serde_json::to_value(after).map_err(EngineError::from)?;
+    if let Value::Object(lengths) = &mut style {
+        lengths.insert("pitch_text".into(), Value::String(text_after));
+    }
     serde_json::to_value(StyleResult { style, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)
 }
 

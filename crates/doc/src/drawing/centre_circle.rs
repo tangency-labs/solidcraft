@@ -12,7 +12,7 @@ use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_kernel::planar;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, ModelEdge, Status, check_edge, check_text};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -22,6 +22,9 @@ pub const MAX_CENTRE_CIRCLES: usize = 10_000;
 pub const MIN_CIRCLE_HOLES: usize = 3;
 /// The most holes one pitch circle goes through.
 pub const MAX_CIRCLE_HOLES: usize = 1024;
+/// The text a new pitch circle dimension starts with unless the drawing sets its own: the
+/// measured diameter (or radius), then PCD, the pitch circle diameter.
+pub const DEFAULT_PITCH_TEXT: &str = "{value} PCD";
 
 /// A centre line circle through the centres of `holes`, each a circular rim edge, in `view`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -142,6 +145,16 @@ fn resolve(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std
     Ok((Circle { centre: basis.to_world(centre), radius_mm, holes }, exact))
 }
 
+/// The pitch circle as a radial dimension reads a whole circle ([`Lookup::whole_arc`]): its radius,
+/// its centre then its start, middle and end (the start and end meet, the middle is opposite them),
+/// and whether every hole was found exactly.
+pub(super) fn whole_circle(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
+    let (found, exact) = resolve(lookup, circle, basis)?;
+    let (centre, radius) = (basis.to_local(found.centre), found.radius_mm);
+    let rim = |side: f64| basis.to_world(centre + Vec2::new(side * radius, 0.0));
+    Ok((radius, [found.centre, rim(1.0), rim(-1.0), rim(1.0)], exact))
+}
+
 /// Why points have no one circle through them.
 #[derive(Debug, PartialEq)]
 enum Off {
@@ -182,6 +195,23 @@ impl Drawing {
 
     pub fn centre_circle_index(&self, id: u64) -> Option<usize> {
         self.centre_circles.index_of(id)
+    }
+
+    /// The text a new pitch circle dimension starts with: the drawing's own, else
+    /// [`DEFAULT_PITCH_TEXT`].
+    pub fn pitch_text(&self) -> &str {
+        self.pitch_text.as_deref().unwrap_or(DEFAULT_PITCH_TEXT)
+    }
+
+    /// Sets the text a new pitch circle dimension starts with; the default is saved as none, so
+    /// the drawing saves as one that never set it. Dimensions placed before keep their own text.
+    pub fn set_pitch_text(&mut self, text: &str) {
+        self.pitch_text = (text != DEFAULT_PITCH_TEXT).then(|| text.to_owned());
+    }
+
+    pub(super) fn check_pitch_text(&self) -> Result<()> {
+        let Some(text) = &self.pitch_text else { return Ok(()) };
+        check_text(text, "the text of a new pitch circle dimension")
     }
 
     pub(super) fn check_centre_circles(&self) -> Result<()> {

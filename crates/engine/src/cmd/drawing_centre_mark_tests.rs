@@ -732,6 +732,101 @@ fn copying_a_view_copies_its_pitch_circle() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
 }
 
+const DIMENSION_ADD: &str = "drawing.dimension.add";
+const DIMENSION_EDIT: &str = "drawing.dimension.edit";
+const DIMENSION_INSPECT: &str = "drawing.dimension.inspect";
+
+fn pitch(view: u64, circle: &Value, diameter: Option<bool>) -> Value {
+    let mut kind = json!({"circle": circle});
+    if let Some(diameter) = diameter {
+        kind["diameter"] = json!(diameter);
+    }
+    json!({"view": ids::encode(view), "kind": {"pitch": kind}})
+}
+
+/// A pitch circle's dimension reads the circle's diameter, its PCD, by default and its radius when
+/// asked, by the circle's id. Its text starts as the drawing's text for new ones, `{value} PCD`,
+/// copied into it: it stays editable, and a later change of the drawing's text leaves it alone.
+/// A circle the drawing doesn't have is refused, and so are a direction and a reading.
+#[test]
+fn a_pitch_circle_dimension_reads_its_diameter_as_a_pcd() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let pcd = run(&mut s, DIMENSION_ADD, pitch(view, &circle, None));
+    assert_eq!((pcd["status"].as_str(), pcd["text"].as_str()), (Some("ok"), Some("Ø60.00 PCD")), "{pcd}");
+    assert!((pcd["value"].as_f64().unwrap() - 60.0).abs() < 1e-9, "{pcd}");
+    assert_eq!(pcd["record"]["kind"], json!({"pitch": {"circle": circle, "diameter": true}}));
+    assert_eq!(pcd["record"]["override_text"], "{value} PCD", "its own copy of the drawing's text");
+    let radius = run(&mut s, DIMENSION_ADD, pitch(view, &circle, Some(false)));
+    assert_eq!(radius["text"], "R30.00 PCD", "{radius}");
+    assert!((radius["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{radius}");
+
+    let id = pcd["dimension"].clone();
+    run(&mut s, DIMENSION_EDIT, json!({"dimension": id, "set": {"override_text": "{value} B.C.", "diameter": false}}));
+    assert_eq!(run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}))["text"], "R30.00 B.C.");
+    let set = run(&mut s, "drawing.center_style.set", json!({"pitch_text": "{value} PCD TYP"}));
+    assert_eq!(
+        (set["changed"].clone(), set["own"].clone(), set["style"]["pitch_text"].clone()),
+        (json!(["pitch_text"]), json!(true), json!("{value} PCD TYP"))
+    );
+    assert_eq!(run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}))["text"], "R30.00 B.C.", "placed before: its own text");
+    assert_eq!(run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["text"], "Ø60.00 PCD TYP");
+    let given = json!({"view": ids::encode(view), "kind": {"pitch": {"circle": circle}}, "override_text": "PCD {value}"});
+    assert_eq!(run(&mut s, DIMENSION_ADD, given)["text"], "PCD Ø60.00", "a text given wins");
+    let back = run(&mut s, "drawing.center_style.set", json!({"pitch_text": null}));
+    assert_eq!((back["own"].clone(), back["style"]["pitch_text"].clone()), (json!(false), json!("{value} PCD")), "{back}");
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let no_circle = s.execute(DIMENSION_ADD, &pitch(view, &json!(ids::encode(view)), None)).unwrap_err().to_string();
+    assert!(no_circle.contains("the drawing has no pitch circle"), "{no_circle}");
+    let direction = json!({"dimension": id, "set": {"direction": "horizontal"}});
+    let refused = s.execute(DIMENSION_EDIT, &direction).unwrap_err().to_string();
+    assert!(refused.contains("a pitch circle's dimension has only `diameter`"), "{refused}");
+    assert!(s.execute("drawing.center_style.set", &json!({"pitch_text": "{count} PCD"})).is_err(), "a text a dimension can't show");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+}
+
+/// A pitch circle's dimension follows its holes as the model moves them, is lost while its circle is
+/// deleted, saying why, and an undo of the delete finds the circle again. A view copied with it
+/// copies the dimension onto the circle's copy.
+#[test]
+fn a_pitch_circle_dimension_follows_its_holes_and_is_lost_while_the_circle_is_deleted() {
+    use solidcraft_doc::drawing::dimension::DimensionKind;
+
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let id = run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["dimension"].clone();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let nearer = (0..3).map(|i| (90.0 + 120.0 * f64::from(i)).to_radians()).map(|a| [50.0 + 20.0 * a.det_cos(), 50.0 + 20.0 * a.det_sin()]);
+    for (i, [x, z]) in nearer.enumerate() {
+        run(&mut s, "timeline.edit", json!({"feature": format!("Hole {}", i + 1), "set": {"base": [x, -1, z]}}));
+    }
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let moved = run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}));
+    assert_eq!((moved["status"].as_str(), moved["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{moved}");
+    assert!((moved["value"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{moved}");
+
+    run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
+    let lost = run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert_eq!(lost["why"], format!("pitch circle `{}` no longer exists", circle.as_str().unwrap()), "{lost}");
+    assert!(lost.get("value").is_none_or(Value::is_null), "nothing measured: {lost}");
+    run(&mut s, "edit.undo", json!({}));
+    let healed = run(&mut s, DIMENSION_INSPECT, json!({"dimension": id}));
+    assert_eq!((healed["status"].as_str(), healed["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{healed}");
+
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": ids::encode(view), "sheet": sheet}));
+    let copied_circle = run(&mut s, "drawing.view.inspect", json!({"view": copy["view"]}))["centre_circles"][0].clone();
+    let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
+    let record = s.drawing("test").unwrap().dimensions.iter().find(|d| d.view == copy_view).map(|d| (d.id, d.kind.clone())).unwrap();
+    let on = ids::decode(copied_circle.as_str().unwrap()).unwrap();
+    assert_eq!(record.1, DimensionKind::Pitch { circle: on, diameter: true }, "on the circle's copy");
+    let read = run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(record.0)}));
+    assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{read}");
+}
+
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date

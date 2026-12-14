@@ -397,6 +397,17 @@ pub enum KindParam {
         #[schemars(with = "bool")]
         diameter: Option<bool>,
     },
+    /// A pitch circle's diameter (a PCD), by the circle's id: a centre circle on the same view. It
+    /// follows the holes the circle goes through, and is lost while the circle is deleted. Its text
+    /// starts as the drawing's text for new ones (`drawing.center_style.set`'s `pitch_text`, by
+    /// default `{value} PCD`) unless `override_text` gives one.
+    Pitch {
+        circle: super::drawing_centre_circle::CircleId,
+        /// Its radius instead, with false.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        diameter: Option<bool>,
+    },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.
     Cylinder {
