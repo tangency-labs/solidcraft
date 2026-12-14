@@ -14,8 +14,8 @@ use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::dimension::{
     AngleLine, Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge,
-    ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_centres, check_chain_length,
-    check_set_targets,
+    ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_centre_angle, check_centres,
+    check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -223,7 +223,9 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         }
         KindParam::CentreAngle { a, b, reading, other_side } => {
             let line_of = |line: AngleLineParam| angle_line(&record, Some(view), line, ADD, &edge);
-            DimensionKind::CentreAngle { a: line_of(a)?, b: line_of(b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+            let (a, b) = (line_of(a)?, line_of(b)?);
+            check_centre_angle(&a, &b).map_err(|why| bad(ADD, why.to_string()))?;
+            DimensionKind::CentreAngle { a, b, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },

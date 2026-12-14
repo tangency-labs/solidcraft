@@ -5884,7 +5884,8 @@ fn old_centre_marks_draw_item_for_item_as_before() {
     use solidcraft_doc::drawing::centre_mark::CentreStyle;
     let (mut s, sheet, [front, top], edge) = holed_block_for_centre_style();
     run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
-    run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [50, 0, 0], "b": [50, 0, 20], "overshoot_mm": 30.0}));
+    // On the block's right-hand corners, through the top edge's dimension line, where it breaks.
+    run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [100, 0, 0], "b": [100, 0, 20], "overshoot_mm": 30.0}));
     for view in [front, top] {
         run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
     }
@@ -12556,9 +12557,10 @@ fn hole_grids_draw_centre_lines_through_their_rows_and_columns() {
 #[test]
 fn the_dimension_lookup_reads_an_automatic_mark_as_the_hole_centre_it_marks() {
     let (mut s, sheet, front) = bolted(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0]]);
+    // Settled first: where a view draws a point is read from the settled sheet's views.
+    settled(&mut s, sheet);
     let at = |s: &Session, x: f64| paper_of(s, sheet, front, Vec3::new(x, 0.0, 30.0));
     let (left, middle, right) = (at(&s, 20.0), at(&s, 50.0), at(&s, 80.0));
-    settled(&mut s, sheet);
     // The middle hole's arm square to the row, 2.5 mm from its centre.
     let way = (right - middle) * (1.0 / middle.dist(right));
     let arm = middle + Vec2::new(-way.y, way.x) * 2.5;
