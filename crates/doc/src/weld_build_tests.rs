@@ -1945,11 +1945,32 @@ fn a_single_bevel_butt_weld_names_the_bevelled_plate_for_its_broken_arrow_line()
         saved("butt", &[("h", 1.0)], vec![("groove", picks)], move |s| (s.face, s.groove) = ("flat".into(), groove))
     };
     let parts = [("left", &square), ("right", &bevelled)];
-    assert_eq!(super::prepared_part_of(&weld(&square, &bevelled, "bevel"), &parts), Some(1));
+    assert_eq!(super::prepared_part_of(&weld(&square, &bevelled, "bevel"), &parts), Some([1, 0]));
     assert_eq!(super::prepared_part_of(&weld(&square, &bevelled, "v"), &parts), None, "a V's arrow line stays straight");
     let other = block([1.0, -10.0, 0.0], [41.0, 0.0, 60.0]);
     let plain = [("left", &square), ("right", &other)];
     assert_eq!(super::prepared_part_of(&weld(&square, &other, "bevel"), &plain), None, "neither plate cut: no preference");
+    // the tie the model draws from, one face picked (as in the app): its broken line leans across
+    // the joint toward the bevelled plate (+x), found among all the parts
+    let near = [-5.0, 0.0, 30.0];
+    let one = vec![face("left", face_at(&square, [0.0, 1.0, 0.0], near), near)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", one)], |s| (s.face, s.groove) = ("flat".into(), "bevel".into()));
+    let tie = crate::weld_symbol_place::weld_tie(&s, &parts).unwrap().expect("a tie at the saved point");
+    let toward = tie.prepared.unwrap_or_else(|| panic!("no prepared side: {:?}", super::prepared_part_of(&s, &parts)));
+    assert!(toward[0] > 0.99, "toward the bevelled plate: {toward:?}");
+    // an X or a K welded from one side shows the side welded only, as its bead does; from both
+    // sides, the shape on each
+    use solidcraft_feature_weld::symbol_drawing::Kind;
+    for (groove, kind) in [("x", Kind::SingleVButt), ("k", Kind::SingleBevelButt)] {
+        let mut s = weld(&square, &bevelled, groove);
+        let sides = |s: &WeldSettings| {
+            let symbol = s.symbol().unwrap();
+            (symbol.arrow_side.map(|side| side.kind), symbol.other_side.map(|side| side.kind))
+        };
+        assert_eq!(sides(&s), (Some(kind), None), "{groove} from the arrow side");
+        s.both_sides = true;
+        assert_eq!(sides(&s), (Some(kind), Some(kind)), "{groove} from both sides");
+    }
 }
 
 /// Every groove shape the panel offers ([`crate::weld::GROOVES`]), each between two 10 mm plates

@@ -83,15 +83,9 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         .iter()
         .filter_map(|record| {
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
-            // The parts its picks name, as they are placed now.
-            let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = record
-                .settings
-                .picks
-                .values()
-                .flatten()
-                .filter_map(|pick| pick.body.as_deref())
-                .filter_map(|name| state.body(name).map(|b| (name, &b.body)))
-                .collect();
+            // The parts as they are placed now, every one as the bead build takes them: a groove
+            // picked on one plate finds the plate beside it among them (its broken arrow line).
+            let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             let placement = record.symbol_place.unwrap_or_default();
             let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&placement));
             let spots = spot_ties(&record.settings).iter().map(|tie| tie.resolve(&placement)).collect();
@@ -169,7 +163,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             };
             let Some(elbow) = elbow else { continue };
             let head = base as f32 * pixels_per_mm;
-            let knee = place.prepared.and_then(|toward| knee(proj, &place, arrow, toward, head));
+            let knee = place.prepared.and_then(|toward| knee(proj, &place, elbow, arrow, toward, head));
             leader(painter, elbow, knee, arrow, head, Stroke::new(width as f32 * pixels_per_mm, ink));
             let ink_box = crate::weld_symbol_paint::paint_in(
                 &drawing,
@@ -193,7 +187,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 /// Where a broken arrow line bends (ISO 2553:2019 4.6.3): its last leg comes off the leader's side
 /// and leans toward the member prepared alone, `toward` (unit, model), so it points at that member;
 /// two arrowheads long. None where the view looks along the joint's side or across it.
-fn knee(proj: &Proj, place: &Resolved, arrow: Pos2, toward: [f64; 3], head: f32) -> Option<Pos2> {
+fn knee(proj: &Proj, place: &Resolved, elbow: Pos2, arrow: Pos2, toward: [f64; 3], head: f32) -> Option<Pos2> {
     // a step on the model long enough to show a direction on the screen at any zoom a symbol is read at
     const STEP: f64 = 10.0;
     let on_screen = |d: [f64; 3]| {
@@ -201,13 +195,31 @@ fn knee(proj: &Proj, place: &Resolved, arrow: Pos2, toward: [f64; 3], head: f32)
         let v = proj.to_screen(Vec3::from([at[0] + STEP * d[0], at[1] + STEP * d[1], at[2] + STEP * d[2]]))? - arrow;
         (v.length() > 1e-3).then(|| v.normalized())
     };
-    let (up, over) = (on_screen(place.side)?, on_screen(toward)?);
+    let into = last_leg(elbow, arrow, on_screen(place.side)?, on_screen(toward)?)?;
+    Some(arrow - into * 2.0 * head)
+}
+
+/// The broken arrow line's last leg (unit, screen, toward the arrow): it runs toward the prepared
+/// member `over` and visibly off the straight line from `elbow`, `up` the joint's side on the
+/// screen. A leg leaning only into the joint lay within a few degrees of the default leader where
+/// the member is on the leader's far side, and the break did not show.
+pub(crate) fn last_leg(elbow: Pos2, arrow: Pos2, up: egui::Vec2, over: egui::Vec2) -> Option<egui::Vec2> {
+    // the turn a reader sees as a break, from the leader's own line
+    const BEND: f32 = 30.0;
+    let straight = arrow - elbow;
     // looking along one of them leaves the other two the same line on the screen
-    if up.dot(over).abs() > 0.95 {
+    if up.dot(over).abs() > 0.95 || straight.length() < 1e-3 {
         return None;
     }
-    let into = (over - up).normalized();
-    Some(arrow - into * 2.0 * head)
+    let straight = straight.normalized();
+    if straight.dot(over) <= 0.0 {
+        // the leader runs away from the member: the last leg turns back into the joint toward it
+        return Some((over - up).normalized());
+    }
+    // the leader already runs toward the member: turn it further that way
+    let turn = BEND.to_radians().copysign(straight.x * over.y - straight.y * over.x);
+    let (sin, cos) = turn.sin_cos();
+    Some(vec2(straight.x * cos - straight.y * sin, straight.x * sin + straight.y * cos))
 }
 
 /// The arrow line from the elbow to the joint, through `knee` where it breaks, completed with a

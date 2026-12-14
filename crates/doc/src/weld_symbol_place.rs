@@ -188,13 +188,8 @@ impl Tie {
     }
 }
 
-/// Where the joint of a weld with `settings` is now, `parts` being the parts its picks name, as
-/// placed now (as for [`crate::weld_build::build_weld`]). None when the weld's joint is no longer
-/// found between its parts, a part its picks name is gone, or the weld saved no point at all.
-///
-/// # Errors
-/// The kernel's failure reading a face or an edge while finding the joint.
-pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+/// [`weld_tie`] without the prepared member.
+fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
     let saved = || {
         let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
@@ -219,25 +214,54 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     };
     let across = settings.side == "other" && !settings.both_sides;
     let side = if across { joint.air.map(|v| -v) } else { joint.air };
-    let Some(mut tie) = Tie::new(joint.path, side) else {
+    Ok(Tie::new(joint.path, side))
+}
+
+/// Where the joint of a weld with `settings` is now, `parts` the model's parts as placed now (as
+/// for [`crate::weld_build::build_weld`]: a groove picked on one plate finds the other among
+/// them). None when the weld's joint is no longer found, a part its picks name is gone, or the
+/// weld saved no point at all.
+///
+/// # Errors
+/// The kernel's failure reading a face or an edge while finding the joint.
+pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+    let Some(mut tie) = joint_tie(settings, parts)? else {
         return Ok(None);
     };
-    // a member prepared alone: the arrow line breaks to point at it (ISO 2553:2019 4.6.3), across
-    // the joint toward the side its box's middle lies on
-    let named: Vec<(&str, &Body)> = [a, b].iter().filter_map(|p| Some((p.body.as_deref()?, part(p)?))).collect();
-    if let Some(i) = crate::weld_build::prepared_part_of(settings, &named)
-        && let Ok(bounds) = named[i].1.exact_bounds()
-    {
-        let middle = [(bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0, (bounds.min.z + bounds.max.z) / 2.0];
+    tie.prepared = prepared_toward(settings, parts, &tie);
+    Ok(Some(tie))
+}
+
+/// The unit direction across the joint toward a member prepared alone, which the arrow line breaks
+/// to point at (ISO 2553:2019 4.6.3); None for any other weld, or no side to tell.
+fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) -> Option<[f64; 3]> {
+    let [cut, other] = crate::weld_build::prepared_part_of(settings, parts)?;
+    let middle = |i: usize| {
+        let b = parts.get(i)?.1.exact_bounds().ok()?;
+        Some([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0])
+    };
+    let to = middle(cut)?;
+    let across = if tie.run[0] == tie.run[1] {
+        // shortcut: a weld tied at its saved point (one face picked) has no run here, so across
+        // is from the other plate's middle to the cut one's, square to the side: exact for plates
+        // side by side as long; upgrade to the groove's own run if a short plate beside a long
+        // one shows the break askew
+        let from = middle(other)?;
+        let d: [f64; 3] = std::array::from_fn(|k| to[k] - from[k]);
+        let up: f64 = (0..3).map(|k| d[k] * tie.side[k]).sum();
+        let flat: [f64; 3] = std::array::from_fn(|k| d[k] - up * tie.side[k]);
+        let length = place::length(flat);
+        // plates stacked along the side say no side
+        (length.is_finite() && length > 1e-6).then(|| flat.map(|v| v / length))?
+    } else {
+        // across the joint's own frame, toward the side the cut plate's middle lies on
         let [_, _, across] = tie.frame();
         let at = tie.at(0.5);
-        let reach: f64 = (0..3).map(|k| (middle[k] - at[k]) * across[k]).sum();
+        let reach: f64 = (0..3).map(|k| (to[k] - at[k]) * across[k]).sum();
         // a plate whose middle lies on the joint's own plane says no side
-        if reach.is_finite() && reach.abs() > 1e-6 {
-            tie.prepared = Some(across.map(|v| v * reach.signum()));
-        }
-    }
-    Ok(Some(tie))
+        (reach.is_finite() && reach.abs() > 1e-6).then(|| across.map(|v| v * reach.signum()))?
+    };
+    Some(across)
 }
 
 /// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from

@@ -4492,10 +4492,10 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
     groove_read(parts, picks).map(|(shape, _)| shape)
 }
 
-/// [`groove_shape_for`]'s shape, and the part (its place in `parts`) prepared alone where the
+/// [`groove_shape_for`]'s shape, and the part (its place in `parts`) prepared alone, then the other, where the
 /// joint is between two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY or
 /// K): the member a broken arrow line points at (ISO 2553:2019 4.6.3).
-fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<(&'static str, Option<usize>)> {
+fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<(&'static str, Option<[usize; 2]>)> {
     let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
     let first = picks.first()?;
     let a = part_of(first.0)?;
@@ -4537,7 +4537,7 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
     let both = prepared(pa) && prepared(pb);
     // two plates read (a T joint's through part reads none), flat, one of them cut
     let alone = (reads.len() == 2 && reads.iter().all(|(read, _)| read.round.is_none()) && prepared(pa) != prepared(pb))
-        .then(|| if prepared(pa) { a } else { b });
+        .then(|| if prepared(pa) { [a, b] } else { [b, a] });
     let shape = if !prepared(pa) && !prepared(pb) {
         "square"
     } else if double(pa) || double(pb) {
@@ -4566,10 +4566,10 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
     groove_shape_for(parts, &picks)
 }
 
-/// The part (its place in `parts`) a butt weld's broken arrow line points at: the plate prepared
-/// alone, for a weld whose groove is cut on one member (bevel, J, HY, K; ISO 2553:2019 4.6.3).
+/// The part (its place in `parts`) a butt weld's broken arrow line points at, then the other: the
+/// plate prepared alone, for a weld whose groove is cut on one member (bevel, J, HY, K; ISO 2553:2019 4.6.3).
 /// `None` for another weld or groove, a T joint, tubes, or plates both or neither cut as placed.
-pub fn prepared_part_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<usize> {
+pub fn prepared_part_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[usize; 2]> {
     if settings.weld_type != "butt" || !["bevel", "j", "hy", "k"].contains(&settings.groove.as_str()) {
         return None;
     }

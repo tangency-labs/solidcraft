@@ -659,7 +659,8 @@ impl WeldSettings {
             })
             .flatten()
             .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None });
-        let (arrow_side, other_side) = if self.both_sides || double {
+        // an X or a K welded from one side shows the side welded only, as its bead does
+        let (arrow_side, other_side) = if self.both_sides {
             (Some(side.clone()), Some(side))
         } else if self.side == "other" {
             (backing, Some(side))

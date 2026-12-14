@@ -1440,6 +1440,26 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
     assert!(height(own) > 1.8 * own_before, "the panel's size shows before Done: {own_before} -> {}", height(own));
 }
 
+/// W79: a broken arrow line shows its break with the prepared plate on either side of the joint
+/// (ISO 2553:2019 4.6.3). Numbers from an isometric view: the default elbow 36 right, 28 up of the
+/// arrow, the joint's side straight up, across the joint 20° off the screen's x. On the left the
+/// old leg lay 17° off the leader and the break did not show.
+#[test]
+fn a_broken_arrow_line_breaks_toward_the_prepared_plate_either_side() {
+    let arrow = pos2(0.0, 0.0);
+    let elbow = pos2(36.0, -28.0);
+    let up = egui::vec2(0.0, -1.0);
+    let right = egui::vec2(0.94, -0.34).normalized();
+    for over in [right, -right] {
+        let leg = crate::model_weld_symbols::last_leg(elbow, arrow, up, over).expect("a break");
+        let first = (arrow - elbow).normalized();
+        let turn = first.dot(leg).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(turn >= 25.0, "the break shows: {turn}° toward {over:?}");
+        assert!(leg.dot(over) > 0.0, "the last leg runs toward the prepared plate: {leg:?} toward {over:?}");
+    }
+    assert!(crate::model_weld_symbols::last_leg(elbow, arrow, up, up).is_none(), "looking along the side: no break");
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.
