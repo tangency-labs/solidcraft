@@ -142,7 +142,8 @@ use crate::math::{det, Point3, Vec3, BIG_DOUBLE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
     angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
-    sphere_seam_split, turn_seam, turned_by, wrapping_cone_seam_split, SeamSplit,
+    sphere_seam_split, swept_ruling_split, turn_seam, turned_by, wrapping_cone_seam_split,
+    SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -222,7 +223,7 @@ pub fn chain_off_short_seam_pieces(
         if b.edge(found.edge).is_err() {
             continue;
         }
-        let split = match split_of(k, b, found.edge) {
+        let split = match split_across(k, b, found.edge) {
             Ok(Some(split)) => split,
             Err(c) if c.is_cancelled() => return Err(c),
             Ok(None) | Err(_) => continue,
@@ -1110,7 +1111,7 @@ fn across_seam_split(
         if !on_cones_or_spheres(b, x)? {
             continue;
         }
-        let split = match split_of(k, b, x) {
+        let split = match split_across(k, b, x) {
             Ok(Some(split)) => split,
             Err(c) if c.is_cancelled() => return Err(c),
             Ok(None) | Err(_) => continue,
@@ -1190,6 +1191,24 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
         spheres &= matches!(kind, Some(SurfaceKind::Sphere(_)));
     }
     Ok(cones || spheres)
+}
+
+/// [`split_of`] an edge the chain runs on across, where the two faces may also each have their own
+/// part of the turn for a surface ([`swept_ruling_split`], #32012). Beside the chain such a pair is
+/// left: the quarter rounds over and under a wall's middle are one, and a blend that ends on them
+/// is built on each.
+///
+/// # Errors
+/// A cancellation of reading the split.
+fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
+    if let Some(split) = split_of(k, b, x)? {
+        return Ok(Some(split));
+    }
+    match swept_ruling_split(k, b, x) {
+        Err(c) if c.is_cancelled() => Err(c),
+        Ok(split) => Ok(split),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for

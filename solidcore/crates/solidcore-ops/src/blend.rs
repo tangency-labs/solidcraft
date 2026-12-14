@@ -89,6 +89,7 @@ use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::seam_turn::{join_across_seam, swept_ruling_split};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
@@ -5734,6 +5735,25 @@ fn splits_out_at(
                 .into_iter()
                 .filter(|e| !picks.contains(e) && !stays.contains(e)),
         );
+    }
+    // a wall whose pieces each have their own part of the turn, as a reader of a file leaves one:
+    // joined with its seam in the gap the pieces leave, and the picks beside it with it. Joined
+    // as below it would take the first piece's seam, which can cross the picks again (#32012)
+    let mut walls: Vec<EdgeId> = free.iter().copied().collect();
+    walls.sort_unstable();
+    for e in walls {
+        let split = match swept_ruling_split(k, &mut c, e) {
+            Ok(Some(split)) => split,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Ok(None) | Err(_) => continue,
+        };
+        let mut joined = c.clone_standing_for_self_keeping_definitions()?;
+        match join_across_seam(k, &mut joined, e, split.faces, split.ends, &split.turned) {
+            Ok(_) => c = joined,
+            Err(err) if err.is_cancelled() => return Err(err),
+            // left to the removal below
+            Err(_) => {}
+        }
     }
     let keep_edges: Vec<EdgeId> = c
         .edge_list()
