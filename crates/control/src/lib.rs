@@ -47,3 +47,7 @@ pub const STILL_RUNNING: &str = "still running:";
 /// How an app reply's error starts when the app ran nothing for the request (the user declined it,
 /// or its agent chat turn ended). A caller must not say the request may have run.
 pub const NOT_RUN: &str = "not run:";
+
+/// The event a subscribed connection is sent when the tools of the apps docked in the app changed
+/// (`mcp.docked.tools` lists them): an app docked, left, or changed its tools.
+pub const DOCKED_TOOLS_CHANGED: &str = "mcp.docked_tools.changed";

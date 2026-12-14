@@ -611,6 +611,8 @@ label metadata. The bridged MCP server checks it before requesting a labelled sc
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`docked_tools: true` advertises `mcp.docked.tools` and `mcp.docked.call`, the tools of the apps
+docked in the window.
 `version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
 older than this field leaves it out.
 `patient_wait_ms` is only on a patient connection (the Assistant's own endpoint), where every
@@ -716,6 +718,8 @@ a menu (neither describes the open one).
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
 | `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
+| `mcp.docked.tools` | — | `{apps: [{id, name, tools}]}`: each app docked in the window (docs/docking-protocol.md, Agents) with its MCP tools as its own MCP server lists them. The MCP server lists them as `<id>_<name>` |
+| `mcp.docked.call` | `app`, `name`, `arguments?` | the MCP `CallToolResult` of tool `name` of docked app `app`, as that app answers it; the app checks the call |
 | `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
@@ -981,6 +985,8 @@ closes or is saved (#21184):
   gives no event. A rolled-back batch that saved nothing sends none. One that saved a file reports
   the saved design as opened, saved and closed, since the file was written, and a design it
   replaced as closed and opened again.
+- `mcp.docked_tools.changed` has `{}`. It is sent when an app docks in the window or leaves, or a
+  docked app's tools change; `mcp.docked.tools` lists them again.
 - A connection more than 256 events behind is sent `{"event":"events.dropped","params":{"count":N}}`
   before the events it still gets. The client then reads `ui.documents` again to catch up.
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which

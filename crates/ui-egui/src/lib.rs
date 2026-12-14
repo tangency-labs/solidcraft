@@ -127,6 +127,7 @@ mod dimension_create_ui_tests;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
 pub mod dock_workspace;
+pub mod docked_tools;
 pub mod documents;
 #[cfg(test)]
 mod documents_close_tests;
@@ -1067,6 +1068,8 @@ pub struct SolveApp {
     pub viewport: viewport::ViewportState,
     pub render_workspace: render_workspace::State,
     pub dock_workspace: dock_workspace::State,
+    /// The agent tools of the apps docked in this window, for the control channel.
+    pub docked_tools: docked_tools::Registry,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
@@ -1630,6 +1633,7 @@ impl SolveApp {
             viewport: viewport::ViewportState::default(),
             render_workspace,
             dock_workspace: Default::default(),
+            docked_tools: Default::default(),
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,

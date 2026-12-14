@@ -495,6 +495,15 @@ pub(crate) struct AssistantReset {
     pub agent: Option<String>,
 }
 
+/// `mcp.docked.call {app, name, arguments?}`: tool `name` of the docked app `app`.
+#[derive(Deserialize)]
+pub(crate) struct DockedCall {
+    pub app: String,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
 /// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
 /// (#24085): wait without polling until an Assistant tab settles, pauses for approval, emits items
 /// past `since`, closes, or `timeout_ms` elapses.
