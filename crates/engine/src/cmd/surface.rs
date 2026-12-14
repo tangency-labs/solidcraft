@@ -2892,6 +2892,7 @@ mod tests {
         assert!(s.execute("surface.unstitch", &json!({})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
         use solidcraft_kernel::api::Vec3;
@@ -3045,6 +3046,7 @@ mod tests {
         assert_eq!(saved_state.body("BothSides").unwrap().body.record(), updated_solid.record());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
@@ -3931,6 +3933,7 @@ mod tests {
         assert_eq!(out(&s, "NewWalls"), 4);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through sections drawn in a 3D sketch (#15367): two 3D lines 30 apart make a
     /// 30 × √1700 strip; a section of two 3D lines meeting end to end, lofted to a line of a
     /// planar sketch 30 away, a 40 × 30 strip; a 3D line lofted to a box edge 30 and 40 away, drawn
@@ -4049,6 +4052,7 @@ mod tests {
         close(area(&s, "Tangent"), 30.0 * 1700f64.sqrt());
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through 3D sketch sections (and mixed planar + 3D sketch sections) guided by
     /// 1, 2, and 3 guide rails (#15367): both `scale` and `stretch` follow every section and rail;
     /// edge sections + rails, non-G0 continuity + rails, and closed 3D sections + rails remain
@@ -4556,6 +4560,7 @@ mod tests {
         assert!((area(&cold, "Draft") - area(&s, "Draft")).abs() < 1e-9);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and
     /// 600, each through five points), 20 wide, along the skin's normal and continuing the skin.
     /// The skin's run repeats a knot at the middle curve, and the lip's far edge crosses it
@@ -4596,6 +4601,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
@@ -4831,6 +4837,7 @@ mod tests {
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first(), Some(&name), "the face keeps its name");
     }
 
+    #[cfg(feature = "solidcore")]
     /// The plate written to STEP and inserted back: its imported top face untrims to the whole
     /// rectangle, outer boundary restored too.
     #[test]
@@ -4957,6 +4964,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Wall A on x = 0 from (0, 0, 0) (0, 20, 0) (0, 20, 4) (0, 0, 8) and wall B on y = 0 from
     /// (0, 0, 0) (20, 0, 0) (20, 0, 4) (0, 0, 8), stitched: both tops and B's far end (x = 20)
     /// extended 5 together. The tops fall 0.2 a unit alike, so each moved 5 along its in-plane
@@ -6482,6 +6490,7 @@ mod tests {
         assert!((area(&s, "Tube") - before).abs() < 1e-9, "{before}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// Automatic targets must not let a solid cut remove the bore wall of an open body.
     #[test]
     fn automatic_solid_booleans_refuse_open_bodies_without_losing_faces() {
@@ -6506,6 +6515,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// An automatic cut skips a touched surface while cutting solids; named surfaces still refuse.
     #[test]
     fn automatic_solid_cuts_preserve_touched_surface_bodies() {
@@ -6575,6 +6585,7 @@ mod tests {
         assert!((volume(&s, "Block") - 1000.0).abs() < 1e-6);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Sheet-metal machining preserves separate surfaces before cutting any ordinary solids.
     #[test]
     fn automatic_solid_cuts_preserve_surfaces_beside_sheet_metal() {
@@ -6611,6 +6622,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Later pattern copies still preserve surfaces after an earlier copy consumes the last sheet.
     #[test]
     fn automatic_cut_patterns_preserve_surfaces_after_consuming_sheet_metal() {
@@ -6638,6 +6650,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A solid outside the automatic component scope cannot enable a surface-only cut.
     #[test]
     fn automatic_solid_cuts_skip_surfaces_only_with_solids_in_scope() {
@@ -6655,6 +6668,7 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.record(), surface.record());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A cut still works on a solid beside a distant surface; an intersect must not delete the surface.
     #[test]
     fn automatic_solid_booleans_preserve_distant_surface_bodies() {
@@ -6677,6 +6691,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// The surface is tested where its component is placed, not at its local coordinates.
     #[test]
     fn automatic_solid_booleans_use_the_surface_components_placement() {
@@ -6705,6 +6720,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A thickened tool leaves its source surface intact while cutting or intersecting solids.
     #[test]
     fn automatic_thicken_booleans_preserve_their_source_surfaces() {
@@ -6797,6 +6813,7 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #12326: a Thicken join that names no target joins the solid it meets. The surface it
     /// thickens and every other surface body are no solids to join, and stay as they were.
     #[test]
@@ -7134,6 +7151,7 @@ mod tests {
         assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Bridge"));
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.blend` between two tube rims: each rim runs along both halves of its tube's wall
     /// (two faces), the rims are closed, and the blend is the wall between them, straight up the
     /// axis. Picked `seam` points turn it, are saved with the design, and a closed rim does not
@@ -7314,6 +7332,7 @@ mod tests {
         assert!(s.execute("surface.fair", &json!({"body": "Shell", "tolerance": 0})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A loft through three sections whose first and last are edge chains of two boxes, with
     /// `continuity: ["g1","g1"]`: it leaves each box's top face tangentially (the run direction
     /// lies in that face) and passes through the sketch between them.

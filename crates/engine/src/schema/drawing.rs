@@ -4,7 +4,7 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::revision::Numbering;
@@ -127,6 +127,10 @@ pub struct DrawingSheetShortReply {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingSetParams {
+    /// A built-in id or complete profile record, copied into this drawing to format its dimensions.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileParam")]
+    pub profile: Option<ProfileParam>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
@@ -175,6 +179,57 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+}
+
+/// A checked full profile, including when the caller supplied a library id.
+#[derive(Debug)]
+pub struct ProfileParam(pub solidcraft_doc::drafting_profile::DraftingProfile);
+
+impl<'de> Deserialize<'de> for ProfileParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use solidcraft_doc::drafting_profile::DraftingProfile;
+        let value = Value::deserialize(d)?;
+        let profile = if let Some(id) = value.as_str() {
+            DraftingProfile::library().into_iter().find(|p| p.id == id).ok_or_else(|| D::Error::custom("unknown drafting profile id"))?
+        } else {
+            DraftingProfile::from_record(value).map_err(D::Error::custom)?
+        };
+        Ok(ProfileParam(profile))
+    }
+}
+
+impl JsonSchema for ProfileParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "DraftingProfileParam".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let ids: Vec<String> = solidcraft_doc::drafting_profile::DraftingProfile::library().into_iter().map(|p| p.id).collect();
+        let decimals = json!({"type":"integer", "minimum":0, "maximum":solidcraft_doc::display_units::MAX_DECIMALS});
+        let general = json!({"oneOf":[{"const":"none"},
+            {"type":"object","required":["by_decimals"],"additionalProperties":false,"properties":{"by_decimals":{
+                "type":"object","required":["unit","linear"],"additionalProperties":false,"properties":{
+                    "unit":{"type":"string"},"angle":{"type":["number","null"]},"linear":{"type":"array","items":{
+                        "type":"object","required":["decimals","deviation"],"additionalProperties":false,
+                        "properties":{"decimals":decimals,"deviation":{"type":"number"}}}}}}}},
+            {"type":"object","required":["by_range"],"additionalProperties":false,"properties":{"by_range":{
+                "type":"object","required":["unit","ranges"],"additionalProperties":false,"properties":{
+                    "unit":{"type":"string"},"angle":{"type":["number","null"]},"ranges":{"type":"array","items":{
+                        "type":"object","required":["deviation"],"additionalProperties":false,
+                        "properties":{"up_to":{"type":["number","null"]},"deviation":{"type":"number"}}}}}}}}]});
+        json_schema!({"oneOf":[{"type":"string","enum":ids},{
+        "type":"object","additionalProperties":false,
+        "required":["id","version","name","edition","number","length_decimals","angle_decimals","tolerance_decimals","repeat"],
+        "properties":{
+            "id":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},"version":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "name":{"type":"string","minLength":1,"maxLength":128},"edition":{"type":"string","maxLength":128},
+            "number":{"type":"object","additionalProperties":false,"properties":{
+                "marker":{"enum":["point","comma"]},"groups":{"type":"boolean"},"leading_zero":{"type":"boolean"},
+                "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
+            "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
+            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"}
+        }}]})
+    }
 }
 
 /// `units` as given: `follow_model`, or a length unit the drawing's rules check.

@@ -962,6 +962,8 @@ pub struct Snapshot {
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -996,6 +998,7 @@ impl Snapshot {
             sketch_entry: s.sketch_entry.clone(),
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
+            exploded: s.exploded.clone(),
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -1018,6 +1021,7 @@ impl Snapshot {
             sketch_entry: None,
             active_sheet_sketch: None,
             pending_moves: Default::default(),
+            exploded: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -1041,6 +1045,7 @@ impl Snapshot {
             sketch_entry: self.sketch_entry.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -1113,6 +1118,7 @@ pub(crate) struct SketchEntry {
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1939,6 +1945,7 @@ pub(crate) struct Checkpoint {
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -3728,6 +3735,51 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// Trims the spaces around each body name in `params` that names no body as it is given and
+    /// does without them: a body is made without them (`body_name: " Lid "` makes `Lid`), so a
+    /// script that names it as it wrote it keeps working, and the features it adds store the name
+    /// that builds. A body whose name really has spaces (a 0.62 design's) is found as given.
+    /// Returns whether anything changed.
+    fn trim_body_names(&self, id: &str, params: &mut Value) -> bool {
+        match params {
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_body_names(id, v) | changed),
+            Value::Object(map) => {
+                // A selection (`{"type": "body", "name": ..}`) names its body with `name`.
+                let selected = map.get("type").and_then(Value::as_str) == Some("body");
+                map.iter_mut().fold(false, |changed, (key, v)| {
+                    let names_bodies = frames::BODY_NAME_KEYS.contains(&key.as_str())
+                        || (selected && key == "name")
+                        || (id == "inspect.compare" && matches!(key.as_str(), "a" | "b"))
+                        || (id == "inspect.clearance" && key == "pairs")
+                        || (id == "surface.morph" && matches!(key.as_str(), "base" | "control"))
+                        || (id.starts_with("config.") && matches!(key.as_str(), "material" | "materials" | "appearance" | "appearances"));
+                    let trimmed = if names_bodies { self.trim_named(id, v) } else { self.trim_body_names(id, v) };
+                    trimmed | changed
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The value of a key that names bodies: a name, or a list of names, of `[a, b]` pairs or of
+    /// `{body, near}` plates.
+    fn trim_named(&self, id: &str, value: &mut Value) -> bool {
+        match value {
+            Value::String(name) => self.trim_body_name(name),
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_named(id, v) | changed),
+            other => self.trim_body_names(id, other),
+        }
+    }
+
+    fn trim_body_name(&self, name: &mut String) -> bool {
+        let trimmed = name.trim();
+        if trimmed.len() == name.len() || self.own_body_name(name).is_some() || self.own_body_name(trimmed).is_none() {
+            return false;
+        }
+        *name = trimmed.to_string();
+        true
+    }
+
     /// A component by its id or name, or by the name of one of its placements (`K:2`); never the
     /// root.
     pub(crate) fn component_or_placement(&self, key: &str) -> solidcraft_doc::Result<Option<u64>> {
@@ -3770,7 +3822,7 @@ impl Session {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
         let rechecking = self.recheck.take().is_some();
-        self.rebuild_from_nothing();
+        self.rebuild_from_nothing(None);
         if rechecking {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
@@ -3778,10 +3830,13 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks.
-    pub(crate) fn rebuild_from_nothing(&mut self) {
+    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
+    /// and the run that follows here takes it rather than building it all again on the window.
+    pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
         let validation = self.validation();
         self.model = Model::new();
+        self.model.keep(kept);
         self.row_models.clear();
         if let Ok(mut cache) = self.clearance_cache.lock() {
             cache.clear();
@@ -5521,6 +5576,9 @@ impl Session {
                 self.background_checks = background;
             }
         }
+        // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
+        let mut trimmed = params.clone();
+        let params = if self.trim_body_names(spec.id, &mut trimmed) { &trimmed } else { params };
         spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
@@ -5956,6 +6014,7 @@ impl Session {
                     self.doc = before.doc;
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
+                    self.exploded = before.exploded;
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
@@ -6113,6 +6172,7 @@ impl Session {
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -6186,6 +6246,7 @@ impl Session {
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
         self.pending_moves = c.pending_moves;
+        self.exploded = c.exploded;
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;

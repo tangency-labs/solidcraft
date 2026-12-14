@@ -705,6 +705,12 @@ impl Session {
         if self.pending_poses.is_some() {
             doc.assembly.poses = self.shown_poses().into_owned();
         }
+        // A move comes before the pose a flexible occurrence has for the part, as in the world.
+        for pose in &mut doc.assembly.poses {
+            if let Some(transform) = self.pending_moves.get(&pose.inner) {
+                pose.transform = *transform;
+            }
+        }
         std::borrow::Cow::Owned(doc)
     }
 
@@ -1601,11 +1607,13 @@ impl Session {
 
     pub(crate) fn clear_pending_move(&mut self, id: u64) {
         self.pending_moves.remove(&id);
+        self.exploded.remove(&id);
         self.pending_move_records.retain(|r| r.occurrence != id);
     }
 
     pub(crate) fn clear_pending_moves(&mut self) {
         self.pending_moves.clear();
+        self.exploded.clear();
         self.pending_move_records.clear();
     }
 
