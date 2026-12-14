@@ -357,6 +357,41 @@ fn text_crossed(group: &Group, vertex: Vec2, rays: [Vec2; 2]) -> (Vec2, bool) {
     (centre, lines_in || arrows_in)
 }
 
+/// On the 120° sector from 30° to 150° the arc passes the centred value horizontally.
+/// Dragging it past either arrow brings a vertical run-on into the value instead (#29390).
+#[test]
+fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
+    let x = 30.0 * 3f64.sqrt();
+    let rays = [Vec2::new(x, 30.0), Vec2::new(-x, 30.0)].map(|p| p / 60.0);
+    let value = "120.00°";
+    let resolved = read(&[[0.0, 0.0], [x, 30.0], [0.0, 0.0], [-x, 30.0]], value);
+    let gap = GAP_MM + 0.25 / 2.0; // the default thin stroke's round cap
+    for side in [0.0, 1.0, -1.0] {
+        let kind = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: true };
+        let place = if side == 0.0 { TextPlace::Centred } else { TextPlace::At([side * 40.0, 0.0]) };
+        let on = laid(&dimension(kind, 40.0, place), &resolved, &view_at("1:1")).unwrap();
+        let (centre, crossed) = text_crossed(&on.group, Vec2::ZERO, rays);
+        assert!(!crossed, "{side}: {:?}", on.layout);
+        assert_eq!(runs(&on.group)[0].text, value);
+        let (lines, tips) = parts(&on.group);
+        assert!(same_points(&tips, &rays.map(|ray| ray * 40.0)));
+        let arcs = &on.layout.painted_dimension_lines;
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(&lines[2..], arcs.as_slice());
+        if side == 0.0 {
+            assert!(centre.dist(Vec2::new(0.0, 40.0)) < 1e-9);
+            let stop = measured(value) / 2.0 + gap;
+            assert!(close(arcs[0].last().unwrap().x, stop));
+            assert!(close(arcs[1][0].x, -stop));
+        } else {
+            assert!(centre.dist(Vec2::new(side * 40.0, 0.0)) < 1e-9);
+            let stop = TEXT_MM / 2.0 + gap;
+            assert!(arcs[1].iter().all(|p| p.y >= stop - 1e-9));
+            assert!(arcs[1].iter().any(|p| close(p.y, stop)));
+        }
+    }
+}
+
 /// A narrow angle's number that doesn't fit inside it goes outside, beyond the arrow at its
 /// counter-clockwise end, a gap past the arrow's tail along the arc's tangent, so neither the part's
 /// edges nor the dimension's own lines cross it (#13937): the issue's wedge, a 10Â° corner at 1:1 with its
