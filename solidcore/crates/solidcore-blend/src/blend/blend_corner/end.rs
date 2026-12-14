@@ -652,13 +652,17 @@ pub fn end_at_knife_overhang(
     })
 }
 
+/// The most two edges may turn at a vertex for one to run on into the other, in degrees:
+/// the turn a tangent chain follows.
+const CHAIN_TURN_DEG: f64 = 2.0;
+
 /// The edges of `all_eus` (edge uses of the edges round `vertex`) that the edge of `fil_eu`
 /// runs on into at `vertex`, tangentially, each of its convexity (the fork's
 /// `EndAtSmoothVertex`'s test, 41a39ec; `first`: only the first found). Such an edge runs
-/// on along one of the edge's faces and leaves the vertex in the opposite tangent
-/// direction (two edges leaving it the same way meet in a cusp, a knife edge's tip,
-/// which nothing continues). `tan_tol_deg` classifies the faces' tangency, not the
-/// edges' directions: a chain's approximation angle does not erase a real corner.
+/// on along one of the edge's faces and leaves the vertex opposite to it, within
+/// `tan_tol_deg` and never more than [`CHAIN_TURN_DEG`] (two edges leaving it the same
+/// way meet in a cusp, a knife edge's tip, which nothing continues). A corner's wider
+/// tangency band does not erase a turn that a tangent chain stops at.
 ///
 /// An edge whose faces meet tangentially (a flat side running onto a round end) has no
 /// convexity and is no such edge: the End on the end face takes the vertex (the fork's
@@ -745,11 +749,7 @@ pub fn continuing_edges(
         let [leave0, leave1] = leave;
         if along_its_face
             && leaves
-            // Endpoint derivatives of the curves must be collinear, with opposite
-            // senses. Use numeric zero only for floating-point residue, not the
-            // chain's approximation angle or the kernel's angular tolerance.
-            && leave0.dot(leave1) < 0.0
-            && leave0.cross(leave1).length_squared() <= EFF_ZERO * EFF_ZERO
+            && leave0.dot(leave1) < -det::cos(tan_tol_deg.min(CHAIN_TURN_DEG) * (PI / 180.0))
             // Compare the sectors meeting at this vertex. A region can contain
             // both sectors of the candidate edge; its first arena use does not
             // identify the sector on the shared face.
