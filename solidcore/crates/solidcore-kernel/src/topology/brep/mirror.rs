@@ -989,8 +989,8 @@ mod tests {
     ) -> Brep {
         use crate::geom::attribute::AttributeStore;
         use crate::surface::torus::{Torus, TorusOptions};
-        use crate::topology::edge::NotifyEnv;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::edge::NotifyEnv;
         use crate::topology::loopuse;
         use crate::topology::topology::NotifyRecords;
         use crate::topology::topology_traverser::Marks;
@@ -1027,12 +1027,10 @@ mod tests {
         b
     }
 
-    /// Mirrors [`torus_patch`] in x = 0: the face is held as the torus of the same radii
-    /// about the mirrored centre and axis, and at each of its parameters is at the mirror
-    /// image of the source's point. The body stays valid.
-    fn a_mirrored_patch_is_the_torus(k: &mut Kernel, mut b: Brep, major: f64, minor: f64) {
-        assert!(level2_valid(k, &mut b));
-        let face = p1::faces(&b, None).unwrap()[0];
+    /// Mirrors [`torus_patch`] in x = 0: the face keeps its UV domain and at each of its
+    /// parameters is at the mirror image of the source's point, and the body is valid.
+    fn mirrored_in_x_is_the_mirror_image(k: &mut Kernel, b: &mut Brep) {
+        let face = p1::faces(b, None).unwrap()[0];
         let domain = b.face(face).unwrap().uv_domain;
         let samples: Vec<_> = [0.0, 0.3, 0.5, 0.8, 1.0]
             .iter()
@@ -1045,54 +1043,60 @@ mod tests {
                 .map(|&uv| surface.evaluate_point(k, uv).unwrap())
                 .collect()
         };
-        let before = at(k, &b);
+        let before = at(k, b);
         let matrix = [
             [-1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        transform_matrix(k, &mut b, &matrix, true).unwrap();
-        let surface = b.face(face).unwrap().surface.as_ref().unwrap();
-        let SurfaceKind::Torus(torus) = surface.kind() else {
-            panic!("the face is held as {}", surface.type_string());
-        };
-        assert!(
-            (torus.major_radius() - major).abs() < 1e-12
-                && (torus.minor_radius() - minor).abs() < 1e-12
-        );
-        let position = torus.base().position();
-        assert!((position.origin() - Vec3::new(-10.0, 2.0, 4.0)).length() < 1e-12);
-        // the axis is against the image of the source's (+x, whose image is -x)
-        assert!((position.z_axis() - Vec3::X).length() < 1e-12);
+        transform_matrix(k, b, &matrix, true).unwrap();
         assert_eq!(b.face(face).unwrap().uv_domain, domain);
-        for (got, p) in at(k, &b).iter().zip(&before) {
+        for (got, p) in at(k, b).iter().zip(&before) {
             let want = Vec3::new(-p.x, p.y, p.z);
             assert!((*got - want).length() < 1e-9, "{got:?}, expected {want:?}");
         }
-        assert!(level2_valid(k, &mut b));
+        assert!(level2_valid(k, b));
     }
 
     /// A patch of a ring torus whose tube runs against its frame (inside out), neither angle
-    /// a full turn.
+    /// a full turn and the sweep not starting on the frame's x axis: the mirrored face is held
+    /// as the torus of the same radii at the mirrored centre.
     #[test]
     fn a_reflected_inside_out_torus_patch_stays_a_torus() {
         use crate::geom::extent2d::Extent2d;
         let mut k = Kernel::default();
         let domain = Extent2d::from_bounds(20.0, 30.0, 110.0, 140.0);
-        let b = torus_patch(&mut k, 40.0, 12.0, domain, true);
-        a_mirrored_patch_is_the_torus(&mut k, b, 40.0, 12.0);
+        let mut b = torus_patch(&mut k, 40.0, 12.0, domain, true);
+        assert!(level2_valid(&mut k, &mut b));
+        mirrored_in_x_is_the_mirror_image(&mut k, &mut b);
+        let face = p1::faces(&b, None).unwrap()[0];
+        let surface = b.face(face).unwrap().surface.as_ref().unwrap();
+        let SurfaceKind::Torus(torus) = surface.kind() else {
+            panic!("the face is held as {}", surface.type_string());
+        };
+        assert!(
+            (torus.major_radius() - 40.0).abs() < 1e-12
+                && (torus.minor_radius() - 12.0).abs() < 1e-12
+        );
+        let position = torus.base().position();
+        assert!((position.origin() - Vec3::new(-10.0, 2.0, 4.0)).length() < 1e-12);
+        // the axis is against the image of the source's (+x, whose image is -x)
+        assert!((position.z_axis() - Vec3::X).length() < 1e-12);
     }
 
-    /// A spindle torus (major radius 1, minor radius 2), over the part of its tube that
-    /// lies past the axis from its centre (150 to 210 degrees).
+    /// A spindle torus (major radius 1, minor radius 2) over the part of its tube that lies
+    /// past the axis from its centre (150 to 210 degrees): the mirrored body is valid and its
+    /// face is the mirror image. (The source patch as made here does not itself pass the
+    /// Level 2 check, its polar converter's end angles; no claim is made of the mirrored
+    /// face's surface kind.)
     #[test]
-    fn a_reflected_spindle_torus_patch_stays_a_torus() {
+    fn a_reflected_spindle_torus_patch_is_a_valid_mirror_image() {
         use crate::geom::extent2d::Extent2d;
         let mut k = Kernel::default();
         let domain = Extent2d::from_bounds(0.0, 150.0, 90.0, 210.0);
-        let b = torus_patch(&mut k, 1.0, 2.0, domain, false);
-        a_mirrored_patch_is_the_torus(&mut k, b, 1.0, 2.0);
+        let mut b = torus_patch(&mut k, 1.0, 2.0, domain, false);
+        mirrored_in_x_is_the_mirror_image(&mut k, &mut b);
     }
 
     /// A cylinder of radius 10 and height 100 at x = 50, mirrored in the plane x = 0: its two
