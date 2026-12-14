@@ -497,7 +497,9 @@ fn measure(
     copying: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
-    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, thread_clearance, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
+    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, thread_clearance, hand, modeled, face_as_drawn, to, .. } =
+        &f.kind
+    else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     // Measured as the evaluator drills it: a hole at sketch points in its sketch's frame, meeting
@@ -581,6 +583,12 @@ fn measure(
         _ => None,
     }
     .map(|d| d / 2.0 + clearance);
+    // How far out a modelled thread's groove reaches, moved by the clearance.
+    let groove = match &tapped {
+        Some(t) if *modeled => t.modelled_groove(true, thread_class.as_deref()).ok(),
+        _ => None,
+    }
+    .map(|g| solidcraft_kernel::threads::groove_major_r(&g) + clearance);
     // The hand the feature cuts its thread with (`eval_thread.rs`): the one it keeps, left where
     // the designation ends in `LH` (`M8x1-LH`). The designation shown names the size alone, and
     // the text writes the hand after it.
@@ -655,20 +663,25 @@ fn measure(
     // meets the start face first among the bodies with the hole's faces (a split hole is in two),
     // as far down as it did just after the hole. It starts twice the rim's radius up, above a
     // start face curved round the hole (a hole in a cylinder).
+    // A modelled thread set the wall wider than the drill in a tolerance class (#32585: or with a
+    // thread clearance), and its groove notches the face at the mouth: where just outside the wall
+    // is in the groove, it is looked for just outside the groove.
     let rim = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
     }
-    .max(r);
-    let rim = rim + 1e-3 * (1.0 + rim);
+    .max(r)
+    .max(sized.unwrap_or(0.0));
+    let rims = [Some(rim), groove.filter(|g| *g > rim)];
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
         first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
-    let beside = made
-        .outward
-        .into_iter()
-        .flat_map(|u| [1.0, -1.0].map(|side| at + u * (side * rim) - dir * (2.0 * rim)))
-        .find_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)));
+    let beside = rims.into_iter().flatten().map(|rim| rim + 1e-3 * (1.0 + rim)).find_map(|rim| {
+        made.outward
+            .into_iter()
+            .flat_map(|u| [1.0, -1.0].map(|side| at + u * (side * rim) - dir * (2.0 * rim)))
+            .find_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)))
+    });
     let Some((from, hit)) = beside else {
         return Ok(Resolution::Failed { reason: "could not check the face the hole starts on: it is not just outside the hole's rim".into() });
     };

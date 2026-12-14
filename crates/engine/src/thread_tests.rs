@@ -6928,6 +6928,11 @@ fn a_modelled_tapped_holes_thread_clearance_moves_its_whole_profile() {
     let callout = run(&mut s, "drawing.hole_callout", json!({"feature": id}));
     assert_eq!(callout["status"], "resolved", "{callout}");
     assert_eq!(callout["callout"]["thread"], "M6", "{callout}");
+    // Class 6H alone also sets the wall wider than the 5 mm drill: its callout resolves too.
+    let mut classed = plate_with_hole(json!({"thread": "M6", "modeled": true, "thread_class": "6H"}));
+    let id = classed.doc.features.last().unwrap().id;
+    let callout = run(&mut classed, "drawing.hole_callout", json!({"feature": id}));
+    assert_eq!(callout["status"], "resolved", "{callout}");
 }
 
 /// #32585: the clearance is refused where `solid.thread` refuses it: as deep as the teeth,
@@ -6958,7 +6963,9 @@ fn a_tapped_holes_thread_clearance_is_refused_as_a_threads_is() {
 fn crossing_tapped_holes_with_a_thread_clearance_are_both_threaded() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
-    for (position, direction, depth, thread_depth) in [([40.0, 10.0, 11.5], [-1.0, 0.0, 0.0], 25.0, 22.0), ([30.0, 10.0, 20.0], [0.0, 0.0, -1.0], 11.5, 8.0)] {
+    for (position, direction, depth, thread_depth) in
+        [([40.0, 10.0, 11.5], [-1.0, 0.0, 0.0], 25.0, 22.0), ([30.0, 10.0, 20.0], [0.0, 0.0, -1.0], 11.5, 8.0)]
+    {
         run(
             &mut s,
             "solid.hole",
