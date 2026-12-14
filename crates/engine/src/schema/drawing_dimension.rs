@@ -78,8 +78,8 @@ pub enum PickParam {
 
 /// A centre annotation a repair names now, by its id, as `drawing.dimension.add` names one: a
 /// centre mark, one of a centre line's ends or the line, a pitch circle, or a pitch circle's radius
-/// through one of its holes (its number from 0).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// through one of its holes (its number from 0). A note's leader names one the same way.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CentrePickParam {
     Mark(super::drawing_centre_mark::MarkId),

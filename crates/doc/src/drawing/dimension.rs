@@ -790,9 +790,10 @@ impl Drawing {
         }
     }
 
-    /// A dimension's end on view `view`: a model reference by its rules, a centre annotation on the
-    /// same view. One deleted since is no fault, as a pitch circle isn't ([`DimensionKind::Pitch`]).
-    fn check_centre_end(&self, end: &CentreEnd, view: u64) -> Result<()> {
+    /// A dimension's end on view `view`, or a leader's ([`super::note::Anchor::Centre`]): a model
+    /// reference by its rules, a centre annotation on the same view. One deleted since is no fault, as
+    /// a pitch circle isn't ([`DimensionKind::Pitch`]).
+    pub(super) fn check_centre_end(&self, end: &CentreEnd, view: u64) -> Result<()> {
         let (on, named, id) = match end {
             CentreEnd::Point(point) => return check_point(point),
             CentreEnd::Edge(edge) => return check_edge(edge),
@@ -2683,6 +2684,19 @@ impl<'a> Lookup<'a> {
         match self.centre_end(drawing, &CentreEnd::from(centre), basis)? {
             Ended::At { at, in_3d, exact } => Ok(ResolvedPoint { at, exact, in_3d }),
             Ended::Along { .. } => Err(Status::Unmeasurable("a chain's or a set's point is a point, not a line".into())),
+        }
+    }
+
+    /// Where a leader on centre annotation `end` of `drawing` ends on the view through `basis`, and
+    /// whether exact history found it (#32487): a point as a distance between centres reads the same
+    /// end, and a centre line on its middle, between its own two ends, as an edge's leader ends on the
+    /// edge's middle ([`Lookup::along`]). An annotation deleted since is lost, by its id.
+    pub(super) fn centre_tip(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
+        match self.centre_end(drawing, end, basis)? {
+            Ended::At { at, exact, .. } => Ok((at, exact)),
+            Ended::Along { line, exact } => solidcraft_kernel::polyline_point_at(&line, 0.5)
+                .map(|middle| (middle, exact))
+                .ok_or_else(|| Status::Unmeasurable(super::centre_line::COINCIDE.into())),
         }
     }
 

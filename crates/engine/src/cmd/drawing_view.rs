@@ -1672,16 +1672,23 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         for copy in &copies {
             d.give_letter(*copy).map_err(|e| bad(COPY, e.to_string()))?;
         }
+        // A dimension, a note's leader or a placed symbol copied names the copies of the centre annotations
+        // it names, made with it.
+        let renamed = |originals: &[u64], copies: &[u64], id: &mut u64| match originals.iter().position(|c| c == id) {
+            Some(at) => copies.get(at).map(|copy| *id = *copy),
+            None => Some(()),
+        };
+        let renamed_end = |end: &mut CentreEnd| match end {
+            CentreEnd::Mark(mark) => renamed(&marked, &mark_copies, mark),
+            CentreEnd::LineEnd { line, .. } | CentreEnd::Line(line) => renamed(&lined, &line_copies, line),
+            CentreEnd::Circle(circle) => renamed(&circled, &circle_copies, circle),
+            CentreEnd::Point(_) | CentreEnd::Edge(_) => Some(()),
+        };
         let copied: Vec<Arc<Dimension>> = measured
             .iter()
             .zip(&dimension_copies)
             .filter_map(|(old, new)| {
                 let original = d.dimension(*old)?;
-                // A dimension copied measures the copies of the centre annotations it names, made with it.
-                let renamed = |originals: &[u64], copies: &[u64], id: &mut u64| match originals.iter().position(|c| c == id) {
-                    Some(at) => copies.get(at).map(|copy| *id = *copy),
-                    None => Some(()),
-                };
                 // A chain's or a set's centre point, as a distance between centres names the same end.
                 let renamed_point = |point: &mut ModelPoint| match point {
                     ModelPoint::Centre(CentrePoint::Mark(mark)) => renamed(&marked, &mark_copies, mark),
@@ -1693,14 +1700,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 match &mut kind {
                     DimensionKind::Pitch { circle, .. } => renamed(&circled, &circle_copies, circle)?,
                     DimensionKind::Centres { a, b, .. } => {
-                        for end in [a, b] {
-                            match end {
-                                CentreEnd::Mark(mark) => renamed(&marked, &mark_copies, mark)?,
-                                CentreEnd::LineEnd { line, .. } | CentreEnd::Line(line) => renamed(&lined, &line_copies, line)?,
-                                CentreEnd::Circle(circle) => renamed(&circled, &circle_copies, circle)?,
-                                CentreEnd::Point(_) | CentreEnd::Edge(_) => {}
-                            }
-                        }
+                        renamed_end(a)?;
+                        renamed_end(b)?;
                     }
                     DimensionKind::CentreAngle { a, b, .. } => {
                         for line in [a, b] {
@@ -1742,7 +1743,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             .zip(&note_copies)
             .filter_map(|(old, new)| {
                 let original = d.notes.by_id(*old)?;
-                Some(Arc::new(Note { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() }))
+                let mut note = Note { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() };
+                note.centre_ends_mut().try_for_each(renamed_end)?;
+                Some(Arc::new(note))
             })
             .collect();
         d.notes.add(copied);
@@ -1787,7 +1790,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             .zip(&placed_copies)
             .filter_map(|(old, new)| {
                 let original = d.placed_symbols.by_id(*old)?;
-                Some(Arc::new(PlacedSymbol { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() }))
+                let mut anchor = original.anchor.on_view(copy_of(original.anchor.view()?)?);
+                anchor.centre_mut().map_or(Some(()), renamed_end)?;
+                Some(Arc::new(PlacedSymbol { id: *new, anchor, ..original.clone() }))
             })
             .collect();
         d.placed_symbols.add(copied);

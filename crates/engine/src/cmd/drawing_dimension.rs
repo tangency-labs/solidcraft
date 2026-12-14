@@ -357,6 +357,20 @@ fn centre_end(
     })
 }
 
+/// Centre annotation `pick` on view `view` of `record` (none: a repair's), for `cmd`, as an end of a
+/// distance between centres names it, or a leader's (#32487): a mark, a line or one of its own ends,
+/// or a pitch circle, by id. A pitch circle's radius is only an angle's line.
+pub(super) fn centre_annotation(record: &Drawing, view: Option<u64>, pick: &CentrePickParam, cmd: &str) -> Result<CentreEnd> {
+    let given = match pick.clone() {
+        CentrePickParam::Mark(id) => CentreEndParam::Mark(id),
+        CentrePickParam::LineEnd { line, end } => CentreEndParam::LineEnd { line, end },
+        CentrePickParam::Line(id) => CentreEndParam::Line(id),
+        CentrePickParam::Circle(id) => CentreEndParam::Circle(id),
+        CentrePickParam::Radius { .. } => return Err(bad(cmd, "a radius is only an angle's line: give {mark}, {line_end}, {line} or {circle}")),
+    };
+    centre_end(record, view, given, cmd, &not_a_model_pick::<CornerParam, ModelPoint>, &not_a_model_pick::<EdgeParam, ModelEdge>)
+}
+
 /// A chain's point or a set's origin or target on view `view` of `record` (none: a repair's), for
 /// `cmd`: centre annotation `pick`, a mark, one of a line's own ends or a pitch circle, checked as a
 /// distance between centres checks the same end.
@@ -686,18 +700,7 @@ impl CentreSlot<'_> {
     /// annotation on another view than the dimension's is refused by the drawing's own check.
     fn put(self, d: &Drawing, cmd: &str, pick: &CentrePickParam) -> Result<()> {
         match self {
-            CentreSlot::End(end) => {
-                let given = match pick.clone() {
-                    CentrePickParam::Mark(id) => CentreEndParam::Mark(id),
-                    CentrePickParam::LineEnd { line, end } => CentreEndParam::LineEnd { line, end },
-                    CentrePickParam::Line(id) => CentreEndParam::Line(id),
-                    CentrePickParam::Circle(id) => CentreEndParam::Circle(id),
-                    CentrePickParam::Radius { .. } => {
-                        return Err(bad(cmd, "a radius is only an angle's line: give {mark}, {line_end}, {line} or {circle}"));
-                    }
-                };
-                *end = centre_end(d, None, given, cmd, &not_a_model_pick::<CornerParam, ModelPoint>, &not_a_model_pick::<EdgeParam, ModelEdge>)?;
-            }
+            CentreSlot::End(end) => *end = centre_annotation(d, None, pick, cmd)?,
             CentreSlot::Line(line) => {
                 let given = match pick.clone() {
                     CentrePickParam::Line(id) => AngleLineParam::Line(id),

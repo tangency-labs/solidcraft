@@ -1015,6 +1015,111 @@ fn a_chain_and_a_set_run_through_centre_annotations() {
     let why = s.execute(DIMENSION_ADD, &elsewhere).unwrap_err().to_string();
     assert!(why.contains("is on another view"), "{why}");
 }
+
+/// A note's leader can end on a centre annotation of its view (#32487): its anchor on a centre mark
+/// ends on the hole's centre, a branch on a centre line on the line's middle and one on a line's own
+/// end there, each saved by id. An overshoot edit leaves them where they are; a model edit that moves
+/// the holes moves them. A deleted mark or line loses only its own leaders, saying which, until an
+/// undo; a copied view's note names the copies. A mark the drawing doesn't have, a bad id, a pitch
+/// circle's radius, a third line end and a mark on another view are refused without a change.
+#[test]
+fn a_notes_leader_ends_on_a_centre_mark_and_a_centre_line() {
+    use solidcraft_doc::drawing::dimension::CentreEnd;
+    use solidcraft_doc::drawing::note::{Anchor, Branch};
+    const NOTE_ADD: &str = "drawing.note.add";
+    const NOTE_EDIT: &str = "drawing.note.edit";
+    const NOTE_INSPECT: &str = "drawing.note.inspect";
+
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let mark = run(&mut s, ADD, json!({"view": on_view, "edge": {"body": "Plate", "index": rims[1]}, "overshoot_mm": 2.0}))["mark"].clone();
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let line_params = json!({"view": on_view, "a": centre(rims[1]), "b": centre(rims[2]), "overshoot_mm": 2.0});
+    let line = run(&mut s, "drawing.center_line.add", line_params)["line"].clone();
+    let on_centre = |view: &str, pick: Value| json!({"centre": {"view": view, "centre": pick}});
+    let branches = json!([{"centre": {"line": line}}, {"centre": {"line_end": {"line": line, "end": "b"}}}]);
+    let params = json!({"anchor": on_centre(&on_view, json!({"mark": mark})), "at": [60, 40], "content": "Ream", "branches": branches});
+    let added = run(&mut s, NOTE_ADD, params);
+    let note = added["note"].clone();
+    let inspect = |s: &mut Session| run(s, NOTE_INSPECT, json!({"note": note}));
+    // Each leader's end, the anchor's then each branch's, in the plate's front plane (y 0).
+    let ends = |reply: &Value| {
+        let point = |end: &Value| end["point"].as_array().map(|p| [0, 1, 2].map(|i| p[i].as_f64().unwrap()));
+        std::iter::once(reply).chain(reply["branches"].as_array().unwrap()).map(point).collect::<Vec<_>>()
+    };
+    let near = |reply: &Value, want: &[[f64; 2]]| {
+        let found = ends(reply);
+        let close = |p: &Option<[f64; 3]>, [x, z]: &[f64; 2]| {
+            (*p).is_some_and(|[px, py, pz]| (px - x).abs() < 1e-6 && py.abs() < 1e-6 && (pz - z).abs() < 1e-6)
+        };
+        assert!(found.len() == want.len() && found.iter().zip(want).all(|(p, w)| close(p, w)), "{found:?} != {want:?}: {reply}");
+    };
+    // The left hole (24.02, 35), the line's middle (50, 35) and the right hole (75.98, 35).
+    let (left, right) = (24.019_237_886_466_84, 75.980_762_113_533_16);
+    near(&added, &[[left, 35.0], [50.0, 35.0], [right, 35.0]]);
+    assert_eq!(added["record"]["anchor"], json!({"centre": {"view": on_view, "on": {"mark": mark}}}));
+    assert_eq!(added["record"]["branches"], json!([{"centre": {"line": line}}, {"centre": {"line_end": {"line": line, "end": 1}}}]));
+    run(&mut s, "drawing.center_line.edit", json!({"line": line, "overshoot_mm": 6.0}));
+    near(&inspect(&mut s), &[[left, 35.0], [50.0, 35.0], [right, 35.0]]);
+    let more = json!({"note": note, "set": {"branches": {"add": [{"centre": {"circle": circle}}]}}});
+    assert_eq!(run(&mut s, NOTE_EDIT, more)["changed"], json!(["branches"]));
+    near(&inspect(&mut s), &[[left, 35.0], [50.0, 35.0], [right, 35.0], [50.0, 50.0]]);
+    run(&mut s, "edit.undo", json!({}));
+
+    let refused = |s: &mut Session, pick: Value, why: &str| {
+        let params = json!({"anchor": on_centre(&on_view, pick), "at": [60, 40], "content": "Ream"});
+        refused_without_change(s, NOTE_ADD, params, why);
+    };
+    refused(&mut s, json!({"mark": on_view}), "the drawing has no centre mark");
+    refused(&mut s, json!({"mark": "not an id"}), "must be a centre mark id");
+    refused(&mut s, json!({"radius": {"circle": circle, "hole": 0}}), "a radius is only an angle's line");
+    refused(&mut s, json!({"line_end": {"line": line, "end": "c"}}), "a centre line's `end` is `a` or `b`");
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let nearer = (0..3).map(|i| (90.0 + 120.0 * f64::from(i)).to_radians()).map(|a| [50.0 + 20.0 * a.det_cos(), 50.0 + 20.0 * a.det_sin()]);
+    for (i, [x, z]) in nearer.enumerate() {
+        run(&mut s, "timeline.edit", json!({"feature": format!("Hole {}", i + 1), "set": {"base": [x, -1, z]}}));
+    }
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    // The holes 20 from (50, 50): the left (32.68, 40), the right (67.32, 40).
+    let (left, right) = (32.679_491_924_311_23, 67.320_508_075_688_77);
+    let moved = [[left, 40.0], [50.0, 40.0], [right, 40.0]];
+    near(&inspect(&mut s), &moved);
+
+    run(&mut s, REMOVE, json!({"mark": mark}));
+    let lost = inspect(&mut s);
+    assert_eq!((lost["status"].as_str(), lost["point"].as_array()), (Some("lost"), None), "{lost}");
+    assert_eq!(lost["why"], format!("centre mark `{}` no longer exists", mark.as_str().unwrap()), "{lost}");
+    let branches_ok = lost["branches"].as_array().unwrap().iter().all(|branch| branch["status"] == "ok");
+    assert!(branches_ok, "the line's leaders stay: {lost}");
+    run(&mut s, "drawing.center_line.remove", json!({"line": line}));
+    let lines_gone = inspect(&mut s);
+    let gone = format!("centre line `{}` no longer exists", line.as_str().unwrap());
+    for branch in lines_gone["branches"].as_array().unwrap() {
+        assert_eq!((branch["status"].as_str(), branch["why"].as_str()), (Some("lost"), Some(gone.as_str())), "{lines_gone}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    near(&inspect(&mut s), &moved);
+
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": on_view, "sheet": sheet}));
+    let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let (copied_mark, copied_line) =
+        (d.centre_marks.iter().find(|m| m.view == copy_view).unwrap().id, d.centre_lines.iter().find(|l| l.view == copy_view).unwrap().id);
+    let copied = d.notes.iter().find(|n| n.anchor.view() == Some(copy_view)).unwrap();
+    assert_eq!(copied.anchor, Anchor::Centre { view: copy_view, on: CentreEnd::Mark(copied_mark) }, "on the copies");
+    let copied_branches = [Branch::Centre(CentreEnd::Line(copied_line)), Branch::Centre(CentreEnd::LineEnd { line: copied_line, end: 1 })];
+    assert_eq!(copied.branches, copied_branches);
+    near(&run(&mut s, NOTE_INSPECT, json!({"note": ids::encode(copied.id)})), &moved);
+    let copied_mark = json!({"mark": ids::encode(copied_mark)});
+    refused(&mut s, copied_mark.clone(), "is on another view");
+    let elsewhere = json!({"note": note, "set": {"branches": {"add": [{"centre": copied_mark}]}}});
+    refused_without_change(&mut s, NOTE_EDIT, elsewhere, "is on another view");
+}
 fn centre_angle(view: u64, a: Value, b: Value) -> Value {
     json!({"view": ids::encode(view), "kind": {"centre_angle": {"a": a, "b": b}}})
 }
