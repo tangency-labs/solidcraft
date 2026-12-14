@@ -489,7 +489,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         }
     }
     if run(app, "form.prototype.tool.begin", json!({})) {
-        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe);
+        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe | Mode::MakeSymmetric);
         app.forms_prototype.tools = Default::default();
         app.forms_prototype.elements.clear();
         app.forms_prototype.selected.clear();

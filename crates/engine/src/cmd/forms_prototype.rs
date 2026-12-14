@@ -18,6 +18,7 @@ const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
+const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
 const EMPTY: TypedContract<params::Empty> = TypedContract::new();
 const COMMIT: TypedContract<params::Commit> = TypedContract::new();
 const FINISH_OPTIONS: TypedContract<params::FinishOptions> = TypedContract::new();
@@ -149,6 +150,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<params::Reply>)
         .params("vertices: [indices]; positions: [[x,y,z]] in mm; checkpoint?: true. First frame of a drag checkpoints, later frames use false."),
+    CommandSpec::new("form.prototype.detach_surface", "Make Independent Form", crate::checked!("form.prototype.detach_surface", detach_surface)).icon("edit")
+        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
+        .params("Use the current Form Surface grid as an independent subdivision cage. Frees the rim and enables topology tools. Finish defaults to New Body. Undo restores the attached surface."),
+    CommandSpec::new("form.prototype.isolate", "Show Only This Form", crate::checked!("form.prototype.isolate", isolate)).icon("edit")
+        .noundo().doc_only().contract(&ISOLATE).output(output_schema_for::<params::Reply>)
+        .params("isolated: show just the active Form while sculpting. Source picking temporarily reveals the design. Leaves design visibility unchanged."),
     CommandSpec::new("form.prototype.quality", "Form Preview Quality", crate::checked!("form.prototype.quality", quality)).icon("compute")
         .noundo()
         .doc_only()
@@ -1356,6 +1363,18 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
             f.consumed.insert(feature, saved);
         }
     }
+    Ok(f.inspect())
+}
+fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: params::Empty = parse(p)?;
+    let f = form(s)?;
+    f.detach_surface()?;
+    Ok(f.inspect())
+}
+fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
+    let options: params::Isolate = parse(p)?;
+    let f = form(s)?;
+    f.isolated = options.isolated;
     Ok(f.inspect())
 }
 fn quality(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2620,6 +2639,48 @@ mod tests {
         reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
         assert_eq!(reopened.forms_prototype.as_ref().unwrap().definition(), repaired);
     }
+    #[test]
+    fn independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let base = s.model.state().bodies[0].body.clone();
+        let top = (0..base.face_count()).find(|&i| base.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[4],"positions":[[5,5,3]]})).unwrap();
+        let attached = s.forms_prototype.as_ref().unwrap().definition();
+        assert!(s.execute("form.prototype.refine", &json!({"faces":[0]})).is_err());
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        assert!(s.execute("form.prototype.detach_surface", &json!({})).is_err());
+        s.execute("form.prototype.tool.cancel", &json!({})).unwrap();
+        assert!(s.execute("form.prototype.isolate", &json!({"isolated":1})).is_err());
+        let isolated = s.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
+        assert_eq!(isolated["isolated"], true);
+        assert!(s.body_visible("Support"));
+        let result = s.execute("form.prototype.detach_surface", &json!({})).unwrap();
+        assert_eq!(result["isolated"], true);
+        assert!(result["profile"].is_null());
+        assert!(s.execute("form.prototype.detach_surface", &json!({})).is_err());
+        let free = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(free.cage, attached.cage);
+        assert_eq!(free.placement, attached.placement);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), attached);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), free);
+        s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        assert!(s.forms_prototype.as_ref().unwrap().hierarchy.is_some());
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 2);
+        assert!(state.body("Support").unwrap().body.same_shape(&base));
+        assert!(state.bodies.iter().any(|b| b.feature == id && b.body.is_surface()));
+        s.execute("form.edit", &json!({"feature":id})).unwrap();
+        let reopened = s.forms_prototype.as_ref().unwrap();
+        assert!(!reopened.isolated);
+        assert_eq!(reopened.definition(), free);
+    }
+
     #[test]
     fn form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing() {
         let mut s = Session::default();

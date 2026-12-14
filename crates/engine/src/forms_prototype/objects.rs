@@ -57,6 +57,18 @@ impl Form {
         }
         self.adopt_definition(definition, true)
     }
+    /// Keep the authored guide positions, including any sculpt, as subdivision
+    /// controls. The new surface no longer interpolates the solid's fixed rim.
+    pub(crate) fn detach_surface(&mut self) -> Result<()> {
+        let mut definition = self.definition();
+        if definition.profile.take().is_none() {
+            return Err(error("select a Form Surface before detaching its guide grid"));
+        }
+        self.adopt_definition(definition, true)?;
+        // A boolean staged before switching to Surface must not cut the support.
+        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None });
+        Ok(())
+    }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
         self.consumed.keys().copied()
     }
@@ -66,6 +78,7 @@ impl Form {
     pub(super) fn adopt_definition(&mut self, definition: crate::doc::forms::Definition, checkpoint: bool) -> Result<()> {
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
+        candidate.isolated = self.isolated;
         candidate.repair = self.repair.clone();
         if candidate.pipe.as_ref().zip(self.pipe.as_ref()).is_some_and(|(a, b)| a.source == b.source) {
             candidate.pipe_segments = self.pipe_segments.clone();
