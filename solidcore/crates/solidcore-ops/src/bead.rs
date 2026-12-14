@@ -38,7 +38,8 @@ use solidcore::{Brep, Kernel, Point3, SolidError};
 pub use solidcore_weld_values::BeadFace;
 /// A bead's plain values (`solidcore-weld-values`), named here as before.
 pub use solidcore_weld_values::{
-    AngleRange, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size,
+    AngleRange, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop,
+    Run, Size,
 };
 
 use crate::blend::{sized_on, MAX_SIZE};
@@ -382,22 +383,6 @@ pub fn weld_among(
     ends: [End; 2],
 ) -> Result<Body> {
     Ok(weld_among_within(parts, joints, face, spans, ends, &[])?.0)
-}
-
-/// Where a bead of [`weld_among_within`] stops short on one of its joints (#24180 W20).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlacedStop {
-    /// The placed joint's index in the call's `joints`: one notice per placed joint, however many
-    /// joints of the kernel's a [`Meet`] gives.
-    pub placed: usize,
-    /// Where the bead stops, as a fraction of the length of the kernel's joint it stops on, from
-    /// its start: the weld's spans are fractions of each of a placed joint's joints alike, so a
-    /// span reaches the stop where `from <= at <= to`. `None` where the faces open past the limit
-    /// all along that joint, which is left out of the weld.
-    pub at: Option<f64>,
-    /// The angle there and why the bead stops ([`run_stretches`]); for a joint left out, the
-    /// limit and [`StopCause::Angle`].
-    pub stop: BeadStop,
 }
 
 /// [`weld_among`] with the beads of chosen joints stopping where a fillet weld does (#24180 W20:
@@ -1537,6 +1522,8 @@ fn run_legs(
                 Err(Error::Argument)
             })
         }
+        // A size this version does not know.
+        _ => Ok(Err(Error::Argument)),
     }
 }
 
@@ -1578,6 +1565,8 @@ pub fn run_stretches(
     let sized = match run.size {
         Size::Legs(legs) => legs.into_iter().all(ok),
         Size::Throat(a) => ok(a),
+        // A size this version does not know.
+        _ => false,
     };
     if !max_angle.is_finite() || face.check().is_err() || !sized {
         return Err(Error::Argument);
@@ -1597,7 +1586,8 @@ pub fn run_stretches(
                 Ok(at) => at,
                 Err(e) => return Ok(Err(refused(k, b, e)?)),
             },
-            Size::Legs(_) => None,
+            // Legs, or a size refused above.
+            _ => None,
         };
         let legs = match run_legs(k, b, e, pair, run.size, face, at)? {
             Ok((legs, _)) => legs,
