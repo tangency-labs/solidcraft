@@ -749,7 +749,7 @@ fn hostile_revolve_stops_are_refused() {
     let before = built.doc.to_json();
     for (to, text) in [
         (json!({"face": [1e300, 0.0, 0.0]}), "face point must be three finite world coordinates"),
-        (json!({"face": [500.0, 500.0, 500.0]}), "the selected planar face no longer exists; choose another face or an explicit fixed plane"),
+        (json!({"face": [500.0, 500.0, 500.0]}), "no face of a body is at [500, 500, 500]; pick a point on a flat face, or a plane"),
         (json!("NoSuchPlane"), "`plane`: no plane `NoSuchPlane` (a plane is "),
     ] {
         let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
