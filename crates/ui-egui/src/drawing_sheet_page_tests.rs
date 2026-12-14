@@ -4937,13 +4937,15 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     if let Some(ink) = marks.dragged.lock().unwrap().as_mut() {
         ink.picture = None;
     }
-    let out =
+    let mut out =
         ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_dragged(ui.painter(), &moved, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED));
     let (origin, size) = marks.dragged.lock().unwrap().as_ref().and_then(|ink| ink.picture.as_ref().map(|p| (p.origin, p.size))).unwrap();
     let uploaded = out.textures_delta.set.values().flatten().find_map(|delta| {
         let egui::ImageData::Color(image) = &delta.image;
         (image.size == size).then(|| image.pixels.clone())
     });
+    // Read, then let go, as `frame_on` does: an upload left in the output trips egui's debug check when it drops.
+    out.textures_delta.clear();
     let picture = uploaded.expect("the drag's picture is uploaded");
     // Moved 5 mm, 50 whole pixels.
     let there = picture_of(&fresh, [origin[0] + 50, origin[1]], size, 1.0);
@@ -5136,9 +5138,8 @@ fn a_drag_picture_is_drawn_again_for_a_zoom_or_another_object_and_not_otherwise(
     let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
     // One frame of a drag of `owners`: its picture, and the textures the frame uploaded and let go.
     let drag = |at: &OnScreen, owners: &[u64]| {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], owners, &[], Color32::RED)
-        });
+        let mut out = ctx
+            .run_ui(egui::RawInput::default(), |ui| marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], owners, &[], Color32::RED));
         let painted = textured(&out.shapes);
         let [(picture, _)] = painted.as_slice() else { panic!("one picture: {painted:?}") };
         let uploaded: Vec<egui::TextureId> = out.textures_delta.set.keys().copied().collect();
