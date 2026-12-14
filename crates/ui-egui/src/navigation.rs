@@ -2450,9 +2450,10 @@ fn model_middle_in_view(app: &SolveApp, rect: Rect) -> Option<Vec3> {
 }
 
 /// A drag on the axis view turns about the camera's target unless Orbit around is the origin. A target
-/// that earlier zooms and pans lost is brought back to the model as the drag takes hold, never during
-/// it: a part swinging across the middle of the view would catch it there and stay locked (#32316).
-pub(crate) fn axis_orbit_grabbed(app: &mut SolveApp, rect: Rect) {
+/// that earlier zooms and pans lost is brought back to the model as the drag's first step turns the
+/// view, never later in the drag: a part swinging across the middle of the view would catch it there
+/// and stay locked (#32316). A click that doesn't drag leaves it alone.
+pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
     if app.preferences.orbit_around != OrbitAround::Origin {
         find_lost_target(app, rect);
     }
@@ -6439,7 +6440,7 @@ mod tests {
 
     /// A drag on the axis view keeps its centre for the whole drag, in both orbit styles: the part swings
     /// on across the middle of the view instead of snapping there (#32316). A lost target is put right as
-    /// the drag takes hold.
+    /// the drag begins.
     #[test]
     fn an_axis_view_drag_keeps_its_centre_for_the_whole_drag() {
         use super::*;
@@ -6456,7 +6457,7 @@ mod tests {
             let beside = right * 60.0;
             h.app.cam = Camera { target: beside, ..level };
             let part = Vec3::ZERO;
-            axis_orbit_grabbed(&mut h.app, rect);
+            axis_orbit_begins(&mut h.app, rect);
             assert_eq!(h.app.cam.target, beside, "free={free}: beside the part the target is where the user put it");
             let mut crossed = false;
             for _ in 0..70 {
@@ -6465,10 +6466,10 @@ mod tests {
                 crossed |= found_target(&h.app, rect).is_some();
             }
             assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
-            // Grabbed again with the part in the middle and the target behind it: the target comes to the part.
+            // A new drag with the part in the middle and the target behind it: the target comes to the part.
             h.app.cam.target = part - h.app.cam.back() * 80.0;
             let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
-            axis_orbit_grabbed(&mut h.app, rect);
+            axis_orbit_begins(&mut h.app, rect);
             assert!(h.app.cam.target.dist(part) < 20.0, "free={free}: target {:?}", h.app.cam.target);
             let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
             assert!(now.distance(before) < 0.1, "free={free}: putting it right moved the part from {before:?} to {now:?}");
