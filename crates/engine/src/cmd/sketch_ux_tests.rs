@@ -4348,6 +4348,26 @@ fn polygon_edit_keeps_an_expression_centre_after_sides_mode_and_rotation_change(
     }
 }
 
+/// Only a circumscribed polygon has a circle through its corners: an edit to another kind takes the
+/// circle away and names the dimension that went with it.
+#[test]
+fn polygon_edit_reports_a_dimension_on_the_corner_circle_it_removes() {
+    for mode in ["inscribed", "edge"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.polygon.circumscribed", json!({"center":[0,0],"radius":10,"sides":6,"connect":false}));
+        let polygon = sketch(&s).polygons[0].clone();
+        let circle = polygon.corner_circle.unwrap();
+        let made = run(&mut s, "sketch.dimension", json!({"entities":[circle]}));
+        let dim = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+        let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon.id,"mode":mode}));
+        assert_eq!(edited["removed"]["curves"], json!([circle]), "{mode}: {edited}");
+        assert_eq!(edited["removed"]["dimensions"], json!([dim]), "{mode}: {edited}");
+        run(&mut s, "edit.undo", json!({}));
+        let sk = sketch(&s);
+        assert!(sk.curve_index(&circle).is_some() && sk.constraints.iter().any(|c| c.id == dim), "{mode}: undo brings both back");
+    }
+}
+
 #[test]
 fn polygon_edit_cannot_resize_or_delete_a_fixed_corner_circle() {
     for edit in [json!({"sides":4}), json!({"mode":"inscribed"}), json!({"mode":"edge"})] {
