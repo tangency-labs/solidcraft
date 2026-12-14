@@ -4898,6 +4898,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    // A pattern or mirror of bodies saved with no placement copies each body in its component, so
+    // at every placement of that component. Where the part is placed, such a body's bare name
+    // resolves to the first placement, so an edit that sends the saved names back pinned the copies
+    // to that one. A name picked at another placement differs from the saved one and still pins.
+    if let (FeatureKind::Pattern { bodies: was, placements: pinned, .. }, FeatureKind::Pattern { placements, .. })
+    | (FeatureKind::Mirror { bodies: was, placements: pinned, .. }, FeatureKind::Mirror { placements, .. }) = (&old.kind, &mut new.kind)
+        && pinned.is_empty()
+        && params.get("placements").is_none()
+        && params
+            .get("bodies")
+            .and_then(Value::as_array)
+            .is_some_and(|sent| sent.iter().map(Value::as_str).eq(was.iter().map(|name| Some(name.as_ref()))))
+    {
+        placements.clear();
+    }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
