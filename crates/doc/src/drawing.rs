@@ -1542,7 +1542,7 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
-        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use dimension::{CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
         fn name(body: &mut String, old: &str, new: &str) {
             if body == old {
@@ -1617,6 +1617,16 @@ impl Drawing {
                 }
                 // Its circle's holes follow the rename with the circle.
                 K::Pitch { .. } => {}
+                // A centre annotation end follows the rename with the annotation.
+                K::Centres { a, b, .. } => {
+                    for end in [a, b] {
+                        match end {
+                            CentreEnd::Point(p) => point(p, old, new),
+                            CentreEnd::Edge(edge) => name(&mut edge.body, old, new),
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         for b in self.balloons.iter_mut() {

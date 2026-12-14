@@ -56,7 +56,7 @@ use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, MAX_DECIMALS, Reference, reading_label};
+use solidcraft_doc::drawing::dimension::{CentreEnd, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
@@ -1656,12 +1656,25 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             .zip(&dimension_copies)
             .filter_map(|(old, new)| {
                 let original = d.dimension(*old)?;
-                // A pitch circle's dimension copied measures the circle's copy, made with it.
+                // A dimension copied measures the copies of the centre annotations it names, made with it.
+                let renamed = |originals: &[u64], copies: &[u64], id: &mut u64| match originals.iter().position(|c| c == id) {
+                    Some(at) => copies.get(at).map(|copy| *id = *copy),
+                    None => Some(()),
+                };
                 let mut kind = original.kind.clone();
-                if let DimensionKind::Pitch { circle, .. } = &mut kind
-                    && let Some(at) = circled.iter().position(|c| c == circle)
-                {
-                    *circle = *circle_copies.get(at)?;
+                match &mut kind {
+                    DimensionKind::Pitch { circle, .. } => renamed(&circled, &circle_copies, circle)?,
+                    DimensionKind::Centres { a, b, .. } => {
+                        for end in [a, b] {
+                            match end {
+                                CentreEnd::Mark(mark) => renamed(&marked, &mark_copies, mark)?,
+                                CentreEnd::LineEnd { line, .. } | CentreEnd::Line(line) => renamed(&lined, &line_copies, line)?,
+                                CentreEnd::Circle(circle) => renamed(&circled, &circle_copies, circle)?,
+                                CentreEnd::Point(_) | CentreEnd::Edge(_) => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 // A copy shows no model dimension: its original still does, and each shows once.
                 Some(Arc::new(Dimension { id: *new, view: copy_of(original.view)?, kind, from_model: None, ..original.clone() }))

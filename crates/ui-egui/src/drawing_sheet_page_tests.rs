@@ -2386,6 +2386,48 @@ fn dimension_tool_picks_a_pitch_circle_over_the_holes_on_it() {
     assert_eq!(picked_pitch(&h.app), None, "placed: the tool starts again");
 }
 
+/// The Dimension tool picks a centre mark and a centre line over the model lines under them, and
+/// places the distance between them, square to the line. A model line picked first takes a centre
+/// line as its second pick the same way (#32487).
+#[test]
+fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
+    use crate::drawing_workspace::dimension::{picked_centres, picked_shapes};
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    // A centre line through the side holes' centres, (137, 180) to (143, 180) on paper.
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    // A centre mark on the top hole, its arms 2.75 mm about (140, 183).
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    click_paper(&mut h, 142.5, 183.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark))], "the mark's arm, over the hole");
+    click_paper(&mut h, 136.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark)), Some(CentreObject::Line(line))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 150.0, 190.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centres"]["b"]["line"], solidcraft_engine::doc::ids::encode(line), "{added}");
+    assert_eq!(added["text"], "6.00", "3 mm on paper at 1:2, square to the line: {added}");
+    assert!(picked_centres(&h.app).is_empty(), "placed: the tool starts again");
+
+    click_paper(&mut h, 150.0, 185.0);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the plate's top edge");
+    click_paper(&mut h, 136.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![None, Some(CentreObject::Line(line))], "the edge, then the centre line");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 170.0, 182.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["text"], "10.00", "between the parallel edge and line: {added}");
+}
+
 /// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
 /// hole picked it does nothing; with four it adds the pitch circle in one undo step, and the tool
 /// starts again, still in hand.

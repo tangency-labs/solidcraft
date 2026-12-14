@@ -676,52 +676,96 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
 
-/// A pitch circle of a view on a sheet ([`centre_at`]).
+/// A manual centre annotation, by what it is and its record's id ([`CentreHit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CentreObject {
+    Mark(u64),
+    Line(u64),
+    Circle(u64),
+}
+
+/// A manual centre annotation of a view on a sheet ([`centre_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CentreHit {
     pub view: u64,
-    pub circle: u64,
+    pub object: CentreObject,
     /// How far the point is from it, on paper.
     pub distance_mm: f64,
-    /// Its round strokes as the sheet draws them, in paper millimetres from the sheet's lower-left
-    /// corner: what a tool shades.
+    /// Its strokes as the sheet draws them, in paper millimetres from the sheet's lower-left corner:
+    /// what a tool shades. A pitch circle's round ones only.
     pub path: Vec<Seg2>,
+    /// Its centre as the sheet draws it, on paper: a mark's, where its arms' lines cross, or a pitch
+    /// circle's. None for a line.
+    pub centre: Option<Vec2>,
+    /// How far its view is turned on its sheet, as `path` and `centre` are drawn ([`LineHit::turn`]).
+    pub turn: crate::drawing_dimension_paper::Turn,
 }
 
-/// The pitch circle under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: of the
-/// round strokes the sheet draws for its pitch circles, the nearest ([`nearest_stroke`]), as the
-/// sheet shows them now, drawing nothing ([`line_shown_at`]). A radial line through a hole isn't the
-/// circle. What the Dimension tool weighs against the model line there to dimension a pitch circle.
+/// The manual centre annotation under `point_mm` on sheet `sheet` of the drawing open, within
+/// `band_mm`: of the strokes the sheet draws for its centre marks, centre lines and pitch circles,
+/// the nearest ([`nearest_stroke`]), as the sheet shows them now, drawing nothing
+/// ([`line_shown_at`]). A pitch circle's radial line through a hole isn't the circle, and an
+/// automatic mark has no record to name. What the Dimension tool weighs against the model line
+/// there to dimension to one.
 pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
-    // Asked as the pointer moves: a drawing with no pitch circle isn't looked at.
-    if s.drawing(CMD)?.centre_circles.is_empty() {
+    // Asked as the pointer moves: a drawing with no manual centre annotation isn't looked at.
+    let d = s.drawing(CMD)?;
+    if d.centre_marks.is_empty() && d.centre_lines.is_empty() && d.centre_circles.is_empty() {
         return Ok(None);
     }
     let answer = extract(s, sheet)?;
     let d = s.drawing(CMD)?;
+    let object = |group: &Group| match group.kind {
+        ObjectKind::CentreMark => d.centre_mark(group.object).map(|m| (m.view, CentreObject::Mark(m.id))),
+        ObjectKind::CentreLine => match d.centre_circle(group.object) {
+            Some(c) => Some((c.view, CentreObject::Circle(c.id))),
+            None => d.centre_line(group.object).map(|l| (l.view, CentreObject::Line(l.id))),
+        },
+        _ => None,
+    };
+    // A pitch circle is picked by its round strokes, the others by all theirs.
     let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
-    let circles = answer.scene.groups.iter().filter(|group| group.kind == ObjectKind::CentreLine && d.centre_circle(group.object).is_some());
-    let mut found: Option<(&Group, f64)> = None;
-    for group in circles {
-        let strokes = group.items.iter().enumerate().filter(|(_, item)| round(item));
+    let counts = |object: CentreObject, item: &Item| !matches!(object, CentreObject::Circle(_)) || round(item);
+    let mut found: Option<(&Group, u64, CentreObject, f64)> = None;
+    for (group, (view, object)) in answer.scene.groups.iter().filter_map(|group| Some((group, object(group)?))) {
+        let strokes = group.items.iter().enumerate().filter(|(_, item)| counts(object, item));
         if let Some((_, distance)) = nearest_indexed_stroke(strokes, point_mm, band_mm)
-            && found.is_none_or(|(_, nearest)| distance <= nearest)
+            && found.is_none_or(|(.., nearest)| distance <= nearest)
         {
-            found = Some((group, distance));
+            found = Some((group, view, object, distance));
         }
     }
-    let Some((group, distance_mm)) = found else { return Ok(None) };
-    let Some(circle) = d.centre_circle(group.object) else { return Ok(None) };
-    let path = group
+    let Some((group, view, object, distance_mm)) = found else { return Ok(None) };
+    let path: Vec<Seg2> = group
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Stroke { path, .. } if round(item) => Some(path.iter().copied()),
+            Item::Stroke { path, .. } if counts(object, item) => Some(path.iter().copied()),
             _ => None,
         })
         .flatten()
         .collect();
-    Ok(Some(CentreHit { view: circle.view, circle: circle.id, distance_mm, path }))
+    let centre = match object {
+        CentreObject::Circle(_) => path.iter().find_map(|seg| match seg {
+            Seg2::Arc { center, .. } => Some(*center),
+            _ => None,
+        }),
+        // Its arms lie on two lines through its centre, gapped or not: any two that cross meet there.
+        CentreObject::Mark(_) => {
+            let arms: Vec<[Vec2; 2]> = path
+                .iter()
+                .filter_map(|seg| match seg {
+                    Seg2::Line { a, b } => Some([*a, *b]),
+                    _ => None,
+                })
+                .collect();
+            let first = arms.first().copied();
+            first.and_then(|first| arms.iter().find_map(|arm| cad_geom::line_pair::crossing(first, *arm, solidcraft_geom::LINEAR_TOL).ok()))
+        }
+        CentreObject::Line(_) => None,
+    };
+    let turn = crate::drawing_dimension_paper::Turn::of(s.drawing_scenes.views.get(&view).map_or(0.0, |entry| entry.view.rotation));
+    Ok(Some(CentreHit { view, object, distance_mm, path, centre, turn }))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the

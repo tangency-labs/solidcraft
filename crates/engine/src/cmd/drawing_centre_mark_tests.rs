@@ -827,6 +827,81 @@ fn a_pitch_circle_dimension_follows_its_holes_and_is_lost_while_the_circle_is_de
     assert_eq!((read["status"].as_str(), read["text"].as_str()), (Some("ok"), Some("Ø40.00 PCD")), "{read}");
 }
 
+fn centres(view: u64, a: Value, b: Value) -> Value {
+    json!({"view": ids::encode(view), "kind": {"centres": {"a": a, "b": b}}})
+}
+
+/// A dimension between centre annotations reads between their centres, or square to a centre line,
+/// by their ids, and follows the holes as the model moves them. It is lost while one is deleted,
+/// saying which, and an undo finds it again; a view copied with it copies it onto the copies. A
+/// slanted direction to a line, a line end that is neither `a` nor `b`, and an annotation the
+/// drawing doesn't have are refused without a change.
+#[test]
+fn a_dimension_between_centre_marks_lines_and_circles_follows_the_holes() {
+    use solidcraft_doc::drawing::dimension::{CentreEnd, DimensionKind};
+
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let mark = run(&mut s, ADD, json!({"view": on_view, "edge": {"body": "Plate", "index": rims[0]}, "overshoot_mm": 2.0}))["mark"].clone();
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let line_params = json!({"view": on_view, "a": centre(rims[1]), "b": centre(rims[2]), "overshoot_mm": 2.0});
+    let line = run(&mut s, "drawing.center_line.add", line_params)["line"].clone();
+
+    let to_circle = run(&mut s, DIMENSION_ADD, centres(view, json!({"mark": mark}), json!({"circle": circle})));
+    assert_eq!((to_circle["status"].as_str(), to_circle["text"].as_str()), (Some("ok"), Some("30.00")), "{to_circle}");
+    let to_line = run(&mut s, DIMENSION_ADD, centres(view, json!({"mark": mark}), json!({"line": line})));
+    assert_eq!((to_line["status"].as_str(), to_line["text"].as_str()), (Some("ok"), Some("45.00")), "square to the line: {to_line}");
+    assert_eq!(to_line["record"]["kind"]["centres"]["direction"], "aligned");
+    let mut across = centres(view, json!({"line_end": {"line": line, "end": "a"}}), json!({"mark": mark}));
+    across["kind"]["centres"]["direction"] = json!("horizontal");
+    assert_eq!(run(&mut s, DIMENSION_ADD, across)["text"], "25.98", "from the line's own end, across");
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let mut slanted = centres(view, json!({"mark": mark}), json!({"line": line}));
+    slanted["kind"]["centres"]["direction"] = json!("vertical");
+    let why = s.execute(DIMENSION_ADD, &slanted).unwrap_err().to_string();
+    assert!(why.contains("a distance to a line is measured square to it"), "{why}");
+    let edit = json!({"dimension": to_line["dimension"], "set": {"direction": "horizontal"}});
+    let why = s.execute(DIMENSION_EDIT, &edit).unwrap_err().to_string();
+    assert!(why.contains("a distance to a line is measured square to it"), "{why}");
+    let third = centres(view, json!({"line_end": {"line": line, "end": "c"}}), json!({"mark": mark}));
+    assert!(s.execute(DIMENSION_ADD, &third).unwrap_err().to_string().contains("a centre line's `end` is `a` or `b`"));
+    let missing = centres(view, json!({"mark": on_view}), json!({"circle": circle}));
+    assert!(s.execute(DIMENSION_ADD, &missing).unwrap_err().to_string().contains("the drawing has no centre mark"));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let nearer = (0..3).map(|i| (90.0 + 120.0 * f64::from(i)).to_radians()).map(|a| [50.0 + 20.0 * a.det_cos(), 50.0 + 20.0 * a.det_sin()]);
+    for (i, [x, z]) in nearer.enumerate() {
+        run(&mut s, "timeline.edit", json!({"feature": format!("Hole {}", i + 1), "set": {"base": [x, -1, z]}}));
+    }
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let inspect = |s: &mut Session, id: &Value| run(s, DIMENSION_INSPECT, json!({"dimension": id}));
+    assert_eq!(inspect(&mut s, &to_circle["dimension"])["text"], "20.00", "the holes moved in");
+    assert_eq!(inspect(&mut s, &to_line["dimension"])["text"], "30.00");
+
+    run(&mut s, "drawing.center_line.remove", json!({"line": line}));
+    let lost = inspect(&mut s, &to_line["dimension"]);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert_eq!(lost["why"], format!("centre line `{}` no longer exists", line.as_str().unwrap()), "{lost}");
+    run(&mut s, "edit.undo", json!({}));
+    let healed = inspect(&mut s, &to_line["dimension"]);
+    assert_eq!((healed["status"].as_str(), healed["text"].as_str()), (Some("ok"), Some("30.00")), "{healed}");
+
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": on_view, "sheet": sheet}));
+    let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let (copied_mark, copied_line) =
+        (d.centre_marks.iter().find(|m| m.view == copy_view).unwrap().id, d.centre_lines.iter().find(|l| l.view == copy_view).unwrap().id);
+    let copied =
+        d.dimensions.iter().find(|x| x.view == copy_view && matches!(&x.kind, DimensionKind::Centres { b: CentreEnd::Line(_), .. })).unwrap();
+    let DimensionKind::Centres { a, b, .. } = &copied.kind else { panic!("a dimension between centres") };
+    assert_eq!((a, b), (&CentreEnd::Mark(copied_mark), &CentreEnd::Line(copied_line)), "on the copies");
+    assert_eq!(inspect(&mut s, &json!(ids::encode(copied.id)))["text"], "30.00");
+}
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date

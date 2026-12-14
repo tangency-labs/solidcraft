@@ -161,8 +161,9 @@ impl Document {
 /// The two ends `runs` names in the design's frame, for the view through `basis`, and whether exact
 /// history found them all. A line between edges reads each edge as the straight line it is (an
 /// Angle dimension's read, [`Lookup::line`]) and lies in the view's plane, cut to the length the
-/// edges share there, within the larger of their bodies' tolerances.
-fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+/// edges share there, within the larger of their bodies' tolerances. A dimension to the line or one
+/// of its ends reads it here too.
+pub(super) fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
     match runs {
         LineEnds::Points { a, b } => {
             let a = lookup.point(a, Some(basis))?;
