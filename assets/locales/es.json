@@ -7716,8 +7716,6 @@
   "ui.copy_details_tip": "Copiar el mensaje completo, para buscarlo o informarlo.",
   "ui.corner": "Esquina",
   "ui.corners": "Esquinas",
-  "ui.cosmetic_thread_markings": "Marcas cosméticas de rosca",
-  "ui.cosmetic_thread_markings_help": "Muestra marcas esquemáticas en las paredes cilíndricas roscadas. Solo cambia la visualización, nunca el diseño ni las exportaciones.",
   "ui.counterbore": "Avellanado cilíndrico",
   "ui.countersink": "Avellanado cónico",
   "ui.crash_card.closed": "SolidCraft se cerró inesperadamente",

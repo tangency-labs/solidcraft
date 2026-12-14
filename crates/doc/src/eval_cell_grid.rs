@@ -16,7 +16,8 @@ use solidcraft_feature_cell_grid::data::CellGridSpec;
 pub const MAX_CUT_CELLS: usize = 1000;
 const _: () = assert!(MAX_CUT_CELLS < solidcraft_kernel::api::record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
-/// Past this many cells the cut takes noticeable time, and the feature says so.
+/// Past this many cells the cut takes noticeable time, and the command that makes or edits the
+/// grid says so ([`FeatureResult::slow_cut_note`]).
 pub const SLOW_CUT_CELLS: usize = 100;
 
 /// The kernel's refusal of a cell grid, in its own words (as the kernel's error carried them
@@ -35,6 +36,7 @@ pub(crate) fn tools(
     f: &Feature,
     st: &ModelState,
     warning: &mut Option<String>,
+    cells: &mut usize,
 ) -> Result<Vec<Traced>> {
     let FeatureKind::CellGrid {
         sketch,
@@ -198,9 +200,7 @@ pub(crate) fn tools(
             plan.cells.len()
         )));
     }
-    if plan.cells.len() > SLOW_CUT_CELLS {
-        append_warning(warning, format!("{} cells: cutting more than {SLOW_CUT_CELLS} takes a while", plan.cells.len()));
-    }
+    *cells = plan.cells.len();
     for note in &plan.warnings {
         append_warning(warning, note.clone());
     }

@@ -1108,6 +1108,15 @@ impl Surface {
             return Ok(res);
         }
 
+        if let (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) = (self.kind(), other.kind()) {
+            if a.base.planar_generator
+                && b.base.planar_generator
+                && self.same_analytic_surface(other, tol_3d, &bbox0.union(&bbox1)) == Some(false)
+            {
+                return Ok(res);
+            }
+        }
+
         // Now we're looking for any partial overlap.
 
         // Create two sets of boundary curves.
@@ -5588,6 +5597,67 @@ mod tests {
         for (a, b) in [(&cylinder, &torus), (&torus, &cylinder)] {
             let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
             assert!(!result.are_coincident, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn linked_tori_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut torus_a = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_a.make_nurb(&k).unwrap();
+        let torus_a = Surface::from(torus_a);
+
+        // Second torus about Y through (30, 0, 0): at (15, 0, 0) both surfaces share the
+        // tangent plane and principal curvatures (-1/15 in XY, +1/15 in XZ) with opposite
+        // normals, yet their axes are perpendicular.
+        let mut torus_b = Torus::new(
+            &k,
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::X,
+            -Vec3::Z,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_b.make_nurb(&k).unwrap();
+        let torus_b = Surface::from(torus_b);
+
+        for (a, b) in [(&torus_a, &torus_b), (&torus_b, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+
+        // Control: an overlapping patch on the same torus still reports coincidence.
+        let mut patch = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(45.0, 30.0, 180.0, 210.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        patch.make_nurb(&k).unwrap();
+        let patch = Surface::from(patch);
+        for (a, b) in [(&torus_a, &patch), (&patch, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(result.are_coincident, "{result:?}");
         }
     }
 

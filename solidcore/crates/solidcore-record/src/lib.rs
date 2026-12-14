@@ -22,7 +22,14 @@
 // one.
 pub mod accuracy;
 #[allow(missing_docs)]
-pub mod brep;
+pub mod brep {
+    //! The portable B-rep record: its types and structural validation are plain data in
+    //! `cad-values` (docs/design/kernel-layer.md §3, "The neutral crate"), re-exported here so
+    //! every `solidcore_record::brep` path stays as it was. The native file's envelope is the
+    //! record's own.
+    pub use cad_values::brep::*;
+    pub mod envelope;
+}
 pub mod curve_query;
 // A sheet metal part's surfaces are SolidCraft's saved-model wire format, carried over as it is:
 // each type says what it is, and its fields are the names it says.

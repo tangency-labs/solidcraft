@@ -194,6 +194,8 @@ fn capture_impl(
     let mut unread: Option<String> = None;
     // A flat face that a default placement cannot anchor: refused only when no other face is chosen.
     let mut needs_fixed: Option<String> = None;
+    // A mesh body holds the picked point (or was named explicitly): it has no exact planar faces.
+    let mut mesh_body: Option<String> = None;
     let mut work = state.bodies.len().saturating_add(doc.occurrences.len());
     for (component, path, placement) in placements {
         let Some(bodies) = by_component.get(&component) else {
@@ -219,6 +221,12 @@ fn capture_impl(
             let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
             let local_point = apply_point(&inverse, point);
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            if body.body.is_mesh() {
+                if requested_body.is_some() || solidcraft_doc::construct::lies_on_mesh(body, local_point) {
+                    mesh_body.get_or_insert_with(|| doc.world_body_name(&state, &body.name, component, &path));
+                }
+                continue;
+            }
             // The cost of asking a body for its faces grows with their number (a large body of
             // B-spline faces is the slow case), so each body is charged by its faces.
             work = work.saturating_add(body.body.face_count());
@@ -314,6 +322,14 @@ fn capture_impl(
         }
         if curved {
             return Err(bad(cmd, "the selected face is curved or is not an exact plane; choose a flat face or an explicit fixed plane"));
+        }
+        if let Some(name) = mesh_body {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{name}` is a mesh body and has no exact planar faces; convert it to a solid with Convert Mesh (`mesh.convert`) first, or choose a flat face on a solid"
+                ),
+            ));
         }
         if let Some(why) = unread {
             return Err(bad(cmd, format!("face capture: {why}")));
