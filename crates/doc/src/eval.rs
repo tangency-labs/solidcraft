@@ -26204,14 +26204,11 @@ fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
 }
 
 /// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
-/// (#6478), judged by the kernel's geometry from the two bodies' face boxes
-/// ([`cad_geom::blend_groups::blends_kept_apart`]: every group of faces the blends changed lies
-/// near the picks of exactly one copy, `copies` holding each copy's pick points). A face box the
-/// kernel cannot give keeps the one-by-one path (`false`).
+/// (#6478), as the kernel judges it ([`kernel::Body::blends_kept_apart_from`]): every group of
+/// faces the blends changed lies near the picks of exactly one copy, `copies` holding each copy's
+/// pick points.
 fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
-    let (Some(old), Some(new)) = (before.face_boxes(), after.face_boxes()) else { return false };
-    let tol = after.tolerance().max(before.tolerance());
-    cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
+    after.blends_kept_apart_from(before, copies)
 }
 
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as

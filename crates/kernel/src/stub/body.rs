@@ -710,6 +710,13 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// Whether blends made in one call on `before` kept to their copies: never in the stub
+    /// build, so the copies are blended one by one.
+    #[must_use]
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+        unanswered("Body::blends_kept_apart_from", false)
+    }
+
     /// The face within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {
