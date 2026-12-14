@@ -2742,79 +2742,7 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
-            self.clear_relations();
-            let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
-            // the stitch statuses are ignored upstream and passed on here (WR-658). Its edits notify the offset's
-            // objects (its glue merges and splits carry their attributes, as upstream's
-            // objects' own do) through the caller's stores under the result identities;
-            // without them, on call-local records.
-            let create_offset_solid = self.create_offset_solid;
-            let run = |kernel: &mut Kernel,
-                       result: &mut Brep,
-                       edits: Option<&mut dyn StitchEditContext>|
-             -> Result<bool> {
-                if create_offset_solid {
-                    // Tol: StitchIntoShell() adds in the tols of the topology objects,
-                    // so the Brep's tolerance should be plenty.
-                    let stitch_tol_3d = result.tolerance();
-                    stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
-                    Ok(false)
-                } else {
-                    // (not upstream) each sheet is the image of a face of the input body:
-                    // two vertices an edge of a sheet joins stay two however near their
-                    // tolerances put them ([`Stitch::keep_edge_ends`])
-                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
-                    Ok(stitched.produces_a_solid)
-                }
-            };
-            let solid = match notifications.as_deref_mut() {
-                Some(n) => {
-                    let key_of = n.result_key_of;
-                    let curve_ref = n.result_curve_ref;
-                    let (records, attributes) = (&mut *n.records, &mut *n.attributes);
-                    Context::with_notification_context(kernel, |kernel, context| {
-                        let mut env = NotifyEnv {
-                            records,
-                            attributes,
-                            context: Some(context),
-                            key_of,
-                        };
-                        let mut edits = BorrowedStitchEdits {
-                            env: &mut env,
-                            curve_identity: CurveIdentity::Legacy(curve_ref),
-                        };
-                        run(kernel, &mut result, Some(&mut edits))
-                    })??
-                }
-                None => run(kernel, &mut result, None)?,
-            };
-
-            let regions = bp1::regions(&result, None)?;
-            let has_exterior = solid
-                && regions.len() == 2
-                && result.infinite_region() == regions.first().copied()
-                && self.thread_reach.is_some();
-            if !has_exterior && regions.len() > 1 {
-                let old = result.editing_enabled();
-                result.set_editing_enabled(false);
-                let r = stitch::find_and_set_infinite_region(
-                    kernel,
-                    &mut result,
-                    None,
-                    SetRegionVoidType::InfiniteRegionSwap,
-                    None,
-                );
-                result.set_editing_enabled(old);
-                r?;
-            }
-            if let Some(n) = notifications {
-                super::attributes::write_back_attributes(
-                    &mut result,
-                    n.result_key_of,
-                    n.attributes,
-                )?;
-            }
-            return Ok(result);
+            return self.stitch_assembled_offset(kernel, notifications);
         }
 
         // Surfaces are face-owned concrete values. Face ids identify the two sides
@@ -2959,6 +2887,86 @@ impl OffsetExecutive {
         );
         self.offset_brep = offset;
         result
+    }
+
+    fn stitch_assembled_offset(
+        &mut self,
+        kernel: &mut Kernel,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
+    ) -> Result<Brep> {
+        self.clear_relations();
+        let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
+        // the stitch statuses are ignored upstream and passed on here (WR-658). Its edits notify the offset's
+        // objects (its glue merges and splits carry their attributes, as upstream's
+        // objects' own do) through the caller's stores under the result identities;
+        // without them, on call-local records.
+        let create_offset_solid = self.create_offset_solid;
+        let run = |kernel: &mut Kernel,
+                   result: &mut Brep,
+                   edits: Option<&mut dyn StitchEditContext>|
+         -> Result<bool> {
+            if create_offset_solid {
+                // Tol: StitchIntoShell() adds in the tols of the topology objects,
+                // so the Brep's tolerance should be plenty.
+                let stitch_tol_3d = result.tolerance();
+                stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
+                Ok(false)
+            } else {
+                // (not upstream) each sheet is the image of a face of the input body:
+                // two vertices an edge of a sheet joins stay two however near their
+                // tolerances put them ([`Stitch::keep_edge_ends`])
+                let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
+                Ok(stitched.produces_a_solid)
+            }
+        };
+        let solid = match notifications.as_deref_mut() {
+            Some(n) => {
+                let key_of = n.result_key_of;
+                let curve_ref = n.result_curve_ref;
+                let (records, attributes) = (&mut *n.records, &mut *n.attributes);
+                Context::with_notification_context(kernel, |kernel, context| {
+                    let mut env = NotifyEnv {
+                        records,
+                        attributes,
+                        context: Some(context),
+                        key_of,
+                    };
+                    let mut edits = BorrowedStitchEdits {
+                        env: &mut env,
+                        curve_identity: CurveIdentity::Legacy(curve_ref),
+                    };
+                    run(kernel, &mut result, Some(&mut edits))
+                })??
+            }
+            None => run(kernel, &mut result, None)?,
+        };
+
+        let regions = bp1::regions(&result, None)?;
+        let has_exterior = solid
+            && regions.len() == 2
+            && result.infinite_region() == regions.first().copied()
+            && self.thread_reach.is_some();
+        if !has_exterior && regions.len() > 1 {
+            let old = result.editing_enabled();
+            result.set_editing_enabled(false);
+            let r = stitch::find_and_set_infinite_region(
+                kernel,
+                &mut result,
+                None,
+                SetRegionVoidType::InfiniteRegionSwap,
+                None,
+            );
+            result.set_editing_enabled(old);
+            r?;
+        }
+        if let Some(n) = notifications {
+            super::attributes::write_back_attributes(
+                &mut result,
+                n.result_key_of,
+                n.attributes,
+            )?;
+        }
+        Ok(result)
     }
 
     /// (not upstream, solidcore#3454) Whether the offsets of two faces of `original` that
