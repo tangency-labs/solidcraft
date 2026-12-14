@@ -108,7 +108,7 @@ fn build_dialog(target_cloud: Option<u64>) -> Dialog {
     }
     inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true).tip("scan_align.primary_plane_tip"));
     inputs.push(SelInput::new("Direction", DIR_PICKS, true).tip("scan_align.direction_tip"));
-    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, false).tip("scan_align.origin_tip"));
+    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, true).tip("scan_align.origin_tip"));
     Dialog::new(Kind::ScanAlign(Box::new(form)), inputs)
 }
 
@@ -225,13 +225,18 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
         p["direction"] = json!({"from": a, "to": b});
     }
 
-    // Explicit origin point
+    // Explicit origin: one point, or several whose centroid the command takes (#32185).
     let origin_items = d.inputs.get(base + 2).map_or(&[][..], |i| i.items.as_slice());
-    let Some(first_origin) = origin_items.first() else {
-        return Err(tr!("scan_align.err_need_origin").to_string());
-    };
-    let origin_pt = sel_point(app, first_origin).ok_or_else(|| tr!("scan_align.err_need_origin").to_string())?;
-    p["origin"] = json!(origin_pt);
+    let origin_pts = origin_items
+        .iter()
+        .map(|sel| sel_point(app, sel))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| tr!("scan_align.err_need_origin").to_string())?;
+    match origin_pts.as_slice() {
+        [] => return Err(tr!("scan_align.err_need_origin").to_string()),
+        [one] => p["origin"] = json!(one),
+        several => p["origin"] = json!({"points": several}),
+    }
 
     Ok(p)
 }
@@ -614,6 +619,44 @@ end_header
         explained(&meshes);
         // The pick of an axis or two points says which way the direction runs.
         assert!(solidcraft_ui_text::tr_by_id("scan_align.direction_tip").contains("X axis"));
+    }
+
+    /// #32185: the Origin takes several points, and the command gets them all (it uses their
+    /// centroid); one point is passed as the point it is, as before.
+    #[test]
+    fn several_origin_points_are_passed_on_for_their_centre() {
+        let mut h = Harness::new();
+        let (cloud_id, tmp_dir) = insert_tilted_cloud(&mut h);
+        h.app.start("scan.align");
+        h.frames(2);
+        let picks: Vec<Sel> = (0..4)
+            .map(|idx| Sel::PointCloudPoint { cloud: cloud_id, index: idx, point: h.app.session.doc.point_clouds[0].world_point(idx).unwrap() })
+            .collect();
+        let point = |sel: &Sel| {
+            let Sel::PointCloudPoint { point, .. } = sel else { panic!("a cloud point") };
+            json!([point.x, point.y, point.z])
+        };
+        let params = |h: &Harness| {
+            let d = h.app.dialog.as_ref().unwrap();
+            let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+            build_params(&h.app, d, form, true).unwrap()
+        };
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            assert!(d.inputs[2].multi, "the Origin takes more than one point");
+            d.inputs[0].items = picks.clone();
+            d.inputs[1].items = vec![picks[0].clone(), picks[1].clone()];
+            d.inputs[2].items = vec![picks[2].clone()];
+        }
+        assert_eq!(params(&h)["origin"], point(&picks[2]));
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![picks[0].clone(), picks[2].clone(), picks[3].clone()];
+        assert_eq!(params(&h)["origin"], json!({"points": [point(&picks[0]), point(&picks[2]), point(&picks[3])]}));
+        // The preview the dialog shows is built from them without an error.
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+        assert!(form.cached.as_ref().is_some_and(|(_, r)| r.is_ok()), "the preview of several origin points");
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 
     #[test]

@@ -604,6 +604,7 @@ fn in_place_features_referencing_moving_part_faces_recompute_zero_features_on_jo
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodies() {
     let mut session = Session::default();
