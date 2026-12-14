@@ -1457,7 +1457,7 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         images: crate::ref_images::gpu_images(app),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
