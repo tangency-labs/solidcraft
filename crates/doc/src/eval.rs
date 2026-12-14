@@ -2806,7 +2806,10 @@ impl KeptResults {
     }
 
     /// Forget the results a rename of feature `id`, called `name`, leaves wrong
-    /// ([`Model::rename_feature`]).
+    /// ([`Model::rename_feature`]), and give the bytes they held back to the budget this store
+    /// shares with the stores rebuilt from it. Those stores are left as they are: only a
+    /// `timeline.compute_all` that comes after the rename in the batch fills them, so what they
+    /// keep was built under the new name.
     fn forget_renamed(&self, id: u64, name: &str) {
         if let Ok(mut m) = self.0.lock() {
             let mut freed = 0usize;
@@ -2818,6 +2821,7 @@ impl KeptResults {
                 keep
             });
             m.bytes = m.bytes.saturating_sub(freed);
+            self.2.release(freed);
         }
     }
 
