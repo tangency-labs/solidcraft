@@ -186,7 +186,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let bodies = bodies.to_vec();
             app.pick_save(&format!("{name}.step"), &formats, move |app, path| {
                 let Some(path) = path else { return };
-                let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
+                let mut params = json!({
+                    "bodies": bodies,
+                    "path": path,
+                    "hierarchy": app.preferences.glb_export_hierarchy,
+                    "instance_suffix": app.preferences.step_export_instance_suffix,
+                });
                 crate::toolbar::with_export_writer(app, &path, &mut params);
                 // Written on the file worker, as File › Export is.
                 crate::file_load::export(app, &path, params, false);
