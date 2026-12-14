@@ -909,18 +909,7 @@ struct Centre {
 /// The spacing's refusal of input this function has already checked.
 pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircles> {
     use solidcraft_feature_holes::ops::hole_spacing::{MAX_ITEMS, Pattern, spacing, tolerance};
-    type Owner = Option<(String, u64, Vec<u64>)>;
     let axis: [f64; 3] = basis.normal().into();
-    let mut owners = std::collections::BTreeMap::<Owner, Vec<(usize, [f64; 3])>>::new();
-    for (index, mark) in marks.iter().enumerate() {
-        let world: [f64; 3] = basis.to_world(mark.center).into();
-        if !mark.center.is_finite() || !mark.radius.is_finite() || mark.radius <= 0.0 || world.iter().any(|x| !x.is_finite() || x.abs() > BOLT_LIMIT)
-        {
-            continue;
-        }
-        let owner = mark.sources.first().map(|edge| (edge.body.clone(), edge.origin_feature, edge.path.clone()));
-        owners.entry(owner).or_default().push((index, world));
-    }
     let run = |items: &[&Centre]| -> Result<Spaced> {
         let items: Vec<([f64; 3], [f64; 3])> = items.iter().map(|c| (c.world, axis)).collect();
         let found = spacing(&items).map_err(|e| DocError::Invalid(format!("bolt circle: {e}")))?;
@@ -928,46 +917,13 @@ pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircle
         Ok(Spaced { circle: circle.map(|c| (c.centre, c.diameter)), even: found.even })
     };
     let mut out = BoltCircles::default();
-    for (owner, members) in owners {
-        let body = owner.as_ref().map(|(name, _, path)| (name.clone(), path.clone()));
-        let mut extent = 0.0f64;
-        for (i, (a, _)) in members.iter().enumerate() {
-            for (b, _) in members.iter().skip(i + 1) {
-                if let (Some(a), Some(b)) = (marks.get(*a), marks.get(*b)) {
-                    extent = extent.max(a.center.dist(b.center));
-                }
-            }
-        }
-        // The spacing's tolerance for any of these centres is at most this (it never falls as the
-        // size grows, and no set of them is wider than twice the widest pair here, whatever the
-        // rounding between the view's and the world's coordinates), so centres left apart are
-        // never one place to it.
-        let tol = tolerance(2.0 * extent);
-        let mut centres: Vec<Centre> = Vec::new();
-        for (index, world) in members {
-            let Some(mark) = marks.get(index) else { continue };
-            match centres.iter_mut().find(|c| c.at.dist(mark.center) <= tol) {
-                Some(c) => {
-                    c.radius = c.radius.min(mark.radius);
-                    c.marks.push(index);
-                }
-                None => centres.push(Centre { at: mark.center, world, radius: mark.radius, marks: vec![index] }),
-            }
-        }
+    for BodyCentres { body, centres, tol } in body_centres(marks, basis) {
         if centres.len() < 3 {
             out.absent.push(NoBoltCircle { body, holes: centres.len(), why: FEWER_THAN_THREE });
             continue;
         }
         // The proposers: each size's hole centres, then all of them.
-        let mut sized: Vec<&Centre> = centres.iter().collect();
-        sized.sort_by(|a, b| a.radius.total_cmp(&b.radius));
-        let mut proposers: Vec<Vec<&Centre>> = Vec::new();
-        for c in sized {
-            match proposers.last_mut() {
-                Some(class) if class.first().is_some_and(|first| close_length(first.radius, c.radius)) => class.push(c),
-                _ => proposers.push(vec![c]),
-            }
-        }
+        let mut proposers = by_size(&centres);
         if proposers.len() > 1 {
             proposers.push(centres.iter().collect());
         }
@@ -1042,6 +998,135 @@ struct Spaced {
     even: bool,
 }
 
+/// One placed body's hole centres in a view ([`body_centres`]).
+struct BodyCentres {
+    /// The body's name and its occurrence path; `None` for marks that name no source.
+    body: Option<(String, Vec<u64>)>,
+    centres: Vec<Centre>,
+    /// How far apart two of its centres may be and still be one place, or off a line or a circle.
+    tol: f64,
+}
+
+/// The hole centres of each placed body among `marks` in `basis`, read for bolt circles and hole
+/// grids: a mark that isn't finite, has no size or lies beyond the world's limits is left out, and
+/// the marks on one centre in the view fold to one hole centre, of the smallest radius among them.
+fn body_centres(marks: &[MarkCandidate], basis: &Plane) -> Vec<BodyCentres> {
+    use solidcraft_feature_holes::ops::hole_spacing::tolerance;
+    type Owner = Option<(String, u64, Vec<u64>)>;
+    let mut owners = std::collections::BTreeMap::<Owner, Vec<(usize, [f64; 3])>>::new();
+    for (index, mark) in marks.iter().enumerate() {
+        let world: [f64; 3] = basis.to_world(mark.center).into();
+        if !mark.center.is_finite() || !mark.radius.is_finite() || mark.radius <= 0.0 || world.iter().any(|x| !x.is_finite() || x.abs() > BOLT_LIMIT)
+        {
+            continue;
+        }
+        let owner = mark.sources.first().map(|edge| (edge.body.clone(), edge.origin_feature, edge.path.clone()));
+        owners.entry(owner).or_default().push((index, world));
+    }
+    let mut out = Vec::new();
+    for (owner, members) in owners {
+        let body = owner.as_ref().map(|(name, _, path)| (name.clone(), path.clone()));
+        let mut extent = 0.0f64;
+        for (i, (a, _)) in members.iter().enumerate() {
+            for (b, _) in members.iter().skip(i + 1) {
+                if let (Some(a), Some(b)) = (marks.get(*a), marks.get(*b)) {
+                    extent = extent.max(a.center.dist(b.center));
+                }
+            }
+        }
+        // The spacing's tolerance for any of these centres is at most this (it never falls as the
+        // size grows, and no set of them is wider than twice the widest pair here, whatever the
+        // rounding between the view's and the world's coordinates), so centres left apart are
+        // never one place to it.
+        let tol = tolerance(2.0 * extent);
+        let mut centres: Vec<Centre> = Vec::new();
+        for (index, world) in members {
+            let Some(mark) = marks.get(index) else { continue };
+            match centres.iter_mut().find(|c| c.at.dist(mark.center) <= tol) {
+                Some(c) => {
+                    c.radius = c.radius.min(mark.radius);
+                    c.marks.push(index);
+                }
+                None => centres.push(Centre { at: mark.center, world, radius: mark.radius, marks: vec![index] }),
+            }
+        }
+        out.push(BodyCentres { body, centres, tol });
+    }
+    out
+}
+
+/// `centres` in classes of one size, smallest first.
+fn by_size(centres: &[Centre]) -> Vec<Vec<&Centre>> {
+    let mut sized: Vec<&Centre> = centres.iter().collect();
+    sized.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+    let mut classes: Vec<Vec<&Centre>> = Vec::new();
+    for c in sized {
+        match classes.last_mut() {
+            Some(class) if class.first().is_some_and(|first| close_length(first.radius, c.radius)) => class.push(c),
+            _ => classes.push(vec![c]),
+        }
+    }
+    classes
+}
+
+/// A centre line through one row or one column of a hole grid ([`grid_lines`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridLine {
+    /// Its ends: the centres of the first and the last hole on it, in the view's plane.
+    pub ends: [Vec2; 2],
+    /// The radius of the hole at each end, in model millimetres: the smallest rim on its centre.
+    pub radii: [f64; 2],
+    /// The marks on it, by their index in the marks given, ascending. It is drawn while any one of
+    /// them is, as a bolt circle is.
+    pub holes: Vec<usize>,
+}
+
+/// The centre lines of the hole grids among `marks`, all the marks of one view in `basis` before
+/// any is excluded: one through each row and each column of holes laid out as a full rectangular
+/// grid, or along a row of three or more evenly spaced ([`cad_geom::circle_points::hole_grid`]).
+///
+/// Each placed body is read on its own, its marks on one centre folded as [`bolt_circles`] folds
+/// them. All of the body's hole centres are tried as one grid first, so a counterbored hole or
+/// rows of alternating sizes keep theirs; when they make none, the hole centres of each size are
+/// tried on their own, so a grid of small holes round a large one still gets its lines. A place
+/// missing, a stagger, a scatter or a ring make none. Two bodies with the same line in the view
+/// (two plates bolted together) draw it once.
+pub fn grid_lines(marks: &[MarkCandidate], basis: &Plane) -> Vec<GridLine> {
+    use cad_geom::circle_points::hole_grid;
+    let mut out: Vec<GridLine> = Vec::new();
+    for BodyCentres { centres, tol, .. } in body_centres(marks, basis) {
+        let all: Vec<&Centre> = centres.iter().collect();
+        let points = |class: &[&Centre]| class.iter().map(|c| c.at).collect::<Vec<_>>();
+        let grids: Vec<(Vec<&Centre>, _)> = match hole_grid(&points(&all), tol) {
+            Some(grid) => vec![(all, grid)],
+            None => by_size(&centres).into_iter().filter_map(|class| hole_grid(&points(&class), tol).map(|grid| (class, grid))).collect(),
+        };
+        for (class, grid) in grids {
+            for (ends, on) in grid.lines() {
+                let on: Vec<&Centre> = on.iter().filter_map(|k| class.get(*k).copied()).collect();
+                let (Some(first), Some(last)) = (on.first(), on.last()) else { continue };
+                let radii = [first.radius, last.radius];
+                let mut holes: Vec<usize> = on.iter().flat_map(|c| c.marks.iter().copied()).collect();
+                holes.sort_unstable();
+                // Bodies with this line in the view (two plates bolted together) share it.
+                let same = |line: &GridLine| {
+                    let [a, b] = line.ends;
+                    (a.dist(ends[0]) <= tol && b.dist(ends[1]) <= tol) || (a.dist(ends[1]) <= tol && b.dist(ends[0]) <= tol)
+                };
+                match out.iter_mut().find(|line| same(line)) {
+                    Some(line) => {
+                        line.holes.extend(holes);
+                        line.holes.sort_unstable();
+                        line.holes.dedup();
+                    }
+                    None => out.push(GridLine { ends, radii, holes }),
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The largest radius limit a drawing's automatic centre marks take, in model millimetres.
 pub const MAX_RADIUS_LIMIT_MM: f64 = 1.0e6;
 
@@ -1060,6 +1145,11 @@ pub struct AutoKinds {
     pub axes: bool,
     /// Bolt circles through holes laid evenly round one circle.
     pub bolt_circles: bool,
+    /// Centre lines through each row and column of holes laid out as a full rectangular grid,
+    /// and along a row of three or more evenly spaced ([`grid_lines`]). Off unless a drawing or a
+    /// view turns them on, so every view draws what it drew before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub patterns: bool,
     /// The smallest radius a mark is drawn for, in model millimetres.
     pub min_radius_mm: f64,
     /// The largest radius a mark is drawn for, in model millimetres; none: no upper limit.
@@ -1078,9 +1168,17 @@ impl Default for AutoKinds {
 
 impl AutoKinds {
     /// What a view with no kinds of its own, its parents' or its drawing's draws, as every view did
-    /// before: every kind, any radius, whole circles only.
-    pub const DEFAULT: Self =
-        Self { holes: true, rounds: true, axes: true, bolt_circles: true, min_radius_mm: 0.0, max_radius_mm: None, min_arc_deg: 360.0 };
+    /// before: every kind but hole grids' lines, any radius, whole circles only.
+    pub const DEFAULT: Self = Self {
+        holes: true,
+        rounds: true,
+        axes: true,
+        bolt_circles: true,
+        patterns: false,
+        min_radius_mm: 0.0,
+        max_radius_mm: None,
+        min_arc_deg: 360.0,
+    };
 
     fn is_default(&self) -> bool {
         *self == Self::DEFAULT

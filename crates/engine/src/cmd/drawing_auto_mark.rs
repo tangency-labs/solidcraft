@@ -7,13 +7,13 @@ use super::drawing_dimension::status_words;
 use crate::drawing_scene::MAX_AUTO_MARK_BAND_MM;
 use crate::params::bad;
 use crate::schema::drawing_auto_mark::{
-    BoltCircleResult, DefaultsParams, DefaultsResult, ExcludeParams, ExclusionResult, HideParams, IncludeParams, KindsParams, NoBoltCircleResult,
-    RuleResult, SetParams, ViewParams,
+    BoltCircleResult, DefaultsParams, DefaultsResult, ExcludeParams, ExclusionResult, GridLineResult, HideParams, IncludeParams, KindsParams,
+    NoBoltCircleResult, RuleResult, SetParams, ViewParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::auto_marks::{AutoCentres, AutoKinds, bolt_circles, resolve_exclusions};
+use solidcraft_doc::drawing::auto_marks::{AutoCentres, AutoKinds, bolt_circles, grid_lines, resolve_exclusions};
 use solidcraft_doc::drawing::dimension::ModelEdge;
 use solidcraft_doc::drawing::view::AutoMarks;
 use solidcraft_doc::ids;
@@ -46,7 +46,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "over a stepped shaft or a counterbored hole), the drawing's centre style's extension past each end (2 mm unless ",
             "drawing.center_style.set sets another), which a rim's exclusion drops; and a chain-dashed bolt circle ",
             "through each body's holes that lie evenly round one circle (three to 64 of them, of any sizes); it stays while any of its holes' marks isn't hidden. ",
-            "kinds?: {holes?, rounds?, axes?, bolt_circles?: bool; min_radius_mm?, max_radius_mm? (0: no upper limit): model mm; min_arc_deg? (360: ",
+            "kinds?: {holes?, rounds?, axes?, bolt_circles?, patterns? (off unless set: a chain-dashed centre line through each row and column of a ",
+            "body's holes laid out as a full rectangular grid, or along a row of three or more evenly spaced, drawn while any of its holes' marks ",
+            "isn't hidden): bool; min_radius_mm?, max_radius_mm? (0: no upper limit): model mm; min_arc_deg? (360: ",
             "whole circles only; less also marks the centres of arcs that aren't a hole's, a fillet's quarter at 90)}: the view's own kinds, those left out ",
             "kept from what it follows now; inherit?: true drops them, so it follows its nearest parent's, then the drawing's ",
             "(drawing.auto_center_mark.defaults). Both need enabled true and aren't given together. The answer is inspect's."
@@ -71,7 +73,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "view: id; at: [x, y] on its sheet, paper mm from the lower-left corner; band_mm?: 0 to 50, 1 when left out. Hides the automatic centre mark ",
             "or line of the view drawn nearest the point, within the band, by excluding its first rim (as drawing.auto_center_mark.exclude does), so it ",
-            "stays hidden when the view's kinds change. A bolt circle goes when its holes' marks are hidden. One undo step. The answer is inspect's."
+            "stays hidden when the view's kinds change. A bolt circle or a hole grid's centre line goes when its holes' marks are hidden. One undo step. ",
+            "The answer is inspect's."
         )),
     CommandSpec::new(INSPECT, "Inspect Automatic Center Marks", crate::checked!("drawing.auto_center_mark.inspect", inspect))
         .icon("inspect")
@@ -81,11 +84,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?, bolt_circles?: [{centre, diameter, ",
+            "view: id → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?, kinds?, own_kinds?, ",
+            "grid_lines?: [{ends, marks}], bolt_circles?: [{centre, diameter, ",
             "marks}], no_bolt_circle?: [{body?, path?, holes, why}]}: the saved exclusions and their reference statuses, and, when automatic marks are ",
             "on, why the current model cannot be scanned for them, the bolt circles the view's holes make (model millimetres; read before exclusions, ",
             "each drawn while any of its marks is) and, for each placed body with none, why (fewer than three hole centres, not on one circle, not ",
-            "evenly round it, or more than 64). All are read from the model and ",
+            "evenly round it, or more than 64), and the centre lines through the rows and columns of its hole grids while its kinds draw them ",
+            "(model millimetres, read before exclusions). All are read from the model and ",
             "the view's settings as they are now. A deferred drawing's sheet keeps showing the marks and failures it last drew until drawing.update, and ",
             "drawing.scene lists that view in out_of_date meanwhile."
         )),
@@ -150,6 +155,7 @@ fn with_kinds(from: AutoKinds, given: &KindsParams) -> AutoKinds {
         rounds: given.rounds.unwrap_or(from.rounds),
         axes: given.axes.unwrap_or(from.axes),
         bolt_circles: given.bolt_circles.unwrap_or(from.bolt_circles),
+        patterns: given.patterns.unwrap_or(from.patterns),
         min_radius_mm: given.min_radius_mm.unwrap_or(from.min_radius_mm),
         max_radius_mm: given.max_radius_mm.map_or(from.max_radius_mm, |max| (max != 0.0).then_some(max)),
         min_arc_deg: given.min_arc_deg.unwrap_or(from.min_arc_deg),
@@ -168,6 +174,7 @@ fn kinds_changed(before: &AutoKinds, after: &AutoKinds) -> Vec<String> {
         ("rounds", before.rounds != after.rounds),
         ("axes", before.axes != after.axes),
         ("bolt_circles", before.bolt_circles != after.bolt_circles),
+        ("patterns", before.patterns != after.patterns),
         ("min_radius_mm", before.min_radius_mm != after.min_radius_mm),
         ("max_radius_mm", before.max_radius_mm != after.max_radius_mm),
         ("min_arc_deg", before.min_arc_deg != after.min_arc_deg),
@@ -307,7 +314,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
     let view = d.view(id).ok_or_else(|| bad(cmd, "the drawing has no such view"))?;
     let mut exclusions = Vec::new();
     let mut reason = None;
-    let (mut circles, mut absent) = (Vec::new(), Vec::new());
+    let (mut circles, mut absent, mut lines) = (Vec::new(), Vec::new(), Vec::new());
     let kinds = d.auto_kinds(id);
     if let Some(rule) = &view.centre_marks {
         if crate::drawing_view::centre_on_another_design(d, id) {
@@ -338,12 +345,19 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
             }
             let found = crate::drawing_scene::automatic_mark_candidates(s, id).and_then(|(candidates, _)| {
                 let basis = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?.basis;
-                bolt_circles(&candidates, &basis).map(|found| (found, basis)).map_err(|e| bad(cmd, e.to_string()))
+                bolt_circles(&candidates, &basis).map(|found| (found, basis, candidates)).map_err(|e| bad(cmd, e.to_string()))
             });
             match found {
-                // Bolt circles are listed only while the view's kinds draw them.
-                Ok(_) if !kinds.bolt_circles => {}
-                Ok((found, basis)) => {
+                // Bolt circles and hole grids' lines are listed only while the view's kinds draw them.
+                Ok((found, basis, candidates)) => {
+                    if kinds.patterns {
+                        let world = |p: cad_values::Vec2| -> [f64; 3] { basis.to_world(p).into() };
+                        lines = grid_lines(&candidates, &basis)
+                            .iter()
+                            .map(|line| GridLineResult { ends: line.ends.map(world), marks: line.holes.len() })
+                            .collect();
+                    }
+                    let found = if kinds.bolt_circles { found } else { Default::default() };
                     circles = found
                         .circles
                         .iter()
@@ -379,6 +393,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
         own_kinds: view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some()),
         bolt_circles: circles,
         no_bolt_circle: absent,
+        grid_lines: lines,
         param_warnings: Vec::new(),
     })
     .map_err(|e| EngineError::Other(e.to_string()))

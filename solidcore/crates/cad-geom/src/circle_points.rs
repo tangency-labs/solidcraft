@@ -6,7 +6,8 @@
 //! mark's arm or a centre line's end, dragged along its own line, is moved here too, a centre
 //! mark's cross with a gap is laid out here ([`gapped_cross`]), and a cross is turned to lie along
 //! a straight edge ([`cross_turn`], [`turned_about`]). How much of a turn a circle's arcs cover
-//! ([`arc_cover`]) says which arcs get an automatic centre mark.
+//! ([`arc_cover`]) says which arcs get an automatic centre mark, and the full grid hole centres
+//! make ([`hole_grid`]) where their automatic centre lines run.
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -232,6 +233,141 @@ pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
         covered += hi - lo;
     }
     Some(covered.min(TAU))
+}
+
+/// The most points [`hole_grid`] reads; past it no grid is looked for. Its work and memory grow
+/// with the count, and a caller reads the points' centre lines one by one.
+pub const MAX_GRID_POINTS: usize = 1024;
+
+/// A full rectangular grid of points ([`hole_grid`]): a point at each place `origin + along * i +
+/// across * j`, for `i` below `counts[0]` and `j` below `counts[1]`, and at no other place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleGrid {
+    /// The place `[0, 0]`: a corner of the grid, or an end of a row.
+    pub origin: Vec2,
+    /// One step along a row.
+    pub along: Vec2,
+    /// One step from row to row, square to `along`; zero for a single row.
+    pub across: Vec2,
+    /// How many places along a row, and how many rows.
+    pub counts: [usize; 2],
+    /// Each point's place `[i, j]`, in the order the points were given.
+    pub places: Vec<[usize; 2]>,
+}
+
+impl HoleGrid {
+    /// The centre lines through the grid's points: one along each row, then one across each
+    /// column when there are two rows or more, each from its first place to its last, with the
+    /// points on it (indices into the points given, in place order).
+    #[must_use]
+    pub fn lines(&self) -> Vec<([Vec2; 2], Vec<usize>)> {
+        let at = |i: usize, j: usize| self.origin + self.along * i as f64 + self.across * j as f64;
+        let [count, rows] = self.counts;
+        let on = |keep: &dyn Fn([usize; 2]) -> bool, order: &dyn Fn([usize; 2]) -> usize| {
+            let mut found: Vec<usize> = (0..self.places.len())
+                .filter(|k| self.places.get(*k).is_some_and(|place| keep(*place)))
+                .collect();
+            found.sort_by_key(|k| self.places.get(*k).map_or(0, |place| order(*place)));
+            found
+        };
+        let mut lines = Vec::new();
+        if count >= 2 {
+            for j in 0..rows {
+                lines.push((
+                    [at(0, j), at(count - 1, j)],
+                    on(&|[_, b]| b == j, &|[a, _]| a),
+                ));
+            }
+        }
+        if rows >= 2 {
+            for i in 0..count {
+                lines.push((
+                    [at(i, 0), at(i, rows - 1)],
+                    on(&|[a, _]| a == i, &|[_, b]| b),
+                ));
+            }
+        }
+        lines
+    }
+}
+
+/// The full rectangular grid `points` make, each within `tol` of its place ([`HoleGrid`]): a row
+/// of three or more evenly spaced points, or two rows or more of two or more, the rows square to
+/// the step along them, every place taken once. Holes laid out by a rectangular pattern.
+///
+/// A corner is a point farthest from the points' middle (of a row, an end). Its nearest point is
+/// one step along a row, and its nearest point off that row one step across; each point is then
+/// placed by those steps. `None` for anything else: fewer than three points or more than
+/// [`MAX_GRID_POINTS`], a place missing or taken twice, steps not square, a point between places,
+/// two points within `tol` of each other, or a value that isn't finite.
+#[must_use]
+pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
+    let total = points.len();
+    let sound = (3..=MAX_GRID_POINTS).contains(&total) && tol.is_finite() && tol >= 0.0;
+    if !sound || !points.iter().all(|p| p.is_finite()) {
+        return None;
+    }
+    let middle = points.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * (1.0 / total as f64);
+    let origin = *points
+        .iter()
+        .max_by(|p, q| p.dist(middle).total_cmp(&q.dist(middle)))?;
+    // The point nearest the corner, of those `skip` leaves, other than the corner itself.
+    let nearest = |skip: &dyn Fn(Vec2) -> bool| {
+        points
+            .iter()
+            .filter(|p| p.dist(origin) > tol && !skip(**p))
+            .min_by(|p, q| p.dist(origin).total_cmp(&q.dist(origin)))
+            .map(|p| *p - origin)
+    };
+    let along = nearest(&|_| false)?;
+    let way = along.normalized()?;
+    let across = nearest(&|p| off_line(origin, way, p).abs() <= tol).unwrap_or(Vec2::ZERO);
+    // A rectangular pattern's rows are square to their step.
+    if across.dot(way).abs() > tol {
+        return None;
+    }
+    // How many steps `step` takes from the corner to `d`, when that is a whole number to `tol`.
+    let steps = |d: Vec2, step: Vec2| -> Option<usize> {
+        let length = step.len();
+        if length <= tol {
+            return Some(0);
+        }
+        let count = d.dot(step) / (length * length);
+        let whole = count.round();
+        let near = ((count - whole) * length).abs() <= tol;
+        (near && (0.0..total as f64).contains(&whole)).then_some(whole as usize)
+    };
+    let mut places = Vec::new();
+    for p in points {
+        let d = *p - origin;
+        let (i, j) = (steps(d, along)?, steps(d, across)?);
+        if (along * i as f64 + across * j as f64).dist(d) > tol {
+            return None;
+        }
+        places.push([i, j]);
+    }
+    let count = places.iter().map(|[i, _]| *i).max()? + 1;
+    let rows = places.iter().map(|[_, j]| *j).max()? + 1;
+    // Every place taken once: as many points as places, none twice. A row has `total`, three or
+    // more, places; the nearest point makes a step, so a single column is never read.
+    if count.checked_mul(rows)? != total {
+        return None;
+    }
+    let mut taken = vec![false; total];
+    for [i, j] in &places {
+        let slot = taken.get_mut(j * count + i)?;
+        if *slot {
+            return None;
+        }
+        *slot = true;
+    }
+    Some(HoleGrid {
+        origin,
+        along,
+        across,
+        counts: [count, rows],
+        places,
+    })
 }
 
 #[cfg(test)]
@@ -595,5 +731,83 @@ mod tests {
         assert_eq!(arc_cover(&[]), None);
         assert_eq!(arc_cover(&[(f64::NAN, 1.0)]), None);
         assert_eq!(arc_cover(&[(0.0, f64::INFINITY)]), None);
+    }
+
+    /// A rectangular pattern's holes make a full grid, however it is turned and in whatever order:
+    /// its steps, each point's place and its centre lines, one along each row and one across each
+    /// column. A row of three or more is a grid of one row. A place missing or taken twice, a point
+    /// between places, a slanted lattice, too few points, a bad tolerance or a value that isn't
+    /// finite make none.
+    #[test]
+    fn hole_grid_finds_full_rectangular_patterns() {
+        let turn = |p: Vec2| turned_about(Vec2::new(5.0, -3.0), Vec2::new(0.6, 0.8), p);
+        let place = |i: u32, j: u32| {
+            turn(Vec2::new(
+                10.0 + 20.0 * f64::from(i),
+                7.0 + 12.0 * f64::from(j),
+            ))
+        };
+        let grid: Vec<Vec2> = [(2, 1), (0, 0), (1, 0), (2, 0), (0, 1), (1, 1)]
+            .iter()
+            .map(|&(i, j)| place(i, j))
+            .collect();
+        let found = hole_grid(&grid, TOL).unwrap();
+        let mut counts = found.counts;
+        counts.sort_unstable();
+        assert_eq!(counts, [2, 3], "rows of three, two rows, either way round");
+        let mut steps = [found.along.len(), found.across.len()];
+        steps.sort_by(f64::total_cmp);
+        assert!(
+            (steps[0] - 12.0).abs() < TOL && (steps[1] - 20.0).abs() < TOL,
+            "{steps:?}"
+        );
+        assert!(found.along.dot(found.across).abs() < TOL);
+        for (p, [i, j]) in grid.iter().zip(&found.places) {
+            let node = found.origin + found.along * *i as f64 + found.across * *j as f64;
+            assert!(node.dist(*p) < TOL, "{p:?} at {i}, {j}");
+        }
+        let lines = found.lines();
+        assert_eq!(lines.len(), 5, "two rows and three columns");
+        let on: usize = lines.iter().map(|(_, on)| on.len()).sum();
+        assert_eq!(on, 12, "each point on one row and one column");
+        for ([a, b], on) in &lines {
+            let ends = [on.first().unwrap(), on.last().unwrap()].map(|k| grid[*k]);
+            assert!(
+                ends[0].dist(*a) < TOL && ends[1].dist(*b) < TOL,
+                "a line runs from its first point to its last"
+            );
+        }
+
+        let row = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(5.0, 0.0),
+        ];
+        let found = hole_grid(&row, TOL).unwrap();
+        assert_eq!((found.counts, found.across), ([3, 1], Vec2::ZERO));
+        let lines = found.lines();
+        assert_eq!(lines.len(), 1, "a row is one line");
+        let mut on = lines[0].1.clone();
+        on.sort_unstable();
+        assert_eq!(on, vec![0, 1, 2]);
+        assert!(
+            (lines[0].0[0].dist(lines[0].0[1]) - 10.0).abs() < TOL,
+            "end to end"
+        );
+
+        let none = |points: &[Vec2]| hole_grid(points, TOL).is_none();
+        assert!(none(&grid[1..]), "a place missing");
+        assert!(
+            none(&[grid.clone(), vec![grid[0]]].concat()),
+            "a place taken twice"
+        );
+        let between = [0.0, 10.0, 15.0, 20.0].map(|x| Vec2::new(x, 0.0));
+        assert!(none(&between), "a point between places");
+        let slanted =
+            [(0.0, 0.0), (10.0, 0.0), (5.0, 8.0), (15.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
+        assert!(none(&slanted), "rows not square to their step");
+        assert!(none(&row[..2]), "two points");
+        assert!(none(&[row[0], row[1], Vec2::new(f64::NAN, 0.0)]));
+        assert!(hole_grid(&row, -1.0).is_none() && hole_grid(&row, f64::NAN).is_none());
     }
 }
