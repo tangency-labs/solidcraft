@@ -3387,7 +3387,6 @@ pub fn set_saved_section_shown(app: &mut SolveApp, name: &str, shown: bool) {
 
 /// Delete a saved section, and take its planes out of the section.
 pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
-    set_saved_section_shown(app, name, false);
     if let Err(why) = app.run("inspect.section.delete", json!({ "section": name })) {
         app.set_status(why, true);
     }
