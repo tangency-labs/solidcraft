@@ -462,6 +462,22 @@ fn a_state_keeps_the_opacity_of_a_renamed_body() {
     assert_eq!(s.visibility.opacity.bodies().get("Faded body"), Some(&25));
 }
 
+/// A saved state that held a stale entry under the name a body is renamed to does not hold the
+/// name twice, so the view it shows still matches it.
+#[test]
+fn a_rename_leaves_a_state_no_name_twice() {
+    use solidcraft_doc::display_state::{NamedDisplayState, VisibilitySnapshot};
+    let mut state = NamedDisplayState { name: "S".into(), snapshot: VisibilitySnapshot::default(), appearances: None };
+    state.snapshot.visibility.hidden_bodies = vec!["A".into(), "B".into()];
+    state.rename_body("A", "B");
+    assert_eq!(state.snapshot.visibility.hidden_bodies, vec!["B".to_string()]);
+
+    // A leftover entry under the new name alone does not hide the renamed body.
+    state.snapshot.visibility.hidden_bodies = vec!["B".into()];
+    state.rename_body("A", "B");
+    assert!(state.snapshot.visibility.hidden_bodies.is_empty());
+}
+
 /// An unnamed state gets a name no other configuration's state has.
 #[test]
 fn an_unnamed_state_gets_a_name_no_other_configuration_has() {

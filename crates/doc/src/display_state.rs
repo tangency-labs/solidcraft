@@ -77,13 +77,7 @@ impl VisibilitySnapshot {
             disabled_occurrences,
             before_isolate: _,
         } = &self.visibility;
-        let hidden_here = if hidden_occurrences.iter().all(&keep) {
-            same_entries(hidden_occurrences, &visibility.hidden_occurrences)
-        } else {
-            let kept: Vec<Vec<u64>> = hidden_occurrences.iter().filter(|p| keep(p)).cloned().collect();
-            same_entries(&kept, &visibility.hidden_occurrences)
-        };
-        hidden_here
+        same_entries_where(hidden_occurrences, &keep, &visibility.hidden_occurrences)
             && same_entries(hidden_bodies, &visibility.hidden_bodies)
             && same_entries(hidden_origin, &visibility.hidden_origin)
             && same_entries(hidden_sketches, &visibility.hidden_sketches)
@@ -99,17 +93,26 @@ impl VisibilitySnapshot {
     }
 }
 
-/// Do two lists hold the same entries, in any order? Equal lists are told apart without copying.
-fn same_entries<T: Ord + Clone>(a: &[T], b: &[T]) -> bool {
-    if a.len() != b.len() {
+/// Do two lists hold the same entries, in any order? The lists hold each entry once. Nothing
+/// is cloned: lists that differ in length or in an entry in place are told apart by comparing
+/// references.
+fn same_entries<T: Ord>(a: &[T], b: &[T]) -> bool {
+    same_entries_where(a, &|_| true, b)
+}
+
+/// [`same_entries`] for the entries of `a` that `keep` says to compare.
+fn same_entries_where<T: Ord>(a: &[T], keep: &dyn Fn(&T) -> bool, b: &[T]) -> bool {
+    let kept = a.iter().filter(|x| keep(x)).count();
+    if kept != b.len() {
         return false;
     }
-    if a == b {
+    if a.iter().filter(|x| keep(x)).eq(b.iter()) {
         return true;
     }
-    let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    a.sort();
-    b.sort();
+    let mut a: Vec<&T> = a.iter().filter(|x| keep(x)).collect();
+    let mut b: Vec<&T> = b.iter().collect();
+    a.sort_unstable();
+    b.sort_unstable();
     a == b
 }
 
@@ -130,6 +133,9 @@ pub struct NamedDisplayState {
 impl NamedDisplayState {
     /// A body was renamed: the state follows it, in what it hides and in the looks it keeps.
     pub fn rename_body(&mut self, old: &str, new: &str) {
+        // A stale entry of a deleted body that had the new name goes, as it does from the live
+        // hides: it must not hide the renamed body, or leave the name twice.
+        self.snapshot.visibility.hidden_bodies.retain(|name| name != new);
         self.snapshot.visibility.rename_body(old, new);
         // The opacity it keeps follows the body too, as the live opacity does.
         let names = std::collections::BTreeMap::from([(old.to_string(), new.to_string())]);
