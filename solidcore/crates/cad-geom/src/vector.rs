@@ -299,3 +299,59 @@ pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 
     let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
     Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
 }
+
+/// The unit direction from `from` to `to`; `None` when they are one point (as [`unit`]) or a
+/// coordinate is not finite.
+#[must_use]
+pub fn direction_between(from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    length_and_unit(sub(to, from)).map(|(_, u)| u)
+}
+
+/// How far the nearest and the furthest of `points` lie along the unit `direction`, measured
+/// from the origin (`[least, greatest]` of [`dot`]); `None` for no points or a result that is not
+/// finite.
+#[must_use]
+pub fn reach_along(points: &[[f64; 3]], direction: [f64; 3]) -> Option<[f64; 2]> {
+    let mut span: Option<[f64; 2]> = None;
+    for &p in points {
+        let d = dot(p, direction);
+        if !d.is_finite() {
+            return None;
+        }
+        span = Some(span.map_or([d, d], |[lo, hi]| [lo.min(d), hi.max(d)]));
+    }
+    span
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::{direction_between, reach_along};
+
+    #[test]
+    fn direction_between_is_the_unit_from_one_point_to_the_other() {
+        assert_eq!(
+            direction_between([1.0, 2.0, 3.0], [1.0, 2.0, 7.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        let d = direction_between([0.0, 0.0, 0.0], [-3.0, 4.0, 0.0]).unwrap_or_default();
+        assert!((d[0] + 0.6).abs() < 1e-15 && (d[1] - 0.8).abs() < 1e-15 && d[2] == 0.0);
+        assert_eq!(direction_between([5.0, 5.0, 5.0], [5.0, 5.0, 5.0]), None);
+        assert_eq!(
+            direction_between([0.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn reach_along_is_the_least_and_greatest_projection() {
+        let pts = [[0.0, 0.0, 8.0], [100.0, 60.0, 8.0], [10.0, -5.0, 2.0]];
+        assert_eq!(reach_along(&pts, [0.0, 0.0, 1.0]), Some([2.0, 8.0]));
+        assert_eq!(reach_along(&pts, [0.0, 0.0, -1.0]), Some([-8.0, -2.0]));
+        assert_eq!(reach_along(&pts, [1.0, 0.0, 0.0]), Some([0.0, 100.0]));
+        assert_eq!(reach_along(&[], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            reach_along(&[[f64::INFINITY, 0.0, 0.0]], [1.0, 0.0, 0.0]),
+            None
+        );
+    }
+}
