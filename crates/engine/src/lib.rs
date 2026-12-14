@@ -1190,6 +1190,8 @@ pub struct Preview {
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
     pub doc: Arc<Document>,
+    /// `doc` with its parts where `after` shows them ([`Session::placed_document`]).
+    pub shown_doc: Arc<Document>,
     /// The evaluation of `doc`, which gives each feature's state before it (`Model::state_before`).
     pub model: Model,
 }
@@ -1200,7 +1202,11 @@ impl Preview {
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
         let routes = (!result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
-        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
+        let shown_doc = match result.placed_document() {
+            std::borrow::Cow::Borrowed(_) => result.doc.clone(),
+            std::borrow::Cow::Owned(doc) => Arc::new(doc),
+        };
+        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), shown_doc, model: result.model.clone() }
     }
 
     fn visible_world(before: &Session, after: &Session, replies: Vec<Value>) -> Result<Self> {
@@ -1703,6 +1709,9 @@ pub struct Session {
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
+    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
+    answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
     /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
     defer_edit_refresh: bool,
@@ -2589,6 +2598,7 @@ impl Session {
             is_copy: false,
             stamp_as: None,
             background_checks: false,
+            answers_import_checks: true,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -3847,6 +3857,21 @@ impl Session {
         self.background_checks
     }
 
+    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
+    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    pub fn set_answers_import_checks(&mut self, on: bool) {
+        self.answers_import_checks = on;
+    }
+
+    /// Whether an insert answers with what SMLib's check of its parts found
+    /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
+    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    pub fn answers_import_checks(&self) -> bool {
+        self.answers_import_checks && !self.background_checks
+    }
+
     /// Settle the SMLib checks of features the last refresh left running, once they have ended
     /// (or after waiting for them, with `wait`), and when one refused a feature's bodies,
     /// evaluate the design again, which fails that feature with the check's error: except during
@@ -4275,8 +4300,7 @@ impl Session {
         // Undo/redo restored visibility in the target document's names already. Remapping
         // those names again can transfer a deleted body's stale hide to the restored body.
         if !visibility_restored {
-            self.follow_plane_renames(previous);
-            self.follow_axis_point_renames(previous);
+            self.follow_construction_renames(previous);
             self.remap_hidden_bodies(previous, &self.model.state(), rename.as_ref().map(|(old, new, _)| (old.as_str(), new.as_str())));
             // Locked bodies follow explicit renames and outside edits too (#9737).
             if let Some((old, new, _)) = &rename {
@@ -4792,25 +4816,37 @@ impl Session {
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
-    /// A hidden construction plane stays hidden when the design renames it, or undo or redo
-    /// gives it another name (#4353): the hidden list keeps planes by name.
-    fn follow_plane_renames(&mut self, previous: &Document) {
+    /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
+    /// gives it another name (#4353): the hidden list keeps it by name. A name another
+    /// construction still has (one in another component) stays listed beside the new one.
+    fn follow_construction_renames(&mut self, previous: &Document) {
         if self.visibility.hidden_origin.is_empty() {
             return;
         }
-        let before: std::collections::HashMap<u64, &str> = previous
-            .features
-            .iter()
-            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }))
-            .map(|f| (f.id, f.name.as_str()))
-            .collect();
-        for f in &self.doc.features {
-            if let Some(old) = before.get(&f.id).filter(|old| **old != f.name) {
-                for n in self.visibility.hidden_origin.iter_mut().filter(|n| *n == old) {
-                    n.clone_from(&f.name);
+        let names: std::collections::HashMap<u64, &str> =
+            self.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.id, f.name.as_str())).collect();
+        let mut renamed: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for f in previous.features.iter().filter(|f| f.kind.is_construction()) {
+            if let Some(new) = names.get(&f.id).filter(|new| **new != f.name) {
+                renamed.entry(f.name.as_str()).or_default().push(new);
+            }
+        }
+        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str())) {
+            return;
+        }
+        let held: std::collections::HashSet<&str> = names.values().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut hidden = Vec::new();
+        for name in &self.visibility.hidden_origin {
+            let new = renamed.get(name.as_str());
+            let old = (new.is_none() || held.contains(name.as_str())).then_some(name.as_str());
+            for n in old.into_iter().chain(new.into_iter().flatten().copied()) {
+                if seen.insert(n) {
+                    hidden.push(n.to_string());
                 }
             }
         }
+        self.visibility.hidden_origin = hidden;
     }
 
     /// The body rename that turned `previous` into the design (old name, new name, whether
@@ -6201,6 +6237,7 @@ impl Session {
             stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -6446,6 +6483,7 @@ impl Session {
             stamp_as: None,
             forms_prototype: None,
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -7608,6 +7646,23 @@ impl Session {
         Ahead(copy)
     }
 
+    /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
+    /// (`edit.restore_checkpoint`), so it restores and evaluates what this session will. Only
+    /// those, as each holds its undo history; a copy has none otherwise.
+    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
+        let mut ahead = self.ahead();
+        let restored: Vec<u64> = commands
+            .iter()
+            .filter(|(id, _)| find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint"))
+            .filter_map(|(_, params)| params.get("checkpoint").and_then(Value::as_u64))
+            .collect();
+        if !restored.is_empty() {
+            ahead.0.checkpoints = self.checkpoints.iter().filter(|c| restored.contains(&c.id)).cloned().collect();
+            ahead.0.next_checkpoint = self.next_checkpoint;
+        }
+        ahead
+    }
+
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
@@ -8031,6 +8086,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         marker,
         next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences,
         assembly,
@@ -8100,6 +8156,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly

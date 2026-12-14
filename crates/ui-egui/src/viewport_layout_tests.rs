@@ -1514,6 +1514,8 @@ fn the_preview_reselect_key_without_a_button_still_hides_the_preview() {
 #[test]
 fn escape_ends_navigation_before_sketch_tools_and_does_not_count_as_a_finish_press() {
     let mut h = Harness::new();
+    // Double Esc finishes a sketch only with its preference on (off by default).
+    h.app.preferences.escape_twice_finishes_sketch = true;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[0,0],[10,0]]})).unwrap();
     h.app.start("sketch.line");

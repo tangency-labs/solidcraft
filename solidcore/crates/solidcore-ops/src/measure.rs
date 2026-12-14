@@ -33,7 +33,7 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::normal_angle_interval;
+use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
@@ -1076,6 +1076,25 @@ impl Body {
     /// As [`Body::bounds`].
     pub fn loose_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
         let x = read_body("loose_bounds", self, |k, b| brep_bounding_box(k, b, false))?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
+    /// A box around the whole body for culling rays, with no extremum solved: [`Body::loose_bounds`]
+    /// widened by the surface box of each face that is linear in one direction
+    /// (`solidcore::query::api_queries::brep_ray_box`), so it also holds such a face where it
+    /// bulges between interior knots, which the loose box holds only by the face's edges.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn ray_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("ray_bounds", self, |k, b| {
+            solidcore::query::api_queries::brep_ray_box(k, b)
+        })?;
         let (lo, hi) = (array(x.min()), array(x.max()));
         let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
         if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
@@ -2722,6 +2741,31 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] that also bounds a face on a ring torus by the
+    /// heights of its points over the torus's major circle
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval_on_rounds`]): a round that
+    /// runs a whole turn, on which the other proves nothing. Its own entry, so what reads the
+    /// other (a weld's footprint, an extrude to the next face) does not change.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub fn face_normal_angle_interval_on_rounds(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_rounds", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
         })?
     }
 

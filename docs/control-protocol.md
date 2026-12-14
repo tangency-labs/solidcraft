@@ -995,7 +995,10 @@ lines then also carries `changes`:
   of.
 - `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
   timeline order, deleted in the order the features had. Read each named feature with
-  `timeline.inspect`.
+  `timeline.inspect`. Its `definition` holds the fields `timeline.edit` can change. Its
+  `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
+  `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
+  feature stores none of that kind, and `pick_names` is left out when the feature stores none.
 - Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
   for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature
@@ -1429,7 +1432,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `dimension_step_deg` (default 1, 0.001…180: what the dimension window's arrows, Up/Down and the wheel over its field add to an angle, in degrees)
 - `dimension_step_mm` (default 1, 0.001…1000: what the window's arrows, Up/Down and the wheel over its field add to a length, in millimetres, written in the unit the value is written in)
 - `dimension_text_scale` (default 1, 0.5…2.5: how far a sketch dimension's text is scaled; it applies in the open sketch and to Show Dimensions, #14121)
-- `escape_twice_finishes_sketch` (default true: in a sketch, two quick presses of Esc (0.4 s apart or less) with no tool or dialog left to cancel finish it, as before; false: Esc only cancels the tool, dialog or selection and the sketch stays open until Finish Sketch, #12069)
+- `escape_twice_finishes_sketch` (default false: Esc only cancels the tool, dialog or selection and the sketch stays open until Finish Sketch; true: in a sketch, two quick presses of Esc (0.4 s apart or less) with no tool or dialog left to cancel finish it, #12069. Preferences saved before the default changed read it as false once)
 - `export_name` (string, default empty: each export offers the design's name, or a mesh its body's; otherwise the name File › Export and Save As Mesh offer, with `{design}`, `{body}` (the exported body's name), `{source}` (the name of the file it was imported from) and the design properties (`{project}`, `{part_number}`, `{revision}`, `{author}`, `{organization}`, `{description}`, `{license}`) replaced; [export file names](book/src/guide/files.md#export-file-names))
 - `exports_folder` (string, default empty: export dialogs open in the folder last used; otherwise the folder File › Export, Save As Mesh and other saved files open in, until another folder is chosen in one of them. Desktop app only; [default folders](book/src/guide/files.md#default-folders), #5522)
 - `extrude_arrow_face_stops` (default true: dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it, takes their exact distance and outlines them, #2398; false: the drag moves in round steps only, as before)
