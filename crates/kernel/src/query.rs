@@ -256,7 +256,10 @@ impl<'a> Query<'a> {
     /// read.
     #[must_use]
     pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
-        kernel().query_cylinder_angle_in_v(&self.form, f)
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_cylinder_angle_in_v(form, f),
+            Form::Held { held, .. } => held.cylinder_angle_in_v(f),
+        }
     }
 
     /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
@@ -265,7 +268,10 @@ impl<'a> Query<'a> {
     /// and positive, an edge cannot be evaluated, or the boundary has no axial height.
     #[must_use]
     pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
-        kernel().query_cylinder_axial_extent(&self.form, f, tolerance)
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_cylinder_axial_extent(form, f, tolerance),
+            Form::Held { held, .. } => held.cylinder_axial_extent(f, tolerance),
+        }
     }
 }
 
@@ -424,6 +430,14 @@ mod tests {
         let samples = [(Vec3::new(10.0, 10.0, 15.0), Vec3::new(0.0, 0.0, 1.0))];
         let against = want.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6);
         assert_eq!(got.faces_against(Vec3::new(0.0, 1.0, 0.0), &samples, 1e-6), against);
+        let mut bores = 0;
+        for f in 0..=drilled.face_count() {
+            assert_eq!(got.cylinder_angle_in_v(f), want.cylinder_angle_in_v(f), "face {f}");
+            let extent = want.cylinder_axial_extent(f, sag);
+            assert_eq!(got.cylinder_axial_extent(f, sag), extent, "face {f}");
+            bores += usize::from(extent.is_some());
+        }
+        assert!(bores > 0, "the drilled bore has an axial extent");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel_solidcore::record_reads().sites);
         assert_eq!(got.record(), drilled.record(), "its record, made only when asked for");
     }
@@ -538,6 +552,12 @@ mod tests {
                 let (o, d) = (Vec3::new(origin[0], origin[1], origin[2]), Vec3::new(direction[0], direction[1], direction[2]));
                 let (hits, untested) = self.0.ray_known(o, d, accept, reach);
                 (hits.into_iter().map(|(t, f, p)| (t, id(f), [p.x, p.y, p.z])).collect(), untested.map(id))
+            }
+            fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+                self.0.cylinder_angle_in_v(index(face)?)
+            }
+            fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<AxialExtent> {
+                self.0.cylinder_axial_extent(index(face)?, tolerance)
             }
         }
         let drilled = drilled_block();
