@@ -280,6 +280,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 fits_mm: None,
                 part: None,
                 faces: Vec::new(),
+                notes: Vec::new(),
             })
             .collect();
         Some(cheap)
