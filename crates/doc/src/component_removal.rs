@@ -175,11 +175,12 @@ impl Document {
         let joints = self.remove_occurrences(&occurrences);
         // One that places other components too keeps placing those.
         for f in &mut self.features {
-            if let FeatureKind::Pattern { components, occurrences: copies, .. } = &mut f.kind
+            if let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &mut f.kind
                 && components.iter().any(|c| removed_components.contains(c))
             {
                 components.retain(|c| !removed_components.contains(c));
                 copies.retain(|o| !occurrences.contains(o));
+                seeds.retain(|o| !occurrences.contains(o));
             }
         }
 
@@ -271,6 +272,60 @@ impl Document {
                 return kept;
             }
         }
+    }
+
+    /// Before placements `occurrences` are removed while their components stay placed: a Pattern of
+    /// components that copies one of its components from one of them (its `seeds`) loses that
+    /// component, as when the component itself is deleted. It is deleted when that leaves it
+    /// nothing to place; otherwise the component leaves its `components` with its seed and its
+    /// copies, which are removed, and the pattern keeps placing the others. Returns the deleted
+    /// features and the joints removed with the copies.
+    pub fn remove_pattern_seeds(&mut self, occurrences: &BTreeSet<u64>) -> Result<(Vec<u64>, BTreeSet<u64>)> {
+        if !self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Pattern { seeds, .. } if seeds.iter().any(|s| occurrences.contains(s)))) {
+            return Ok((Vec::new(), BTreeSet::new()));
+        }
+        let joints_before: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
+        let component_of: std::collections::HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
+        let mut doomed = Vec::new();
+        let mut copies_gone = BTreeSet::new();
+        for f in &mut self.features {
+            let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &mut f.kind else { continue };
+            let lost: BTreeSet<u64> = seeds
+                .iter()
+                .filter(|seed| occurrences.contains(*seed))
+                .filter_map(|seed| component_of.get(seed).copied())
+                .filter(|c| components.contains(c))
+                .collect();
+            if lost.is_empty() {
+                continue;
+            }
+            if components.iter().all(|c| lost.contains(c)) {
+                doomed.push(f.id);
+                continue;
+            }
+            // Each component's copies are a block of the same length, in the order of `components`;
+            // a copy in no block is not kept, as `reconcile_component_patterns` drops it.
+            let per = copies.len().checked_div(components.len()).unwrap_or(0);
+            let mut kept_copies = Vec::new();
+            for (i, copy) in copies.iter().enumerate() {
+                match components.get(i.checked_div(per).unwrap_or(usize::MAX)) {
+                    Some(component) if !lost.contains(component) => kept_copies.push(*copy),
+                    _ => {
+                        copies_gone.insert(*copy);
+                    }
+                }
+            }
+            *copies = kept_copies;
+            components.retain(|c| !lost.contains(c));
+            seeds.retain(|seed| !occurrences.contains(seed));
+        }
+        let deleted = if doomed.is_empty() { Vec::new() } else { self.delete_features(&doomed)? };
+        if !copies_gone.is_empty() {
+            self.remove_occurrences(&copies_gone);
+        }
+        // The copies of a deleted pattern go with it, and their joints with them.
+        let joints_left: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
+        Ok((deleted, joints_before.difference(&joints_left).copied().collect()))
     }
 
     /// Remove these occurrences and every assembly record that refers to them: the joints with

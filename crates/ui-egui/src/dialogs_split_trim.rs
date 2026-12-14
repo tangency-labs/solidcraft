@@ -2,7 +2,7 @@
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Kind, plane_sel, plane_value, sels};
 use crate::SolveApp;
-use crate::selection::{AXES, CURVES, FACES, PLANES, SelInput};
+use crate::selection::{AXES, BODIES, CURVES, FACES, PLANES, SelInput};
 use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{PlaneRef, PlaneTrim, PlaneTrimPiece};
@@ -19,8 +19,9 @@ pub(super) struct Draft {
     saved_planes: Vec<(Sel, usize)>,
 }
 
-fn plane_input(trim: bool) -> SelInput {
-    if trim { SelInput::new(PLANES_LABEL, PLANES, true) } else { SelInput::new(SPLITTING_TOOL, PLANES | FACES | AXES | CURVES, false) }
+/// Outside trim mode a whole surface body is a tool too, picked in the browser or with the body filter.
+pub(super) fn plane_input(trim: bool) -> SelInput {
+    if trim { SelInput::new(PLANES_LABEL, PLANES, true) } else { SelInput::new(SPLITTING_TOOL, PLANES | FACES | BODIES | AXES | CURVES, false) }
 }
 
 fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
