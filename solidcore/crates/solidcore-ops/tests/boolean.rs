@@ -1357,6 +1357,52 @@ fn drill(x: f64, z: f64, depth: f64) -> Body {
     revolve(&profile, [x, 0.0, z], [0.0, 1.0, 0.0], TAU, true).unwrap()
 }
 
+/// The bore meets the underside of the dome in a full circle. Each hole touches
+/// the circle at one point. Turning the sphere's seam between contacts used to
+/// lose the arc from the preceding contact to the seam (solidcore#3651).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_ring_joins_a_domed_floor_with_holes_tangent_to_the_bore() {
+    all_fixes();
+    let cylinder = |z, r, h| solidcore_ops::make_cylinder([0.0, 0.0, z], r, h).unwrap();
+    let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let height = |r: f64| (120.0 * 120.0 - r * r).sqrt();
+    let centre = -height(40.0);
+    // The two spheres are vertical translates, so the floor is 2 thick.
+    // The ring adds the volume below it, integrating 2πr (1.5 + centre + height(r))
+    // from 38 to 40. The holes reach exactly to radius 30 + 8 = 38.
+    let floor_volume = PI * (40.0 * 40.0 - 3.0 * 8.0 * 8.0) * 2.0;
+    let added = PI * (40.0 * 40.0 - 38.0 * 38.0) * (1.5 + centre)
+        + TAU / 3.0 * (height(38.0).powi(3) - height(40.0).powi(3));
+    for seam in [-6.0_f64, -3.0, -10.0] {
+        let upper = make_sphere([0.0, 0.0, centre + 2.0], 120.0).unwrap();
+        let lower = make_sphere([0.0, 0.0, centre], 120.0).unwrap();
+        let turn = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], seam.to_radians());
+        lower.transform(&turn.unwrap()).unwrap();
+        let cap = boolean(cylinder(-1.0, 40.0, 30.0), upper, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let mut floor = cut(cap, lower);
+        for i in 0..3 {
+            let angle = f64::from(i) * TAU / 3.0;
+            let (s, c) = det::sin_cos(angle);
+            let base = [30.0 * c, 30.0 * s, -5.0];
+            let hole = cylinder_with_seam(base, 8.0, 40.0, (angle + 0.6131).to_degrees());
+            floor = cut(floor, hole);
+        }
+        let ring = cut(cylinder(-1.5, 40.0, 3.5), cylinder(-2.5, 38.0, 5.5));
+        let joined = union_all(vec![floor, ring]).unwrap();
+        let check = joined.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "seam {seam}: {}", check.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let v = joined.volume(1e-11).unwrap();
+        assert!(
+            (v - (floor_volume + added)).abs() < 1e-6,
+            "seam {seam}: {v}"
+        );
+    }
+}
+
 /// Two parallel holes of radius 2.5 whose axes are 5 − ε apart, a hair less than tangent: their
 /// walls cross in two lines 2√(2.5 ε) apart and lie within ε of each other between them, and
 /// so do their rims on a face square to the axes. The sketch solver of
