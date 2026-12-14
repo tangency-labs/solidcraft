@@ -2307,7 +2307,11 @@ pub fn run() -> eframe::Result {
     if let Some(api) = opengl {
         log::info!("graphics: Direct3D 12 has no GPU here, only WARP; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
     }
-    let wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
+    let mut wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
+    if probe.gl_auto_finish && !cpu_renderer {
+        log::info!("graphics: OpenGL fences timed out during start-up test; using AutoFinish fence behaviour");
+        gpu_probe::apply_gl_auto_finish(&mut wgpu_options);
+    }
     // A start after a crash: the design files to reopen (those that stopped a start while being
     // reopened left out, #5064), and what to say: what happened and whether anything was lost,
     // from the crashed runs' records and the last one's journal, read before it becomes a report below.
@@ -2843,7 +2847,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
         eframe::wgpu::Backend::Metal => Some("metal"),
         _ => None,
     };
-    if !app.preferences.graphics_adapter.is_empty() && !info.name.eq_ignore_ascii_case(app.preferences.graphics_adapter.as_str()) {
+    if !app.preferences.graphics_adapter.is_empty() && !solidcraft_ui_egui::prefs::same_graphics_card(&app.preferences.graphics_adapter, &info.name) {
         solidcraft_engine::note!(
             "SolidCraft graphics: preferred adapter {:?} was not used; using {:?} instead",
             app.preferences.graphics_adapter,
@@ -2983,6 +2987,8 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         // compiler so the main window and software recovery share the headless/probe policy:
         // Windows must never load an unrelated DXC from PATH.
         setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
+        // wgpu-types 30's `GlBackendOptions::from_env_or_default` omits `WGPU_GL_FENCE_BEHAVIOR`.
+        setup.instance_descriptor.backend_options.gl.fence_behavior = setup.instance_descriptor.backend_options.gl.fence_behavior.with_env();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
             solidcraft_engine::note!("SolidCraft graphics: starting {backends:?}");

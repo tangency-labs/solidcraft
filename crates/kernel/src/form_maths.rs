@@ -1,14 +1,22 @@
 //! The Forms editor's maths the router answers, as `solidcraft_kernel::form_maths`: directions
-//! and components along them ([`segment_direction`], [`component_along`]), the roundoff check of a
-//! continued subdivision control ([`continued_control_within_roundoff`]), a preview's vertex
-//! normals ([`vertex_normals`]), the point transforms ([`numeric`], [`translate`], [`rotate`],
-//! [`scale`]) and their readouts ([`scale_factors`], [`uniform_factors`],
-//! [`translation_measure`]), soft selection ([`weights`]), the rigid or affine map that fits moved
-//! controls ([`fit_between`], [`mapped_axes`], [`vector`], [`is_rigid_placement`]), the editor's
-//! gesture maths ([`view_plane_basis`], [`SnapFrame`], [`ring_angle`], [`pixel_distance`],
-//! [`pixel_component`], [`pixel_segment_distance`]), viewport picks ([`Projection`],
-//! [`BoundsIndex`], [`curve_hits`], [`segment_hit`], [`visibility`], [`occludes`],
-//! [`distance2`]) and a quad cap's certified support ([`quad_cap_support`]).
+//! and components along them ([`segment_direction`], [`component_along`]), editing frames
+//! ([`selection_unit`], [`selection_normal`], [`selection_axes`], [`selection_frame`],
+//! [`guide_frame`], [`transport_detail`]), boundary readings ([`winding_normal`],
+//! [`segment_proximity`]), the roundoff check of a continued subdivision control
+//! ([`continued_control_within_roundoff`]), continued controls and fitted chart stations
+//! ([`continued_control`], [`stations_agree`], [`fitted_station`]), weld rim matching
+//! ([`endpoint_directions`], [`reversed_rim_phase`]), support controls
+//! ([`rational_controls_in_frame`], [`controls_follow`]), planar walls ([`coplanar_normal`],
+//! [`wall_offsets`]), a preview's vertex normals ([`vertex_normals`]), the
+//! point transforms ([`numeric`], [`translate`], [`rotate`], [`scale`]) and their readouts
+//! ([`scale_factors`], [`uniform_factors`], [`translation_measure`]), soft selection ([`weights`]),
+//! placement frames ([`proper_axes`], [`from_frame`], [`frame_point`], [`frame_vector`]), the rigid
+//! or affine map that fits moved controls ([`fit_between`], [`mapped_axes`], [`vector`],
+//! [`is_rigid_placement`]), the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
+//! [`ring_angle`], [`pixel_distance`], [`pixel_component`], [`pixel_segment_distance`]),
+//! viewport picks ([`Projection`], [`BoundsIndex`], [`curve_hits`], [`segment_hit`],
+//! [`visibility`], [`occludes`], [`distance2`]), the exact restrictions of native guide curves
+//! ([`bezier_pieces`], [`source_curve`]) and a quad cap's certified support ([`quad_cap_support`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -23,7 +31,8 @@ use std::fmt;
 
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::affine::Matrix;
-use solidcraft_kernel_api::record::Vec3;
+use solidcraft_kernel_api::record::brep::Curve;
+use solidcraft_kernel_api::record::{Plane, Vec3};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -73,6 +82,92 @@ pub fn component_along(vector: Vec3, direction: Vec3) -> f64 {
     }
 }
 
+/// A finite editing direction made unit without squaring its scale; `None` for a zero or not
+/// finite one.
+pub fn selection_unit(vector: Vec3) -> Option<Vec3> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::selection_unit(vector),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The oriented surface normal of the differential `du`, `dv`; `None` for a singular chart.
+pub fn selection_normal(du: Vec3, dv: Vec3) -> Option<Vec3> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::selection_normal(du, dv),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Proper editing axes: X along `tangent` projected into the tangent plane, Z along `normal`;
+/// `None` when they cannot be made.
+pub fn selection_axes(tangent: Vec3, normal: Vec3) -> Option<[Vec3; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::selection_axes(tangent, normal),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The editing frame at the surface differential `du`, `dv`, X along the chart direction
+/// `direction` (in its UV metric); `None` for a singular chart.
+pub fn selection_frame(du: Vec3, dv: Vec3, direction: [f64; 2]) -> Option<[Vec3; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::selection_frame(du, dv, direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// `normal` or its reverse, whichever agrees with the area swept from `origin` by the boundary
+/// `stations` in order.
+pub fn winding_normal(origin: Vec3, normal: Vec3, stations: impl Iterator<Item = Vec3>) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::winding_normal(origin, normal, stations),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::winding_normal", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// The fraction along the segment `start`-`end` of its point closest to `point`, and the distance
+/// to it; `None` for a segment too short to have one.
+pub fn segment_proximity(point: Vec3, start: Vec3, end: Vec3) -> Option<(f64, f64)> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::segment_proximity(point, start, end),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// An authored offset `delta` from `origin` carried from the guide frame `before` into `after`,
+/// its lengths kept.
+pub fn transport_detail(origin: Vec3, delta: Vec3, before: [Vec3; 3], after: [Vec3; 3]) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::transport_detail(origin, delta, before, after),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::transport_detail", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// The material frame of a guide grid, X along `tangent`; `None` when `across` gives no plane.
+pub fn guide_frame(tangent: Vec3, across: Vec3) -> Option<[Vec3; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::guide_frame(tangent, across),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// Whether a continued subdivision control agrees with the old one to arithmetic roundoff after
 /// `levels` refinements (independent of the modelling tolerance).
 pub fn continued_control_within_roundoff(actual: Vec3, expected: Vec3, levels: usize) -> bool {
@@ -81,6 +176,128 @@ pub fn continued_control_within_roundoff(actual: Vec3, expected: Vec3, levels: u
         Which::Solidcore => services::form_curves::continued_control_within_roundoff(actual, expected, levels),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("form_maths::continued_control_within_roundoff", false),
+    }
+}
+
+/// A subdivision coefficient `point` moved from the ordinary stencil's answer `ordinary` to the
+/// continued stencil's `continued`.
+pub fn continued_control(point: Vec3, ordinary: Vec3, continued: Vec3) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::continued_control(point, ordinary, continued),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::continued_control", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// Whether two evaluated chart stations agree within `tolerance`.
+pub fn stations_agree(a: Vec3, b: Vec3, tolerance: f64) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::stations_agree(a, b, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::stations_agree", false),
+    }
+}
+
+/// The station at `uv` of a fitted tensor patch (`degree`, `knots`, `count` controls, each read
+/// as homogeneous `components`), placed by `placement`; `None` for a patch or parameter the
+/// kernel cannot evaluate.
+pub fn fitted_station<C>(
+    degree: [usize; 2],
+    knots: &[Vec<f64>; 2],
+    count: [usize; 2],
+    controls: &[C],
+    uv: [f64; 2],
+    placement: &Matrix,
+    components: impl Fn(&C) -> [f64; 4],
+) -> Option<Vec3> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::fitted_station(degree, knots, count, controls, uv, placement, components),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Which way a directed edge's ends `source` meet the ends `target` within `tolerance`: as given,
+/// reversed, or both for an edge whose ends coincide.
+pub fn endpoint_directions(source: [Vec3; 2], target: [Vec3; 2], tolerance: f64) -> [bool; 2] {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::endpoint_directions(source, target, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::endpoint_directions", [false; 2]),
+    }
+}
+
+/// How the reversed second rim of a weld lines up with the first ([`reversed_rim_phase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RimPhase {
+    /// No cyclic phase fits within the tolerance.
+    Missing,
+    /// The index on the second rim paired with the first edge.
+    Unique(usize),
+    /// More than one cyclic phase fits within the tolerance.
+    Ambiguous,
+}
+
+/// The cyclic phase at which the reversed `second` rim's edge ends meet the `first` rim's within
+/// `tolerance`.
+pub fn reversed_rim_phase(first: &[[Vec3; 2]], second: &[[Vec3; 2]], tolerance: f64) -> RimPhase {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => match services::form_curves::reversed_rim_phase(first, second, tolerance) {
+            services::form_curves::RimPhase::Missing => RimPhase::Missing,
+            services::form_curves::RimPhase::Unique(phase) => RimPhase::Unique(phase),
+            services::form_curves::RimPhase::Ambiguous => RimPhase::Ambiguous,
+        },
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => RimPhase::Missing,
+    }
+}
+
+/// Homogeneous rational `controls` as points and weights in the frame `inverse` maps into;
+/// `None` for a control the kernel does not take (a weight that is not positive).
+pub fn rational_controls_in_frame(controls: &[[f64; 4]], inverse: &Matrix) -> Option<(Vec<Vec3>, Vec<f64>)> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::rational_controls_in_frame(controls, inverse),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether the `current` ordered points are the `saved` ones moved and scaled uniformly (a
+/// positive factor).
+pub fn controls_follow(saved: &[Vec3], current: &[Vec3]) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::controls_follow(saved, current),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::controls_follow", false),
+    }
+}
+
+/// The common normal of `planes`; `None` when they are not coplanar.
+pub fn coplanar_normal(planes: impl Iterator<Item = Plane>) -> Option<Vec3> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::coplanar_normal(planes),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The offsets along `normal` of a planar wall's two caps for `thickness` (split both ways when
+/// `symmetric`) and the tolerance that sews them; `None` for a thickness that is not finite and
+/// nonzero.
+pub fn wall_offsets(normal: Vec3, thickness: f64, symmetric: bool) -> Option<([Vec3; 2], f64)> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_curves::wall_offsets(normal, thickness, symmetric),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -142,6 +359,46 @@ pub fn vector(matrix: &Matrix, vector: Vec3) -> Vec3 {
         Which::Solidcore => services::form_affine::vector(matrix, vector),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("form_maths::vector", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// Whether `axes` are a proper orthonormal frame to `tolerance`.
+pub fn proper_axes(axes: [Vec3; 3], tolerance: f64) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_affine::proper_axes(axes, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::proper_axes", false),
+    }
+}
+
+/// The matrix of the frame at `origin` with axes `axes`.
+pub fn from_frame(origin: Vec3, axes: [Vec3; 3]) -> Matrix {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_affine::from_frame(origin, axes),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::from_frame", [[f64::NAN; 4]; 4]),
+    }
+}
+
+/// The components of `vector` along the orthonormal axes `axes`.
+pub fn frame_vector(axes: [Vec3; 3], vector: Vec3) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_affine::frame_vector(axes, vector),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::frame_vector", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// `point` in the local coordinates of the orthonormal frame at `origin` with axes `axes`.
+pub fn frame_point(origin: Vec3, axes: [Vec3; 3], point: Vec3) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_affine::frame_point(origin, axes, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::frame_point", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
     }
 }
 
@@ -568,6 +825,48 @@ pub fn distance2(point: Vec3, eye: Vec3) -> f64 {
     }
 }
 
+/// One rational Bezier span of a guide curve ([`bezier_pieces`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierPiece {
+    /// The span's parameter interval on the original B-spline. The controls take a local 0..1
+    /// parameter.
+    pub parameter: [f64; 2],
+    /// The exact homogeneous world controls, in Bernstein order.
+    pub controls: Vec<[f64; 4]>,
+}
+
+/// The rational Bezier spans of the clamped B-spline of `degree` with `knots` and homogeneous
+/// `controls`, split at interior knots of multiplicity the degree (or one more), spending
+/// `remaining` work.
+///
+/// # Errors
+/// Another knot structure, a malformed spline or a spent budget, in the kernel's words; always in
+/// the stub build.
+pub fn bezier_pieces(degree: usize, knots: &[f64], controls: &[[f64; 4]], remaining: &mut usize) -> Result<Vec<BezierPiece>, &'static str> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_guide_curves::bezier_pieces(degree, knots, controls, remaining)
+            .map(|pieces| pieces.into_iter().map(|piece| BezierPiece { parameter: piece.parameter, controls: piece.controls }).collect()),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err("Form guide Bezier pieces: this build has no geometry kernel"),
+    }
+}
+
+/// The record curve `curve` restricted exactly to its parameter interval `range`, as homogeneous
+/// world controls of rational Bezier spans, spending `remaining` work.
+///
+/// # Errors
+/// A curve over the kernel's budget, one it cannot restrict exactly (a procedural intersection)
+/// or a spent budget, in the kernel's words; always in the stub build.
+pub fn source_curve(curve: &Curve, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<[f64; 4]>>, String> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_guide_curves::source_curve(curve, range, remaining),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(format!("Form guide curve: {NO_KERNEL}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +935,58 @@ mod tests {
         assert!(seen.is_some_and(|v| v.context_ray().2.is_finite()));
         assert!(occludes(Vec3::ZERO, 10.0, 5.0) && !occludes(Vec3::ZERO, 10.0, 10.0));
         assert_eq!(distance2(Vec3::new(3.0, 4.0, 0.0), Vec3::ZERO), 25.0);
+        // A quadratic Bezier is one span whose controls are its own.
+        let arc = [[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
+        let pieces = bezier_pieces(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &arc, &mut 1024);
+        assert_eq!(pieces, Ok(vec![BezierPiece { parameter: [0.0, 1.0], controls: arc.to_vec() }]));
+        assert!(bezier_pieces(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &arc, &mut 0).is_err());
+        let line = Curve::Polyline { points: vec![[0.0; 3], [2.0, 0.0, 0.0]] };
+        let restricted = source_curve(&line, [0.0, 1.0], &mut 1024);
+        assert!(restricted.as_ref().is_ok_and(|pieces| pieces.len() == 1), "{restricted:?}");
+        // Editing frames, boundary readings and placement frames.
+        let [ex, ey, ez] = axes;
+        assert_eq!(selection_unit(x), Some(ex));
+        assert_eq!(selection_unit(Vec3::ZERO), None);
+        assert_eq!(selection_normal(ex, ey), Some(ez));
+        assert_eq!(selection_normal(ex, x), None);
+        assert_eq!(selection_axes(x, ez), Some(axes));
+        assert_eq!(selection_frame(ex, ey, [1.0, 0.0]), Some(axes));
+        assert_eq!(guide_frame(x, ey), Some(axes));
+        assert_eq!(guide_frame(x, x), None);
+        assert_eq!(transport_detail(Vec3::ZERO, x, axes, [ey, -ex, ez]), Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(winding_normal(Vec3::ZERO, -ez, points.into_iter()), ez);
+        assert_eq!(segment_proximity(Vec3::new(1.0, 3.0, 0.0), Vec3::ZERO, x), Some((0.5, 3.0)));
+        assert_eq!(segment_proximity(x, x, x), None);
+        let origin = Vec3::new(5.0, 6.0, 7.0);
+        assert!(proper_axes(axes, 1e-12) && !proper_axes([ex, ex, ez], 1e-12));
+        assert_eq!(from_frame(origin, axes)[3], [5.0, 6.0, 7.0, 1.0]);
+        assert_eq!(frame_point(origin, axes, origin + x), x);
+        assert_eq!(frame_vector([ey, -ex, ez], x), Vec3::new(0.0, -2.0, 0.0));
+        // Continued controls, chart stations, weld rims, support controls and planar walls.
+        assert_eq!(continued_control(x, ex, ey), Vec3::new(1.0, 1.0, 0.0));
+        assert!(stations_agree(x, Vec3::new(2.0, 1e-9, 0.0), 1e-7) && !stations_agree(x, origin, 1e-7));
+        // The bilinear patch on the unit square, moved by `origin`.
+        let corners = [[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]];
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let moved = from_frame(origin, axes);
+        let station = fitted_station([1, 1], &knots, [2, 2], &corners, [0.5, 0.5], &moved, |&c| c);
+        assert!(station.is_some_and(|p| [p.x - 5.5, p.y - 6.5, p.z - 7.0].iter().all(|d| d.abs() < 1e-12)), "{station:?}");
+        assert_eq!(fitted_station([1, 1], &knots, [2, 2], &corners, [2.0, 0.5], &moved, |&c| c), None);
+        assert_eq!(endpoint_directions([Vec3::ZERO, x], [x, Vec3::ZERO], 1e-9), [false, true]);
+        let rim = [[Vec3::ZERO, ex], [ex, ey], [ey, Vec3::ZERO]];
+        let reversed: Vec<_> = rim.iter().rev().map(|&[a, b]| [b, a]).collect();
+        assert_eq!(reversed_rim_phase(&rim, &reversed, 1e-9), RimPhase::Unique(2));
+        assert_eq!(reversed_rim_phase(&rim, &rim[..2], 1e-9), RimPhase::Missing);
+        let identity = from_frame(Vec3::ZERO, axes);
+        let framed = rational_controls_in_frame(&[[0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 0.0, 2.0]], &identity);
+        assert_eq!(framed, Some((vec![Vec3::ZERO, ex], vec![1.0, 1.0])));
+        assert_eq!(rational_controls_in_frame(&[[0.0; 4], [1.0; 4]], &identity), None);
+        let grown: Vec<_> = points.iter().map(|&p| p * 2.0 + origin).collect();
+        assert!(controls_follow(&points, &grown) && !controls_follow(&points, &points[..2]));
+        assert_eq!(coplanar_normal([Plane::XY, Plane::XY].into_iter()), Some(ez));
+        assert_eq!(coplanar_normal([Plane::XY, Plane::XZ].into_iter()), None);
+        assert_eq!(wall_offsets(ez, 2.0, true).map(|(caps, _)| caps), Some([-ez, ez]));
+        assert_eq!(wall_offsets(ez, 0.0, false), None);
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -677,5 +1028,30 @@ mod tests {
         assert!(visibility(x, x, x, x, 1.0, false).is_none());
         assert!(!occludes(x, 1.0, 0.0));
         assert!(distance2(x, x).is_nan());
+        let refused = bezier_pieces(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0; 4]; 2], &mut 1024);
+        assert!(refused.is_err_and(|why| why.contains(NO_KERNEL)));
+        let line = Curve::Polyline { points: vec![[0.0; 3], [1.0, 0.0, 0.0]] };
+        assert!(source_curve(&line, [0.0, 1.0], &mut 1024).is_err_and(|why| why.contains(NO_KERNEL)));
+        assert_eq!(selection_unit(x), None);
+        assert_eq!(selection_normal(x, x), None);
+        assert_eq!(selection_axes(x, x), None);
+        assert_eq!(selection_frame(x, x, [1.0, 0.0]), None);
+        assert_eq!(guide_frame(x, x), None);
+        assert!(transport_detail(x, x, [x; 3], [x; 3]).x.is_nan());
+        assert!(winding_normal(x, x, [x].into_iter()).x.is_nan());
+        assert_eq!(segment_proximity(x, x, x), None);
+        assert!(!proper_axes([x; 3], 1.0));
+        assert!(from_frame(x, [x; 3]).iter().flatten().all(|c| c.is_nan()));
+        assert!(frame_point(x, [x; 3], x).x.is_nan() && frame_vector([x; 3], x).x.is_nan());
+        assert!(continued_control(x, x, x).x.is_nan());
+        assert!(!stations_agree(x, x, 1.0));
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        assert_eq!(fitted_station([1, 1], &knots, [2, 2], &[[0.0, 0.0, 0.0, 1.0]; 4], [0.5; 2], &[[1.0; 4]; 4], |&c| c), None);
+        assert_eq!(endpoint_directions([x, x], [x, x], 1.0), [false; 2]);
+        assert_eq!(reversed_rim_phase(&[[x, x]; 3], &[[x, x]; 3], 1.0), RimPhase::Missing);
+        assert_eq!(rational_controls_in_frame(&[[0.0, 0.0, 0.0, 1.0]; 2], &[[1.0; 4]; 4]), None);
+        assert!(!controls_follow(&[x, x], &[x, x]));
+        assert_eq!(coplanar_normal([Plane::XY].into_iter()), None);
+        assert_eq!(wall_offsets(x, 1.0, false), None);
     }
 }

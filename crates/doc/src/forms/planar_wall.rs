@@ -44,7 +44,7 @@ fn planar_normal(body: &kernel::Body) -> Option<Vec3> {
         return None;
     }
     let planes = (0..body.face_count()).map(|index| body.planar_face(index)).collect::<Option<Vec<_>>>()?;
-    kernel::form_curves::coplanar_normal(planes.into_iter())
+    kernel::form_maths::coplanar_normal(planes.into_iter())
 }
 
 /// A direct wall for coplanar fitted Forms with spline boundaries. Ordinary
@@ -58,7 +58,7 @@ pub fn can_build_planar_wall(body: &kernel::Body) -> bool {
 pub(crate) fn build(body: &kernel::Body, thickness: f64, symmetric: bool) -> Result<(kernel::Body, History)> {
     let normal = planar_normal(body).ok_or_else(|| invalid("Thicken requires the saved Form's coplanar spline boundary"))?;
     let (offsets, tolerance) =
-        kernel::form_curves::wall_offsets(normal, thickness, symmetric).ok_or_else(|| invalid("Thicken requires a finite nonzero thickness"))?;
+        kernel::form_maths::wall_offsets(normal, thickness, symmetric).ok_or_else(|| invalid("Thicken requires a finite nonzero thickness"))?;
     let [start, end] = offsets;
     let first = kernel::transform(body, start, Vec3::ZERO, Vec3::Z, 0.0)?;
     let second = kernel::transform(body, end, Vec3::ZERO, Vec3::Z, 0.0)?;

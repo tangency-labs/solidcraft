@@ -114,6 +114,23 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
     parent_dir(file).zip(file.file_name()).map(|(dir, name)| dir.join(name)).unwrap_or_else(|| absolute(file))
 }
 
+/// Whether two [`link_target`]s are one link target: the same path, or names that differ only as a
+/// disk that ignores case and Unicode form takes them to differ (macOS, Windows), in one folder, that
+/// the disk says are one file. Neither may be a symlink: a link target keeps those distinct. Only
+/// such a pair is asked of the disk, so a folder of unlike names costs no reads.
+pub(super) fn same_link_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(x), Some(y)) = (a.file_name().and_then(|n| n.to_str()), b.file_name().and_then(|n| n.to_str())) else { return false };
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
+    a.parent() == b.parent()
+        && solidcraft_io::vfs::name_key(x) == solidcraft_io::vfs::name_key(y)
+        && plain(a)
+        && plain(b)
+        && matches!((a.canonicalize(), b.canonicalize()), (Ok(p), Ok(q)) if p == q)
+}
+
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
 /// for a missing file, or on the web, which has no such links).
 pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
