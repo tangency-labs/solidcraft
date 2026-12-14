@@ -1,1 +1,0 @@
-blend: a round between a plane and a wall pushed straight out of it on an open spline edge is built in closed form on the profile (#27669)

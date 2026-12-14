@@ -166,6 +166,20 @@ pub struct RunOnColumn {
     pub margin: f64,
 }
 
+/// Where a ray first meets a held body ([`HeldBody::fire_rays`]), in the kernel's ids
+/// ([`HeldTopology`]): the face (where the ray passes through an edge or a vertex, the one of its
+/// faces that turns most toward the ray), the edge or the vertex it passes through, the point on
+/// the ray, the face's outward unit normal there and the distance along the ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldRayPick {
+    pub face: u64,
+    pub edge: Option<u64>,
+    pub vertex: Option<u64>,
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub depth: f64,
+}
+
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
@@ -479,6 +493,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where each of `rays` (`(origin, unit direction)`, finite) first meets the body in front of
+    /// its origin, on the exact faces, edges and vertices at the body's tolerance, in order: each
+    /// ray's own answer (`Ok(None)`: it meets nothing) or error. What picking a face by a ray asks
+    /// when the edge or vertex passed through and the outward normal matter. `None`: the router
+    /// fires them at the record's.
+    fn fire_rays(&self, _rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<HeldRayPick>, BackendError>>> {
+        None
+    }
+
     /// Where `point` is: in the material, outside it, or on a face within the body's
     /// tolerance, the face named as [`HeldBody::ray`] names it. `None`: the router asks the
     /// record.
@@ -530,6 +553,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// there (a pole, an apex) or no side that faces out. What a hole's direction from the face it
     /// starts on asks. `None`: the router reads the record's.
     fn face_normal_at(&self, _face: u64, _point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Which sides of the plane through `point` with normal `normal` immediately enter the
+    /// body's material, decided on the exact faces. What a hole or a spot face asks of the
+    /// bodies its start touches. `None`: the router reads the record's.
+    fn material_sides_at(&self, _point: [f64; 3], _normal: [f64; 3]) -> Option<Result<crate::body_values::MaterialSides, BackendError>> {
         None
     }
 
@@ -943,6 +973,24 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _vertices: &[crate::Vec3],
         _distances: [f64; 3],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The band of the planar face of `body` at `at` that runs `width` wide along the face's outer
+    /// loop (`outside`) or its inner loop raised by `height` along the face's outward normal (a
+    /// plastic part's lip): the band's walls continue the walls below, the rest of the face stays.
+    /// Held by this kernel, with its history over `[body]`, and checked as solidcore's band is (a
+    /// band that is not a valid solid is refused). An error, refusals included, is logged and the
+    /// band is built from solidcore's form of the body, which refuses in its own words; so does
+    /// `None`.
+    fn raise_band(
+        &self,
+        _body: &dyn HeldBody,
+        _at: crate::Vec3,
+        _width: f64,
+        _height: f64,
+        _outside: bool,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
