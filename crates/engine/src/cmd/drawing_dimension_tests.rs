@@ -5484,6 +5484,19 @@ fn a_dimension_snaps_to_spacings_and_fractions_of_its_parallel_neighbours() {
     assert!(spacings <= 12, "{snaps}");
 }
 
+/// A dimension's spacing beside a parallel one follows its text height, as a set's line spacing
+/// does: at a 7 mm text it snaps 14 mm short of its neighbour, twice the 3.5 mm text's 7 mm.
+#[test]
+fn a_dimensions_snap_spacing_follows_its_text_height() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    edit(&mut s, &id, json!({"text_height": 7.0}));
+    let snaps = snaps_of(&mut s, &id);
+    let spaced = snap_point(&snaps, "spacing", Some(json!(1)));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 16.0).abs() < 1e-9, "30 less 14: {snaps}");
+}
+
 /// Only dimensions on its own sheet are its neighbours, and in a turned view they still count: a
 /// view turned a quarter turn snaps the same spacing along the sheet's other axis.
 #[test]
