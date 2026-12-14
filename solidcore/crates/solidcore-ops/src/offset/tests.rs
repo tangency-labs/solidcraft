@@ -7744,6 +7744,54 @@ mod drafts {
         }
     }
 
+    /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
+    /// tolerance, so its corners across the sliver are two tolerances apart and stay four vertices,
+    /// for the blocks 0.6 x 0.4 x 0.25, 60 x 40 x 25 and
+    /// 60000 x 40000 x 25000 near the origin and far from it. The section at height z is
+    /// (a - 2 s z)(b - 2 s z), s = (b - 0.00002) / 2c.
+    #[test]
+    fn four_sides_drafted_until_the_top_is_two_tolerances_wide() {
+        all_fixes();
+        // (a, b, c, s, atan s in radians: the double nearest it)
+        for (a, w, h, s, angle) in [
+            (
+                0.6_f64,
+                0.4_f64,
+                0.25_f64,
+                0.799_96_f64,
+                0.674_716_551_503_738_5_f64,
+            ),
+            (60.0, 40.0, 25.0, 0.799_999_6, 0.674_740_698_321_066_1),
+            (
+                60000.0,
+                40000.0,
+                25000.0,
+                0.799_999_999_6,
+                0.674_740_941_979_650_2,
+            ),
+        ] {
+            let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+            for c in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
+                let b = make_box(c, [a, w, h]).unwrap();
+                let o = order(&b);
+                let faces = [
+                    side(&b, &o, 0, c[0]),
+                    side(&b, &o, 0, c[0] + a),
+                    side(&b, &o, 1, c[1]),
+                    side(&b, &o, 1, c[1] + w),
+                ];
+                let at = format!("{a} x {w} x {h} at {c:?}");
+                draft(&b, &o, &faces, c, Z, Z, angle).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                assert_eq!(b.counts().unwrap()[0], 6, "{at}");
+                assert!(rel(volume(&b), want) < 1e-9, "{at}: {} {want}", volume(&b));
+                b.to_record()
+                    .unwrap_or_else(|e| panic!("{at}: record: {e:?}"));
+            }
+        }
+    }
+
     /// The neutral plane oblique to the pull, normal N = (0, 0.6, 0.8) through the origin: the
     /// side x = 30 turns about the line where it meets it (x = 30, 0.6 y + 0.8 z = 0), which is
     /// at sin(alpha) = 0.8 to the pull, by phi with sin(phi) = sin(5 degrees) / 0.8, so that it
