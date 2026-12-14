@@ -358,7 +358,14 @@ fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("prefs:link_folders:add", add.rect);
         if add.clicked() {
             let start = app.preferences.linked_file_folders.last().cloned().unwrap_or_default();
-            app.pick_folder(&start, |app, folder| {
+            let asked_from = open_snapshot(app);
+            app.pick_folder(&start, move |app, folder| {
+                // The folder dialog answers late: Preferences may have closed since (Cancel put
+                // the list back) or taken a new snapshot (Apply, or closed and opened again). Only
+                // the dialog it was asked from takes the folder.
+                if asked_from.is_none() || open_snapshot(app) != asked_from {
+                    return;
+                }
                 add_linked_file_folder(&mut app.preferences.linked_file_folders, folder);
             });
         }
