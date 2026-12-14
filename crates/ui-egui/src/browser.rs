@@ -4034,6 +4034,15 @@ fn folder_label(folder: &str) -> &'static str {
     }
 }
 
+/// What an item's eye says while it is on but the folder or group `key` around it is hidden, so
+/// the item still isn't drawn (#31170).
+pub(crate) fn hidden_by_folder(app: &SolveApp, key: &str) -> String {
+    let last = key.rsplit_once('/').map_or(key, |(_, last)| last);
+    let group = last.strip_prefix('g').and_then(|id| id.parse().ok()).and_then(|id| find_group(app, id));
+    let folder = group.map_or_else(|| solidcraft_ui_text::tr_label(folder_label(last)), |g| g.name.as_str());
+    tr!("browser.hidden_by_folder", folder = folder)
+}
+
 fn folder_static(folder: &str) -> &'static str {
     match folder {
         "bodies" => "bodies",
@@ -4429,6 +4438,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
+    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+        .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
+        .flatten()
+        .map(|key| hidden_by_folder(app, &key));
     let locked = match &e.sel {
         Some(Sel::Body { name }) => app.session.visibility.locked_bodies.contains(name),
         _ => e.locked,
@@ -4479,6 +4492,7 @@ fn entry_row(
             depth,
             fold: pattern_key.map(|_| patterns_open).or(built_key.as_ref().map(|_| built_open)),
             eye: Some(visible),
+            eye_note: eye_note.as_deref(),
             icon: e.icon,
             kind_tip: e.tip,
             label: marked.as_deref().unwrap_or(&e.label),

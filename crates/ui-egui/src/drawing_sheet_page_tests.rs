@@ -465,6 +465,39 @@ fn note_tool_places_text_on_the_active_sheet() {
     assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
+/// The click that makes a section or a detail view is the tool's own: it never also selects the view
+/// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
+/// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
+/// own card, as Detail View does once it has placed one.
+#[test]
+fn the_click_that_makes_a_section_or_detail_view_selects_nothing() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let views = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().views.len();
+    // A section of the front view (centred on (140, 180), 50 x 10 mm): the line across it, then
+    // the side above the line, clicked on the front view itself.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(2);
+    click_paper(&mut h, 100.0, 180.0);
+    click_paper(&mut h, 180.0, 180.0);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(views(&h), before + 1, "the section is made");
+    assert!(h.app.session.selection.is_empty(), "the section's last click selects nothing: {:?}", h.app.session.selection);
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "nor opens a view's options");
+    // A detail of the front view, placed with a click on the front view too.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.detail.planned"));
+    h.frames(2);
+    click_paper(&mut h, 130.0, 180.0);
+    click_paper(&mut h, 133.0, 180.0);
+    click_paper(&mut h, 150.0, 182.0);
+    assert_eq!(views(&h), before + 1, "the detail is made");
+    assert!(h.app.session.selection.is_empty(), "the detail's last click selects nothing: {:?}", h.app.session.selection);
+    let card = crate::drawing_workspace::inspector_title(&h.app);
+    assert_eq!(card, tr!("ui.drawing_detail.edit_title"), "the new detail's own card, not the front view's Edit View");
+}
+
 /// A note saved before alignments keeps its layout in the Notes tool's panel: its own entry is selected
 /// and OK changes nothing; choosing Centre is per-line centring (`centre`), a different layout, and only
 /// then does the edit set it. A note with an alignment has no such entry.
@@ -586,10 +619,20 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = labels(&h);
-    assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
+    assert_eq!(
+        &rows[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{rows:?}"
+    );
     crate::context_menu::pick(&mut h.app, "Edit View").unwrap();
     h.frames(3);
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Edit opens the view's options, as a double-click does");
+    crate::drawing_workspace::close_panel(&mut h.app);
+    h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Section View").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_section(&h.app), "Section View opens the Section tool");
     crate::drawing_workspace::close_panel(&mut h.app);
 
     // The menu's tools start as their ribbon buttons do. With a tool in hand a right-click puts
@@ -625,6 +668,16 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.call("ui.menu", json!({"x": screen(140.0, 180.0)[0], "y": screen(140.0, 180.0)[1]}));
     h.frames(4);
     assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"));
+    h.call("ui.menu", json!({"close": true}));
+
+    // A turned view's Section View is shown but off: its cutting line isn't drawn on turned paper yet.
+    let turned = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [300, 120]})).unwrap();
+    h.app.run("drawing.view.edit", json!({"view": turned["view"], "set": {"rotation": 90}})).unwrap();
+    settle(&mut h);
+    h.step(&json!({"click": screen(300.0, 120.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"), "the turned view is under the pointer");
+    assert_eq!(crate::context_menu::pick(&mut h.app, "Section View").unwrap_err(), "`Section View` is disabled");
     h.call("ui.menu", json!({"close": true}));
 }
 
@@ -676,8 +729,12 @@ fn the_sheet_menu_moves_a_view_to_another_sheet_in_one_undo_step() {
     h.frames(3);
     let rows = crate::context_menu::describe(&h.app)["items"].as_array().cloned().unwrap_or_default();
     let labels: Vec<&str> = rows.iter().filter_map(|row| row["label"].as_str()).collect();
-    assert_eq!(&labels[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{labels:?}");
-    let sheets: Vec<&str> = rows[3]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
+    assert_eq!(
+        &labels[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{labels:?}"
+    );
+    let sheets: Vec<&str> = rows[4]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
     assert_eq!(sheets, ["Sheet 1", "Detail"], "a row per sheet");
     let undo = h.app.session.undo.len();
     // Move's flyout is listed before Copy's, so its Detail is the one picked.
@@ -2273,7 +2330,7 @@ fn dimension_tool_says_why_it_cannot_place_before_the_click() {
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
     let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
-    assert!(why.contains("past one of them") && !why.contains("drawing.dimension.add"), "{why:?}");
+    assert!(why.contains("Place it past an end") && !why.contains("drawing.dimension.add"), "{why:?}");
     // Past the left end it places, and the reason is gone.
     h.step(&json!({"move": [paper.left() + paper.width() * 100.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0]})).unwrap();
     h.frames(2);
@@ -2845,9 +2902,9 @@ fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
     assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert!(status.contains("past one of them"), "{status}");
+    assert!(status.contains("Place it past an end"), "{status}");
     // The message log holds the reason once: `run` reports it, and nothing writes it again.
-    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("past one of them")).map(|m| m.count).sum();
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("Place it past an end")).map(|m| m.count).sum();
     assert_eq!(logged, 1, "the reason is logged once");
 }
 
@@ -5798,7 +5855,11 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.step(&json!({"click": on_screen(140.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
+    assert_eq!(
+        &rows[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{rows:?}"
+    );
     h.call("ui.menu", json!({"close": true}));
 
     // On the door's left edge.
@@ -5806,8 +5867,8 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.frames(3);
     let rows = menu_labels(&h);
     assert_eq!(
-        &rows[..7],
-        ["Edit View", "Rename", "Projected View", "Hide in This View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        &rows[..8],
+        ["Edit View", "Rename", "Projected View", "Section View", "Hide in This View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
         "{rows:?}"
     );
     let undo = h.app.session.undo.len();

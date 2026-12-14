@@ -604,6 +604,12 @@ impl crate::Feature {
         frozen_faces: &BTreeMap<String, Option<String>>,
     ) -> crate::Result<()> {
         use FeatureKind as K;
+        // A revolve To a planar face keeps the face's anchor, as a sketch on that face does.
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &self.kind
+        {
+            checked_plane(plane, 0)?;
+        }
         match &self.kind {
             K::Sketch { plane, sketch } => {
                 checked_plane(plane, 0)?;
@@ -693,6 +699,11 @@ impl crate::Feature {
         }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &mut self.kind
+        {
+            remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+        }
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {

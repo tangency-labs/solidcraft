@@ -84,6 +84,11 @@ enum K {
     /// frame (a cylinder's or a cone's reference edges): into the active component's frame,
     /// whichever body is under them, as the feature's `base` and `axis` go.
     ActivePicks,
+    /// Points on bodies that the feature reads in the world and the active component's frame
+    /// takes in whole afterwards (a sweep's or a pipe's `path_edges`): only a pick on a part
+    /// whose move is not captured goes from where the part is shown to where the design has it
+    /// ([`pending_pick_frame`]).
+    PendingPicks,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -146,7 +151,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
-        "solid.sweep" => &[("face", Pick), ("face_body", Body)],
+        "solid.sweep" => &[("face", Pick), ("face_body", Body), ("path_edges", PendingPicks)],
+        // These keep the rest of their geometry in the world for `to_active_frame`.
+        "solid.pipe" | "surface.sweep" => &[("path_edges", PendingPicks)],
         // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
         "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
@@ -252,6 +259,32 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
+}
+
+/// Commands with no row in [`table`] that keep the picks of a body or surface in the feature:
+/// Edit Feature gives them back as they are shown (in the world), and the constructor takes them
+/// into the feature's component, as it does for a new one (`component::to_active_frame`). Marking
+/// the redefine as mapped would keep them in the world, where the rebuild looks for the face or
+/// edge at the wrong point.
+pub(crate) fn picks_stay_world(id: &str) -> bool {
+    matches!(
+        id,
+        "surface.offset"
+            | "surface.sweep"
+            | "surface.ruled"
+            | "surface.match"
+            | "surface.fair"
+            | "surface.morph"
+            | "surface.extend"
+            | "surface.untrim"
+            | "surface.blend"
+            | "surface.patch"
+            | "surface.fillet"
+            | "surface.chamfer"
+            | "surface.unstitch"
+            | "surface.reverse_normal"
+            | "solid.pipe"
+    )
 }
 
 /// The world placement of bodies (name → frame), with moves not captured yet.
@@ -571,6 +604,26 @@ impl Mapper<'_> {
             return Some(pt(apply_point(&mat_inverse(&m)?, apply_point(&design, p))));
         }
         self.local_point(&m, p)
+    }
+
+    /// [`K::PendingPicks`]: each point of a list.
+    fn pending_points(&mut self, v: &Value) -> Option<Value> {
+        let mut any = false;
+        let moved: Vec<Value> = v
+            .as_array()?
+            .iter()
+            .map(|x| match crate::params::vec3(x).and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) {
+                Some((p, m)) => {
+                    any = true;
+                    pt(apply_point(&m, p))
+                }
+                None => x.clone(),
+            })
+            .collect();
+        any.then(|| {
+            self.changed = true;
+            Value::Array(moved)
+        })
     }
 
     /// A plane object an extrude or a revolve ends on, where the design has the sketch's part
@@ -1298,7 +1351,7 @@ impl Nested {
         });
         if outer {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| !table(i).is_empty())));
+            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)
@@ -2131,6 +2184,7 @@ fn map_local_with_input(
                 Make => m.make(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
+                PendingPicks => m.pending_points(v),
                 HereDir => {
                     let frame = m.f.sketch;
                     m.local_dir(&frame, v)
