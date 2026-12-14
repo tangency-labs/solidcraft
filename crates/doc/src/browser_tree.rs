@@ -72,12 +72,6 @@ impl Document {
         out
     }
 
-    /// The items in a group and in the groups inside it.
-    pub fn group_item_keys(&self, id: u64) -> Vec<String> {
-        let inside = self.browser_groups.iter().filter(|g| self.group_within(g.id, id));
-        inside.flat_map(|g| g.item_keys().map(str::to_string)).collect()
-    }
-
     /// The group holding the item directly, in a component's folder.
     pub fn group_of_item(&self, component: u64, folder: &str, key: &str) -> Option<&BrowserGroup> {
         self.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.has_item(key))

@@ -209,28 +209,30 @@ pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> 
 }
 
 /// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
-/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
+/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed, and a stray `{` does not hide the placeholders after it.
 fn fill(template: &str, names: &Names) -> String {
     let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        let Some((name, tail)) = after.split_once('}') else {
-            out.push('{');
-            rest = after;
-            continue;
-        };
-        match names.value(name) {
-            Some(value) => out.push_str(value),
-            None => {
-                out.push('{');
-                out.push_str(name);
-                out.push('}');
+    // `copied`: the start of the text not yet written; `open`: the last `{` not yet closed. One forward pass,
+    // so a long run of `{` before a `}` is not scanned again for each of them.
+    let (mut copied, mut open) = (0, None);
+    for (i, byte) in template.bytes().enumerate() {
+        match (byte, open) {
+            // A `{` while another is open: the earlier one is stray and stays as typed, the text after this one is read again.
+            (b'{', _) => open = Some(i),
+            (b'}', Some(start)) => {
+                out.push_str(&template[copied..start]);
+                let name = &template[start + 1..i];
+                match names.value(name) {
+                    Some(value) => out.push_str(value),
+                    None => out.push_str(&template[start..=i]),
+                }
+                copied = i + 1;
+                open = None;
             }
+            _ => {}
         }
-        rest = tail;
     }
-    out.push_str(rest);
+    out.push_str(&template[copied..]);
     out
 }
 
@@ -382,6 +384,26 @@ mod tests {
         let m = metadata(json!({"revision": "C"}));
         let names = Names { design: "{body}", body: Some("{revision}"), component: None, source: None, metadata: &m };
         assert_eq!(stem("{design}-{body}-{revision}", &names, "x"), "{body}-{revision}-C");
+    }
+
+    #[test]
+    fn a_stray_brace_does_not_swallow_the_placeholders_after_it() {
+        // #32035: `{design]` (mistyped) once took everything up to the next `}` as one unknown name.
+        let m = metadata(json!({"revision": "C"}));
+        let names = Names { design: "Stand", body: Some("Base"), component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design] {revision}", &names, "x"), "{design] C");
+        assert_eq!(stem("{{design}", &names, "x"), "{Stand");
+        assert_eq!(stem("{body} {nosuch} {", &names, "x"), "Base {nosuch} {");
+    }
+
+    #[test]
+    fn a_long_run_of_open_braces_is_read_in_one_pass() {
+        // A template of 200 000 `{` and one `}` once scanned to that `}` again for every `{`.
+        let names = Names { design: "Stand", body: None, component: None, source: None, metadata: &Metadata::default() };
+        let template = format!("{}{}", "{".repeat(200_000), "}");
+        assert_eq!(fill(&template, &names), template, "kept as typed: the last open brace closes an empty, unknown name");
+        let template = format!("{}design}}", "{".repeat(200_000));
+        assert_eq!(fill(&template, &names), format!("{}Stand", "{".repeat(199_999)));
     }
 
     #[test]

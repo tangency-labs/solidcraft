@@ -23,7 +23,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::blend::fillet_section::interval::{round_down, round_up};
+use cad_geom::interval::norm3_upper;
+
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
@@ -417,6 +419,46 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
     lo.is_finite().then_some(lo.max(0.0))
 }
 
+/// A certified lower bound on positive depth along the plane's normal, or against it
+/// when `reverse` is set. Zero when no positive depth on that side is proved.
+/// The cross and dot products are enclosed component by component. Exact zero
+/// components of the normal contribute zero even for a distant tangent origin.
+/// The upper norm bound scales before squaring to enclose subnormal products.
+/// `None` when the axes are not proved independent or the bound is not finite.
+#[must_use]
+pub fn plane_side_distance_lower_bound(
+    plane: &crate::surface::plane::Plane,
+    p: Point3,
+    reverse: bool,
+) -> Option<f64> {
+    let at = plane.position();
+    let [x0, x1, x2] = at.x_axis().to_array().map(Ivl::from);
+    let [y0, y1, y2] = at.y_axis().to_array().map(Ivl::from);
+    let normal = [
+        x1.mul_ulp(y2).sub_ulp(x2.mul_ulp(y1)),
+        x2.mul_ulp(y0).sub_ulp(x0.mul_ulp(y2)),
+        x0.mul_ulp(y1).sub_ulp(x1.mul_ulp(y0)),
+    ];
+    if !normal.iter().all(|n| n.is_finite()) || normal.iter().all(|n| n.mig() == 0.0) {
+        return None;
+    }
+    let n_hi = norm3_upper(normal.map(Ivl::mag));
+    let dot = p
+        .to_array()
+        .into_iter()
+        .zip(at.origin().to_array())
+        .zip(normal)
+        .fold(Ivl::from(0.0), |sum, ((p, o), n)| {
+            sum.add_ulp(Ivl::from(p).sub_ulp(Ivl::from(o)).mul_ulp(n))
+        });
+    if !dot.is_finite() {
+        return None;
+    }
+    let projection = if reverse { -dot.hi } else { dot.lo };
+    let lo = Ivl::from(projection.max(0.0)).div_ulp(Ivl::from(n_hi)).lo;
+    lo.is_finite().then_some(lo.max(0.0))
+}
+
 /// A certified lower bound of the distance from `p` to the whole sphere of `radius` about
 /// `centre`, so to any face on it: the exact distance is `||p - c| - r|`. The difference's
 /// coordinates round once each, the sum of their squares three more times and the square root
@@ -741,11 +783,11 @@ impl BezierPatches {
         }
         let Self {
             patches,
-            form_err,
             slack,
             range: [ulo, uhi, vlo, vhi],
+            ..
         } = self;
-        let (form_err, slack, ulo, uhi, vlo, vhi) = (*form_err, *slack, *ulo, *uhi, *vlo, *vhi);
+        let (slack, ulo, uhi, vlo, vhi) = (*slack, *ulo, *uhi, *vlo, *vhi);
         let dom = uv_box.filter(|d| {
             let (lo, hi) = (d.min(), d.max());
             lo.x < hi.x && lo.y < hi.y
@@ -766,88 +808,161 @@ impl BezierPatches {
         let mut pieces = Vec::new();
         let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
-            let (pu, pv) = patch.degrees();
-            let (uk, vk) = (patch.u_knots(), patch.v_knots());
-            let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
-                (uk.first(), uk.last(), vk.first(), vk.last())
-            else {
-                return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
-            };
+            let [u0, u1, v0, v1] = knots_of(patch)?;
             // the part of the patch inside the UV box, in the patch's [0, 1]^2
-            let (mut a0, mut a1, mut b0, mut b1) = (0.0, 1.0, 0.0, 1.0);
+            let mut part = WHOLE;
             if let Some(d) = dom {
                 let (dlo, dhi) = (d.min(), d.max());
                 if dhi.x <= u0 || dlo.x >= u1 || dhi.y <= v0 || dlo.y >= v1 {
                     continue;
                 }
-                a0 = ((dlo.x - u0) / (u1 - u0)).max(0.0);
-                a1 = ((dhi.x - u0) / (u1 - u0)).min(1.0);
-                b0 = ((dlo.y - v0) / (v1 - v0)).max(0.0);
-                b1 = ((dhi.y - v0) / (v1 - v0)).min(1.0);
+                let a0 = ((dlo.x - u0) / (u1 - u0)).max(0.0);
+                let a1 = ((dhi.x - u0) / (u1 - u0)).min(1.0);
+                let b0 = ((dlo.y - v0) / (v1 - v0)).max(0.0);
+                let b1 = ((dhi.y - v0) / (v1 - v0)).min(1.0);
                 // each end and the restriction's own split parameters ((u1 - u0) / (1 - u0))
                 // round within 3 u of the unit interval: 8 EPSILON (16 u) each way covers them
-                a0 = (a0 - 8.0 * f64::EPSILON).max(0.0);
-                b0 = (b0 - 8.0 * f64::EPSILON).max(0.0);
-                a1 = (a1 + 8.0 * f64::EPSILON).min(1.0);
-                b1 = (b1 + 8.0 * f64::EPSILON).min(1.0);
+                part = [
+                    (a0 - 8.0 * f64::EPSILON).max(0.0),
+                    (a1 + 8.0 * f64::EPSILON).min(1.0),
+                    (b0 - 8.0 * f64::EPSILON).max(0.0),
+                    (b1 + 8.0 * f64::EPSILON).min(1.0),
+                ];
             }
-            let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            let count = patch.rows().map(<[_]>::len).sum();
-            for v in &mut c {
-                let _ = v.try_reserve_exact(count);
-            }
-            let mut err = 0.0_f64;
-            let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
-            for prow in patch.rows() {
-                for q in prow {
-                    if q.z == NOZ {
-                        return Err(SolidError::Unsupported {
-                            operation: OP,
-                            reason: "a 2D form",
-                        });
-                    }
-                    let w = if q.w == NOW { 1.0 } else { q.w };
-                    // H - p W, each rounded within gamma_2 of its terms
-                    let t = [q.x - p.x * w, q.y - p.y * w, q.z - p.z * w];
-                    for (h, o) in [q.x, q.y, q.z].into_iter().zip([p.x, p.y, p.z]) {
-                        err = err.max(gamma(2) * (h.abs() + (o * w).abs()));
-                    }
-                    for (dst, v) in c.iter_mut().zip([t[0], t[1], t[2], w]) {
-                        dst.push(v);
-                    }
-                }
-            }
-            // the form's error in H and in W, carried through the translation
-            err += form_err * (1.0 + p_size) * (1.0 + gamma(2));
-            let [cx, cy, cz, cw] = c;
-            let h = [
-                Bernstein2::new(pu, pv, cx)?,
-                Bernstein2::new(pu, pv, cy)?,
-                Bernstein2::new(pu, pv, cz)?,
-                Bernstein2::new(pu, pv, cw)?,
-            ];
-            let restricted = (a0, a1, b0, b1) != (0.0, 1.0, 0.0, 1.0);
-            let h = if restricted {
-                // four de Casteljau levels at most, on the coefficients before them
-                let largest = h
-                    .iter()
-                    .map(Bernstein2::max_abs_coefficient)
-                    .fold(0.0_f64, f64::max);
-                err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
-                h.map(|x| x.restrict(a0, a1, b0, b1))
-            } else {
-                h
-            };
-            let uv = [
-                u0 + a0 * (u1 - u0),
-                u0 + a1 * (u1 - u0),
-                v0 + b0 * (v1 - v0),
-                v0 + b1 * (v1 - v0),
-            ];
-            pieces.push(Piece::new(h, err, 0, uv)?);
+            pieces.push(self.piece(patch, [u0, u1, v0, v1], part, p)?);
         }
         Ok((pieces, slack))
     }
+
+    /// Every patch's rectangle in the surface's parameters, in the order of the patches, as the
+    /// piece of the whole patch carries it ([`Self::piece_about`], and [`Self::pieces_about`]
+    /// without a box): the patches' knot lines, without translating a patch.
+    ///
+    /// # Errors
+    ///
+    /// A defect for a patch without its knots.
+    pub(crate) fn rectangles(&self) -> Result<Vec<[f64; 4]>> {
+        self.patches
+            .iter()
+            .flatten()
+            .map(|patch| Ok(rectangle(knots_of(patch)?, WHOLE)))
+            .collect()
+    }
+
+    /// The piece of the whole patch `index` (in the order of [`Self::rectangles`]) about `p`,
+    /// exactly as [`Self::pieces_about`] without a box gives it: for a caller that reads a few
+    /// patches of a surface of many.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pieces_about`]'s for the point and the patch; a defect for an index past the
+    /// patches (the callers take it from [`Self::rectangles`]).
+    pub(crate) fn piece_about(&self, index: usize, p: Point3) -> Result<Piece> {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return Err(SolidError::invalid_input(OP, "point not finite"));
+        }
+        let patch = self
+            .patches
+            .iter()
+            .flatten()
+            .nth(index)
+            .ok_or_else(|| {
+                SolidError::query(OP, QueryFailure::Defect { why: "a patch index past the patches, though the index is a rectangle's of the same patches" })
+            })?;
+        self.piece(patch, knots_of(patch)?, WHOLE, p)
+    }
+
+    /// The slack every distance from the pieces is to lose (as [`Self::pieces_about`] returns
+    /// it).
+    #[must_use]
+    pub(crate) fn slack(&self) -> f64 {
+        self.slack
+    }
+
+    /// `patch`'s piece about `p`, restricted to `part` of its `[0, 1]^2` (`[a0, a1, b0, b1]`;
+    /// [`WHOLE`] for all of it); `knots` its knot ranges ([`knots_of`]).
+    fn piece(
+        &self,
+        patch: &crate::nurbs::srf_basic::Surface,
+        knots: [f64; 4],
+        part: [f64; 4],
+        p: Point3,
+    ) -> Result<Piece> {
+        let [a0, a1, b0, b1] = part;
+        let (pu, pv) = patch.degrees();
+        let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let count = patch.rows().map(<[_]>::len).sum();
+        for v in &mut c {
+            let _ = v.try_reserve_exact(count);
+        }
+        let mut err = 0.0_f64;
+        let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        for prow in patch.rows() {
+            for q in prow {
+                if q.z == NOZ {
+                    return Err(SolidError::Unsupported {
+                        operation: OP,
+                        reason: "a 2D form",
+                    });
+                }
+                let w = if q.w == NOW { 1.0 } else { q.w };
+                // H - p W, each rounded within gamma_2 of its terms
+                let t = [q.x - p.x * w, q.y - p.y * w, q.z - p.z * w];
+                for (h, o) in [q.x, q.y, q.z].into_iter().zip([p.x, p.y, p.z]) {
+                    err = err.max(gamma(2) * (h.abs() + (o * w).abs()));
+                }
+                for (dst, v) in c.iter_mut().zip([t[0], t[1], t[2], w]) {
+                    dst.push(v);
+                }
+            }
+        }
+        // the form's error in H and in W, carried through the translation
+        err += self.form_err * (1.0 + p_size) * (1.0 + gamma(2));
+        let [cx, cy, cz, cw] = c;
+        let h = [
+            Bernstein2::new(pu, pv, cx)?,
+            Bernstein2::new(pu, pv, cy)?,
+            Bernstein2::new(pu, pv, cz)?,
+            Bernstein2::new(pu, pv, cw)?,
+        ];
+        let h = if part == WHOLE {
+            h
+        } else {
+            // four de Casteljau levels at most, on the coefficients before them
+            let largest = h
+                .iter()
+                .map(Bernstein2::max_abs_coefficient)
+                .fold(0.0_f64, f64::max);
+            err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
+            h.map(|x| x.restrict(a0, a1, b0, b1))
+        };
+        Piece::new(h, err, 0, rectangle(knots, part))
+    }
+}
+
+/// The whole of a patch's `[0, 1]^2`, as `[a0, a1, b0, b1]`.
+const WHOLE: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
+
+/// `patch`'s knot range, `[u0, u1, v0, v1]`.
+fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
+    let (uk, vk) = (patch.u_knots(), patch.v_knots());
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+        (uk.first(), uk.last(), vk.first(), vk.last())
+    else {
+        return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
+    };
+    Ok([u0, u1, v0, v1])
+}
+
+/// The rectangle in the surface's parameters of `part` (`[a0, a1, b0, b1]` of `[0, 1]^2`) of the
+/// patch over `knots` (`[u0, u1, v0, v1]`).
+fn rectangle([u0, u1, v0, v1]: [f64; 4], [a0, a1, b0, b1]: [f64; 4]) -> [f64; 4] {
+    [
+        u0 + a0 * (u1 - u0),
+        u0 + a1 * (u1 - u0),
+        v0 + b0 * (v1 - v0),
+        v0 + b1 * (v1 - v0),
+    ]
 }
 
 #[cfg(test)]
@@ -1758,6 +1873,62 @@ mod tests {
         assert_eq!(bound(1e15), local);
     }
 
+    #[test]
+    fn surface_solve_keeps_the_conservative_plane_bound_for_a_distant_tangent_origin() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = Surface::from(Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let point = Point3::new(0.0, 0.0, 2.0);
+        // The shared bound subtracts gamma(10) * 6 * 2e15, which exceeds the
+        // exact distance of 2. It therefore cannot certify discarding this candidate.
+        let bound = surface_solve_distance_lower_bound(&k, &surface, &domain, point, 1.0).unwrap();
+        assert_eq!(bound, Some(0.0));
+    }
+
+    #[test]
+    fn plane_depth_ignores_a_distant_tangent_origin_and_keeps_its_side() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let front = Point3::new(0.0, 0.0, 2.0);
+        let back = Point3::new(0.0, 0.0, -2.0);
+        for (point, reverse) in [(front, false), (back, true)] {
+            let depth = plane_side_distance_lower_bound(&plane, point, reverse).unwrap();
+            assert!(depth > 1.999999999 && depth <= 2.0, "{depth}");
+            assert_eq!(
+                plane_side_distance_lower_bound(&plane, point, !reverse),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn plane_depth_bounds_a_normal_whose_squared_length_is_subnormal() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // A failed canonical placement leaves X as Z and retains the supplied Y.
+        let plane = Plane::new(
+            Point3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.0, 2.5e-162, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let depth =
+            plane_side_distance_lower_bound(&plane, Point3::new(-1.0, 0.0, 0.0), false).unwrap();
+        assert!(depth > 0.999999999 && depth <= 1.0, "{depth}");
+    }
+
     /// A sphere of radius 1000 about (1, 2, 3): from its centre, 5 from it, on it (a 3-4-5
     /// point, 600 and 800 off), and 200 outside it, the bound is at most the exact distance and
     /// within a millionth of a micrometre of it per millimetre of size (#27213: the patch bound
@@ -1982,6 +2153,25 @@ mod tests {
                     "{lo} {hi} {p:?}"
                 );
             }
+        }
+        // one patch at a time: each the same bits as among every patch's, and the rectangles
+        // theirs, without a box
+        let rects = patches.rectangles().unwrap();
+        for p in [Point3::new(2.0, 1.0, 4.0), Point3::new(-3.0, 0.5, 1.0)] {
+            let (all, slack) = patches.pieces_about(None, p).unwrap();
+            assert_eq!(rects.len(), all.len());
+            assert_eq!(patches.slack().to_bits(), slack.to_bits());
+            for (i, (whole, rect)) in all.into_iter().zip(&rects).enumerate() {
+                let one = patches.piece_about(i, p).unwrap();
+                assert_eq!(
+                    bits((vec![one], slack)),
+                    bits((vec![whole.clone()], slack)),
+                    "{i}"
+                );
+                assert_eq!(rect.map(f64::to_bits), whole.uv.map(f64::to_bits), "{i}");
+            }
+            let past = patches.piece_about(rects.len(), p).unwrap_err();
+            assert!(past.is_defect(), "{past:?}");
         }
     }
 
