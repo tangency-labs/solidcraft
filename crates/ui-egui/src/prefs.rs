@@ -5059,10 +5059,11 @@ fn pop_out_window_defaults<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
 /// which [`migrate`] keeps. Those releases write `value_box_dock`, which 0.62 and earlier never did.
 fn origin_display_saved_as_automatic(saved: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
     let mut saved = std::borrow::Cow::Borrowed(saved);
-    if saved.get("origin_display_migrated").is_none() && saved.get("value_box_dock").is_some() {
-        if let Some(o) = saved.to_mut().as_object_mut() {
-            o.insert("origin_display_migrated".into(), serde_json::Value::Bool(true));
-        }
+    if saved.get("origin_display_migrated").is_none()
+        && saved.get("value_box_dock").is_some()
+        && let Some(o) = saved.to_mut().as_object_mut()
+    {
+        o.insert("origin_display_migrated".into(), serde_json::Value::Bool(true));
     }
     saved
 }
