@@ -7366,10 +7366,11 @@ fn pcurve_gap_between_samples_is_covered(rotation: [[f64; 3]; 3]) {
     let s = s.unwrap();
     assert_eq!(made, 5, "the kernel makes every pcurve");
     assert_eq!([s.brep.shells.len(), s.brep.faces.len(), s.brep.edges.len(), s.brep.vertices.len()], [1, 1, 5, 5]);
-    // The proof closes a piece at a thousandth of its end values or at its floor, a fraction of
-    // the file's 1e-5 mm, and the largest gap is at most 7.5e-4 sqrt(1.01) mm (v <= 1): twice
-    // that is the most the tolerance may be.
-    let most = 2.0 * (7.5e-4 * 1.01f64.sqrt() * (1.0 + 1e-3) + crate::assembly::GAP_PROOF_FLOOR * 1e-5);
+    // The proof closes a piece at a thousandth of its end values or at its floor, a hundredth of
+    // the file's 1e-5 mm (`GAP_PROOF_FLOOR`, written out so this test builds on main), and the
+    // largest gap is at most 7.5e-4 sqrt(1.01) mm (v <= 1): twice that is the most the tolerance
+    // may be.
+    let most = 2.0 * (7.5e-4 * 1.01f64.sqrt() * (1.0 + 1e-3) + 1e-2 * 1e-5);
     let f = &s.brep.faces[0];
     let surface = SurfaceEval::new(f.parameters()).unwrap();
     let Loop::Edges { edges } = &f.loops[0] else { panic!("edge loop") };
@@ -7809,8 +7810,8 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     // and the record check, which takes half, passes. #17740: the gap is proved at every
     // parameter, so the tolerance is twice the bound: at least twice the gap, and at most twice
     // the gap with the bisection's closing allowance (a thousandth of it, plus its floor, a
-    // fraction of the file's 1e-5 mm, `GAP_PROOF_FLOOR`).
-    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + crate::assembly::GAP_PROOF_FLOOR * 1e-5);
+    // hundredth of the file's 1e-5 mm, `GAP_PROOF_FLOOR`).
+    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + 1e-2 * 1e-5);
     assert!(top.iter().all(|t| (4e-5..=most).contains(t)), "{top:?}: twice the 20 micrometres the pcurves are proved off");
     assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
