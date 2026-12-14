@@ -969,10 +969,15 @@ fn body_of<'a>(st: &'a solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Resu
 fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.edges")?;
+    let edges = edge_rows(b)?;
+    reply("model.edges", ModelEdges { body: b.name.clone(), edges, param_warnings: Vec::new() })
+}
+
+/// Every edge of `b` as `model.edges` lists it; `model.select` reads the same rows.
+pub(super) fn edge_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelEdge>> {
     let tol = (b.body.size() * 2e-3).max(1e-3);
     let names = solidcraft_doc::naming::edge_names(b);
-    let edges = b
-        .body
+    Ok(b.body
         .edges(tol)?
         .iter()
         .map(|e| {
@@ -986,8 +991,7 @@ fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
                 end: e.points.last().map(|&p| p.into()),
             }
         })
-        .collect();
-    reply("model.edges", ModelEdges { body: b.name.clone(), edges, param_warnings: Vec::new() })
+        .collect())
 }
 
 /// Edge `index`'s length and the point halfway along it, measured on its exact curve rather than
@@ -1058,11 +1062,16 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.faces")?;
+    let faces = face_rows(b)?;
+    reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
+}
+
+/// Every face of `b` as `model.faces` lists it; `model.select` reads the same rows.
+pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>> {
     let names = solidcraft_doc::naming::face_names(b);
     let tol = (b.body.size() * 2e-3).max(1e-3);
     let spots = solidcraft_doc::naming::face_spots(b);
-    let faces = b
-        .body
+    Ok(b.body
         .faces(tol)?
         .iter()
         .map(|f| {
@@ -1089,8 +1098,7 @@ fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
                 torus,
             }
         })
-        .collect();
-    reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
+        .collect())
 }
 
 /// A face's surface type in `model.faces` and the data of its kind (a plane's is in
@@ -1277,10 +1285,19 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
+        let body = str_(p, "body");
+        let named = std::cell::OnceCell::new();
         for v in list {
             if let Some(name) = v.as_str() {
                 crate::cmd::face_ref_form(v).map_err(|why| bad(cmd, why))?;
-                let body = str_(p, "body");
+                let picks = named.get_or_init(|| {
+                    let names: Vec<_> = list.iter().filter_map(|v| v.as_str().filter(|_| crate::cmd::face_ref_form(v).is_ok())).collect();
+                    solidcraft_doc::naming::named_face_picks(&st, body, &names)
+                });
+                if let Some(pick) = picks.get(name) {
+                    faces.push(pick.clone());
+                    continue;
+                }
                 let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
                 let on = st.bodies.get(hit.body).ok_or_else(wrong)?.name.clone();
                 let pt = solidcraft_doc::naming::named_face_point(&st, Some(&on), name).map_err(|why| bad(cmd, why))?;

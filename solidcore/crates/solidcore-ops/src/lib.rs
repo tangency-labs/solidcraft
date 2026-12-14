@@ -68,6 +68,7 @@ pub mod dome;
 mod dome_tests;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod emboss;
 pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
@@ -135,6 +136,7 @@ pub use solidcore::eval::ray_tensor;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
+pub mod revolve_plane;
 pub mod round_end;
 pub mod ruled_strip;
 pub mod section_corners;

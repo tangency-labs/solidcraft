@@ -7,19 +7,20 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::{self, Drawing};
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::topology::TopoLoop;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
-    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
-    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
-    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
-    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
+    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
+    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
+    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
+    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
+    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
+    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -252,7 +253,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
-        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values), \
+        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
+         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
@@ -572,6 +575,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.active_sheet_sketch = snap.active_sheet_sketch;
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
+    s.exploded = snap.exploded;
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -660,7 +664,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    s.rebuild_from_nothing();
+    // Kept apart from what was kept before: built from nothing, it takes none of it.
+    let kept = s.model.kept().map(|k| k.rebuilt());
+    s.rebuild_from_nothing(kept);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -780,7 +786,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !folders.is_empty() {
         s.doc_mut().timeline_groups.retain(|group| !folders.contains(&group.id));
-        let gone_folders: Vec<u64> = folders.iter().copied().collect();
+        let gone_folders: Vec<ObjectId> = folders.iter().copied().collect();
         s.doc_mut().remove_configuration_folders(&gone_folders);
     }
     if s.active_sketch.is_some_and(|a| gone.contains(&a)) {
@@ -847,12 +853,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, TimelineRenameResult { feature: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
-fn timeline_group_id(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
+fn timeline_group_id(s: &Session, p: &Value, cmd: &str) -> Result<ObjectId> {
     timeline_group_id_field(s, p, "group", cmd)
 }
 
-fn timeline_group_id_field(s: &Session, p: &Value, field: &str, cmd: &str) -> Result<u64> {
-    let id = p.get(field).and_then(Value::as_u64).ok_or_else(|| bad(cmd, format!("`{field}` must be a timeline folder id")))?;
+fn timeline_group_id_field(s: &Session, p: &Value, field: &str, cmd: &str) -> Result<ObjectId> {
+    let id =
+        p.get(field).and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, format!("`{field}` must be a timeline folder id")))?;
     if s.doc.timeline_groups.iter().any(|group| group.id == id) { Ok(id) } else { Err(bad(cmd, format!("no timeline folder {id}"))) }
 }
 
@@ -891,14 +898,14 @@ fn group_joints(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     Ok(ids.into_iter().collect())
 }
 
-fn group_joint_ids(doc: &solidcraft_doc::Document, roots: &[u64]) -> Vec<u64> {
+fn group_joint_ids(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> Vec<u64> {
     let folders = group_tree(doc, roots).0;
     let ids: std::collections::BTreeSet<u64> =
         doc.timeline_groups.iter().filter(|group| folders.contains(&group.id)).flat_map(|group| group.joints.iter().copied()).collect();
     doc.assembly.joints.iter().filter(|joint| ids.contains(&joint.id)).map(|joint| joint.id).collect()
 }
 
-fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u64>> {
+fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<ObjectId>> {
     let values = match p.get("groups") {
         Some(Value::Array(values)) => values,
         None if !required => return Ok(Vec::new()),
@@ -913,7 +920,7 @@ fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u6
     }
     let mut ids = Vec::new();
     for value in values {
-        let id = value.as_u64().ok_or_else(|| bad(cmd, "`groups` must contain folder ids"))?;
+        let id = value.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`groups` must contain folder ids"))?;
         if !s.doc.timeline_groups.iter().any(|group| group.id == id) {
             return Err(bad(cmd, format!("no timeline folder {id}")));
         }
@@ -924,9 +931,10 @@ fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u6
     Ok(ids)
 }
 
-fn group_move_would_cycle(s: &Session, target: u64, sources: &[u64]) -> bool {
-    let sources: std::collections::BTreeSet<u64> = sources.iter().copied().collect();
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = s.doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+fn group_move_would_cycle(s: &Session, target: ObjectId, sources: &[ObjectId]) -> bool {
+    let sources: std::collections::BTreeSet<ObjectId> = sources.iter().copied().collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
+        s.doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
     let mut current = Some(target);
     let mut steps = 0usize;
     while let Some(id) = current {
@@ -942,14 +950,15 @@ fn group_move_would_cycle(s: &Session, target: u64, sources: &[u64]) -> bool {
     false
 }
 
-fn group_feature_ids(doc: &solidcraft_doc::Document, roots: &[u64]) -> std::collections::BTreeSet<u64> {
+fn group_feature_ids(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> std::collections::BTreeSet<u64> {
     group_tree(doc, roots).1
 }
 
 /// The timeline folders `roots` and every folder nested in them, and the features they hold.
-fn group_tree(doc: &solidcraft_doc::Document, roots: &[u64]) -> (std::collections::BTreeSet<u64>, std::collections::BTreeSet<u64>) {
-    let by_id: std::collections::BTreeMap<u64, &solidcraft_doc::TimelineGroup> = doc.timeline_groups.iter().map(|group| (group.id, group)).collect();
-    let mut children = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+fn group_tree(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> (std::collections::BTreeSet<ObjectId>, std::collections::BTreeSet<u64>) {
+    let by_id: std::collections::BTreeMap<ObjectId, &solidcraft_doc::TimelineGroup> =
+        doc.timeline_groups.iter().map(|group| (group.id, group)).collect();
+    let mut children = std::collections::BTreeMap::<ObjectId, Vec<ObjectId>>::new();
     for group in &doc.timeline_groups {
         if let Some(parent) = group.parent {
             children.entry(parent).or_default().push(group.id);
@@ -986,7 +995,7 @@ fn require_contiguous_groups(doc: &solidcraft_doc::Document, cmd: &str) -> Resul
     Err(not_contiguous(&doc.timeline_groups, id, cmd))
 }
 
-fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: u64, cmd: &str) -> EngineError {
+fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: ObjectId, cmd: &str) -> EngineError {
     let name = folders.iter().find(|group| group.id == id).map(|group| group.name.as_str()).unwrap_or("unknown");
     bad(cmd, format!("timeline folder `{name}` must contain one contiguous run of features"))
 }
@@ -997,8 +1006,8 @@ fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: u64, cmd: &str)
 fn folders_with(
     doc: &solidcraft_doc::Document,
     mut folder: solidcraft_doc::TimelineGroup,
-    groups: &[u64],
-) -> (Vec<solidcraft_doc::TimelineGroup>, Option<u64>) {
+    groups: &[ObjectId],
+) -> (Vec<solidcraft_doc::TimelineGroup>, Option<ObjectId>) {
     let nested = group_feature_ids(doc, groups);
     folder.features.retain(|feature| !nested.contains(feature));
     let nested_joints = group_joint_ids(doc, groups);
@@ -1019,11 +1028,11 @@ fn folders_with(
 
 /// A new folder named `name` holding `features` and `joints`, inside the folder `parent` (`None`:
 /// at the history's root), as `timeline.group` makes it. Returns its id.
-pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<u64>, cmd: &str) -> Result<u64> {
+pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<ObjectId>, cmd: &str) -> Result<ObjectId> {
     // Folder names are 1…128 characters, as `timeline.rename_group` takes them.
     let name: String = name.trim().chars().take(128).collect();
     let name = if name.is_empty() { free_folder_name(&s.doc) } else { name };
-    let id = s.doc_mut().allocate_id()?;
+    let id = s.doc_mut().new_object_id()?;
     let (folders, broken) = folders_with(&s.doc, solidcraft_doc::TimelineGroup { id, name, parent, features, joints }, &[]);
     if let Some(broken) = broken {
         return Err(not_contiguous(&folders, broken, cmd));
@@ -1043,13 +1052,13 @@ fn free_folder_name(doc: &solidcraft_doc::Document) -> String {
 }
 
 /// The id a folder that is only being tried out goes by.
-const TRIAL_FOLDER: u64 = u64::MAX;
+const TRIAL_FOLDER: ObjectId = ObjectId::numbered(u64::MAX);
 
 impl Session {
     /// Why `timeline.group` would refuse a new folder holding `features` inside the folder
     /// `parent` (`None` at the history's root), in words for a menu's tooltip; `None` when it
     /// would make it.
-    pub fn group_refusal(&self, features: &[u64], parent: Option<u64>) -> Option<String> {
+    pub fn group_refusal(&self, features: &[u64], parent: Option<ObjectId>) -> Option<String> {
         if features.is_empty() {
             return Some("No features are selected".into());
         }
@@ -1078,7 +1087,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` must be 1…128 characters")),
         None => free_folder_name(&s.doc),
     };
-    let id = s.doc_mut().allocate_id()?;
+    let id = s.doc_mut().new_object_id()?;
     let parent = match p.get("parent") {
         Some(Value::Null) | None => None,
         Some(_) => Some(timeline_group_id_field(s, p, "parent", cmd)?),
@@ -1103,7 +1112,7 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(values)) if !values.is_empty() && values.len() <= 10_000 => {
             let mut ids = Vec::new();
             for value in values {
-                let id = value.as_u64().ok_or_else(|| bad(cmd, "`groups` must contain timeline folder ids"))?;
+                let id = value.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`groups` must contain timeline folder ids"))?;
                 if !s.doc.timeline_groups.iter().any(|group| group.id == id) {
                     return Err(bad(cmd, format!("no timeline folder {id}")));
                 }
@@ -1117,9 +1126,9 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`groups` must be a list of timeline folder ids")),
         None => vec![timeline_group_id(s, p, cmd)?],
     };
-    let parents: std::collections::BTreeMap<u64, Option<u64>> =
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
         s.doc.timeline_groups.iter().filter(|group| ids.contains(&group.id)).map(|group| (group.id, group.parent)).collect();
-    let surviving_parent = |mut parent: Option<u64>| {
+    let surviving_parent = |mut parent: Option<ObjectId>| {
         let mut steps = 0usize;
         while let Some(id) = parent.filter(|id| ids.contains(id)) {
             parent = parents.get(&id).copied().flatten();
@@ -1131,7 +1140,7 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         parent
     };
     let mut next = (*s.doc).clone();
-    let moved_features: Vec<(Option<u64>, Vec<u64>, Vec<u64>)> = next
+    let moved_features: Vec<(Option<ObjectId>, Vec<u64>, Vec<u64>)> = next
         .timeline_groups
         .iter()
         .filter(|group| ids.contains(&group.id))
@@ -1903,7 +1912,14 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
+    let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
+        // The names the feature follows its picks by leave the definition for `pick_names`, as
+        // serialised: what the design file stores and the exported script writes. An empty list
+        // is not serialised, so it gives no key.
+        pick_names.edge_names = o.remove("edge_names");
+        pick_names.edge_refs = o.remove("edge_refs");
+        pick_names.face_names = o.remove("face_names");
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
@@ -1912,7 +1928,12 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
+        // The design file leaves out `tangent_chain` at its default; the read gives it always.
+        if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
+            o.insert("tangent_chain".into(), json!(*tangent_chain));
+        }
     }
+    let has_pick_names = pick_names.edge_names.is_some() || pick_names.edge_refs.is_some() || pick_names.face_names.is_some();
     let inputs: Vec<FeatureInput> = f
         .kind
         .inputs()
@@ -1936,6 +1957,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
         error: r.and_then(|r| r.error.clone()),
@@ -2103,6 +2125,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
+        // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
+        super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
@@ -2587,8 +2611,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
-        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
+            seeds.clear();
         }
     }
     if capture_edited {
@@ -3982,6 +4007,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
+/// Whether `old` is a revolve whose To reference no longer finds what it names, such as a
+/// construction plane deleted after the revolve was made.
+fn revolve_reference_gone(s: &Session, old: &Feature) -> bool {
+    let FeatureKind::Revolve { to_ref: Some(r), .. } = &old.kind else { return false };
+    let (vals, _) = s.doc.param_values();
+    solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), old.component, r).is_err()
+}
+
 /// An extrude's To, From and second side's To references, and a revolve's or a hole's To
 /// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
 /// the point stored with it and send that point back unchanged: the same point keeps the
@@ -4194,6 +4227,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
+        .chain(super::surface_match::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
             spec.id,
@@ -4370,6 +4404,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
         parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
+    let mut swapped_revolve_to = false;
     // The Revolve dialog reopens a To reference as the point stored with it and sends that point
     // back (#8527; the frames step has already put a component's point back as stored). The
     // trial turns to the reference itself, as the revolve will. As a plain point the stored point
@@ -4378,10 +4413,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
         && cid == "solid.revolve"
         && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
-        && let Ok(reference) = serde_json::to_value(&r.0)
+        && !revolve_reference_gone(s, &old)
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.insert("to".into(), reference);
+        // A redefine in a component runs with its frame already applied to the picks (`frames`), so
+        // the stored reference, which is in that frame, goes in as it is. The trial only checks
+        // that the revolve builds; the stored reference itself is put back after it, so it keeps
+        // exactly what it was (a plane of a moved component is never mapped again).
+        if let Ok(reference) = serde_json::to_value(&r.0) {
+            parameters.insert("to".into(), reference);
+            swapped_revolve_to = true;
+        }
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
@@ -4861,7 +4903,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let r = {
         // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
         // map a world plane themselves, or capture a face directly in the authoring frame.
-        let _world = matches!(spec.id, "construct.plane.offset" | "frame.trim").then(crate::frames::world_geometry);
+        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // table row maps them: their constructors take them into the component's frame.
+        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim") || crate::frames::picks_stay_world(spec.id))
+            .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
@@ -4879,6 +4924,23 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
+    // each old seed whose component stays in the new list.
+    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+        && copied_from.is_empty()
+        && !seeds.is_empty()
+        && trial.doc.is_component_pattern(made)
+    {
+        copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+    }
+    // The trial turned to the reference to see that the revolve builds. The feature keeps the
+    // reference as it is stored, and its point.
+    if swapped_revolve_to
+        && let (FeatureKind::Revolve { to: was, to_ref: was_ref, .. }, FeatureKind::Revolve { to, to_ref, .. }) = (&old.kind, &mut new.kind)
+    {
+        *to = *was;
+        *to_ref = was_ref.clone();
+    }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {
@@ -5006,7 +5068,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
-        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
+        // A revolve's reference that is gone (its construction plane was deleted) is not brought
+        // back: the stored point it was shown as stays what the revolve turns to.
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some() || revolve_reference_gone(s, &old), false, false],
         FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
         _ => [false; 3],
     };
@@ -5224,7 +5288,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(e) = res.error.clone()
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
+        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
@@ -5256,11 +5321,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let original_model = baseline.as_ref().map(|baseline| &baseline.model).unwrap_or(&s.model);
     for feature in &trial.doc.features {
         let auxiliary = added_ids.contains(&feature.id);
-        let protected_transfer = matches!(feature.kind, FeatureKind::BodyTransfer { .. })
-            && original_model.result(feature.id).is_some_and(|result| !result.skipped && result.error.is_none());
-        if (auxiliary || protected_transfer)
-            && let Some(error) = validated.result(feature.id).and_then(|result| result.error.as_ref())
+        let protected_bodies = match &feature.kind {
+            FeatureKind::BodyTransfer { bodies, .. } if original_model.result(feature.id).is_some_and(|r| !r.skipped && r.error.is_none()) => {
+                Some(bodies)
+            }
+            _ => None,
+        };
+        if (auxiliary || protected_bodies.is_some())
+            && let Some(result) = validated.result(feature.id)
+            && let Some(error) = &result.error
         {
+            // A failed transfer leaves the bodies as they were just before it ran.
+            if let Some(body) = protected_bodies.and_then(|bodies| bodies.iter().find(|name| result.state.body(name).is_none())) {
+                let message = solidcraft_ui_text::format_with_shared_english(
+                    "timeline.redefine_missing_transfer_body",
+                    &[("feature", &old.name), ("body", body), ("transfer", &feature.name)],
+                );
+                return Err(bad(cmd, message));
+            }
             return Err(bad(cmd, format!("{}: {error}", feature.name)));
         }
     }

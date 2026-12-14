@@ -69,5 +69,5 @@ Shrink while the same failure, with the same message, still happens. Re-run afte
 ## Traps
 - **The wrong version.** The CLI on `PATH` can be older or newer than the app the user ran. Reproduce with the user's version and say which one you used.
 - **Fixed already.** If it does not reproduce on the latest release or `main` but does on the user's version, say so: it saves a report.
-- **Edge picks** snap to the nearest edge with no distance limit and no error, so a repro can pick a different edge than the user did. Check the face count or `body_topology` after the step.
+- **Edge picks** snap to the nearest edge within 5% of the body's size, so a repro can pick a different edge than the user did. A new fillet's or chamfer's reply lists the edge each pick took and its distance from the pick in `picks`, and its `warning` names a pick that is off its edge; for other steps check the face count or `body_topology` afterwards.
 - **A success can be the bug.** A cut that misses its body still reports success. Measure, don't trust the reply.

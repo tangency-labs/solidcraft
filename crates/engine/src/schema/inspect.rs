@@ -859,10 +859,12 @@ pub struct DocumentInspectResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineFolder {
     /// The folder id, as `timeline.inspect {group}` takes it.
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: solidcraft_doc::ids::ObjectId,
     pub name: String,
     /// The parent folder id, or `null` at the top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<solidcraft_doc::ids::ObjectId>,
     /// The feature ids directly in this folder.
     pub features: Vec<u64>,
     /// The joint ids directly in this folder.

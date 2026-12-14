@@ -8,7 +8,7 @@
     "ui.pen_navigation_offer": "هل تستخدم قلمًا؟ فعّل وضع القلم للتنقل بالأصابع وتجاهل لمس راحة اليد."
   },
   "de": {
-    "prefs.pencil_navigation_tip": "Bewege die Ansicht mit den Fingern. Tippe mit einem Finger doppelt auf eine ebene Fläche, um eine Skizze zu beginnen. Eine einzelne Berührung bei aufgesetztem Stift wird als Handballen ignoriert; zwei Finger verschieben und zoomen weiterhin. Schaltflächen und Bereiche reagieren wie gewohnt auf Fingertipps. Die Stiftauswahl funktioniert unabhängig von dieser Einstellung.",
+    "prefs.pencil_navigation_tip": "Bewegen Sie die Ansicht mit den Fingern. Tippen Sie mit einem Finger doppelt auf eine ebene Fläche, um eine Skizze zu beginnen. Eine einzelne Berührung bei aufgesetztem Stift wird als Handballen ignoriert; zwei Finger verschieben und zoomen weiterhin. Schaltflächen und Bereiche reagieren wie gewohnt auf Fingertipps. Die Stiftauswahl funktioniert unabhängig von dieser Einstellung.",
     "ui.pen_navigation_offer": "Sie verwenden einen Stift? Aktivieren Sie den Stiftmodus für Fingernavigation und Handballenerkennung."
   },
   "he": {
@@ -30,5 +30,8 @@
   "zh": {
     "prefs.pencil_navigation_tip": "用手指移动视图。用手指双击平面可开始草图。笔接触屏幕时的单点触摸会被视为手掌而忽略；双指仍可平移和缩放。按钮和面板照常接受手指点击。无论此设置开启还是关闭，都可用笔选择。",
     "ui.pen_navigation_offer": "在用笔吗？开启触控笔模式可用手指移动视图并忽略手掌触摸。"
+  },
+  "uk": {
+    "prefs.pencil_navigation_tip": "Користуйтеся пальцями, щоб рухати вид. Двічі торкніться плоскої грані пальцем, щоб почати ескіз. Один дотик, коли перо опущене, ігнорується як дотик долонею; двома пальцями все одно можна панорамувати та масштабувати. Кнопки й панелі реагують на дотики пальцем як зазвичай. Вибір пером працює незалежно від цього налаштування."
   }
 }
