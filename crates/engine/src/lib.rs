@@ -1619,6 +1619,8 @@ pub struct Session {
     pub plugin_limits: plugin::HostLimits,
     /// Trusted package locations and folder grants, kept outside the design.
     pub plugin_state: plugin::AppState,
+    /// Installed generator packages folder override; `None` reads `installed::dir()`.
+    pub generators_dir: Option<std::path::PathBuf>,
     /// Trusted UI invocation context; never a command parameter or a saved preference.
     pub plugin_forms_interactive: bool,
     /// The library places this session reads from and what their scans found, shared with every copy
@@ -2680,6 +2682,7 @@ impl Session {
             disabled_plugins: Default::default(),
             plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
+            generators_dir: None,
             plugin_forms_interactive: false,
             libraries: built_in_libraries(),
             param_check: schema::ParamCheck::Off,
@@ -6377,6 +6380,7 @@ impl Session {
                 state.link_read_source = state.link_changes.clone();
                 state
             },
+            generators_dir: self.generators_dir.clone(),
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
@@ -6623,6 +6627,7 @@ impl Session {
                 state.link_read_source = state.link_changes.clone();
                 state
             },
+            generators_dir: self.generators_dir.clone(),
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
