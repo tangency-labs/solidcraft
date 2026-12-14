@@ -706,7 +706,14 @@ follows the new child when each of its ends has an imprinted vertex there and on
 corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
 long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
 the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
-`a_faceted_body_cut_on_its_flat_top_splits`).
+`a_faceted_body_cut_on_its_flat_top_splits`). Ends exactly their reach apart are one point: they
+must lie past it by a thousandth of it (#32502). Where a block's top corner lies g inside two walls of
+a box, the line its top plane crosses a wall in has an end piece g long, from the wall's corner edge
+to the corner's foot, and that end lies g from the corner: one length read twice, which rounding
+called two points at some corners and poses and one at others, and a union at g 1.9e-5 was refused
+(`a_drafted_block_less_a_box_whose_walls_its_top_stops_a_hair_inside`). Far from the origin the two
+readings differ by the rounding of the boolean's move near the origin (2.8e-11 at 1e5), which the
+margin covers.
 
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
