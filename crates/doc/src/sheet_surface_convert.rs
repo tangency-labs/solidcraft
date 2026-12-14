@@ -1685,15 +1685,20 @@ fn read_surfaces(
                 let n = probe(f).map_or(Vec3::default(), |s| s.out(p));
                 [n.z, n.y, n.x, p.z, p.y, p.x]
             };
-            let larger = |x: usize, y: usize| {
-                let (ax, ay) = (face_area(x), face_area(y));
-                if (ax - ay).abs() > 1e-9 * ax.max(ay) {
-                    ax.total_cmp(&ay)
-                } else {
-                    facing(x).partial_cmp(&facing(y)).unwrap_or(std::cmp::Ordering::Equal)
-                }
-            };
-            (0..count).filter_map(|f| thin(f).map(|d| (f, d))).max_by(|x, y| larger(x.0, y.0))
+            let faces: Vec<(usize, f64)> = (0..count).filter_map(|f| thin(f).map(|d| (f, d))).collect();
+            let keys = faces.iter().map(|&(f, _)| {
+                let [nz, ny, nx, pz, py, px] = facing(f);
+                [face_area(f), nz, ny, nx, pz, py, px]
+            });
+            // Each in turn, a number as far from another as rounding allows: a plate stood on its
+            // edge by a turn of 90 degrees has an up of about 6e-17 on one side and -6e-17 on the
+            // other, which is not a side facing more up.
+            highest(keys.collect(), |i, top| match i {
+                0 => 1e-9 * top.abs(),
+                1..=3 => 1e-9,
+                _ => tol,
+            })
+            .and_then(|i| faces.get(i).copied())
         }
     };
     if recognizing && first_thin.is_none() {
@@ -3807,6 +3812,19 @@ pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol:
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
 }
 
+/// The place in `keys` of the highest key, compared value by value: at each, the keys within
+/// `slack` of the highest still left stay. Measured from that top value, not from one key to the
+/// next, so the answer does not depend on the order of `keys`; the last of those left.
+fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f64) -> Option<usize> {
+    let mut left: Vec<(usize, [f64; N])> = keys.into_iter().enumerate().collect();
+    for i in 0..N {
+        let value = |k: &[f64; N]| k.get(i).copied().unwrap_or_default();
+        let top = left.iter().map(|(_, k)| value(k)).max_by(f64::total_cmp)?;
+        left.retain(|(_, k)| top - value(k) <= slack(i, top));
+    }
+    left.last().map(|(at, _)| *at)
+}
+
 /// A point of face `f`: halfway along the first edge of its outer loop.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
     let face = q.record().faces.get(f)?;
@@ -5899,6 +5917,16 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_highest_key_is_the_same_in_any_order() {
+        // Each is within the slack of its neighbour on the first value, the ends are not.
+        let keys = [[0.0, 100.0], [0.75, 50.0], [1.5, 0.0]];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let at = super::highest(order.iter().map(|&k| keys[k]).collect(), |_, _| 1.0);
+            assert_eq!(at.map(|i| order[i]), Some(1), "{order:?}");
+        }
+    }
+
     use cad_geom::det::DetMath;
     use std::cell::Cell;
     use std::f64::consts::PI;
