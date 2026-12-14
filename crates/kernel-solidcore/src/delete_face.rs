@@ -1237,12 +1237,12 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
 /// about the cone's axis and added to the body, which trims it against every other face of the
 /// part. Asked where the plain heal refuses and, for a pick with a flat face, before the plain heal
 /// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
-/// So it takes some picks that heal plain too (a blind hole's wall with its floor gives the same
-/// shape; a post's top gives one cone face where the extension leaves two), and it refuses what
-/// the extension would heal wrongly, a pin's tip run on into an overhang. [`ConeRun::Blocked`]
-/// only where the plug overlaps the rest of the part; [`ConeRun::Not`] where the selection is
-/// not that shape, or the boolean fails, or its check fails or cannot run, so the plain heals
-/// go on as before. A stopped revolve, boolean or check is passed on as the stop.
+/// So it takes some picks that heal plain too, to the same shape (a blind hole's wall with its
+/// floor, a chamfered pin's or post's top). What changes for those: a pin under an overhang is
+/// refused instead of overlapping the roof. [`ConeRun::Blocked`] only where the plug overlaps
+/// the rest of the part; [`ConeRun::Not`] where the selection is not that shape, or the boolean
+/// fails, or its check fails or cannot run, so the plain heals go on as before. A stopped
+/// revolve, boolean or check is passed on as the stop.
 fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
