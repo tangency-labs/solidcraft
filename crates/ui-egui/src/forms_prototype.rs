@@ -528,6 +528,9 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 }
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Forms replaces the Design ribbon. Its last card bounds would otherwise
+    // shield the navigator and the top of the form from pointer input.
+    app.shell.cards.clear();
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
@@ -1530,6 +1533,22 @@ mod tests {
             })
             .collect();
         assert_eq!(painted, [guide.to_string()]);
+    }
+
+    #[test]
+    fn forms_viewport_axis_click_switches_to_top() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.home.open = false;
+        h.frames(3);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        let p = crate::scenario::handle_at("axis_view:z").unwrap();
+        h.call("ui.move", json!({"x":p.x,"y":p.y}));
+        assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
+        h.call("ui.click", json!({"x":p.x,"y":p.y}));
+        assert!(h.app.cam.back().dist(Vec3::Z) < 1e-6);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
