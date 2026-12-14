@@ -668,7 +668,8 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
 /// thousands of polls). With the edge support's spine and normal fan evaluated in closed form:
 /// - the two-cylinder case is refused as `TooLarge` (`RailLeavesFace`) naming the exact
 ///   farthest rim point `(12, 14) + 20 * (1, -14) / sqrt(197)` with few polls;
-/// - the box + two-cylinder case is refused as `TooLarge` (`CornerNotBuilt`) with few polls;
+/// - the box + two-cylinder case, the same solid (the box lies inside the wide cylinder), is
+///   refused the same way with few polls, wherever its rims are split (#32240);
 /// - both leave the body unchanged.
 #[test]
 fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
@@ -676,6 +677,27 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
     all_fixes();
 
     let smooth = 0.5 * std::f64::consts::PI / 180.0;
+
+    // Measures the pre-session seam cleanup (`chain_off_short_seam_pieces`, run by
+    // `solidcore_ops::blend` before constructing `FilletSession`) separately so the
+    // poll budget bounds the oversize-round refusal (`FilletSession` + `fit_size`)
+    // rather than unrelated seam-join work on `c1`'s cylinder wall.
+    let seam_cleanup_polls = |body: &Body, members: &[usize]| {
+        let (mut k, mut copy) = kernel_copy(body);
+        let picked_ids: Vec<_> = members.iter().map(|&i| copy.edge_list()[i]).collect();
+        let seam_tok = cancel::CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(seam_tok.clone());
+        let sizes = vec![50.0; picked_ids.len()];
+        let _ = solidcore::blend::seam_pieces::chain_off_short_seam_pieces(
+            &mut k,
+            &mut copy,
+            &picked_ids,
+            &sizes,
+            &[],
+        )
+        .unwrap();
+        seam_tok.polls().unwrap()
+    };
 
     // 1. Two joined cylinders (short wide r=20 h=20, tall narrow r=10 h=60), fillet r=50.
     {
@@ -687,26 +709,7 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
             .unwrap()
             .unwrap();
         let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
-        // Measure the pre-session seam cleanup (`chain_off_short_seam_pieces`, run by
-        // `solidcore_ops::blend` before constructing `FilletSession`) separately so the
-        // poll budget bounds the oversize-round refusal (`FilletSession` + `fit_size`)
-        // rather than unrelated seam-join work on `c1`'s cylinder wall.
-        let seam_polls = {
-            let (mut k, mut copy) = kernel_copy(&body);
-            let picked_ids: Vec<_> = chain.members.iter().map(|&i| copy.edge_list()[i]).collect();
-            let seam_tok = cancel::CancelToken::after_polls(u64::MAX);
-            k.set_cancel_token(seam_tok.clone());
-            let sizes = vec![50.0; picked_ids.len()];
-            let _ = solidcore::blend::seam_pieces::chain_off_short_seam_pieces(
-                &mut k,
-                &mut copy,
-                &picked_ids,
-                &sizes,
-                &[],
-            )
-            .unwrap();
-            seam_tok.polls().unwrap()
-        };
+        let seam_polls = seam_cleanup_polls(&body, &chain.members);
         let counted = cancel::CancelToken::after_polls(u64::MAX);
         let refused = cancel::within(&counted, || {
             with_estimated_sizes(|| {
@@ -778,14 +781,19 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
             matches!(
                 refused,
                 Err(Error::TooLarge {
-                    why: Some(RoomReason::CornerNotBuilt),
+                    why: Some(RoomReason::RailLeavesFace),
                     ..
                 })
             ),
-            "box+cyl1+cyl2: expected TooLarge(CornerNotBuilt), got {refused:?}"
+            "box+cyl1+cyl2: expected TooLarge(RailLeavesFace), got {refused:?}"
         );
         let polls = counted.polls().unwrap();
-        assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
+        let seam_polls = seam_cleanup_polls(&body, &chain.members);
+        let refusal_polls = polls.saturating_sub(seam_polls);
+        assert!(
+            refusal_polls < 15_000,
+            "box+cyl1+cyl2 refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
+        );
         assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
     }
 }
