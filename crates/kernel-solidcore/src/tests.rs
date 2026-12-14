@@ -1462,6 +1462,18 @@ fn body_contact_checks_every_material_region_for_containment() {
 }
 
 #[test]
+fn body_contact_propagates_the_stop_token() {
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(8.0, 0.0, 0.0), Vec3::new(18.0, 10.0, 10.0)).unwrap();
+    let stop = Stop::new();
+    stop.stop();
+
+    let stopped = stop.within(|| a.meets(&b));
+    assert!(matches!(stopped, Err(KernelError::Failed(s)) if s.contains("cancelled")));
+    assert!(a.meets(&b).unwrap());
+}
+
+#[test]
 fn body_contact_uses_the_distance_across_a_diagonal_gap() {
     let size = Vec3::new(10.0, 10.0, 20.0);
     let a = box_solid(Vec3::ZERO, size).unwrap();

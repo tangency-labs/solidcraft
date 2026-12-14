@@ -5778,7 +5778,7 @@ impl Body {
         const WHAT: &str = "contact test";
         let a = self.exact_form(WHAT)?;
         let b = other.exact_form(WHAT)?;
-        a.0.meets(&b.0, reach).map_err(|e| ops_failure(WHAT, e))
+        crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| ops_failure(WHAT, e))
     }
 
     /// Contact with several tools, reusing this unchanged body's fine mesh
