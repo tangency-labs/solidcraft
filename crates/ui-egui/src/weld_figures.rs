@@ -135,6 +135,8 @@ enum Wall {
     Round,
     /// Bevelled from both faces to a root at mid-thickness (X and K).
     Double,
+    /// Rounded out from both faces above a root face at mid-thickness (double U and double J).
+    DoubleRound,
 }
 
 impl Wall {
@@ -151,6 +153,11 @@ impl Wall {
                 GAP + 13.0 * (1.0 - u * u).max(0.0).sqrt() + 4.0 * (1.0 - u)
             }
             Wall::Double => GAP + 16.0 * (1.0 - 2.0 * d).abs(),
+            Wall::DoubleRound => {
+                // the U above from each face, its root face at mid-thickness
+                let u = ((1.0 - (1.0 - 2.0 * d).abs()) / 0.85).min(1.0);
+                GAP + 10.0 * (1.0 - u * u).max(0.0).sqrt() + 3.0 * (1.0 - u)
+            }
         }
     }
 }
@@ -431,6 +438,8 @@ impl Drawing<'_> {
             6 => (Wall::Straight, Wall::Land),
             7 => (Wall::Double, Wall::Double),
             8 => (Wall::Straight, Wall::Double),
+            9 => (Wall::DoubleRound, Wall::DoubleRound),
+            10 => (Wall::Straight, Wall::DoubleRound),
             _ => (Wall::Bevel, Wall::Bevel),
         };
         // the two plates, each from its outer end to its prepared edge
@@ -448,7 +457,7 @@ impl Drawing<'_> {
             self.polyline(&outline, OUTLINE, t.icon);
         }
         // X and K joints have their root at mid-thickness: one run from each face fills them
-        let double = left == Wall::Double || right == Wall::Double;
+        let double = [left, right].iter().any(|w| matches!(w, Wall::Double | Wall::DoubleRound));
         let both = self.state.both_sides;
         let partial = self.state.partial;
         let depth = match (partial, double || both) {

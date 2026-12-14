@@ -481,7 +481,7 @@ pub struct WeldCreateParams {
     pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     pub symbol_standard: Option<String>,
-    /// Butt groove: square, v (default), bevel, u, j, y, hy, x or k.
+    /// Butt groove: square, v (default), bevel, u, j, y, hy, x, k, uu (double-U) or jj (double-J).
     pub groove: Option<String>,
     /// Butt penetration: full (default, no s) or partial (requires s).
     pub penetration: Option<String>,

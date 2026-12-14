@@ -145,8 +145,19 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 }
 
 /// The groove shapes by name, as [`solidcraft_engine::doc::weld::GROOVES`] lists them.
-const GROOVE_NAMES: [&str; 9] =
-    ["Square", "V", "Bevel", "U", "J", "Y (V, broad root face)", "HY (bevel, broad root face)", "X (double V)", "K (double bevel)"];
+const GROOVE_NAMES: [&str; 11] = [
+    "Square",
+    "V",
+    "Bevel",
+    "U",
+    "J",
+    "Y (V, broad root face)",
+    "HY (bevel, broad root face)",
+    "X (double V)",
+    "K (double bevel)",
+    "Double U",
+    "Double J",
+];
 
 /// The other side's own weld type, and a groove weld's groove shape (the arrow side's is read from
 /// the plates; this one is the symbol's).

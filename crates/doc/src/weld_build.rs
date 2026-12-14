@@ -3067,6 +3067,8 @@ fn groove_name(s: &WeldSettings) -> &'static str {
         "hy" => "a single-bevel butt weld with a broad root face",
         "x" => "a double-V butt weld",
         "k" => "a double-bevel butt weld",
+        "uu" => "a double-U butt weld",
+        "jj" => "a double-J butt weld",
         _ => "this butt weld",
     }
 }
@@ -4696,15 +4698,16 @@ fn level_span(read: &PlateRead, faces: &[usize], up: Up) -> f64 {
 /// The shape of the groove the picks' joint shows, one of [`crate::weld::GROOVES`], read from the
 /// two plates' groove faces ([`read_plate`]): `picks` as for [`weld_type_for`]. A plate is
 /// prepared where it has faces opening to a side; curved ones make a U or a J, a root face
-/// higher than a third of the groove a Y or an HY, faces opening both ways an X or a K. `None`
+/// higher than a third of the groove a Y or an HY, faces opening both ways an X or a K (UU or JJ
+/// where curved). `None`
 /// where no groove is read.
 pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<&'static str> {
     groove_read(parts, picks).map(|(shape, _)| shape)
 }
 
 /// [`groove_shape_for`]'s shape, and the part (its place in `parts`) prepared alone, then the other, where the
-/// joint is between two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY or
-/// K): the member a broken arrow line points at (ISO 2553:2019 4.6.3).
+/// joint is between two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY,
+/// K or JJ): the member a broken arrow line points at (ISO 2553:2019 4.6.3).
 fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<(&'static str, Option<[usize; 2]>)> {
     let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
     let first = picks.first()?;
@@ -4751,7 +4754,14 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
     let shape = if !prepared(pa) && !prepared(pb) {
         "square"
     } else if double(pa) || double(pb) {
-        if both { "x" } else { "k" }
+        // a round groove face opening to either side: double-U or double-J (ISO 9692-1 refs.
+        // 2.7, 2.11), not the double-V or double-bevel of flat ones
+        match (pa.2 || pb.2, both) {
+            (true, true) => "uu",
+            (true, false) => "jj",
+            (false, true) => "x",
+            (false, false) => "k",
+        }
     } else if pa.2 || pb.2 {
         if both { "u" } else { "j" }
     } else if pa.3 || pb.3 {
@@ -4777,10 +4787,10 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
 }
 
 /// The part (its place in `parts`) a butt weld's broken arrow line points at, then the other: the
-/// plate prepared alone, for a weld whose groove is cut on one member (bevel, J, HY, K; ISO 2553:2019 4.6.3).
+/// plate prepared alone, for a weld whose groove is cut on one member (bevel, J, HY, K, JJ; ISO 2553:2019 4.6.3).
 /// `None` for another weld or groove, a T joint, tubes, or plates both or neither cut as placed.
 pub fn prepared_part_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[usize; 2]> {
-    if settings.weld_type != "butt" || !["bevel", "j", "hy", "k"].contains(&settings.groove.as_str()) {
+    if settings.weld_type != "butt" || !["bevel", "j", "hy", "k", "jj"].contains(&settings.groove.as_str()) {
         return None;
     }
     let groove = picked(settings, "groove", parts).ok()?;

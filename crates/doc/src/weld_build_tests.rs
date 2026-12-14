@@ -2116,6 +2116,9 @@ fn each_weld_s_widest_gap_comes_from_its_standard() {
     assert_eq!(gap(&groove("square"), Some(10.0)), Some(1.0));
     assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("square".into(), true), Some(6.0)), Some(5.0));
     assert_eq!(gap(&groove("k"), None), Some(5.0));
+    // double-U and double-J (W12): AWS D1.1:2000 Figure 3.4 B-U7, B-U9, R up to 1/8 in, +1/16 as fitted
+    assert_eq!(gap(&groove("uu"), None), Some(5.0));
+    assert_eq!(gap(&groove("jj"), None), Some(5.0));
     assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("u".into(), true), None), Some(5.0));
     assert_eq!(gap(&|s| s.penetration = "partial".into(), None), Some(5.0));
     assert_eq!(gap(&|s| s.weld_type = "fillet".into(), None), Some(1.0 + 0.3 * 3.0));
@@ -2236,7 +2239,7 @@ fn a_single_bevel_butt_weld_names_the_bevelled_plate_for_its_broken_arrow_line()
     // an X or a K welded from one side shows the side welded only, as its bead does; from both
     // sides, the shape on each
     use solidcraft_feature_weld::symbol_drawing::Kind;
-    for (groove, kind) in [("x", Kind::SingleVButt), ("k", Kind::SingleBevelButt)] {
+    for (groove, kind) in [("x", Kind::SingleVButt), ("k", Kind::SingleBevelButt), ("uu", Kind::SingleUButt), ("jj", Kind::SingleJButt)] {
         let mut s = weld(&square, &bevelled, groove);
         let sides = |s: &WeldSettings| {
             let symbol = s.symbol().unwrap();
@@ -2297,6 +2300,16 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
                 let (round, wall) = (bar(1.0), block([1.0, -4.0, -1.0], [5.0, 1.0, 61.0]));
                 (plain(-1.0), cut(cut(plain(1.0), &round), &wall))
             }
+            // double-U and double-J (W12): plates 20 thick, the U or J above cut from the top face
+            // and again from the bottom one, a 4 mm root face between (y -12 to -8)
+            "uu" | "jj" => {
+                let x = if shape == "uu" { 0.0 } else { 1.0 };
+                let round = |y: f64| solidcraft_kernel::cylinder([x, y, -1.0].into(), [0.0, 0.0, 1.0].into(), 4.0, 62.0).unwrap();
+                let walls = |y0: f64, y1: f64| block([if shape == "uu" { -4.0 } else { 1.0 }, y0, -1.0], [x + 4.0, y1, 61.0]);
+                let thick = |side: f64| if side < 0.0 { block([-41.0, -20.0, 0.0], [-1.0, 0.0, 60.0]) } else { block([1.0, -20.0, 0.0], [41.0, 0.0, 60.0]) };
+                let both_faces = |p: Body| cut(cut(cut(cut(p, &round(-4.0)), &walls(-4.0, 1.0)), &round(-16.0)), &walls(-21.0, -16.0));
+                if shape == "uu" { (both_faces(thick(-1.0)), both_faces(thick(1.0))) } else { (thick(-1.0), both_faces(thick(1.0))) }
+            }
             other => panic!("no plates for the groove {other}"),
         }
     };
@@ -2339,6 +2352,8 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
     // two bevels: 38.48 and 36 mm2
     check("x", true, Some(38.48 * 60.0));
     check("k", true, Some(36.0 * 60.0));
+    check("uu", true, None);
+    check("jj", true, None);
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
 }
 

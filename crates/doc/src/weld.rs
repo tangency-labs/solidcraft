@@ -14,7 +14,10 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
-pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// `x`, `k`, `uu`, `jj`: double-V, double-bevel, double-U and double-J, plates prepared from both
+/// faces (ISO 9692-1:2004 Table 2 refs. 2.5, 2.9, 2.7, 2.11), each its own joint; a `u` or `j`
+/// welded on both sides is a single U or J sealed from the back (refs. 2.6, 2.10).
+pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k", "uu", "jj"];
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
 /// accepts them; the panel does not list them yet (Q277).
 pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
@@ -577,6 +580,8 @@ impl WeldSettings {
             ("butt", "hy") => (Kind::BevelBroadRootButt, false),
             ("butt", "x") => (Kind::SingleVButt, true),
             ("butt", "k") => (Kind::SingleBevelButt, true),
+            ("butt", "uu") => (Kind::SingleUButt, true),
+            ("butt", "jj") => (Kind::SingleJButt, true),
             ("edge", _) => (Kind::Edge, false),
             ("plug", _) => (Kind::Plug, false),
             ("spot", _) => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),

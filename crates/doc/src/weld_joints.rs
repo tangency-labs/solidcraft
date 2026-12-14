@@ -126,7 +126,7 @@ fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64
             _ => {}
         }
     }
-    if both_sides || matches!(groove, "x" | "k") {
+    if both_sides || matches!(groove, "x" | "k" | "uu" | "jj") {
         return match groove {
             "square" if upto(10.0) => g(5.0, "AWS D1.1:2000 Figure 3.4, B-L1b-GF (R = 0 to 3, as fit-up +2)"),
             "square" if upto(16.0) => g(2.0, "AWS D1.1:2000 Figure 3.4, B-L1a-S (R = 0, as fit-up +2)"),
@@ -136,6 +136,8 @@ fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64
             "j" => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U8-S (R = 0, as fit-up +6)"),
             "x" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U3b (R = 0 to 3, as fit-up +2)"),
             "k" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U5a (R = 0 to 3, as fit-up +2)"),
+            "uu" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U7 (R = 0 to 3, as fit-up +2)"),
+            "jj" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U9 (R = 0 to 3, as fit-up +2)"),
             // bevel, half-Y
             _ => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U4b-S (R = 0, as fit-up +6)"),
         };
