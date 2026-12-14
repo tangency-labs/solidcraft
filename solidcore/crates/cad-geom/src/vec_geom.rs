@@ -388,9 +388,49 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// `p` turned about `centre` by `quarters` quarter turns anticlockwise (3 is one clockwise),
+/// exactly: its offset from `centre` swapped and negated, with no trigonometry. Two quarter turns
+/// mirror `p` through `centre`.
+#[must_use]
+pub fn turned_quarters(p: Vec2, centre: Vec2, quarters: u8) -> Vec2 {
+    let d = p - centre;
+    match quarters % 4 {
+        0 => p,
+        1 => centre + Vec2::new(-d.y, d.x),
+        2 => centre + Vec2::new(-d.x, -d.y),
+        _ => centre + Vec2::new(d.y, -d.x),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point turned about a centre by quarter turns lands exactly where each turn puts it, even
+    /// where a turn by an angle would round (0.1 and 0.2 are not binary fractions); a whole turn
+    /// leaves it, and two half turns bring a mirrored point back.
+    #[test]
+    fn a_point_turns_about_a_centre_by_exact_quarter_turns() {
+        let (p, c) = (Vec2::new(5.0, 3.0), Vec2::new(2.0, 1.0));
+        assert_eq!(turned_quarters(p, c, 0), p);
+        assert_eq!(turned_quarters(p, c, 1), Vec2::new(0.0, 4.0));
+        assert_eq!(
+            turned_quarters(p, c, 2),
+            Vec2::new(-1.0, -1.0),
+            "mirrored through the centre"
+        );
+        assert_eq!(
+            turned_quarters(p, c, 3),
+            Vec2::new(4.0, -2.0),
+            "one clockwise"
+        );
+        assert_eq!(turned_quarters(p, c, 4), p, "a whole turn");
+        assert_eq!(turned_quarters(turned_quarters(p, c, 2), c, 2), p);
+        assert_eq!(
+            turned_quarters(Vec2::new(0.1, 0.2), Vec2::ZERO, 1),
+            Vec2::new(-0.2, 0.1)
+        );
+    }
 
     #[test]
     fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
