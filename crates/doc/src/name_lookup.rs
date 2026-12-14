@@ -2211,14 +2211,20 @@ pub(crate) fn split_thread_face(st: &ModelState, name: &str, p: Vec3) -> Option<
     let b = st.bodies.get(body)?;
     let cylinder = |face| solidcraft_kernel::face_surface(&b.body, face).filter(|s| matches!(s, solidcraft_kernel::FaceSurface::Cylinder { .. }));
     let wall = cylinder(*pieces.first()?)?;
-    let region = b.body.exact_bounds().ok()?;
+    // A click on a display chord can lie just inside the cylinder. Allow that deviation
+    // only towards the wall, never past the trimmed edges of a piece.
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(wall, p).ok()?;
     let tol = on_tolerance(b);
+    if p.dist(foot) > b.display_tol().max(tol) {
+        return None;
+    }
+    let region = b.body.exact_bounds().ok()?;
     let mut hit = None;
     for face in pieces {
         if !solidcraft_kernel::same_surface(&wall, &cylinder(face)?, tol, &region) {
             return None;
         }
-        if let Some(point) = b.body.point_lies_on_face(face, p, tol).ok()? {
+        if let Some(point) = b.body.point_lies_on_face(face, foot, tol).ok()? {
             if hit.is_some() || !naming::names(b).verified(face) {
                 return None;
             }
