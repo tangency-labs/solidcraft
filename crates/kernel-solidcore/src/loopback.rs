@@ -652,6 +652,17 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
     }
 
+    fn untrim(
+        &self,
+        body: &dyn HeldBody,
+        face: u64,
+        holes: solidcraft_kernel_api::UntrimHoles<'_>,
+        outer: bool,
+        in_place: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::untrim(Self::own(body)?, usize::try_from(face).ok()?, holes, outer, in_place))
+    }
+
     fn offset_surface(&self, body: &dyn HeldBody, faces: &[u64], distance: f64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::surfaces::offset_faces(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
     }
