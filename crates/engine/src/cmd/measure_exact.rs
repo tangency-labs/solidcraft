@@ -331,40 +331,22 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
 }
 
 /// The area of a patch of faces on one curved surface: the sum of its faces' exact areas, each
-/// from the kernel ([`face_area`]). Every face must lie on the first face's surface, to `tol` in
-/// length ([`same_surface`]); `None` otherwise, or where the kernel gives a face no area. The
-/// display mesh's chords run inside the curve, so its sum falls short (#22556, #32385).
+/// from the kernel ([`face_area`]). Every face must lie on the first face's surface within `tol`
+/// inside the body's box ([`solidcraft_kernel::same_surface`]); `None` otherwise, or where the
+/// kernel gives a face no area. The display mesh's chords run inside the curve, so its sum
+/// falls short (#22556, #32385).
 fn surface_faces(body: &Body, patch: &[usize], tol: f64) -> Option<f64> {
     if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
     let first = solidcraft_kernel::face_surface(body, *patch.first()?)?;
+    let region = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
     let mut total = 0.0;
     for &face in patch {
-        if !same_surface(first, solidcraft_kernel::face_surface(body, face)?, tol) {
+        if !solidcraft_kernel::same_surface(&first, &solidcraft_kernel::face_surface(body, face)?, tol, &region) {
             return None;
         }
         total += face_area(body, face)?;
     }
     (total.is_finite() && total > 0.0).then_some(total)
-}
-
-/// Whether `s` is the same cylinder, cone, sphere or torus as `first`: its points and radii
-/// within `tol`, its axis and half-angle within 1e-9. A plane, or two kinds, is never the same.
-fn same_surface(first: FaceSurface, s: FaceSurface, tol: f64) -> bool {
-    let along = |a: UnitVec3, b: UnitVec3| a.vec().dot(b.vec()).abs() >= 1.0 - 1e-9;
-    match (first, s) {
-        (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Cylinder { origin: o, axis: a, radius: r }) => {
-            (r - radius).abs() <= tol && o.dist(origin) <= tol && along(a, axis)
-        }
-        // A cone's axis points into it: the two must point the same way, not only lie along.
-        (FaceSurface::Cone { apex, axis, half_angle }, FaceSurface::Cone { apex: p, axis: a, half_angle: h }) => {
-            p.dist(apex) <= tol && a.vec().dot(axis.vec()) >= 1.0 - 1e-9 && (h - half_angle).abs() <= 1e-9
-        }
-        (FaceSurface::Sphere { center, radius }, FaceSurface::Sphere { center: c, radius: r }) => (r - radius).abs() <= tol && c.dist(center) <= tol,
-        (FaceSurface::Torus { center, axis, major, minor }, FaceSurface::Torus { center: c, axis: a, major: big, minor: small }) => {
-            c.dist(center) <= tol && along(a, axis) && (big - major).abs() <= tol && (small - minor).abs() <= tol
-        }
-        _ => false,
-    }
 }
