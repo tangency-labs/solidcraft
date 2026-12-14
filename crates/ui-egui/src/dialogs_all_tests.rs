@@ -6258,7 +6258,7 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     d.pick(&h.app.session, picked);
     d.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
     let commands = apply_commands(&h.app, &d).unwrap();
-    assert_eq!(commands[0].1["sections"], json!([{"face":[0,0,10],"body":"Cylinder"},{"sketch":sketch,"profiles":[0]}]));
+    assert_eq!(commands[0].1["sections"], json!([{"face":[0.0,0.0,10.0],"body":"Cylinder"},{"sketch":sketch,"profiles":[0]}]));
     // Visible explicit points remain candidates, even at the hidden origin's position.
     let explicit = Hit::SketchPoint { sketch, id: "p1".into(), at: cad_values::Vec2::ZERO };
     assert_eq!(d.candidate(&h.app.session, &explicit), Some(Sel::SketchPoint { id: format!("{sketch}:p1") }));
