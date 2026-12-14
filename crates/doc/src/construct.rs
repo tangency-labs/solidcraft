@@ -1763,7 +1763,8 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
