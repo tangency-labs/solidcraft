@@ -1127,8 +1127,9 @@ const TEXT_WAITS: &str = "its text waits for a font to fall back to; drawing.sce
 /// its status doesn't say it, in the sheet's words: its view isn't drawn (a style it can't draw yet,
 /// or nothing to measure), has no place for what it measures, or its group alone fails the paper
 /// scene's checks; or its text still waits for a font ([`TEXT_WAITS`]). A text that can't be set has
-/// no box, and says why. It reads the model as it is evaluated and draws no view's lines, so a view
-/// whose lines fail still answers.
+/// no box, and says why. It reads the model as it is evaluated, and its view's lines only for a
+/// dimension laid out from them ([`crate::drawing_dimension_paper::reads_view_lines`]), which it lays
+/// out without them when they fail, so a view whose lines fail still answers.
 fn layout_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved) -> (Option<DimensionLayoutResult>, Option<String>) {
     let (paper, centre) = match alone_on_sheet(s, d, dimension, r) {
         Ok((paper, centre, _)) => (paper, centre),
@@ -1162,9 +1163,12 @@ fn alone_on_sheet(
     // same either way, as it reads the model, not the session's moves.
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, INSPECT).map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
-    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
-    let drawn =
-        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    // Its view's lines, as on the sheet: read only for a dimension laid out from them.
+    let drawn = if crate::drawing_dimension_paper::reads_view_lines(&dimension.kind) {
+        crate::drawing_scene::view_shape_now(s, d, dimension.view)
+    } else {
+        None
+    };
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);

@@ -1990,7 +1990,6 @@ crates/sketch/src/decompose.rs:Motion::apply components=6
 crates/sketch/src/decompose.rs:Motion::onto cross=1,dot=1,normalized=1
 crates/sketch/src/decompose.rs:best_turn cross=1,dot=1,normalized=1
 crates/sketch/src/dims.rs:box_exit components=2
-crates/sketch/src/dims.rs:clear_start dot=5,normalized=1
 crates/sketch/src/dims.rs:default_text dot=1
 crates/sketch/src/dims.rs:dim_frame atan2=1,components=1,cross=3,dot=6,normalized=1
 crates/sketch/src/dims.rs:dim_layout_sized dot=4,normalized=2

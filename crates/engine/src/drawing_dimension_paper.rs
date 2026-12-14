@@ -9,6 +9,7 @@
 //! what its view draws ([`ViewShape`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::in_line::in_line_reach;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -116,6 +117,42 @@ pub struct ViewShape<'a> {
     /// (not turned): what a set moved off its place keeps off, so it never lands over another view or
     /// off the paper.
     pub neighbours: &'a [Aabb2],
+}
+
+/// Whether a dimension of `kind` is laid out from its view's lines ([`ViewShape::lines`]): an ordinate
+/// set's leaders keep clear of them, and a linear or length dimension's extension lines start past a
+/// visible edge in line with them ([`Edges`]). What a dimension laid out alone reads its view for, so it
+/// is laid out as its sheet lays it out.
+pub(crate) fn reads_view_lines(kind: &DimensionKind) -> bool {
+    matches!(kind, DimensionKind::Ordinate { .. } | DimensionKind::Linear { .. } | DimensionKind::Length { .. })
+}
+
+/// The visible edges a view draws (its [`ViewShape::lines`]: the solid strokes as wide as a visible
+/// edge, so hidden, centre, thin and hatch lines are left out), read in place for the edge an extension
+/// line would run along (#32542).
+#[derive(Clone, Copy)]
+struct Edges<'a> {
+    lines: Option<&'a Group>,
+    /// The view's turn: its lines are drawn turned, and a layout is worked out on its own axes.
+    turn: Turn,
+    /// A visible edge's width in the view's line group.
+    width_mm: f64,
+}
+
+impl<'a> Edges<'a> {
+    /// The visible edges in line with an extension line from `p` along `across` (a unit direction),
+    /// chained end to end, on the view's own axes ([`in_line_reach`]): the extension line starts a gap
+    /// past the end of them nearer its dimension line, so it is never drawn over an edge. None where
+    /// no visible edge is in line, or the view's lines aren't known.
+    fn reach(self, p: Vec2, across: Vec2) -> Option<(Vec2, Vec2)> {
+        let visible = move |item: &'a Item| match item {
+            Item::Stroke { path, width_mm, pattern: None, .. } if *width_mm >= self.width_mm => Some(path),
+            _ => None,
+        };
+        let strokes = self.lines?.items.iter().filter_map(visible).flatten();
+        let (a, b) = in_line_reach(self.turn.on(p), self.turn.on(across), strokes)?;
+        Some((self.turn.back(a), self.turn.back(b)))
+    }
 }
 
 /// One laid-out piece of a dimension: a chain and a baseline set have one for each of their members.
@@ -276,7 +313,8 @@ pub struct OnPaper {
 /// its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
 /// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
 /// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
-/// An ordinate set keeps clear of what the view draws, `shape`.
+/// An ordinate set keeps clear of what the view draws, `shape`, and a linear or length dimension's
+/// extension lines start past the visible edges of it they are in line with ([`Edges`]).
 pub fn paper_group(
     dimension: &Dimension,
     resolved: &Resolved,
@@ -303,7 +341,8 @@ pub fn paper_group(
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
+        let edges = Edges { lines: shape.lines, turn, width_mm: LineKind::Visible.width_mm(group) };
+        for piece in pieces(dimension, resolved, &on, reach, edges, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
@@ -458,12 +497,15 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
 }
 
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
-/// them), each text set by `set`, at `cap_mm` where a stacked tolerance's lines step down from it.
+/// them), each text set by `set`, at `cap_mm` where a stacked tolerance's lines step down from it. A
+/// linear dimension's extension lines reach along a rim seen edge-on (`reach`), else along a visible
+/// edge of its view in line with them (`edges`), as a length dimension's do.
 fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
     reach: [Option<(Vec2, Vec2)>; 2],
+    edges: Edges<'_>,
     set: &impl Fn(Option<&str>) -> Text,
     lettering: &PaperFonts,
     cap_mm: f64,
@@ -473,20 +515,15 @@ fn pieces(
     match (&dimension.kind, on) {
         (DimensionKind::Linear { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            // Only reach along a rim projected square to the measurement direction, so each
-            // extension line stays colinear with the measured point and starts a gap past the outer
-            // rim.
-            let reach = reach.map(|seg| {
-                seg.filter(|&(r0, r1)| {
-                    let len = r0.dist(r1);
-                    len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
-                })
-            });
+            // A rim seen edge-on first (#31612), else a visible edge in line (#32542).
+            let from = |p: Vec2, rim| square_reach(&coords, rim).or_else(|| square_reach(&coords, edges.reach(p, coords.normal)));
+            let reach = [from(a, reach[0]), from(b, reach[1])];
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         (DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            Some(vec![linear(a, b, coords, offset, place, text())])
+            let reach = [a, b].map(|p| square_reach(&coords, edges.reach(p, coords.normal)));
+            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
@@ -778,6 +815,16 @@ impl Turn {
 fn linear(a: Vec2, b: Vec2, coords: LineCoords, across: f64, place: &TextPlace, text: Text) -> Piece {
     let at = at_of(place).map_or(DimText::Across(across), |at| DimText::At(Vec2::new(coords.along(at - (a + b) * 0.5), across)));
     Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], text }
+}
+
+/// `reach` when it runs square to the line `coords` measures along, so the extension line from a
+/// measured point on it stays in line with that point and starts a gap past its outer end
+/// ([`dim_layout_sized`]); none when it doesn't, or has no length.
+fn square_reach(coords: &LineCoords, reach: Option<(Vec2, Vec2)>) -> Option<(Vec2, Vec2)> {
+    reach.filter(|&(r0, r1)| {
+        let len = r0.dist(r1);
+        len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
+    })
 }
 
 /// A line from `a` to `b` along `coords`, `across` from their middle, with its text in the middle

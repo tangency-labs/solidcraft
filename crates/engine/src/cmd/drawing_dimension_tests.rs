@@ -5934,3 +5934,134 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
         assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
     }
 }
+
+/// A step: the 80 x 40 x 30 box with a 40 x 40 x 30 block joined on top of its left half, as in
+/// `an_l_shapes_inner_edges_take_the_open_side`. From the front at 1:1 its outline (x 0 to 80, z 0 to
+/// 60) has its middle on the view's centre (200, 150), so a point (x, z) is at (160 + x, 120 + z): the
+/// riser from (200, 150) to (200, 180), the base's top edge from (200, 150) to (240, 150) and the
+/// block's top edge from (160, 180) to (200, 180).
+fn step() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 30, "corner": [0, 0, 30], "operation": "join", "targets": ["Box"]}));
+    s
+}
+
+/// Each of `reply`'s extension lines from its start, lowest first.
+fn extensions_by_height(reply: &Value) -> Vec<Vec<Vec2>> {
+    let mut lines = layout_lines(reply, "extension_lines");
+    lines.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+    lines
+}
+
+/// #32542: a single-edge pick of the step's riser starts its extension lines where a pick between
+/// corners does, each a gap past the outer end of the visible edge it is in line with, so none runs
+/// along the base's top edge. With the line through x 260, right of the part: the lower extension line
+/// starts a gap past the base edge's right end (241, 150), the upper one a gap past the riser's top
+/// corner (201, 180); the riser's length and the linear between the base edge's right end and the
+/// riser's top, vertical, draw the same extension lines. With the line through x 140, left of it: the
+/// lower one starts a gap past the base edge's left end (199, 150) and the upper one a gap past the top
+/// edge's left end (159, 180), for both picks.
+#[test]
+fn a_single_edge_length_on_a_step_starts_its_extension_lines_where_the_two_edge_pick_does() {
+    let (mut s, view) = drawn_from_the_front(step());
+    let v = ids::encode(view);
+    let riser = json!({"length": {"edge": [40, 0, 45]}});
+    let corners = json!({"linear": {"a": [80, 0, 30], "b": [40, 0, 60], "direction": "vertical"}});
+    for (x, lower, upper) in [(260.0, 241.0, 201.0), (140.0, 199.0, 159.0)] {
+        let through = json!([x, 165.0]);
+        let by_edge = run(&mut s, ADD, json!({"view": v, "kind": riser, "line_through_mm": through}));
+        let by_corners = run(&mut s, ADD, json!({"view": v, "kind": corners, "line_through_mm": through}));
+        reads(&by_edge, 30.0, "30.00");
+        reads(&by_corners, 30.0, "30.00");
+        let (edge, two) = (extensions_by_height(&by_edge), extensions_by_height(&by_corners));
+        assert!(edge.len() == 2 && two.len() == 2, "{by_edge} {by_corners}");
+        for (one, other) in edge.iter().zip(&two) {
+            assert!(same_points(one, other, 1e-9), "line through x {x}: {edge:?} and {two:?}");
+        }
+        let starts = [edge[0][0], edge[1][0]];
+        assert!(same_points(&starts, &[Vec2::new(lower, 150.0), Vec2::new(upper, 180.0)], 1e-9), "line through x {x}: {edge:?}");
+    }
+}
+
+/// An end with no visible edge in line keeps the start it had: the box's top right edge chamfered
+/// 10 (front view at 1:1: x 0 to 80 and z 0 to 30 on (200, 150), so (x, z) at (160 + x, 135 + z)), and
+/// its top edge's length (x 0 to 70) with its line above. Its right end meets the chamfer's slanted line,
+/// not one in line, so its extension line starts a gap above the corner (230, 166); its left end's side
+/// edge runs down, away from the line, so its starts a gap above that corner (160, 166).
+#[test]
+fn an_extension_from_an_end_with_no_edge_in_line_is_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "body": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let top = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [35, 0, 30]}}, "line_through_mm": [200.0, 180.0]}));
+    reads(&top, 70.0, "70.00");
+    let mut starts: Vec<Vec2> = layout_lines(&top, "extension_lines").iter().map(|line| line[0]).collect();
+    starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert!(same_points(&starts, &[Vec2::new(160.0, 166.0), Vec2::new(230.0, 166.0)], 1e-9), "{top}");
+}
+
+/// Both ends on edges in line: a slot's floor (the 60 x 40 x 40 block of
+/// `a_slots_floor_and_walls_take_the_open_side`, from the front at 1:1 on (200, 150), so (x, z) at
+/// (170 + x, 130 + z)), its length with its line above the block. Each extension line starts a gap past
+/// the top of the wall above its end (y 171), not at the floor (y 141).
+#[test]
+fn both_ends_on_in_line_edges_start_past_both_outer_ends() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 35, "corner": [20, -5, 10], "operation": "cut", "targets": ["Block"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let floor = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [30, 0, 10]}}, "line_through_mm": [200.0, 180.0]}));
+    reads(&floor, 20.0, "20.00");
+    let mut starts: Vec<Vec2> = layout_lines(&floor, "extension_lines").iter().map(|line| line[0]).collect();
+    starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert!(same_points(&starts, &[Vec2::new(190.0, 171.0), Vec2::new(210.0, 171.0)], 1e-9), "{floor}");
+}
+
+/// Inspect lays a length that reaches past an edge out as the sheet draws it: each of the step riser's
+/// extension lines, as inspect answers before the sheet is drawn, is one of its group's strokes, the
+/// lower one starting past the base's top edge.
+#[test]
+fn a_reaching_length_inspects_where_the_sheet_draws_it() {
+    let (mut s, view) = drawn_from_the_front(step());
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 45]}}, "line_through_mm": [260.0, 165.0]}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    let lines = extensions_by_height(&read);
+    assert!(lines.len() == 2 && lines[0][0].dist(Vec2::new(241.0, 150.0)) < 1e-9, "{read}");
+    let (strokes, ..) = drawn_parts(&sheet_now(&s), &added);
+    for line in &lines {
+        assert!(strokes.contains(line), "{line:?} isn't drawn: {strokes:?}");
+    }
+}
+
+/// The rule reads the lines each view draws: in a full section of the step (cut along Y = 20 from its
+/// top view, looking toward +Y, so it shows the step as the front view does) the riser's length, its line
+/// right of the part, starts its lower extension line past the cut base edge's outer end, 40 further
+/// right than its upper one. In a 1:1 detail of the riser's foot whose rectangle cuts the base's top
+/// edge 25 right of the riser, the lower one starts past the detail's drawn edge, 25 further right.
+#[test]
+fn a_section_and_a_detail_view_reach_past_their_visible_edges() {
+    let mut s = step();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = |s: &mut Session, view: &str, at: [f64; 2]| {
+        run(s, "drawing.view.base", json!({"sheet": sheet, "view": view, "scale": "1:1", "position_mm": at}))["view"].clone()
+    };
+    let top = base(&mut s, "top", [100.0, 230.0]);
+    let front = base(&mut s, "front", [100.0, 120.0]);
+    let cut =
+        json!({"parent": top, "line": {"kind": "full", "points": [[-10.0, 20.0], [110.0, 20.0]], "arrows": "left"}, "place": {"at": [280.0, 145.0]}});
+    let section = run(&mut s, "drawing.view.section", cut)["view"].clone();
+    // The front view's riser foot is at (100, 120): the rectangle holds the riser and 25 of the base edge.
+    let region = json!({"parent": front, "boundary_mm": {"rectangle": {"min": [85.0, 110.0], "max": [125.0, 155.0]}}, "scale": "1:1"});
+    let detail = run(&mut s, "drawing.view.detail", region)["view"].clone();
+    for (view, offset, reach) in [(section, -60.0, 40.0), (detail, -40.0, 25.0)] {
+        let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 45]}}, "offset_mm": offset}));
+        reads(&added, 30.0, "30.00");
+        let lines = extensions_by_height(&added);
+        assert_eq!(lines.len(), 2, "{added}");
+        let (lower, upper) = (lines[0][0], lines[1][0]);
+        assert!((lower.x - upper.x - reach).abs() < 1e-6 && (upper.y - lower.y - 30.0).abs() < 1e-6, "{view}: {lower:?} {upper:?}");
+    }
+}
