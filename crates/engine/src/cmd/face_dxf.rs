@@ -87,21 +87,19 @@ pub struct FaceDrawingCurve {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceDrawing {
     pub curves: Vec<FaceDrawingCurve>,
-    /// The lower-left and upper-right corners of the box around it.
-    pub min: Vec2,
-    pub max: Vec2,
+    /// The box around it.
+    pub bounds: Aabb2,
 }
 
 /// What `file.export_face_dxf` would write for `p`, without writing it.
 pub fn face_drawing(s: &Session, p: &Value) -> Result<FaceDrawing> {
     let (sketch, _) = outline(s, p)?;
     let openings = openings(&sketch);
-    let b = bounds(&sketch);
     let curves = (0..sketch.curves.len())
         .map(|i| FaceDrawingCurve { points: points(&sketch, i), opening: openings.get(i) == Some(&true) })
         .filter(|c| c.points.len() > 1)
         .collect();
-    Ok(FaceDrawing { curves, min: b.min, max: b.max })
+    Ok(FaceDrawing { curves, bounds: bounds(&sketch) })
 }
 
 fn points(sketch: &Sketch, i: usize) -> Vec<Vec2> {
@@ -169,8 +167,7 @@ fn outline(s: &Session, p: &Value) -> Result<(Sketch, Layout)> {
     };
     let mut sketch = on(&plane)?;
     if layout.corner {
-        let corner = bounds(&sketch).min;
-        plane.origin = plane.origin + plane.x * corner.x + plane.y * corner.y;
+        plane.origin = plane.to_world(bounds(&sketch).min);
         sketch = on(&plane)?;
     }
     Ok((sketch, layout))

@@ -164,7 +164,8 @@ fn the_zero_mark_stays_in_the_picture() {
     let (mark, on_it) = zero_mark(rect, placed(rect, &near)(cad_values::Vec2::ZERO));
     assert!(on_it && mark.x < rect.center().x && mark.y > rect.center().y, "{mark:?}");
     let far = cad_values::Vec2::new(500.0, 0.0);
-    let moved = FaceDrawing { curves: Vec::new(), min: near.min + far, max: near.max + far };
+    let bounds = cad_geom::Aabb2 { min: near.bounds.min + far, max: near.bounds.max + far };
+    let moved = FaceDrawing { curves: Vec::new(), bounds };
     let (mark, on_it) = zero_mark(rect, placed(rect, &moved)(cad_values::Vec2::ZERO));
     assert!(!on_it && rect.contains(mark) && mark.x < 20.0, "{mark:?}");
 }

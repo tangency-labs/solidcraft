@@ -280,7 +280,7 @@ fn a_discs_corner_is_the_box_around_the_circle() {
         let [(centre, radius)] = circles(&shapes)[..] else { panic!("{shapes:?}") };
         assert!(close(&[centre.x, centre.y, radius], &[20.0, 20.0, 20.0]), "{angle}: {shapes:?}");
         let shown = super::face_drawing(&s, &p).unwrap();
-        assert!(close(&[shown.min.x, shown.min.y, shown.max.x, shown.max.y], &[0.0, 0.0, 40.0, 40.0]), "{shown:?}");
+        assert!(close(&[shown.bounds.min.x, shown.bounds.min.y, shown.bounds.max.x, shown.bounds.max.y], &[0.0, 0.0, 40.0, 40.0]), "{shown:?}");
     }
 }
 

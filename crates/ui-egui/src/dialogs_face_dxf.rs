@@ -93,7 +93,8 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut FaceDxf) ->
         Ok(d) => {
             let (per_mm, unit) = if f.inches { (1.0 / 25.4, "in") } else { (1.0, "mm") };
             let name = if f.inches { tr!("unit.inch.short") } else { tr!("unit.mm.short") };
-            let [x, y] = [d.max.x - d.min.x, d.max.y - d.min.y].map(|v| {
+            let size = d.bounds.size();
+            let [x, y] = [size.x, size.y].map(|v| {
                 let v = v * per_mm;
                 format!("{v:.*}", crate::prefs::length_precision(v, unit, app.preferences.length_decimals))
             });

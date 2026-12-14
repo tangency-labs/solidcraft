@@ -1,6 +1,6 @@
 //! The drawing of one flat face as its DXF will hold it: the outline, the openings and where 0,0 is.
 use cad_values::Vec2;
-use egui::{Align2, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use egui::{Align2, FontId, Pos2, Rect, Sense, Shape, Stroke, vec2};
 use solidcraft_engine::cmd::FaceDrawing;
 use solidcraft_theme::Tokens;
 
@@ -20,10 +20,13 @@ pub(crate) fn show(ui: &mut egui::Ui, target: &str, drawing: Option<&FaceDrawing
 /// The drawing's box in the middle of `rect`, as large as fits with room for the zero mark.
 pub(crate) fn placed(rect: Rect, drawing: &FaceDrawing) -> impl Fn(Vec2) -> Pos2 {
     let room = |side: f32| f64::from((side - 2.0 * Tokens::get().space_24).max(1.0));
-    let size = drawing.max - drawing.min;
+    let size = drawing.bounds.size();
     let scale = (room(rect.width()) / size.x.max(1e-9)).min(room(rect.height()) / size.y.max(1e-9));
-    let (middle, centre) = ((drawing.min + drawing.max) * 0.5, rect.center());
-    move |p| pos2(centre.x + ((p.x - middle.x) * scale) as f32, centre.y - ((p.y - middle.y) * scale) as f32)
+    let (middle, centre) = (drawing.bounds.center(), rect.center());
+    move |p| {
+        let off = (p - middle) * scale;
+        centre + vec2(off.x as f32, -off.y as f32)
+    }
 }
 
 /// Where the mark for 0,0 goes: on it, or at the edge of the picture towards it when it is outside.
@@ -51,9 +54,8 @@ fn paint(painter: &egui::Painter, rect: Rect, drawing: &FaceDrawing, layers: boo
         painter.line_segment([mark - vec2(arm, 0.0), mark + vec2(arm, 0.0)], stroke);
         painter.line_segment([mark - vec2(0.0, arm), mark + vec2(0.0, arm)], stroke);
     } else {
-        let way = (mark - rect.center()).normalized();
-        let (back, side) = (mark - way * (2.0 * arm), way.rot90() * arm);
-        painter.add(Shape::convex_polygon(vec![mark, back + side, back - side], t.form_primary, Stroke::NONE));
+        let tail = rect.center().lerp(mark, 0.8);
+        painter.arrow(tail, mark - tail, Stroke::new(2.0, t.form_primary));
     }
     // Beside the mark, on the side with room for it.
     let (x, left) = if mark.x < rect.center().x { (arm, Align2::LEFT_TOP) } else { (-arm, Align2::RIGHT_TOP) };
