@@ -1585,13 +1585,9 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Parts of an imported assembly deleted together (`selection.delete` of their components) go
-/// with one evaluation of the model, as one part does, not one each, and leave the design as
-/// deleting them one at a time does: the Import skips both, and the parts left keep their bodies'
-/// names and places, also rebuilt.
-#[test]
-fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once() {
-    let dir = temp_dir("delete-subcomponents-together");
+/// A STEP assembly `FourParts` of four parts in a row, Plate, Pin, Peg and Cap, each with a body
+/// named "Part".
+fn four_parts_file(dir: &std::path::Path) -> String {
     // Four parts in a row, each with a body named "Part".
     let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
     let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
@@ -1620,6 +1616,17 @@ fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once
     ];
     let path = dir.join("four_parts.step").to_string_lossy().to_string();
     std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    path
+}
+
+/// Parts of an imported assembly deleted together (`selection.delete` of their components) go
+/// with one evaluation of the model, as one part does, not one each, and leave the design as
+/// deleting them one at a time does: the Import skips both, and the parts left keep their bodies'
+/// names and places, also rebuilt.
+#[test]
+fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once() {
+    let dir = temp_dir("delete-subcomponents-together");
+    let path = four_parts_file(&dir);
     let inserted = || {
         let mut s = Session::default();
         run(&mut s, "file.insert_step", json!({"path": path}));
@@ -1661,6 +1668,39 @@ fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once
         assert_eq!(holding(s), expected, "rebuilt");
         assert_eq!(shown_boxes(s), boxes, "rebuilt");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part deleted together with a component that holds a placement of its assembly, where that
+/// assembly stays for a placement outside it, goes as when they are deleted one at a time: the
+/// Import of the assembly left skips the part's body, though the component the Import sits in was
+/// inside the tree of the other one deleted.
+#[test]
+fn a_part_deleted_with_a_component_its_assembly_outlives_loses_its_body() {
+    let dir = temp_dir("delete-part-with-holder");
+    let path = four_parts_file(&dir);
+    let made = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Holder"}));
+        let assembly = run(&mut s, "file.insert_step", json!({"path": path, "link": false}))["component"].as_u64().unwrap();
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": assembly, "parent": "root", "translate": [0, 100, 0]}));
+        s
+    };
+    let mut together = made();
+    run(&mut together, "selection.delete", json!({"components": ["Holder", "Pin"]}));
+    let mut apart = made();
+    run(&mut apart, "component.delete", json!({"component": "Holder"}));
+    run(&mut apart, "component.delete", json!({"component": "Pin"}));
+    let pin_gone = |s: &mut Session| !bodies_by_component(s).iter().any(|(c, _)| c == "Pin");
+    assert!(pin_gone(&mut apart) && pin_gone(&mut together));
+    assert_eq!(apart.model.state().bodies.len(), 3, "{:?}", bodies_by_component(&mut apart));
+    assert_eq!(together.model.state().bodies.len(), 3, "the Pin's body goes: {:?}", bodies_by_component(&mut together));
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
