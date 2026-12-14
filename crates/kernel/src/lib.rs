@@ -365,3 +365,29 @@ mod tests {
         }
     }
 }
+
+/// `bead` gives what the weld features call, under the same names and signatures, in both builds.
+#[cfg(test)]
+mod bead_names {
+    use crate::bead::{self, BeadFace, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+    use crate::{Body, Result};
+
+    #[test]
+    fn bead_gives_what_welds_call_in_both_builds() {
+        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld;
+        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld_among;
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
+        let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
+        let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
+        let _: fn(&[&Body], &Meet) -> Result<Option<MeetRead>> = bead::meet_read;
+        let _: fn(&[&Body], &Meet) -> Result<Option<f64>> = bead::meet_angle;
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, 0.0);
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, BeadFace::Halves([0.1, -0.1]));
+        // Two joints 2 apart are two stretches; a third that closes the gap makes them one.
+        let joint = |a: f64, b: f64| JointRead { ends: [[a, 0.0, 0.0], [b, 0.0, 0.0]], length: b - a };
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0)], 0.1), (2, 2.0));
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0), joint(1.0, 3.0)], 0.1), (1, 4.0));
+    }
+}
