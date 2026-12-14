@@ -520,6 +520,69 @@ fn a_plane_clicked_again_stays_the_tool() {
     assert_eq!(d.inputs[1].items, vec![wire(sketch, w2)], "a 3D curve clicked again comes out");
 }
 
+/// A plane picked as the tool is one pick, as the Splitting tool took it before 3D curves: the
+/// field shows the plane by name, takes no more picks, and the dialog moves on to the Direction.
+#[test]
+fn a_plane_picked_as_the_tool_shows_its_name_and_moves_on() {
+    let mut h = Harness::new();
+    sheet_with(&mut h, &[line_on_sheet(30.0)]);
+    let yz = Sel::Plane { name: "YZ".into(), feature: None };
+    let mut d = split_dialog(&h, ON_SHEET, Vec::new(), None);
+    d.active = 1;
+    d.pick(&h.app.session, yz.clone());
+    assert_eq!(d.inputs[1].items, vec![yz.clone()]);
+    assert!(!d.inputs[1].multi, "one pick, as before 3D curves");
+    assert_eq!(d.active, 2, "the dialog moves on to the next input");
+    let label = crate::dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, &d, &d.inputs[1], &yz);
+    h.app.dialog = Some(d);
+    h.frames(4);
+    assert!(drawn(&h, &label), "the field shows the plane by name: {label}");
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[1].multi, "still one pick once drawn");
+}
+
+/// A 3D curve picked as the tool makes it take several picks: the dialog stays on the tool, and a
+/// second 3D curve adds to the first. A plane picked then is the one pick again, and moves on.
+#[test]
+fn a_3d_curve_pick_makes_the_tool_take_several() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(30.0)]);
+    let [w1, w2] = wires.as_slice() else { panic!("{wires:?}") };
+    let mut d = split_dialog(&h, ON_SHEET, Vec::new(), None);
+    d.active = 1;
+    let s = &h.app.session;
+    d.pick(s, wire(sketch, w1));
+    assert!(d.inputs[1].multi, "3D curves take several picks");
+    assert_eq!(d.active, 1, "the dialog stays on the tool for more curves");
+    d.pick(s, wire(sketch, w2));
+    assert_eq!(d.inputs[1].items, vec![wire(sketch, w1), wire(sketch, w2)], "a second 3D curve adds to the first");
+    let yz = Sel::Plane { name: "YZ".into(), feature: None };
+    d.pick(s, yz.clone());
+    assert_eq!(d.inputs[1].items, vec![yz]);
+    assert!(!d.inputs[1].multi && d.active == 2, "a plane is one pick again, and the dialog moves on");
+}
+
+/// Edit Feature on a split made with a plane (as before 3D curves) opens the tool as one pick; on
+/// a split made with 3D curves it opens taking several. The plane splits the top of a box set
+/// below the sheet; the curves split the sheet.
+#[test]
+fn an_edit_opens_the_tool_as_it_was_picked() {
+    let mut h = Harness::new();
+    let (_, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(30.0)]);
+    // A box below the sheet, its top across the YZ plane.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, -50], "body_name": "B"})).unwrap();
+    h.app.run("solid.split_face", json!({"faces": [[5, 5, -40]], "body": "B", "plane": "YZ", "name": "ByPlane"})).unwrap();
+    edit(&mut h, "ByPlane");
+    let d = h.app.dialog.as_ref().expect("the dialog is open");
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Plane { .. }]), "{:?}", d.inputs[1].items);
+    assert!(!d.inputs[1].multi, "a plane split reopens with one pick");
+    h.app.dialog = None;
+    h.app.run("solid.split_face", json!({"faces": [[20, 8, 15]], "body": "Sheet", "sketch": "Marks", "wires": wires, "name": "ByCurves"})).unwrap();
+    edit(&mut h, "ByCurves");
+    let d = h.app.dialog.as_ref().expect("the dialog is open");
+    assert_eq!(d.inputs[1].items.len(), 2, "{:?}", d.inputs[1].items);
+    assert!(d.inputs[1].multi, "a 3D-curve split reopens taking several");
+}
+
 /// The remove action on the card of 3D curve `id` of the sketch `Marks`.
 fn card_remove(id: &str) -> String {
     format!("dialog:list:Splitting tool:Marks · curve {id}:remove")
