@@ -34,8 +34,8 @@
 //! would leave the definition behind. (not upstream, WR-777) A given surface is turned by
 //! its normal where it passes nearest the old face's middle, not at its own domain's
 //! middle, which for a full cylinder given to a round lies across the axis. (not
-//! upstream, #32076) Two cylinders compare whether each normal points away from its own
-//! axis instead: a bore moved more than its radius has the old middle across its axis.
+//! upstream, #32076) Two analytic cylinders compare whether each normal points away from
+//! its own axis instead: a bore moved more than its radius has the old middle across it.
 //! (not upstream) The static API contracts a complete cylindrical or conical draft by
 //! subtracting its closed radial sweep (`contract_complete_cone`), intersecting intervening
 //! walls through their interiors. Exact trim predicates, and the two supports' one axis and
@@ -1676,36 +1676,11 @@ fn local_operation_on(
             let domain = new.natural_uv_domain_if_built();
             let old = own;
             let old_uv = b.face(face)?.uv_domain.evaluate(0.5, 0.5);
-            // (not upstream, which takes the middle of the new surface's domain) the new
-            // normal where the new surface passes nearest the old face's middle: a full
-            // cylinder's domain middle is across the axis from a round's middle, so the
-            // two normals there oppose though the surfaces face the same way. Where there
-            // is no nearest point, or no normal at it (a cone's apex), upstream's point is
-            // kept: the new rule only replaces it where it applies.
-            // (`EvaluateNormal(uv, TRUE, TRUE, ..)`: from the left)
-            let nearest = match new.drop_point::<NoObject>(
-                k,
-                old.evaluate_point(k, old_uv)?,
-                &domain,
-                &DropPointOptions::default(),
-            ) {
-                Ok(dropped) if dropped.success => {
-                    Some(new.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left))
-                }
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            };
-            let new_normal = match nearest {
-                Some(Ok(n)) => n,
-                Some(Err(e)) if e.is_unported_or_cancelled() => return Err(e),
-                _ => new.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)?,
-            };
-            let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
-            // (not upstream, #32076) two cylinders compare sides without a shared
-            // point: whether each normal points away from its own axis. Once a bore
-            // moves more than its radius toward the old face's middle, that middle lies
-            // across the new axis, and the normal at the nearest point opposes the old
-            // one though both cylinders face their axes the same way.
+            // (not upstream, #32076) two analytic cylinders compare sides without a
+            // shared point: whether each normal points away from its own axis. Once a
+            // bore moves more than its radius toward the old face's middle, that middle
+            // lies across the new axis, and the normal at the nearest point opposes the
+            // old one though both cylinders face their axes the same way.
             let opposed = match (AnalyticSupport::of(old), AnalyticSupport::of(&new)) {
                 (
                     Some(AnalyticSupport::Cylinder { placement: po, .. }),
@@ -1714,8 +1689,41 @@ fn local_operation_on(
                     away_from_axis(k, old, &po, old_uv)?
                         != away_from_axis(k, &new, &pn, domain.evaluate(0.5, 0.5))?
                 }
-                // when surface normals oppose - reverse the input surface's orientation
-                _ => old_normal.dot(new_normal) < 0.0,
+                _ => {
+                    // (not upstream, which takes the middle of the new surface's domain)
+                    // the new normal where the new surface passes nearest the old face's
+                    // middle: a full cylinder's domain middle is across the axis from a
+                    // round's middle, so the two normals there oppose though the surfaces
+                    // face the same way. Where there is no nearest point, or no normal at
+                    // it (a cone's apex), upstream's point is kept: the new rule only
+                    // replaces it where it applies.
+                    // (`EvaluateNormal(uv, TRUE, TRUE, ..)`: from the left)
+                    let nearest = match new.drop_point::<NoObject>(
+                        k,
+                        old.evaluate_point(k, old_uv)?,
+                        &domain,
+                        &DropPointOptions::default(),
+                    ) {
+                        Ok(dropped) if dropped.success => {
+                            Some(new.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left))
+                        }
+                        Ok(_) => None,
+                        Err(e) => Some(Err(e)),
+                    };
+                    let new_normal = match nearest {
+                        Some(Ok(n)) => n,
+                        Some(Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+                        _ => new.evaluate_normal(
+                            k,
+                            domain.evaluate(0.5, 0.5),
+                            Side::Left,
+                            Side::Left,
+                        )?,
+                    };
+                    let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                    // when surface normals oppose - reverse the input surface's orientation
+                    old_normal.dot(new_normal) < 0.0
+                }
             };
             if opposed {
                 new.reverse(k, SurfParamType::U)?;
