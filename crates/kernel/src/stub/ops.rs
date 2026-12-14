@@ -869,6 +869,44 @@ pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Opti
     refused("half space")
 }
 
+/// [`half_space`] with the box sized from the body alone (Revolve to a plane).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space_body_sized(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Option<Body>, Body)> {
+    refused("half space")
+}
+
+/// Whether the swept body's named end cap lies on `plane` facing its `positive` side: counted,
+/// and false, since the stub reads no face's surface.
+#[must_use]
+pub fn has_sweep_end_cap_at(_body: &Body, _plane: &Plane, _positive: bool) -> bool {
+    unanswered("has_sweep_end_cap_at", false)
+}
+
+/// The stub build's Revolve to a plane sweep angle, under the solidcore build's names.
+pub mod revolve_plane {
+    use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
+
+    pub use solidcraft_kernel_api::op_values::{PlaneExtremum as Extremum, PlaneFallback as Fallback, SweepToPlane};
+
+    use super::unanswered;
+
+    /// Where the region revolved about the axis first meets the plane: counted, and
+    /// [`SweepToPlane::Invalid`], since the stub works out no sweep.
+    #[must_use]
+    pub fn sweep_to_plane(
+        _sketch: &Plane,
+        _axis_origin: Vec2,
+        _axis_dir: Vec2,
+        _region: &Region2,
+        _target_origin: Vec3,
+        _target_normal: Vec3,
+    ) -> SweepToPlane {
+        unanswered("revolve_plane::sweep_to_plane", SweepToPlane::Invalid)
+    }
+}
+
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
 /// construction face roles are cleared before the intersection.
 ///

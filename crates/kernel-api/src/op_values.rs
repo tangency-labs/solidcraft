@@ -1613,3 +1613,56 @@ pub enum ToNextEnd<B> {
     /// No solid body lies in the prism's way.
     NoBody,
 }
+
+/// The largest length a build parameter may have (mm): a distance or a size past it is refused
+/// as out of range.
+pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+/// A Revolve to a plane's sweep to the extremum of signed distance, and which side of the plane
+/// the profile starts on (`revolve_plane::sweep_to_plane`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaneExtremum {
+    /// Radians, in `(0, 2π)`.
+    pub radians: f64,
+    /// The profile starts on the positive side of the plane.
+    pub start_positive: bool,
+}
+
+/// What a Revolve to a plane builds when neither half-turn through the axis lands its end cap on
+/// the plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlaneFallback {
+    /// Sweep to this extremum and trim.
+    Extremum(PlaneExtremum),
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The orbit never meets the plane.
+    OutOfReach,
+}
+
+/// How to revolve one outer loop onto the target plane (`revolve_plane::sweep_to_plane`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SweepToPlane {
+    /// The plane contains the axis. `attempts` are `(radians, end cap faces the positive
+    /// normal)`. `fallback` is used when neither end cap lands on the plane.
+    ThroughAxis {
+        /// The two candidate sweeps.
+        attempts: [(f64, bool); 2],
+        /// Used when neither attempt's end cap is on the plane.
+        fallback: PlaneFallback,
+    },
+    /// Sweep to this extremum of signed distance.
+    Extremum(PlaneExtremum),
+    /// Every point of the profile is on the axis.
+    OnAxis,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The orbit never meets the plane.
+    OutOfReach,
+    /// The axis direction is zero or not finite.
+    Invalid,
+}
