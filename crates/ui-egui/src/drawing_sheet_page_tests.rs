@@ -5104,6 +5104,103 @@ fn a_drag_past_its_picture_draws_it_again() {
     assert_ne!(again.texture_id, picture.texture_id, "a new picture");
     assert!(there.min.x <= 0.0 && there.max.x >= 1000.0, "it covers the canvas: {there:?}");
 }
+
+/// A view at 0 to 30 mm and a parts list at 40 to 70 mm, each a ring half a millimetre wide, for
+/// the drag picture tests below.
+fn view_and_parts_list() -> Marks {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// A drag's picture is drawn once for what it moves at one zoom: a frame held still or moved
+/// uploads nothing, while a zoom, or a drag of another object, draws a new picture and lets the old
+/// one go (#30733).
+#[test]
+fn a_drag_picture_is_drawn_again_for_a_zoom_or_another_object_and_not_otherwise() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // One frame of a drag of `owners`: its picture, and the textures the frame uploaded and let go.
+    let drag = |at: &OnScreen, owners: &[u64]| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], owners, &[], Color32::RED)
+        });
+        let painted = textured(&out.shapes);
+        let [(picture, _)] = painted.as_slice() else { panic!("one picture: {painted:?}") };
+        let uploaded: Vec<egui::TextureId> = out.textures_delta.set.keys().copied().collect();
+        let freed: Vec<egui::TextureId> = out.textures_delta.free.iter().copied().collect();
+        out.textures_delta.clear();
+        (picture.texture_id, uploaded, freed)
+    };
+    // Only the font atlas, which egui may upload on any frame, is not a picture.
+    let pictures_in = |ids: &[egui::TextureId]| ids.iter().filter(|id| **id != egui::TextureId::default()).count();
+    let (first, uploaded, _) = drag(&at, &[2]);
+    assert!(uploaded.contains(&first), "the first frame draws the picture: {uploaded:?}");
+    for target in [Vec2::ZERO, Vec2::new(-5.0, 0.0), Vec2::new(-5.0, 2.0)] {
+        let (same, uploaded, freed) = drag(&OnScreen { target, ..at }, &[2]);
+        assert_eq!(same, first, "held or moved {target:?}: the same picture");
+        assert_eq!((pictures_in(&uploaded), freed.len()), (0, 0), "nothing drawn again: {uploaded:?}, nothing let go: {freed:?}");
+    }
+    // Zoomed in: a new picture at the new scale, and the old one let go.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    let (again, uploaded, freed) = drag(&zoomed, &[2]);
+    assert_ne!(again, first, "a zoom draws a new picture");
+    assert!(uploaded.contains(&again) && freed.contains(&first), "uploaded {uploaded:?}, let go {freed:?}");
+    let (same, uploaded, _) = drag(&zoomed, &[2]);
+    assert_eq!((same, pictures_in(&uploaded)), (again, 0), "then kept at that zoom");
+    // The view dragged instead: a picture of it, and the parts list's let go.
+    let (other, uploaded, freed) = drag(&zoomed, &[1]);
+    assert!(other != first && other != again, "another object's picture");
+    assert!(uploaded.contains(&other) && freed.contains(&again), "uploaded {uploaded:?}, let go {freed:?}");
+}
+
+/// A drag's picture changes nothing for what stays put (#30733): in the frames that paint the
+/// still sheet and the drag, the sheet sends the same kept meshes as before the drag, untextured,
+/// and the only picture is the dragged object's.
+#[test]
+fn a_drag_picture_leaves_the_still_sheets_meshes_as_they_were() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let sheet = |painter: &egui::Painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures);
+    // The meshes painted with the font atlas's texture, as every mark of the sheet is.
+    let still = |shapes: &[egui::epaint::ClippedShape]| -> Vec<*const egui::Mesh> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh) } else { None });
+        meshes.filter(|mesh| mesh.texture_id == egui::TextureId::default()).map(std::sync::Arc::as_ptr).collect()
+    };
+    let before = frame_on(&ctx, egui::RawInput::default(), |ui| sheet(ui.painter())).shapes;
+    assert!(textured(&before).is_empty() && !still(&before).is_empty(), "the still sheet is painted as meshes");
+    for target in [Vec2::ZERO, Vec2::new(-5.0, 0.0)] {
+        let both = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            sheet(ui.painter());
+            marks.paint_dragged(ui.painter(), &OnScreen { target, ..at }, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED);
+        })
+        .shapes;
+        assert_eq!(still(&both), still(&before), "dragged {target:?}: the still sheet's own kept meshes, and no others");
+        let pictured = textured(&both);
+        let [(_, area)] = pictured.as_slice() else { panic!("one picture, the drag's: {pictured:?}") };
+        assert!(area.min.x >= 380.0, "it holds nothing of the view that stays put: {area:?}");
+    }
+    let after = frame_on(&ctx, egui::RawInput::default(), |ui| sheet(ui.painter())).shapes;
+    assert!(textured(&after).is_empty(), "no picture on the still sheet");
+    assert_eq!(still(&after), still(&before), "the same kept meshes after the drag");
+}
 /// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
 /// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
 /// half off the canvas isn't sent every frame.
