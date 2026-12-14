@@ -3105,6 +3105,8 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
 /// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
 /// chain: whether a joint's end is grounded is looked up, not searched for through the design on
 /// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
+/// The time is the thread's CPU time: beside 80 busy processes the gathering's wall-clock time
+/// passed the bound in 3 runs of 3, with the work unchanged.
 #[test]
 fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
     let mut s = Session::default();
@@ -3159,7 +3161,7 @@ fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_seco
         samples: None,
         seeds: Vec::new(),
     };
-    let started = std::time::Instant::now();
+    let started = solidcraft_testkit::CpuClock::start();
     let (occurrences, joints) = super::associative::graph(&s, &trace);
     let took = started.elapsed();
     // Every lid, the base the first hinge holds it to, and every hinge.
