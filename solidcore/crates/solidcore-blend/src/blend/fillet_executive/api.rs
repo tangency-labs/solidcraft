@@ -785,44 +785,6 @@ mod tests {
         crate::primitive::api_primitives::create_box(k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap()
     }
 
-    /// #6478: the fillet's insertion deletes the faces it replaces in one batch, where deleting
-    /// them one by one walked what was left of the shell after each face (a 12-copy chamfer
-    /// pattern spent 10 s there). The batch must give the body the per-face deletes gave: a
-    /// chamfer and a round of every edge of a box, each made both ways, have the same faces,
-    /// vertices, tolerances and volume, bit for bit, and pass the integrity check; the batch
-    /// was taken.
-    #[test]
-    fn deleting_the_replaced_faces_in_one_batch_gives_the_per_face_body() {
-        use crate::blend::fillet_executive::session::insertion::geometry::{
-            BATCH_DELETED, PER_FACE_DELETE,
-        };
-        let made = |per_face: bool, round: bool| {
-            PER_FACE_DELETE.with(|c| c.set(per_face));
-            BATCH_DELETED.with(|c| c.set(0));
-            let mut k = Kernel::default();
-            let mut body = boxed(&mut k);
-            if round {
-                circular_fillet(&mut k, &mut body, 2.0).unwrap();
-            } else {
-                chamfer_fillet(&mut k, &mut body, 2.0).unwrap();
-            }
-            PER_FACE_DELETE.with(|c| c.set(false));
-            crate::topology::integrity::check(&body).unwrap();
-            let batched = BATCH_DELETED.with(std::cell::Cell::get);
-            (shape(&body), volume(&k, &mut body).to_bits(), batched)
-        };
-        for round in [false, true] {
-            let (shape_one, volume_one, none) = made(true, round);
-            let (shape_batch, volume_batch, batched) = made(false, round);
-            assert_eq!(none, 0, "round {round}: the per-face way takes no batch");
-            assert!(
-                batched > 0,
-                "round {round}: the fillet deleted its faces in a batch"
-            );
-            assert_eq!(shape_batch, shape_one, "round {round}: the same body");
-            assert_eq!(volume_batch, volume_one, "round {round}: the same volume");
-        }
-    }
     /// A chamfer and a round of a plate with two holes, made with each split's face domains
     /// kept for all its classifications and with each one worked out per point as before
     /// (#6478): the same body and volume bits, with fewer domains worked out. The splits of the

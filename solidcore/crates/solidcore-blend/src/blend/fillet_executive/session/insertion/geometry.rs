@@ -2,8 +2,6 @@
 
 mod edits;
 mod intersector;
-#[cfg(test)]
-pub(crate) use intersector::{BATCH_DELETED, PER_FACE_DELETE};
 mod proto;
 mod query;
 mod topology_objects;

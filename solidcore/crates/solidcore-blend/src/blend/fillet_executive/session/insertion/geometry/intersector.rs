@@ -16,15 +16,6 @@ use crate::topology::{
 };
 use crate::{Kernel, SolidError};
 
-#[cfg(test)]
-thread_local! {
-    /// Set by a test: the fillet's insertion deletes its faces one by one, as before #6478, so
-    /// the batch's result can be compared with the per-face one.
-    pub(crate) static PER_FACE_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The faces the batch deleted on this thread: a test sees that the fillet took it.
-    pub(crate) static BATCH_DELETED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 macro_rules! projection {
     ($name:ident, $variant:ident, $id:ty) => {
         fn $name(object: FilletObject) -> Result<(InsertionBody, $id)> {
@@ -559,65 +550,6 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         object: FilletObject,
     ) -> Result<()> {
         crate::topology::proto_topology::p3::BrepGlue::delete_edge(self, k, body, object)
-    }
-    /// The faces in one pass (#6478): deleted one by one, each walked what was left of the
-    /// shell, so a pattern's fillet spent O(faces x body) here (10 s of a 12-copy chamfer).
-    /// Faces of more than one body, or one without a face use, go the per-face way, which
-    /// names the fault.
-    fn brep_delete_faces_batch(
-        &mut self,
-        k: &mut Kernel,
-        faces: &[FilletObject],
-        keep_wires: Option<&[FilletObject]>,
-    ) -> Result<Option<(Vec<FilletObject>, Vec<FilletObject>)>> {
-        #[cfg(test)]
-        if PER_FACE_DELETE.with(std::cell::Cell::get) {
-            return Ok(None);
-        }
-        let Some(&first) = faces.first() else {
-            return Ok(Some((Vec::new(), Vec::new())));
-        };
-        let (role, _) = fid(first)?;
-        let mut ids = Vec::new();
-        for &f in faces {
-            let (r, id) = fid(f)?;
-            if r != role {
-                return Ok(None);
-            }
-            ids.push(id);
-        }
-        let keep: Option<Vec<EdgeId>> = keep_wires.map(|ws| {
-            ws.iter()
-                .filter_map(|&e| eid(e).ok())
-                .filter(|(r, _)| *r == role)
-                .map(|(_, e)| e)
-                .collect()
-        });
-        let deleted = self.with_edit(role, |b, env| {
-            if ids
-                .iter()
-                .any(|&f| b.faces().get(f).and_then(|rec| rec.faceuse).is_none())
-            {
-                return Ok(None);
-            }
-            #[cfg(test)]
-            BATCH_DELETED.with(|c| c.set(c.get() + ids.len()));
-            let body = (env.key_of)(EntityRef::Brep(crate::topology::BrepId::from_index(0)));
-            brep::p3::delete_faces_batch_with_body_identity(k, b, env, &ids, keep.as_deref(), body)
-                .map(Some)
-        })?;
-        Ok(deleted.map(|(edges, vertices)| {
-            (
-                edges
-                    .into_iter()
-                    .map(|e| InsertionGeometry::handle(role, EntityRef::Edge(e)))
-                    .collect(),
-                vertices
-                    .into_iter()
-                    .map(|v| InsertionGeometry::handle(role, EntityRef::Vertex(v)))
-                    .collect(),
-            )
-        }))
     }
     fn brep_delete_vertex(
         &mut self,
