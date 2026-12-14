@@ -7719,8 +7719,6 @@
   "ui.copy_details_tip": "Araştırmak veya bildirmek için iletinin tamamını kopyalayın.",
   "ui.corner": "Köşe",
   "ui.corners": "Köşeler",
-  "ui.cosmetic_thread_markings": "Kozmetik diş işaretleri",
-  "ui.cosmetic_thread_markings_help": "Dişli silindirik duvarlarda şematik işaretler gösterir. Yalnızca görüntüyü değiştirir, tasarımı veya dışa aktarımları asla değiştirmez.",
   "ui.counterbore": "Düz havşa",
   "ui.countersink": "Konik havşa",
   "ui.crash_card.closed": "SolidCraft beklenmedik şekilde kapandı",

@@ -945,6 +945,7 @@ fn intersecting_a_circular_edge_puts_its_points_on_the_circle() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// An edge where two cylinders meet has no closed form: Intersect crosses the spline the kernel
 /// holds for it, so the points lie on both cylinders within the edge's tolerance.
 #[test]
@@ -4465,6 +4466,7 @@ fn a_hole_rim_on_a_round_wall_projects_along_the_hole_as_its_circle() {
     assert_eq!(bar.body.validity(), Vec::<String>::new());
 }
 
+#[cfg(feature = "solidcore")]
 /// #12920, the open rim: the hole of radius 1.7 drilled along X at z = 19 breaks through the
 /// bar's top (z = 20), so its rim on the bar's round wall is open: no edge of it closes on itself.
 /// Projected along the hole's axis, an edge of that rim is one arc of the hole's circle, centre
@@ -4958,6 +4960,7 @@ fn bossed_plate() -> Session {
     s
 }
 
+#[cfg(feature = "solidcore")]
 /// How the whole-body projection on `sketch` compares with the true outline: the farthest a point
 /// of it lies from the true projection, and the most it falls short of the body's extent in any of
 /// 16 directions (a missing stretch of outline falls short somewhere). The truth is every edge of
@@ -5020,6 +5023,7 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
     (off, short)
 }
 
+#[cfg(feature = "solidcore")]
 /// A whole body projected on a sketch tilted to it (the 45 degree plane of the design it came from,
 /// and the plane square to the Home view) is its exact outline: every round of the plate is a
 /// circle about the vertical, which a slant shows as an ellipse, so the outline holds elliptical
@@ -6263,6 +6267,7 @@ fn filleted_spline_blob(s: &mut Session) {
     run(s, "solid.fillet", json!({"edges": [[30, 0, 10]], "radius": 2}));
 }
 
+#[cfg(feature = "solidcore")]
 /// A sketch on the top face of the filleted blob got the rail as two splines of 499 and 37
 /// control points (the 500-point budget split it). It gets one spline now, the rail read without
 /// the knot copies it loses exactly (its pieces meet with one tangent and one speed): no knot
@@ -6317,6 +6322,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 3, "operation": "join", "targets": ["Blob"]}));
 }
 
+#[cfg(feature = "solidcore")]
 /// The owner's case (12-06): a filleted closed spline wall. The round between a wall pushed
 /// straight out of a plane and that plane is built on the profile itself (solidcore's
 /// `fillet_section::wall_plane`), so its rim on the top face is the profile's offset by the
@@ -6377,6 +6383,7 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
 }
 
+#[cfg(feature = "solidcore")]
 /// An open spline edge: a D (an open fit spline closed by a line) extruded 10, the spline's top
 /// edge rounded r 2. Its traced rails run past the edge's vertices; the round is built on the run
 /// of the profile they cover, so its rim on the top face is one compact spline (the traced build
@@ -7488,6 +7495,7 @@ fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
     assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Offset Curve from an imported ellipse rim (#31155). The edge picked, its nearest point (where
 /// the link finds the edge again) and the side come from the curve closest-point query on the
 /// edge's parameter curve, which #31155 answers with the certified ellipse method for an ellipse
@@ -7527,6 +7535,7 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         from: Box::new(from),
         distance: 1.0,
         tolerance: None,
+        flip: false,
     };
     let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
     let mut far = 0.0f64;

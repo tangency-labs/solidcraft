@@ -3800,3 +3800,22 @@ fn the_agent_chip_takes_presses_only_in_the_window_it_was_drawn_in() {
     remember_agent_chip(&ctx, wide, Rect::from_min_size(pos2(900.0, 20.0), vec2(120.0, 28.0)));
     assert!(agent_chip_at(&ctx, narrow, p), "a chip drawn in the other window leaves this one's");
 }
+
+/// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
+/// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
+/// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets
+/// the normals the one-edge lookup finds, bit for bit.
+#[test]
+fn a_kept_lookup_lights_every_edge_of_a_mesh_from_one_pass() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let m = s.world_state().unwrap().bodies[0].mesh();
+    assert!(m.edges.len() >= 12, "a box's edges");
+    let fresh: Vec<_> = m.edges.iter().map(|e| edge_normal_lookup(&m, [e.as_slice()])(e)).collect();
+    MESH_PASSES.with(|c| c.set(0));
+    edge_normals_of(&m);
+    edge_normals_of(&m);
+    let kept: Vec<_> = m.edges.iter().map(|e| edge_normals(&m, e)).collect();
+    assert_eq!(MESH_PASSES.with(std::cell::Cell::get), 1, "one pass for every edge");
+    assert_eq!(kept, fresh, "the same normals as the one-edge lookup");
+}
