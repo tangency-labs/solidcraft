@@ -171,6 +171,7 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 mod holes;
+mod pockets;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -3390,11 +3391,69 @@ impl OffsetFacesExecutive {
     /// Move Draft faces onto their new surfaces. A certified capped-cylinder
     /// rim transition is rebuilt by slicing instead of extending the old corner.
     ///
+    /// (not in the fork, #32349) A draft that refuses is made again from the body as it was,
+    /// with the plain pockets opening on a face beside the drafted faces filled first and cut
+    /// again after ([`pockets`]): drafted faces leaning in past such a pocket's walls close off
+    /// the face it opens on, which the local operation cannot take away. That failing too,
+    /// the first refusal stands.
+    ///
     /// # Errors
     ///
     /// The selected route's error, or a reach refusal if slicing cannot preserve
     /// the input face ancestry and the neutral chord.
     pub fn move_draft_onto(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        // without a pocket to fill, the draft as it always was (and the body as it came in on
+        // an error, untouched)
+        let tol = b.tolerance();
+        let pockets = match Self::closed_pockets(k, b, faces, tol) {
+            Ok(found) => !found.is_empty(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !pockets {
+            return self.move_draft_onto_once(k, b, faces, surfaces);
+        }
+        let tried = b.with_rollback(
+            |b| self.move_draft_onto_once(k, b, faces, surfaces.clone()),
+            Result::is_ok,
+        );
+        let first = match tried {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) => e,
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        match b.with_rollback(
+            |b| self.draft_without_pockets(k, b, faces, &surfaces, tol),
+            Result::is_ok,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => {
+                self.refusal = refusal;
+                self.reason = reason;
+                self.followed = followed;
+                Err(first)
+            }
+        }
+    }
+
+    /// [`Self::move_draft_onto`] once, the pockets left as they are: one plane face with a
+    /// certified rim transition by slicing ([`draft_rim`]), any other by [`Self::move_onto`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_draft_onto`].
+    fn move_draft_onto_once(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
