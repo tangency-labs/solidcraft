@@ -887,7 +887,7 @@ fn polyhedra_shell_and_draft() {
 /// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
 /// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
 /// cavity: refused, saying how far in a point has to be shown to be (the wall and half the
-/// kernel's resolution, 12.50005 mm) and how far in the search found one (the middle, 12.5 mm).
+/// body's zone tolerance, 12.500005 mm) and how far in the search found one (the middle, 12.5 mm).
 #[test]
 fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
@@ -898,7 +898,7 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let e = shell(&b, &[], 12.5).unwrap_err().to_string();
     for words in [
         "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
-        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+        "a wall of 12.5 mm needs a point more than 12.500005 mm in",
     ] {
         assert!(e.contains(words), "{e}");
     }
