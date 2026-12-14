@@ -1465,8 +1465,9 @@ mod tests {
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets`. The seam (y = 0) runs across both
     /// of A's faces, so it is two edges, rounded each with its own face of the one quarter
     /// cylinder (radius 2, 20 long), A's own edge between its patches not rounded: the same 320 +
-    /// 20 pi as one face of A gives, in five faces (A's two, B's, two rounds). The chamfer's bevel
-    /// is 2 sqrt 2 wide.
+    /// 20 pi as one face of A gives. The result has three faces: A's two patches, flush across
+    /// the edge between them, are one face of the result, and so are their rounds (or bevels).
+    /// The chamfer's bevel is 2 sqrt 2 wide.
     #[test]
     fn surface_fillet_rounds_across_a_sheet_of_two_coplanar_faces() {
         for (command, size, blend) in
@@ -1483,7 +1484,7 @@ mod tests {
             let st = s.world_state().unwrap();
             let a = &st.body("A").unwrap().body;
             assert!(st.body("B").is_none(), "{command}");
-            assert!(a.is_surface() && a.face_count() == 5 && a.shell_count() == 1, "{command}: {} faces", a.face_count());
+            assert!(a.is_surface() && a.face_count() == 3 && a.shell_count() == 1, "{command}: {} faces", a.face_count());
             let want = 320.0 + blend;
             assert!((area(&s, "A") - want).abs() < 1e-3 * want, "{command}: {} vs {want}", area(&s, "A"));
         }
