@@ -866,6 +866,19 @@ fn pick_to_plane(s: &Session, p: &Value, cmd: &str, pick: solidcraft_sketch::Wir
 }
 
 /// Trim the picked piece and release eligible offset extents in the same undo step.
+/// The sketch as it is before a cut, when a loft's connectors have to follow the pieces
+/// ([`solidcraft_doc::Document::follow_loft_connectors`]).
+fn connector_watch(sk: &Sketch, doc: &solidcraft_doc::Document, sketch: Option<u64>) -> Option<(u64, Sketch)> {
+    let sketch = sketch.filter(|&id| doc.has_loft_connectors_on(id))?;
+    Some((sketch, sk.clone()))
+}
+
+fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
+    if let Some((sketch, before)) = watch {
+        doc.follow_loft_connectors(sketch, &before, after);
+    }
+}
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.trim";
     let pick = req_pick_point(cmd, p, "at")?;
@@ -882,11 +895,14 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
+    let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let released = release_trim_offsets(sk, doc, ci, at, cmd)?;
+        let watch = connector_watch(sk, doc, sketch);
         let (out, _) = remove_piece(sk, ci, at, cmd)?;
+        follow_cut(doc, watch, sk);
         if model_edit {
             doc.prune_model_params();
         }
@@ -1371,8 +1387,11 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         return Ok(out);
     }
     let model_edit = !s.sheet_sketching();
+    let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
+        let watch = connector_watch(sk, doc, sketch);
         let trims = trim_along(sk, doc, &path, cmd)?;
+        follow_cut(doc, watch, sk);
         if model_edit {
             #[cfg(test)]
             trim_path_counts::prune();
@@ -1515,9 +1534,11 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
         return reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows: None, param_warnings: Vec::new() });
     }
+    let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
+        let watch = connector_watch(sk, doc, sketch);
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
         {
@@ -1552,6 +1573,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 let at = req_vec2(cmd, p, "at")?;
                 super::sketch_freeform::trim_or_break(sk, ci, at, false, cmd)?
             };
+            follow_cut(doc, watch, sk);
             if model_edit {
                 doc.prune_model_params();
             }
@@ -1676,6 +1698,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             // Both pieces share the held point. Equal lengths keep it halfway along their common line.
             add_c(sk, ConstraintKind::Equal { a: *a, b: *b })?;
         }
+        follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
