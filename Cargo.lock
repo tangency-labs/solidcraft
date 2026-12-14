@@ -6762,7 +6762,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cam"
-version = "0.63.0"
+version = "0.66.0"
 dependencies = [
  "cad-geom",
  "cad-values",

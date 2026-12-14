@@ -674,7 +674,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         }
         let total = |n: &BTreeMap<String, (usize, usize)>| {
             n.iter()
-                .filter(|(k, _)| !GROWTH_ALLOWED.iter().any(|(name, _)| name == k.as_str()))
+                .filter(|(k, _)| !GROWTH_ALLOWED.iter().any(|(name, _)| *name == k.as_str()))
                 .fold((0, 0), |(l, o), (_, (a, b))| (l + a, o + b))
         };
         let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
