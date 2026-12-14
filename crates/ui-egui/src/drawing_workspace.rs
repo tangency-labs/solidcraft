@@ -58,6 +58,10 @@ pub struct State {
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
+    /// The pitch circle the Dimension tool picked, to dimension alone (#32487); none while it picks lines.
+    dimension_pitch: Option<dimension::PitchDraft>,
+    /// The pitch circle shaded under the pointer while the Dimension tool has picked nothing.
+    pitch_hover: Option<dimension::PitchHover>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
     balloon: Option<balloon::Draft>,
@@ -144,6 +148,8 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.detail = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
+        app.drawing_workspace.dimension_pitch = None;
+        app.drawing_workspace.pitch_hover = None;
         app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
@@ -558,6 +564,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
+    app.drawing_workspace.dimension_pitch = None;
+    app.drawing_workspace.pitch_hover = None;
     app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;

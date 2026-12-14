@@ -9,7 +9,9 @@
 //! dimension follows the pointer until a click on the sheet, or Enter, places it, horizontal, vertical or
 //! aligned by where the pointer is ([`linear_axis`], the sketch tool's rule) and
 //! an angle in the sector the pointer is in ([`in_sector`]). A click on another
-//! edge of the same view while one is picked takes it as the second pick.
+//! edge of the same view while one is picked takes it as the second pick. A first click on a
+//! pitch circle, nearer than the model line there or as near, picks the circle alone, for its
+//! diameter, the PCD ([`pitch_at`]).
 //!
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
 //! and never drives it. The preview is `drawing.dimension.add` itself, dry run with the pointer as
@@ -51,6 +53,86 @@ pub(super) struct Draft {
     /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
     overall: bool,
     preview: Option<Preview>,
+}
+
+/// A pitch circle picked, beside [`Draft`], which picks model lines: the tool makes the circle's
+/// diameter, its PCD, alone, so the next click places it ([`pitch_at`]).
+pub(super) struct PitchDraft {
+    sheet: u64,
+    revision: u64,
+    view: u64,
+    circle: u64,
+    /// Its round strokes on paper, as the sheet drew them when it was picked.
+    stroke: Vec<Seg2>,
+    preview: Option<Preview>,
+}
+
+impl PitchDraft {
+    /// What `drawing.dimension.add` takes for it with its text at `at`: where the pointer is, its
+    /// leader turned to it, as a radius's is.
+    fn params(&self, at: Vec2) -> Value {
+        json!({"view": ids::encode(self.view), "kind": {"pitch": {"circle": ids::encode(self.circle)}}, "text_to_mm": [at.x, at.y]})
+    }
+}
+
+/// How much farther than the model line under the pointer a pitch circle may be and still be
+/// picked instead, on paper: a tie goes to the circle, drawn over the holes' lines it goes through.
+const PITCH_TIE_MM: f64 = 0.05;
+
+/// The pitch circle a click at `point` takes instead of the model line there (`line`, its stroke):
+/// the one under the pointer, when it is no farther than the line, give or take [`PITCH_TIE_MM`].
+fn pitch_at(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, line: Option<&[Seg2]>) -> Option<PitchDraft> {
+    let hit = solidcraft_engine::drawing_scene::centre_at(&mut app.session, sheet, point, band).ok().flatten()?;
+    let off = |seg: &Seg2| seg.point_at(seg.closest_param(point)).dist(point);
+    let to_line = line.map_or(f64::INFINITY, |stroke| stroke.iter().map(off).fold(f64::INFINITY, f64::min));
+    if hit.distance_mm > to_line + PITCH_TIE_MM {
+        return None;
+    }
+    Some(PitchDraft { sheet, revision: app.session.revision, view: hit.view, circle: hit.circle, stroke: hit.path, preview: None })
+}
+
+/// The pitch circle shaded under the pointer before the first pick, kept while the pointer rests
+/// there and the sheet is as drawn, as [`hovered`] keeps the line.
+pub(super) struct PitchHover {
+    sheet: u64,
+    revision: u64,
+    drawn: u64,
+    at: Vec2,
+    circle: PitchDraft,
+}
+
+/// The round strokes of the pitch circle a first click at `point` would pick ([`pitch_at`]), looked
+/// up once for each place the pointer rests. A miss isn't kept, as [`hovered`] keeps none.
+fn hovered_pitch(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, line: Option<&[Seg2]>) -> Option<Vec<Seg2>> {
+    let revision = app.session.revision;
+    let drawn = solidcraft_engine::drawing_scene::drawn_serial(&app.session);
+    let kept = app
+        .drawing_workspace
+        .pitch_hover
+        .take()
+        .filter(|h| h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
+    let hover = kept.or_else(|| pitch_at(app, sheet, point, band, line).map(|circle| PitchHover { sheet, revision, drawn, at: point, circle }))?;
+    let stroke = hover.circle.stroke.clone();
+    app.drawing_workspace.pitch_hover = Some(hover);
+    Some(stroke)
+}
+
+/// The pitch circle picked, shaded with its dimension following the pointer: placed by a click
+/// (`clicked`) where the engine takes it, else kept, with the status bar saying why.
+fn on_pitch(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, point: Vec2, clicked: bool, mut pitch: PitchDraft) -> Option<PitchDraft> {
+    // `run` puts a refusal's reason in the status bar itself.
+    if clicked && app.run(COMMAND, pitch.params(point)).is_ok() {
+        return None;
+    }
+    if pitch.preview.as_ref().is_none_or(|p| p.at.dist(point) * at_scale(at) > RELAYOUT_PX) {
+        pitch.preview = Some(laid_out(app, &pitch.params(point), point));
+    }
+    paint_pick(painter, at, Shape::Other, &pitch.stroke);
+    if let Some(marks) = pitch.preview.as_ref().and_then(|p| p.marks.as_ref()) {
+        at.paint_preview(painter, marks, Vec2::ZERO, Tokens::get().accent);
+    }
+    painter.ctx().request_repaint();
+    Some(pitch)
 }
 
 /// What the pointer did on the sheet this frame.
@@ -283,7 +365,7 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
 }
 
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
+    let picked = has_picks(app);
     let refused = refusal(app).map(str::to_owned);
     let waits = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second);
     let key = match (picked, &refused) {
@@ -314,7 +396,12 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Why the dimension can't go where the pointer is, as the engine says, while it can't (#20181).
 pub(crate) fn refusal(app: &SolveApp) -> Option<&str> {
-    app.drawing_workspace.dimension.as_ref()?.preview.as_ref()?.refused.as_deref()
+    let workspace = &app.drawing_workspace;
+    let preview = match &workspace.dimension_pitch {
+        Some(pitch) => pitch.preview.as_ref(),
+        None => workspace.dimension.as_ref()?.preview.as_ref(),
+    };
+    preview?.refused.as_deref()
 }
 
 /// The engine's reason without the command's name in front, in the user's language where known.
@@ -326,12 +413,14 @@ fn reason(error: &solidcraft_engine::EngineError) -> String {
 
 /// Whether the tool has picked something for the dimension it is making.
 pub(crate) fn has_picks(app: &SolveApp) -> bool {
-    app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty())
+    app.drawing_workspace.dimension_pitch.is_some() || app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty())
 }
 
 /// Drops the tool's picks, keeping the tool: the first Esc, as in the sketch. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
-    app.drawing_workspace.dimension.take().is_some_and(|draft| !draft.picks.is_empty())
+    let pitch = app.drawing_workspace.dimension_pitch.take().is_some();
+    let lines = app.drawing_workspace.dimension.take().is_some_and(|draft| !draft.picks.is_empty());
+    pitch || lines
 }
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
@@ -377,10 +466,16 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
 /// group from the same layout, at its paper size, so the preview is what the click places.
 fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
     let params = params_for(app, draft, at)?;
-    Some(match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, &params) {
+    Some(laid_out(app, &params, at))
+}
+
+/// The dimension `params` adds, with the pointer at `at`, laid out as the placed one will be, or the
+/// engine's reason why not.
+fn laid_out(app: &SolveApp, params: &Value, at: Vec2) -> Preview {
+    match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, params) {
         Ok(scene) => Preview { at, marks: Some(crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)), refused: None },
         Err(error) => Preview { at, marks: None, refused: Some(reason(&error)) },
-    })
+    }
 }
 
 /// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the
@@ -401,6 +496,14 @@ fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
 pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
     let revision = app.session.revision;
     let sheet = crate::drawing_sheet_page::active_sheet(app);
+    if let Some(pitch) = app.drawing_workspace.dimension_pitch.take() {
+        let at = pitch.preview.as_ref().map(|p| p.at).filter(|_| Some(pitch.sheet) == sheet && pitch.revision == revision);
+        let placed = at.is_some_and(|at| app.run(COMMAND, pitch.params(at)).is_ok());
+        if !placed {
+            app.drawing_workspace.dimension_pitch = Some(pitch);
+        }
+        return at.is_some();
+    }
     let Some(draft) = app.drawing_workspace.dimension.take() else { return false };
     let Some(at) = draft.preview.as_ref().map(|p| p.at).filter(|_| Some(draft.sheet) == sheet && draft.revision == revision) else {
         app.drawing_workspace.dimension = Some(draft);
@@ -415,6 +518,10 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicks: Clicks) {
     let Clicks { clicked, .. } = clicks;
     let revision = app.session.revision;
+    if let Some(pitch) = app.drawing_workspace.dimension_pitch.take().filter(|pitch| pitch.sheet == sheet && pitch.revision == revision) {
+        app.drawing_workspace.dimension_pitch = on_pitch(app, painter, at, point, clicked, pitch);
+        return;
+    }
     let mut draft = app.drawing_workspace.dimension.take().filter(|draft| draft.sheet == sheet && draft.revision == revision);
     // A double-click on the lone picked straight edge only offers the overall size, pointing to the
     // panel's option: placing stays what it was, the edge's own length, until the option is ticked.
@@ -440,6 +547,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         } else {
             None
         };
+        // A first click on a pitch circle, nearer than the line there or as near, picks the circle
+        // alone: the next click places its PCD.
+        if draft.is_none()
+            && let Some(pitch) = pitch_at(app, sheet, point, band, hit.as_ref().map(|(_, picked)| picked.stroke.as_slice()))
+        {
+            app.drawing_workspace.dimension_pitch = Some(pitch);
+            painter.ctx().request_repaint();
+            return;
+        }
         // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
         // picked as round when the engine measures its radius all the same ([`measured_round`]);
         // otherwise the tool says it can't be dimensioned rather than pick it.
@@ -489,7 +605,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // The edge a click would take is shaded before the click, as the sketch's Dimension tool shades
     // the curve under the pointer: an edge of the picked view that is not picked yet.
     let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
-    if let Some((view, edge)) = hovered(app, at, sheet, point, band, more)
+    let line = hovered(app, at, sheet, point, band, more);
+    // Before the first pick, a pitch circle a click would take instead is shaded instead.
+    let circle = match draft {
+        None => hovered_pitch(app, at, sheet, point, band, line.as_ref().map(|(_, edge)| edge.stroke.as_slice())),
+        Some(_) => None,
+    };
+    if let Some(stroke) = circle {
+        paint_pick(painter, at, Shape::Other, &stroke);
+    } else if let Some((view, edge)) = line
         && draft.as_ref().is_none_or(|d| view == d.view && !d.picks.iter().any(|p| p.same(&edge)))
     {
         paint_pick(painter, at, edge.shape, &edge.stroke);
@@ -509,6 +633,18 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         painter.ctx().request_repaint();
     }
     app.drawing_workspace.dimension = draft;
+}
+
+/// The pitch circle picked, for tests.
+#[cfg(test)]
+pub(crate) fn picked_pitch(app: &SolveApp) -> Option<u64> {
+    app.drawing_workspace.dimension_pitch.as_ref().map(|pitch| pitch.circle)
+}
+
+/// The pitch circle shaded under the pointer, for tests.
+#[cfg(test)]
+pub(crate) fn hovered_pitch_circle(app: &SolveApp) -> Option<u64> {
+    app.drawing_workspace.pitch_hover.as_ref().map(|hover| hover.circle.circle)
 }
 
 /// The picks so far, for tests: their shapes on paper.

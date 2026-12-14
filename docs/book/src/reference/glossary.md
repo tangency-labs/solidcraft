@@ -941,6 +941,22 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### pitch circle diameter (PCD)
+
+The diameter of a drawing's pitch circle: the circle through the centres of three or more holes,
+drawn as a centre line.
+
+A pitch circle dimension names its circle, not the holes, so it follows the holes as the model
+moves them, and is lost while the circle is deleted. Its text starts as the drawing's text for new
+ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own to edit after that.
+
+- **In SolidCraft:** `drawing.dimension.add` with `kind: {pitch: {circle}}`; the drawing's
+  `pitch_text`, set by `drawing.center_style.set`.
+- **Don't use:** bolt circle diameter, BCD (for the dimension itself).
+- **Elsewhere:** bolt circle, pitch circle diameter, PCD.
+- **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
+  view's tilt.
+
 ### pose (of a flexible occurrence)
 
 The arrangement of the components inside one flexible occurrence of a linked subassembly.

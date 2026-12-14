@@ -676,6 +676,54 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
 
+/// A pitch circle of a view on a sheet ([`centre_at`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CentreHit {
+    pub view: u64,
+    pub circle: u64,
+    /// How far the point is from it, on paper.
+    pub distance_mm: f64,
+    /// Its round strokes as the sheet draws them, in paper millimetres from the sheet's lower-left
+    /// corner: what a tool shades.
+    pub path: Vec<Seg2>,
+}
+
+/// The pitch circle under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: of the
+/// round strokes the sheet draws for its pitch circles, the nearest ([`nearest_stroke`]), as the
+/// sheet shows them now, drawing nothing ([`line_shown_at`]). A radial line through a hole isn't the
+/// circle. What the Dimension tool weighs against the model line there to dimension a pitch circle.
+pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<CentreHit>> {
+    // Asked as the pointer moves: a drawing with no pitch circle isn't looked at.
+    if s.drawing(CMD)?.centre_circles.is_empty() {
+        return Ok(None);
+    }
+    let answer = extract(s, sheet)?;
+    let d = s.drawing(CMD)?;
+    let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
+    let circles = answer.scene.groups.iter().filter(|group| group.kind == ObjectKind::CentreLine && d.centre_circle(group.object).is_some());
+    let mut found: Option<(&Group, f64)> = None;
+    for group in circles {
+        let strokes = group.items.iter().enumerate().filter(|(_, item)| round(item));
+        if let Some((_, distance)) = nearest_indexed_stroke(strokes, point_mm, band_mm)
+            && found.is_none_or(|(_, nearest)| distance <= nearest)
+        {
+            found = Some((group, distance));
+        }
+    }
+    let Some((group, distance_mm)) = found else { return Ok(None) };
+    let Some(circle) = d.centre_circle(group.object) else { return Ok(None) };
+    let path = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Stroke { path, .. } if round(item) => Some(path.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Ok(Some(CentreHit { view: circle.view, circle: circle.id, distance_mm, path }))
+}
+
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
 /// sheet a command asks to draw.
 pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
