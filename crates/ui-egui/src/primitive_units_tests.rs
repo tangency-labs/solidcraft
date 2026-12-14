@@ -763,8 +763,16 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
     assert_eq!(opened(&h), "0.5 in");
     h.call("ui.prefs", json!({"extrude_start": "custom"}));
     assert_eq!(opened(&h), "25 mm");
+    h.call("ui.prefs", json!({"extrude_custom_distance": "0 mm"}));
+    assert_eq!(opened(&h), "0 mm", "custom start distance accepts 0 mm (#32393)");
+    h.call("ui.prefs", json!({"extrude_custom_distance": "0"}));
+    assert_eq!(opened(&h), "0", "custom start distance accepts bare 0 (#32393)");
+    h.call("ui.prefs", json!({"extrude_custom_distance": ""}));
+    assert_eq!(opened(&h), "0.5 in", "an empty custom value still falls back to the fixed 10 mm");
     h.call("ui.prefs", json!({"extrude_custom_distance": "nonsense"}));
     assert_eq!(opened(&h), "0.5 in", "a custom value that isn't a length gives the fixed 10 mm");
+    h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": "0 mm"}));
+    assert_eq!(opened(&h), "0.5 in", "last_used ignores zero distance");
     h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": ""}));
     assert_eq!(opened(&h), "0.5 in", "no extrude applied yet");
     h.call("ui.prefs", json!({"extrude_last_distance": "7 mm"}));
@@ -772,6 +780,24 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
     let mut other = design("in");
     other.app.load_prefs(&h.app.prefs());
     assert_eq!(opened(&other), "7 mm", "kept with the preferences");
+    // A saved Custom 0 mm persists across restart / load_prefs, while confirming a zero-thickness
+    // extrusion remains prohibited (#32393).
+    h.call("ui.prefs", json!({"extrude_start": "custom", "extrude_custom_distance": "0 mm"}));
+    let mut restarted = design("mm");
+    restarted.app.load_prefs(&h.app.prefs());
+    assert_eq!(opened(&restarted), "0 mm", "custom 0 mm survives restart");
+    restarted.app.run("sketch.create", json!({"plane":"XY", "name": "Base"})).unwrap();
+    restarted.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    restarted.app.run("sketch.finish", json!({})).unwrap();
+    restarted.app.start("solid.extrude");
+    restarted.frames(2);
+    let sketch = restarted.app.session.doc.find_feature("Base").unwrap().id;
+    let d = restarted.app.dialog.as_mut().unwrap();
+    assert!(matches!(&d.kind, Kind::Extrude { distance, .. } if distance == "0 mm"));
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    let d = restarted.app.dialog.as_ref().unwrap();
+    let cmds = crate::dialogs::apply_commands(&restarted.app, d).unwrap();
+    assert!(restarted.app.run(&cmds[0].0, cmds[0].1.clone()).is_err(), "confirming a zero-thickness extrusion stays refused");
     assert_eq!(
         serde_json::from_value::<crate::prefs::Prefs>(json!({"extrude_start": "later"})).unwrap().extrude_start,
         crate::prefs::ExtrudeStart::Fixed
