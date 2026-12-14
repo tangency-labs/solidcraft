@@ -3990,6 +3990,64 @@ fn transform_face_translates_a_bore_without_resizing_it() {
     assert!(rel(volume(&b), ABC - 40.0 * PI) <= 1e-9);
 }
 
+/// #32075 (cads-last-stand `edit.move_face`): a 60 x 40 x 25 block with a through bore r 5
+/// about (30, 20), its wall moved along -x until it breaks `g` through the side x = 0: its axis
+/// to x = d, d = 5 - g. The wall and the side meet along the two lines x = 0, y = 20 +- h,
+/// h = sqrt(25 - d^2), from the top to the bottom, so the top's and the bottom's loops each
+/// cross at the two lines' ends. The side is cut along the lines and its part between them
+/// goes, and so does the wall's part past the side: the bore is an open slot. The body is the
+/// block less 25 times the part of the disc r 5 about x = d inside x >= 0, the disc less its
+/// segment past x = 0, 25 acos(d / 5) - d h.
+///
+/// The bored block is the box's 6 faces, 12 edges and 8 vertices and the wall, its two rims
+/// and its seam with their two ends: [7, 15, 10]. The slot splits the side in two (one face
+/// more); on the top and on the bottom the side's edge is split at the crossing nearer each
+/// end and the rim runs between the crossings through the seam's end (two edges and two
+/// vertices more on each), and the two lines are edges (two more): [8, 21, 14].
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
+    all_fixes();
+    for g in [2.0, 0.01] {
+        let d = 5.0 - g;
+        let h = (25.0 - d * d).sqrt();
+        let drill = make_cylinder([30.0, 20.0, 0.0], 5.0, 25.0).unwrap();
+        let b = crate::boolean::boolean(
+            make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap(),
+            drill,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+        let o = order(&b);
+        let wall = through(&b, &o, [35.0, 20.0, 12.5]);
+        let delta = [d - 30.0, 0.0, 0.0];
+        transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+            .unwrap_or_else(|e| panic!("g {g}: {e:?}"));
+        let disc = 25.0 * PI - (25.0 * det::acos(d / 5.0) - d * h);
+        let want = 60.0 * 40.0 * 25.0 - 25.0 * disc;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "g {g}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), [8, 21, 14], "g {g}");
+        for (point, wanted) in [
+            // in the slot, just inside the side, and on the bore's axis
+            ([1e-3, 20.0, 12.5], crate::PointClass::Outside),
+            ([d, 20.0, 12.5], crate::PointClass::Outside),
+            // beside the slot, just inside the side, and past the bore
+            ([1e-3, 20.0 + h + 0.5, 12.5], crate::PointClass::Inside),
+            ([d + 6.0, 20.0, 12.5], crate::PointClass::Inside),
+        ] {
+            assert_eq!(b.classify_point(point).unwrap(), wanted, "g {g}: {point:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "g {g}: {}", report.text);
+        b.to_record().unwrap();
+    }
+}
+
 #[test]
 fn transform_face_on_an_invariant_plane_preserves_topology_and_origins() {
     use crate::history::{recorded, Change, FaceOrigin, Made};
