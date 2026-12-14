@@ -2252,7 +2252,9 @@ const LINKED_DESIGN_CACHE_SIZE: usize = 8;
 /// Per-command linked-design read cache stored on [`solidcraft_doc::KeptResults`]: shared between
 /// an off-thread `Work::Ahead` run (`Session::ahead`) and its window-thread repeat, then dropped
 /// automatically when that command finishes or is cancelled so nested linked-design edits on disk
-/// are never masked across commands.
+/// are never masked across commands. It keeps only a design whose bodies follow from its own bytes:
+/// one saved without its linked bodies reads those files as it opens, and one of them may be saved
+/// again between the two runs, so the window's run evaluates it again.
 #[derive(Default)]
 struct LinkedDesignCache(Vec<LinkedDesignEntry>);
 
@@ -2283,12 +2285,14 @@ fn linked_bodies_read(
     {
         return Ok((linked, source, sha));
     }
-    let (linked, source, _images) =
-        design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)?;
+    let (linked, source, _images, reads_links) =
+        design_bodies_reading(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)?;
     if is_cancelled() {
         return Err(EngineError::Other("cancelled".into()));
     }
-    if let (Some(kept), Some(key)) = (kept.as_deref(), key) {
+    // The key holds the digest of this design's bytes only, not of the linked files a design saved
+    // without their bodies read as it opened: those bodies are not kept ([`LinkedDesignCache`]).
+    if !reads_links && let (Some(kept), Some(key)) = (kept.as_deref(), key) {
         let _ = kept.with_attached::<LinkedDesignCache, _>(|cache| {
             cache.0.retain(|(k, _, _)| *k != key);
             if cache.0.len() >= LINKED_DESIGN_CACHE_SIZE {
@@ -3022,6 +3026,21 @@ fn design_bodies_reusing(
     joints: bool,
     reuse: bool,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+    design_bodies_reading(source, bytes, configuration, validation, structure, joints, reuse).map(|(linked, tree, images, _)| (linked, tree, images))
+}
+
+/// [`design_bodies_reusing`], and whether the design was saved without the bodies of some of its
+/// own links ([`left_out`]): it read those linked files as it opened, so its bodies do not follow
+/// from `bytes` alone.
+fn design_bodies_reading(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    structure: bool,
+    joints: bool,
+    reuse: bool,
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     let failed_key = failed_design_key(source, bytes, configuration, validation);
     if let Some(key) = failed_key.as_ref()
         && !is_cancelled()
@@ -3039,7 +3058,9 @@ fn design_bodies_reusing(
             return Err(e);
         }
     };
+    let reads_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
     evaluate_parsed_design(source, bytes, doc, saved, configuration, validation, structure, joints, reuse, failed_key)
+        .map(|(linked, tree, images)| (linked, tree, images, reads_links))
 }
 
 /// The canvases and decals of `part`, the design saved as `shown`, each where the design shows
@@ -12200,6 +12221,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #32453: Insert Design computed ahead keeps the inserted design's bodies for the window's
+    /// run of the same command. A design saved without the bodies of its own links reads those
+    /// files as it opens, so when one of them is saved again between the two runs, the window's
+    /// run reads it again and inserts the new bodies, as a run on the window alone would.
+    #[test]
+    fn window_run_reads_a_nested_design_saved_again_after_the_ahead_run() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-saved-between-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (leaf, sub) = (dir.join("leaf.sc"), dir.join("sub.sc"));
+        save_box(&leaf, 10.0); // 2000
+        {
+            let mut part = Session::default();
+            run(&mut part, "component.create", json!({"name": "Frame", "grounded": true}));
+            run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "FrameBody"})); // 1000
+            run(&mut part, "component.insert_design", json!({"path": &leaf, "name": "Leaf", "translate": [30, 0, 0]}));
+            run(&mut part, "file.save", json!({"path": &sub, "linked_bodies": false}));
+        }
+        let sub_bytes = std::fs::read(&sub).unwrap();
+
+        let insert = json!({"path": &sub, "name": "Sub", "structure": false});
+        let mut s = Session::default();
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let replies = ahead.replies(&[("component.insert_design".to_string(), insert.clone())]);
+        assert!(replies.into_iter().next().unwrap().is_ok());
+
+        // The nested design is saved again between the two runs; the design inserted is not.
+        save_box(&leaf, 30.0); // 6000
+        assert_eq!(std::fs::read(&sub).unwrap(), sub_bytes);
+
+        s.model.keep(Some(kept));
+        run(&mut s, "component.insert_design", insert);
+        s.model.keep(None);
+        assert!((volume(&mut s) - 7000.0).abs() < 1e-6, "the window's run inserts the new nested bodies: {}", volume(&mut s));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nested_linked_design_change_on_disk_is_picked_up_by_update_links_and_link_mode() {
         let dir = std::env::temp_dir().join(format!("solidcraft-nested-link-cache-{}", std::process::id()));
@@ -12245,7 +12305,9 @@ mod tests {
         top.model.keep(Some(kept));
         run(&mut top, "component.link_mode", mode_on);
         top.model.keep(None);
-        assert_eq!(EVALUATED.with(std::cell::Cell::get), ahead_evals, "window repeat reuses per-command cache");
+        // B was saved without C's bodies, so its evaluation is not kept: the window's run reads B
+        // and C again (#32453).
+        assert!(EVALUATED.with(std::cell::Cell::get) > ahead_evals, "window repeat evaluates B again");
         assert!((volume(&mut top) - 3000.0).abs() < 1e-6, "{}", volume(&mut top));
 
         // Modify nested design C externally on disk (without touching B or calling `file.save`):
@@ -12272,7 +12334,7 @@ mod tests {
         top.model.keep(Some(kept2));
         run(&mut top, "component.link_mode", mode_off);
         top.model.keep(None);
-        assert_eq!(EVALUATED.with(std::cell::Cell::get), 2);
+        assert!(EVALUATED.with(std::cell::Cell::get) > 2);
         assert!((volume(&mut top) - 10_000.0).abs() < 1e-6, "{}", volume(&mut top));
 
         let _ = std::fs::remove_dir_all(&dir);
