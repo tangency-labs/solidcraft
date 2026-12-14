@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
+use super::features::{add_feature, built_length, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
@@ -1094,7 +1094,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
             // A bare number is in the design's unit, as `add_feature` will write it: check what it stores.
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
             check_expr(s, &e, Kind::Length, cmd, "length")?;
-            let mm = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("length: {err}")))?;
+            let mm = built_length(s, &e).map_err(|err| bad(cmd, format!("length: {err}")))?;
             if !(mm.is_finite() && mm > 0.0 && mm <= LONGEST_HARDWARE) {
                 return Err(bad(cmd, format!("`length` must be more than 0 and at most {LONGEST_HARDWARE} mm, not {mm}")));
             }
@@ -1107,7 +1107,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) => {
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
             check_expr(s, &e, Kind::Length, cmd, "diameter")?;
-            let mm = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("diameter: {err}")))?;
+            let mm = built_length(s, &e).map_err(|err| bad(cmd, format!("diameter: {err}")))?;
             let (low, high) = (size.hole, size.hole + HOLE_TOLERANCE);
             if !(mm.is_finite() && mm >= low - 1e-9 && mm <= high + 1e-9) {
                 return Err(bad(cmd, format!("an {} {} takes a hole of {low} to {high} mm, not {mm}", thread, kind.label())));
@@ -1155,7 +1155,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
     let info = HardwareInfo {
         kind: kind_param(kind),
         thread: size.thread.to_string(),
-        length: length.and_then(|e| s.doc.eval(&e, Kind::Length).ok()),
+        length: length.and_then(|e| built_length(s, &e).ok()),
         part: size.part(),
         hole_diameter: size.hole,
         min_sheet_thickness: size.min_sheet,
@@ -1691,9 +1691,12 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
     let picked = library_material(cmd, p, &mut rule)?;
-    for (k, slot) in rule.fields_mut() {
+    // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
+    // `0.05 in` in an inch design.
+    let kinds = rule.fields().map(|(_, _, kind)| kind);
+    for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
-            *slot = e.into();
+            *slot = s.doc.with_design_unit(&e, kind);
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());
@@ -2692,13 +2695,28 @@ fn dxf_profile(p: &Value, cmd: &str, options: &DxfOptions) -> Result<Option<soli
     Ok(Some(profile))
 }
 
+/// Most bytes a file name may have on the file systems the app writes to.
+const FILE_NAME_BYTES: usize = 255;
+
+/// `text` cut to at most `max` bytes, between characters.
+fn cut_at_boundary(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
 /// The files of an export of every sheet body: `path` with `-<body>` before its extension
 /// (`.dxf` when it has none). Characters a file name cannot hold become `_`, and a name another
-/// body's file already has (in any case) gets `_2`, `_3`…
-fn body_paths(path: &str, bodies: &[String]) -> Vec<String> {
+/// body's file already has (in any case, or in another Unicode form of the same letters, as a
+/// disk that ignores both sees it) gets `_2`, `_3`…. A body's name is cut only where the whole file
+/// name would pass [`FILE_NAME_BYTES`]; `None` when `path`'s own name leaves no room for one.
+fn body_paths(path: &str, bodies: &[String]) -> Option<Vec<String>> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().map_or_else(|| "flat".to_string(), |s| s.to_string_lossy().to_string());
     let ext = p.extension().map_or_else(|| "dxf".to_string(), |e| e.to_string_lossy().to_string());
+    let room = FILE_NAME_BYTES.saturating_sub(stem.len() + ext.len() + "-.".len());
     let mut taken: Vec<String> = Vec::new();
     bodies
         .iter()
@@ -2706,14 +2724,21 @@ fn body_paths(path: &str, bodies: &[String]) -> Vec<String> {
             let clean: String = body.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
             let clean = clean.trim().trim_end_matches(['.', ' ']);
             let base = if clean.is_empty() { "body" } else { clean };
-            let mut name = base.to_string();
-            let mut n = 2;
-            while taken.contains(&name.to_lowercase()) {
-                name = format!("{base}_{n}");
+            let mut n = 1;
+            loop {
+                let number = if n == 1 { String::new() } else { format!("_{n}") };
+                let kept = cut_at_boundary(base, room.checked_sub(number.len())?).trim_end_matches(['.', ' ']);
+                if kept.is_empty() {
+                    return None;
+                }
+                let name = format!("{kept}{number}");
+                let key = solidcraft_io::vfs::name_key(&name);
+                if !taken.contains(&key) {
+                    taken.push(key);
+                    return Some(p.with_file_name(format!("{stem}-{name}.{ext}")).to_string_lossy().to_string());
+                }
                 n += 1;
             }
-            taken.push(name.to_lowercase());
-            p.with_file_name(format!("{stem}-{name}.{ext}")).to_string_lossy().to_string()
         })
         .collect()
 }
@@ -2742,7 +2767,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
             sk.flat_matches_body()?;
             made.push((sk.body.clone(), surface_dxf(s, sk, &options, profile.as_ref())?, sk.bends.len()));
         }
-        let paths = path.map(|path| body_paths(path, &made.iter().map(|(body, ..)| body.clone()).collect::<Vec<_>>()));
+        let names: Vec<String> = made.iter().map(|(body, ..)| body.clone()).collect();
+        let paths = path
+            .map(|path| {
+                body_paths(path, &names)
+                    .ok_or_else(|| bad(cmd, "`path`'s file name is too long to add the bodies' names to: a file name holds 255 bytes"))
+            })
+            .transpose()?;
         let mut files = Vec::new();
         for (i, (body, text, bends)) in made.iter().enumerate() {
             if let Some(file) = paths.as_ref().and_then(|paths| paths.get(i)) {

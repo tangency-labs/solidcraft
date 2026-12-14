@@ -2079,6 +2079,40 @@ impl Body {
         })
     }
 
+    /// The faces among `among` (record indices) flush with record face `face`: on one plane with
+    /// it within the larger of the body's and the kernel's zone tolerance inside the body's loose
+    /// box, their outward sides the same way round
+    /// (`solidcore::query::faces_continue::planes_flush`), with or without an edge between them.
+    /// `face` itself and a face that is not flat are never among them. The pieces of a plate's
+    /// face that a notch or a slot splits apart (#24180 W19).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error.
+    pub fn faces_flush_with(
+        &self,
+        order: &Order,
+        face: usize,
+        among: &[usize],
+    ) -> Result<Vec<usize>> {
+        use solidcore::query::faces_continue::{planes_flush, Continues};
+        let f = order::face(order, face)?;
+        let ids = among
+            .iter()
+            .map(|&g| order::face(order, g).map(|id| (g, id)))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("faces_flush_with", self, |k, b| {
+            let region = brep_bounding_box(k, b, false)?;
+            let tol = zone_tol3d(k, solidcore::geom::tol::USE_DEFAULT).max(b.tolerance());
+            let mut flush = Vec::new();
+            for &(g, id) in &ids {
+                if id != f && planes_flush(b, f, id, tol, &region)? == Continues::Proved {
+                    flush.push(g);
+                }
+            }
+            Ok(flush)
+        })
+    }
+
     /// The loops of record face `face`, each as the record edges it runs along (through `order`),
     /// in the order the loop runs: the loops as the kernel lists them on the face's primary use,
     /// the outer loop first and then the holes. An edge a loop runs along twice (a seam) is
@@ -3010,6 +3044,21 @@ impl Body {
                 out.push(p);
             }
             Ok(Ok(out))
+        })?
+    }
+
+    /// Points strictly inside this solid's material, at most one under each face, from at most
+    /// `max` faces spread over its face list (the kernel's
+    /// [`solidcore::query::api_queries::material_points`]). They lie in the walls of a hollow
+    /// body too, where points from its box fall in the hole.
+    ///
+    /// # Errors
+    /// The kernel's error (a body without faces, cancellation, an unported step); the body is
+    /// rolled back on error, refusal, cancel or panic.
+    pub fn material_points(&self, max: usize) -> Result<Vec<[f64; 3]>> {
+        with_body("material_points", self, |k, b| {
+            let points = q::material_points(k, b, max)?;
+            Ok(Ok(points.into_iter().map(array).collect()))
         })?
     }
 }

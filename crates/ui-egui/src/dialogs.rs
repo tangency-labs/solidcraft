@@ -2530,6 +2530,15 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    /// A pick in the active input takes the whole of what it stands for (a text's letters, a
+    /// surface's faces) rather than the one item clicked. The chat's picks stay what was clicked
+    /// (a rim is one edge there, not its pieces), as do Measure's and the print faces' (a click on
+    /// one takes it out, not the other pieces of its surface in). The viewport lights the same.
+    pub(crate) fn picks_whole(&self) -> bool {
+        let one = matches!(self.kind, Kind::Measure { .. } | Kind::ChatContext | Kind::SaveMesh(_));
+        !one && self.active_input().is_some_and(|i| i.multi)
+    }
+
     /// Solid Extrude can use multiple coplanar body faces together as profiles.
     pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
         if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
@@ -3300,11 +3309,9 @@ impl Dialog {
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
-        let one = measure || matches!(self.kind, Kind::ChatContext | Kind::SaveMesh(_));
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
-        let single =
-            if !one && self.active_input().is_some_and(|i| i.multi) { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+        let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
         // Extrude and revolve take profiles of one sketch; both lofts take sections
@@ -6402,7 +6409,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-            ui.scroll_to_rect(rect, None);
+            // The remedy for an unknown name sits by its editor. Scrolling to the
+            // bottom error instead can hide both the editor and its action on Enter.
+            if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+                ui.scroll_to_rect(offer, Some(egui::Align::Center));
+            } else {
+                ui.scroll_to_rect(rect, None);
+            }
             ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
     }
@@ -7065,7 +7078,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     let t = Tokens::get();
     if matches!(d.kind, Kind::Appearance(_) | Kind::Material { .. }) {
         t.form_card_width + t.form_label_width + t.space_6
-    } else if matches!(&d.kind, Kind::Motion(k) if k.wide()) {
+    } else if matches!(&d.kind, Kind::Motion(k) if k.shows_table()) {
         t.form_card_width * 3.0
     } else if matches!(d.kind, Kind::Weld(_)) {
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
@@ -7444,7 +7457,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
-                let (accepted, fields) = crate::ui_kit::value_fields(ctx, || dense::rows(app, ctx, d, ui));
+                let error = d.error.as_deref().or(app.preview.error.as_deref());
+                // Section Analysis saves numeric planes and slice widths. No expression
+                // survives for the command to turn into a parameter.
+                let unknown = match d.kind {
+                    Kind::Section { .. } => None,
+                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+                };
+                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
@@ -7824,6 +7844,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(radius) = remembered_fillet_radius(app, &d) {
             app.last_fillet_radius = radius;
         }
+    }
+    // The weld just made tells what its builder said of it (#24180 W19): in the panel kept open
+    // for the next bead, or on the status line when the dialog closes.
+    if applied && matches!(d.kind, Kind::Weld(_)) {
+        crate::dialogs_weld::applied(app, &mut d, apply_again);
     }
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
@@ -9802,6 +9827,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
                 FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::CellGrid { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::Sweep { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::SheetBase { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
                 | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
                 _ => None,
@@ -12315,6 +12343,9 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
 thread_local! {
     /// A dialog is being filled from a feature: its points are in component frames.
     static REFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The point being looked up is in the world already (an edge or face found by its name in
+    /// the placed model), not a point stored in a body's frame.
+    static POINT_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While filling a dialog from a feature (dropped at the end).
@@ -12359,7 +12390,7 @@ fn stored_on(frames: &Option<Vec<(String, solidcraft_engine::doc::Mat)>>, body: 
 
 /// Body placements while filling a dialog from a feature (when anything is placed).
 fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat)>> {
-    if !REFILL.with(std::cell::Cell::get) || !solidcraft_engine::frames::placed(s) {
+    if !REFILL.with(std::cell::Cell::get) || POINT_SHOWN.with(std::cell::Cell::get) || !solidcraft_engine::frames::placed(s) {
         return None;
     }
     let st = s.model.state();
@@ -12649,8 +12680,12 @@ pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> 
         Sel::Edge { point, .. } => json!({"edge": pt(*point)}),
         Sel::Vertex { body, point } if is_mesh_body(&app.session, body) => json!({"point": pt(*point)}),
         Sel::PointCloudPoint { point, .. } => json!({"point": pt(*point)}),
-        Sel::Vertex { point, .. } => match crate::snap_wake::snapped(app, *point) {
+        Sel::Vertex { body, point } => match crate::snap_wake::snapped(app, *point) {
             Some((item, snap)) => snap_ref(app, item, snap)?,
+            // The origin (the Browser's O, or the viewport's origin point) is the origin, as
+            // Scale sends it: as a vertex it read as the nearest body corner (#31991). A snap
+            // woken there (a sketch line's middle) keeps its own reference, above.
+            None if body.is_empty() && *point == Vec3::ZERO => json!({"type": "origin"}),
             None => json!({"vertex": pt(*point)}),
         },
         Sel::Plane { name, feature } => json!({"plane": Sel::pick_key(name, *feature)}),
@@ -12953,12 +12988,17 @@ fn gone_point(name: String, feature: Option<u64>) -> Sel {
 /// face where it is now.
 pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     use solidcraft_engine::doc::construct::GeoRef;
+    // The point is found in the world as it is shown (a name finds the edge or face where its
+    // body stands), so it is not a stored point to place a second time.
     let at = g.picked_point(&crate::open_meshing::session_world(s))?;
-    match g {
+    POINT_SHOWN.with(|c| c.set(true));
+    let found = match g {
         GeoRef::Edge { .. } => edge_sel(s, at),
         GeoRef::Face { .. } => face_sel(s, at),
         _ => None,
-    }
+    };
+    POINT_SHOWN.with(|c| c.set(false));
+    found
 }
 
 /// Refill the same axis selection for Revolve and Coil when editing a feature.
