@@ -19296,18 +19296,9 @@ pub fn revolve_extent_with_convention(
     Ok(extent)
 }
 
-/// A revolve's profile in its own frame, the regions it turns and its axis in the sketch: its
-/// origin and direction.
-fn revolve_profile(
-    doc: &Document,
-    vals: &BTreeMap<String, Value>,
-    st: &ModelState,
-    f: &Feature,
-    sketch: crate::SketchId,
-    profiles: &ProfileSel,
-    axis: &AxisRef,
-) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
-    let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+/// Offer the regions closed by Revolve's finite construction axis only when the sketch
+/// has no ordinary profile. The caller owns the copy; other features keep the original.
+pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axis: &AxisRef) {
     // Only this Revolve's selected axis can close its profile. Work on the constructor's
     // private sketch so Extrude and other consumers still exclude construction geometry.
     // Only when the sketch has no closed profile without it: a sketch that already has
@@ -19324,6 +19315,21 @@ fn revolve_profile(
         line.construction = false;
         ss.profiles = find_profiles(&ss.sketch);
     }
+}
+
+/// A revolve's profile in its own frame, the regions it turns and its axis in the sketch: its
+/// origin and direction.
+fn revolve_profile(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    sketch: crate::SketchId,
+    profiles: &ProfileSel,
+    axis: &AxisRef,
+) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
+    let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+    revolve_axis_profiles(&mut ss, sketch, axis);
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
     let (o, d) = revolve_axis(
         Some(doc),
