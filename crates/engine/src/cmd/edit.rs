@@ -2121,6 +2121,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
+        // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
+        super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
