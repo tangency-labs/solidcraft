@@ -118,3 +118,49 @@ fn adding_a_parameter_inside_a_group_assigns_it_in_one_undo_step() {
     assert!(h.app.session.doc.param("servo_width").is_none());
     assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo_width"), None);
 }
+
+#[test]
+fn nested_parameter_moves_follow_the_same_favorite_at_both_widths() {
+    use solidcraft_ui_egui::scenario::{count_of, handle_at, rect_of};
+    for width in [420.0_f32, 980.0] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1440,"height":1100}));
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_width"), width));
+        let root = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].clone();
+        let child = h.app.run("parameters.group.create", json!({"name":"mounting","parent":root})).unwrap()["group"]["id"].as_u64().unwrap();
+        let key = "servo.mounting.hole";
+        h.app.run("parameters.add", json!({"name":key,"expression":"3 mm"})).unwrap();
+        h.call("ui.start", json!({"command":"parameters.change"}));
+        h.frames(6);
+
+        let body = rect_of("dialog:body:viewport").unwrap();
+        let band = format!("dialog:table:parameters:group:user-group:{child}");
+        assert_eq!(count_of(&format!("{band}:count")), Some(1.0));
+        let header = rect_of(&band).unwrap();
+        let cell = rect_of(&format!("param:{key}")).unwrap();
+        let add = rect_of(&format!("dialog:table:user-group:{child}:add")).unwrap();
+        for rect in [header, cell, add] {
+            assert!(body.expand(1.0).contains_rect(rect), "{width} {rect:?} clipped by {body:?}");
+        }
+        assert!(header.bottom() <= cell.top() && cell.bottom() <= add.top());
+
+        h.app.run("parameters.favorite", json!({"name":key,"favorite":true})).unwrap();
+        h.frames(4);
+        assert!(handle_at(&format!("param:favorite:{key}")).is_some());
+        h.app.run("parameters.group.rename", json!({"group":child,"name":"drill","parent":null})).unwrap();
+        h.frames(4);
+        assert!(handle_at(&format!("param:favorite:{key}")).is_none());
+        assert!(handle_at("param:favorite:drill.hole").is_some());
+        h.run(&json!([
+            {"click":{"handle":"param:drill.hole"}}, {"key":"A","cmd":true}, {"text":"4 mm"}, {"key":"Enter"}
+        ]))
+        .unwrap();
+        h.frames(4);
+        h.app.run("parameters.favorite", json!({"name":"drill.hole","favorite":false})).unwrap();
+        h.frames(4);
+        assert!(handle_at("param:drill.hole").is_some());
+        assert_eq!(h.app.session.doc.param("drill.hole").unwrap().expr, "4 mm");
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("drill.hole"), Some(child));
+        assert_eq!(count_of(&format!("{band}:count")), Some(1.0));
+    }
+}
