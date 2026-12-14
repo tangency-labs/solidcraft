@@ -5379,6 +5379,39 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #32000: selecting an importer's file again allows Update Links to read
+    /// that file in this session, even if the insertion only adds a placement.
+    #[test]
+    fn reusing_an_importer_link_remembers_only_the_selected_file() {
+        let (mut s, root) = installed("reuse-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let sibling = s.execute(insert, &json!({"path": other})).unwrap()["component"].as_u64().unwrap();
+        // As after reopening the design, neither file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        assert!(s.execute(insert, &json!({"path": file, "reuse": true, "parent": comp})).is_err());
+        assert!(s.plugin_state.linked_files.is_empty(), "a refused placement grants nothing");
+        let alternate = root.join("files/Bracket.smp");
+        for path in [std::path::Path::new(&file), alternate.as_path()] {
+            if !path.exists() {
+                continue; // Only case-insensitive file systems accept both spellings.
+            }
+            s.plugin_state.linked_files.clear();
+            let reused = s.execute(insert, &json!({"path": path, "reuse": true})).unwrap();
+            assert_eq!(reused["component"], comp, "{reused}");
+            assert_eq!(s.plugin_state.linked_files.len(), 1);
+            s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        }
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let refused = s.execute("component.update_links", &json!({"component": sibling})).unwrap_err().to_string();
+        assert!(refused.contains("outside the design's folder"), "{refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A design that came from elsewhere may name any file: an importer's link outside the design's
     /// folder is not read, not even hashed, and no plugin runs, until its folder is allowed.
     #[test]
