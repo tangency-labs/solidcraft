@@ -1905,6 +1905,7 @@ impl Model {
                 unkept_error: false,
                 state: state.clone(),
                 unchecked: None,
+                unretried: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2149,6 +2150,7 @@ impl Model {
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
+                unretried: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones

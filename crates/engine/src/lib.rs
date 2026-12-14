@@ -221,14 +221,18 @@ impl EngineError {
         }
     }
     /// The error a failed feature's result reports: internal when the kernel caught a panic,
-    /// with the kernel call's code when the result has one.
+    /// with the kernel call's code when the result has one and whether a fast preview skipped
+    /// its certified retry (#29568).
     pub(crate) fn of_feature(r: &solidcraft_doc::FeatureResult, error: String) -> EngineError {
+        if r.internal {
+            return EngineError::Internal(String::new(), error);
+        }
         match &r.error_code {
-            _ if r.internal => EngineError::Internal(String::new(), error),
             Some(code) => {
                 failure_codes::note(&error, code);
-                EngineError::Feature(Box::new(FeatureFailure { error, code: code.clone() }))
+                EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
             }
+            None if r.unretried => EngineError::Feature(Box::new(FeatureFailure { error, code: None, unretried: true })),
             None => EngineError::Other(error),
         }
     }
@@ -236,9 +240,13 @@ impl EngineError {
     /// failed feature's ([`EngineError::Feature`]).
     pub fn error_code(&self) -> Option<&solidcraft_kernel::ErrorCode> {
         match self {
-            EngineError::Feature(f) => Some(&f.code),
+            EngineError::Feature(f) => f.code.as_ref(),
             _ => None,
         }
+    }
+    /// Whether this failure came from a live preview's fast pass that was not retried certified (#29568).
+    pub fn is_unretried(&self) -> bool {
+        matches!(self, EngineError::Feature(f) if f.unretried)
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849).
@@ -252,13 +260,15 @@ impl EngineError {
     }
 }
 
-/// A feature that failed with a kernel call's error ([`EngineError::Feature`]).
+/// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureFailure {
     /// The feature's error, as its result words it.
     pub error: String,
-    /// The kernel call's stable code.
-    pub code: solidcraft_kernel::ErrorCode,
+    /// The kernel call's stable code, when the failure came from a kernel call.
+    pub code: Option<solidcraft_kernel::ErrorCode>,
+    /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
+    pub unretried: bool,
 }
 impl From<serde_json::Error> for EngineError {
     fn from(e: serde_json::Error) -> Self {
@@ -7688,7 +7698,9 @@ impl Session {
     ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
-        scratch.model.set_preview(true);
+        if !scratch.model.is_preview_certified() {
+            scratch.model.set_preview(true);
+        }
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
         scratch.model.set_records_unchecked(true);
         scratch
