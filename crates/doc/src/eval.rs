@@ -2700,12 +2700,13 @@ impl KeptResults {
         m.attached.0.last_mut()?.downcast_mut::<T>().map(f)
     }
 
-    /// Forget the results whose error or warning holds `name` ([`Model::rename_feature`]).
-    fn forget_quoting(&self, name: &str) {
+    /// Forget the results a rename of feature `id`, called `name`, leaves wrong
+    /// ([`Model::rename_feature`]).
+    fn forget_renamed(&self, id: u64, name: &str) {
         if let Ok(mut m) = self.0.lock() {
             let mut freed = 0usize;
             m.map.retain(|_, (e, bytes)| {
-                let keep = !e.quotes(name);
+                let keep = !e.quotes(name) && !e.state.labels(id);
                 if !keep {
                     freed = freed.saturating_add(*bytes);
                 }
@@ -3163,6 +3164,20 @@ impl<V: Clone> Store<V> {
                 self.floor = f64::from_bits(bits);
             }
         }
+    }
+}
+
+impl ModelState {
+    /// Whether it holds a sketch or construction entry of feature `id`, which carries its name.
+    fn labels(&self, id: u64) -> bool {
+        self.sketches.iter().any(|k| k.feature == id) || self.construct.iter().any(|c| c.feature == id)
+    }
+}
+
+impl Change {
+    /// Whether it holds the solved sketch of feature `id`, which carries its name.
+    fn labels(&self, id: u64) -> bool {
+        matches!(self, Change::Model(c) if c.sketch.as_ref().is_some_and(|k| k.feature == id))
     }
 }
 
@@ -12160,15 +12175,16 @@ impl Model {
     /// feature failed, or an error, a warning or a sheet metal body's flat pattern quotes its old
     /// name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
-        // A cached result is found by what its feature reads, not by the names its error or
-        // warning quotes: one quoting the old name must not come back, now or after a later
-        // suppress or roll of the history.
+        // A cached result is found by what its feature reads, not by names. One quoting the old
+        // name in its error or warning, or holding a sketch or construction entry under it, must
+        // not come back, now or after a later suppress, edit or roll of the history.
         if let Some(old) = self.results.iter().find(|r| r.id == id).map(|r| r.name.clone()) {
             if let Ok(mut cache) = self.cache.lock() {
-                cache.states.retain(|e| !e.quotes(&old));
+                cache.states.retain(|e| !e.quotes(&old) && !e.state.labels(id));
+                cache.changes.retain(|e| !e.quotes(&old) && !e.state.labels(id));
             }
             if let Some(kept) = &self.kept.0 {
-                kept.forget_quoting(&old);
+                kept.forget_renamed(id, &old);
             }
         }
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {

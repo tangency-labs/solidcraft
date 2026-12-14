@@ -5633,3 +5633,31 @@ fn timeline_rename_renames_the_feature_in_the_errors_that_name_it() {
     suppress(&mut s, true);
     check(&s, "Nub");
 }
+
+/// An open sketch renamed while its extrude is suppressed keeps the new name in the states cached
+/// for the features after it, so an error built from them names it.
+#[test]
+fn timeline_rename_renames_the_sketch_in_the_cached_states_after_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Boss"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 0, 0], "name": "Block"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Boss", "distance": 5, "operation": "new_body", "name": "Pad"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Boss"}));
+    run(&mut s, "sketch.delete", json!({"entities": [drawn["curves"][0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "30"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "20"}}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad", "suppressed": false}));
+
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let live = errors(&s);
+    assert!(live.first().is_some_and(|e| e.contains("Nub has no closed profiles")), "{live:?}");
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert_eq!(live, errors(&fresh));
+}
