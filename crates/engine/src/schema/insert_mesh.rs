@@ -370,6 +370,95 @@ impl JsonSchema for MeshUnits {
     }
 }
 
+/// The keys `file.stl_to_step` reads. See [`StlToStepParams`], which checks them in the
+/// handler's order.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = stl_to_step_shapes)]
+pub struct StlToStepKeys {
+    /// The STL file to convert: a `.stl` path (any case), not blank and fewer than 4096 UTF-8 bytes.
+    pub input: String,
+    /// The STEP file to write: a `.step` or `.stp` path (any case), not blank and fewer than
+    /// 4096 UTF-8 bytes.
+    pub output: String,
+    /// The unit the STL's coordinates are in: `mm`, `cm`, `m`, `in` or `ft`, in any case.
+    /// Default: mm.
+    #[serde(default, deserialize_with = "units_key", skip_serializing_if = "Option::is_none")]
+    pub units: Option<MeshUnits>,
+    /// How far the converted faces may lie from the mesh, as a length expression in text, not
+    /// blank (`"0.05 mm"`). Default: 0.05 mm.
+    #[serde(default)]
+    pub tolerance: Option<String>,
+}
+
+/// The paths and the tolerance are not blank, and a path is fewer than 4096 bytes (`maxLength`
+/// counts characters, so 4095 is as close as the schema gets).
+fn stl_to_step_shapes(schema: &mut Schema) {
+    let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else { return };
+    for (key, longest) in [("input", Some(4095)), ("output", Some(4095)), ("tolerance", None)] {
+        let Some(shape) = props.get_mut(key).and_then(Value::as_object_mut) else { continue };
+        shape.insert("pattern".into(), not_blank_pattern().into());
+        if let Some(longest) = longest {
+            shape.insert("maxLength".into(), longest.into());
+        }
+    }
+}
+
+/// Convert an STL file to a STEP file in a temporary design, leaving the open design unchanged.
+#[derive(Debug)]
+pub struct StlToStepParams(pub StlToStepKeys);
+
+/// What the handler says first of these keys, in the order it looks at them.
+fn stl_to_step_refusal(keys: &serde_json::Map<String, Value>) -> Option<String> {
+    let path = |key: &str| keys.get(key).and_then(Value::as_str).filter(|p| crate::cmd::usable_path(p));
+    let Some(input) = path("input") else { return Some("`input` is required".into()) };
+    let Some(output) = path("output") else { return Some("`output` is required".into()) };
+    let extension = |p: &str| std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if extension(input) != "stl" {
+        return Some("`input` must be an STL (.stl) file".into());
+    }
+    if !["step", "stp"].contains(&extension(output).as_str()) {
+        return Some("`output` must use the .step or .stp extension".into());
+    }
+    match keys.get("tolerance") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => None,
+        Some(other) => Some(format!("`tolerance` must be a length expression, not {other}")),
+    }
+}
+
+impl<'de> Deserialize<'de> for StlToStepParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if let Some(message) = value.as_object().and_then(stl_to_step_refusal) {
+            return Err(D::Error::custom(whole(message)));
+        }
+        serde_path_to_error::deserialize(&value).map(StlToStepParams).map_err(|e| D::Error::custom(located(&e)))
+    }
+}
+
+impl JsonSchema for StlToStepParams {
+    fn schema_name() -> Cow<'static, str> {
+        "StlToStepParams".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = StlToStepKeys::json_schema(generator);
+        schema.insert("description".into(), "Convert an STL file to a STEP file in a temporary design, leaving the open design unchanged.".into());
+        schema
+    }
+}
+
+/// What `file.stl_to_step` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StlToStepResult {
+    /// The STEP file written, with its size and the export's warnings.
+    #[serde(flatten)]
+    pub export: super::file::ExportResult,
+    /// The STL file read, as given.
+    pub input: String,
+    /// The mesh bodies converted, by name.
+    pub converted_bodies: Vec<String>,
+}
+
 /// What `file.insert_mesh` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MeshInserted {
@@ -415,7 +504,3 @@ pub struct MeshInserted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "insert_mesh_tests.rs"]
-mod tests;

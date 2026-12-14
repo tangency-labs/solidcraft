@@ -16,7 +16,7 @@ fn id(v: &Value, key: &str) -> u64 {
 /// A 100 x 80 x 20 plate on an A3 sheet: its front view at (140, 180), 1:2, a right view beside
 /// it, and a dimension of the front view's top edge. The session, the two views and the dimension.
 fn plate() -> (Session, u64, u64, u64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"}));
     run(&mut s, "drawing.create", json!({}));
     let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]}));

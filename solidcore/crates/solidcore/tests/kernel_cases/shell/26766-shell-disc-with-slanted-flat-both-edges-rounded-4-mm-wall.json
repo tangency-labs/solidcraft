@@ -1,0 +1,86 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b59": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b59"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b61"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b61"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b62"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b62"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b63"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 3
+            }
+          ]
+        },
+        "thickness": -4.0
+      }
+    }
+  ],
+  "case": "26766-shell-disc-with-slanted-flat-both-edges-rounded-4-mm-wall",
+  "expected": {
+    "body_count": 1,
+    "edges": 30,
+    "faces": 13,
+    "method": "K1(R, top, d, rho): the points with x^2 + y^2 <= R^2, 0 <= z <= top, 2y + z <= 100 - d sqrt 5, the corner between the top and the flat rounded with radius rho about the axis (y, z) = ((75 - 25 sqrt 5)/2, 25). Its volume is the integral over y of the chord 2 sqrt(R^2 - y^2) times the profile's height. A round of radius r removes from it, on each side, the points p = s(t) + a nP + b nC(t), a, b >= 0, that lie outside the ball of radius r about s(t), where s(t) = (Rs cos t, Rs sin t, hs - 2 Rs sin t), Rs = 95, hs = 100 - 5 sqrt 5 is the curve at 5 inside both the flat and the cylinder of the body, nP = (0, 2, 1)/sqrt 5 and nC(t) = (cos t, sin t, 0): integrated in (t, a, b) with the Jacobian |(s' + b nC') . (nP x nC)|. Body = K1(100, 50, 0, 25) less its two R5 rounds = 1142525.201 - 2 x 106.663 = 1142311.875. The wall is every face but the open bottom moved in by w = 4: cavity = K1(96, 46, 4, 21) = 953940.399 less its two rounds of radius 1 on the same curves, 2 x 3.795: 953932.809. Volume = body - cavity = 188379.07. Midpoint quadrature, 3000 x 240 x 240 cells for each round; doubling the cells moves the volume by less than 0.01. The same calculation gives 143257.20 for the 3 mm wall, which builds and measures 143257.20, and 188481.94 for the 4 mm wall of the disc with one edge rounded, which measures 188481.9. Counts: the disc has 7 faces, 15 edges and 10 vertices; the wall keeps the 6 faces that are not open and adds their 6 offsets and the rim (13), and every edge and vertex has one image (30 and 20)",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#26766"
+    ],
+    "tolerance": {
+      "abs_mm": 0.5
+    },
+    "valid_after_reimport": true,
+    "vertices": 20,
+    "volume_mm3": 188379.07,
+    "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and both edges where the flat meets the cylinder rounded R5 without their tangent chain; shelled 4 mm inward with the bottom face removed. Each R5 round ends on the R25 round at a vertex (+-90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane, and the cavity's edge between the offsets of the two rounds ends at that vertex's image (+-90.951, 28.332, 34.391), where three branches of the two offsets' intersection meet. On the -x side the trace of that edge took two steps at the junction: to a singular point 4e-7 short of the end of the branch found before it, then to one 4e-6 past it. No span from the first of the two ends at the found end, which is less than the tolerance (2.5e-6) ahead of it, so both stayed, and the edge ended with a span of 1.5e-5 onto an estimate of the junction 1e-6 beside the trace's line: an S-bend with a radius of curvature of 3.7e-5, refused as a cusp (\"Bad CurveCusp\", 3.69e-5 against 9.96e-5 on the 3D curve, 3.90e-5 on a UV trim). The 0.5, 1, 1.5, 2, 2.5 and 3 mm walls of the same disc build"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "26766-shell-disc-with-slanted-flat-both-edges-rounded-4-mm-wall.bodies.json.gz",
+  "result": [
+    {
+      "made": "b63"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#26766"
+  ],
+  "ungraded": [],
+  "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and both edges where the flat meets the cylinder rounded R5 without their tangent chain; shelled 4 mm inward with the bottom face removed. Each R5 round ends on the R25 round at a vertex (+-90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane, and the cavity's edge between the offsets of the two rounds ends at that vertex's image (+-90.951, 28.332, 34.391), where three branches of the two offsets' intersection meet. On the -x side the trace of that edge took two steps at the junction: to a singular point 4e-7 short of the end of the branch found before it, then to one 4e-6 past it. No span from the first of the two ends at the found end, which is less than the tolerance (2.5e-6) ahead of it, so both stayed, and the edge ended with a span of 1.5e-5 onto an estimate of the junction 1e-6 beside the trace's line: an S-bend with a radius of curvature of 3.7e-5, refused as a cusp (\"Bad CurveCusp\", 3.69e-5 against 9.96e-5 on the 3D curve, 3.90e-5 on a UV trim). The 0.5, 1, 1.5, 2, 2.5 and 3 mm walls of the same disc build",
+  "why_not": []
+}

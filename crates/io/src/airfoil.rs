@@ -244,12 +244,13 @@ fn number(token: &str, line: usize) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// NACA 00xx thickness (the public four-digit formula, trailing edge open), `n` points per
     /// side on a cosine spacing, written in Selig order.
     fn naca_00(thickness: f64, n: usize) -> Vec<Vec2> {
         let yt = |x: f64| 5.0 * thickness * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1015 * x * x * x * x);
-        let xs: Vec<f64> = (0..=n).map(|i| 0.5 * (1.0 - (std::f64::consts::PI * i as f64 / n as f64).cos())).collect();
+        let xs: Vec<f64> = (0..=n).map(|i| 0.5 * (1.0 - (std::f64::consts::PI * i as f64 / n as f64).det_cos())).collect();
         let mut pts: Vec<Vec2> = xs.iter().rev().map(|&x| Vec2::new(x, yt(x))).collect();
         pts.extend(xs.iter().skip(1).map(|&x| Vec2::new(x, -yt(x))));
         pts

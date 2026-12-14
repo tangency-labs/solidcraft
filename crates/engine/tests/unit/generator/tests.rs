@@ -65,7 +65,7 @@ pub(crate) fn run(s: &mut Session, id: &str, params: Value) -> Value {
 /// The T-nut design: parameters `w`, `h` (by row) and `length` (free, 20 to 100 mm), a plate and
 /// a row of 8 mm3 pegs, one per 20 mm of length.
 fn write_model(path: &Path) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "3.2 mm"}));
     run(&mut s, "parameters.add", json!({"name": "length", "expression": "40 mm"}));

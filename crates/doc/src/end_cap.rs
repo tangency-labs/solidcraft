@@ -1,6 +1,7 @@
 //! End caps (#4003): a plate closing the open end of a frame member, its outline the member
 //! profile's outer outline set in from the edge, built from existing extrude and boolean
 //! operations.
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::expr::{Kind, Value};
@@ -178,7 +179,7 @@ fn samples(s: &Seg2) -> Vec<Vec2> {
 fn pieces_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let (o1, o2) = ((b - a).cross(c - a), (b - a).cross(d - a));
     let (o3, o4) = ((d - c).cross(a - c), (d - c).cross(b - c));
-    let eps = 1e-12 * (1.0 + a.dist(b) + c.dist(d)).powi(2);
+    let eps = 1e-12 * (1.0 + a.dist(b) + c.dist(d)).det_powi(2);
     o1 * o2 < -eps && o3 * o4 < -eps
 }
 

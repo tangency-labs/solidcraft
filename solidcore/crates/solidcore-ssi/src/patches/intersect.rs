@@ -36,7 +36,9 @@ use std::collections::HashMap;
 
 use crate::patches::surface3::Surf;
 
+use crate::patch::ExactPatchSource;
 use crate::patches::algebraic::{Algebraic, Fitter, MAX_DEGREE};
+use crate::patches::bspline_coincide;
 use crate::patches::coincide::{self, Spacing};
 use crate::patches::field::Field;
 use crate::patches::field::{relate, Relation};
@@ -67,6 +69,9 @@ pub struct Options {
     pub max_turn: f64,
     /// Pairs of pieces visited before the search is refused.
     pub budget: usize,
+    /// Whether the patches' B-spline control nets are exact surface definitions (never fitted or
+    /// uncertified procedural approximations), permitting exact algebraic B-spline coincidence.
+    pub exact_nets: bool,
 }
 
 impl Default for Options {
@@ -78,6 +83,7 @@ impl Default for Options {
             max_step: 0.02,
             max_turn: 0.06,
             budget: 2_000_000,
+            exact_nets: true,
         }
     }
 }
@@ -133,6 +139,11 @@ pub struct Curve {
     pub kind: CurveKind,
     /// Its points, in order along nA × nB (along the sweep for a tangent curve).
     pub points: Vec<CurvePoint>,
+    /// `true` ONLY for certified exact B-spline coincidence boundary polylines emitted by
+    /// `patches::bspline_coincide`: downstream adapters (`densify`, `curves::build`) MUST
+    /// preserve all certified nodes without proximity deduplication and return an explicit
+    /// error if any run cannot be represented rather than silently dropping it.
+    pub exact_certified: bool,
 }
 
 /// Counts from one run: `candidates` are the pairs of pieces whose boxes clash,
@@ -184,7 +195,10 @@ impl Ctx {
         if self.visits > self.budget {
             return Err(Error::Tangent {
                 at: None,
-                detail: format!("the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region", self.budget),
+                detail: format!(
+                    "the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region",
+                    self.budget
+                ),
             });
         }
         Ok(())
@@ -222,6 +236,19 @@ pub fn intersect_bodies(
     body_b: &[Patch],
     options: &Options,
 ) -> Result<Intersection, Error> {
+    intersect_bodies_with_exact(body_a, body_b, options, None, None)
+}
+
+/// Internal entry point used by `global_surface_intersect` to supply untouched original
+/// homogeneous B-spline nets (prior to `split_srf` and `c / w` projection) for exact `ExactRat`
+/// coincidence certification.
+pub(crate) fn intersect_bodies_with_exact(
+    body_a: &[Patch],
+    body_b: &[Patch],
+    options: &Options,
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
+) -> Result<Intersection, Error> {
     let none = |body: &[Patch]| vec![None; body.len()];
     let bspline = body_a
         .iter()
@@ -254,7 +281,9 @@ pub fn intersect_bodies(
             .collect()
     };
     let (pre_a, pre_b) = (quadric(body_a, body_b), quadric(body_b, body_a));
-    match intersect_with(body_a, body_b, &short, &pre_a, &pre_b, false) {
+    match intersect_with(
+        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false,
+    ) {
         Err(refused @ Error::Tangent { .. }) => {
             let (mut forms_a, mut forms_b) = (none(body_a), none(body_b));
             let mut fitters: Vec<(bool, usize, Fitter)> = body_a
@@ -315,12 +344,18 @@ pub fn intersect_bodies(
             // local field taken first left eight such cases wrong.
             if forms_a.iter().chain(&forms_b).all(Option::is_none) {
                 if short.budget < options.budget && exhausted(&refused) {
-                    return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true);
+                    return intersect_with(
+                        body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                    );
                 }
-                return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true)
-                    .map_err(|_| refused);
+                return intersect_with(
+                    body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                )
+                .map_err(|_| refused);
             }
-            intersect_with(body_a, body_b, options, &forms_a, &forms_b, true)
+            intersect_with(
+                body_a, body_b, options, &forms_a, &forms_b, exact_a, exact_b, true,
+            )
         }
         other => other,
     }
@@ -340,12 +375,15 @@ const EXHAUSTED: &str = "could not be separated within";
 const LOCAL_REACH: f64 = 1.0 / 16.0;
 
 /// `intersect_bodies` with the patches' proved algebraic forms, where fitted.
+#[allow(clippy::too_many_arguments)]
 fn intersect_with(
     body_a: &[Patch],
     body_b: &[Patch],
     options: &Options,
     forms_a: &[Option<Algebraic>],
     forms_b: &[Option<Algebraic>],
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
     local: bool,
 ) -> Result<Intersection, Error> {
     let fields_a: Vec<Option<Field>> = body_a
@@ -467,10 +505,29 @@ fn intersect_with(
     let mut coincident: Vec<(usize, usize)> = Vec::new();
     let mut shared: Vec<Arc> = Vec::new();
     let mut loops: Vec<Curve> = Vec::new();
+    let mut certified_arc_count: usize = 0;
     let mut points: Vec<CurvePoint> = Vec::new();
     let mut vertices: Vec<V3> = Vec::new();
     for (ia, ((pa, &field_a), set_a)) in body_a.iter().zip(&fields_a).zip(&sets_a).enumerate() {
         for (ib, ((pb, &field_b), set_b)) in body_b.iter().zip(&fields_b).zip(&sets_b).enumerate() {
+            let non_analytic_pair = pa.analytic.is_none() && pb.analytic.is_none();
+            let check_exact = || {
+                let require_exact = exact_a.is_some() || exact_b.is_some();
+                let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
+                let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
+                bspline_coincide::check(
+                    pa,
+                    ia,
+                    set_a,
+                    ex_a,
+                    require_exact,
+                    pb,
+                    ib,
+                    set_b,
+                    ex_b,
+                    &spacing,
+                )
+            };
             if let Some(found) =
                 quadric::pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &closed)?
             {
@@ -485,11 +542,25 @@ fn intersect_with(
                         points.push(q);
                     }
                 }
+            } else if let Some(found) = (options.exact_nets && non_analytic_pair)
+                .then(check_exact)
+                .flatten()
+            {
+                coincident.push((ia, ib));
+                loops.extend(found.curves);
+                certified_arc_count += found.arc_count;
             } else if let Some(arcs) =
                 coincide::boundary(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &spacing)?
             {
                 coincident.push((ia, ib));
                 shared.extend(arcs);
+            } else if let Some(found) = (options.exact_nets && !non_analytic_pair)
+                .then(check_exact)
+                .flatten()
+            {
+                coincident.push((ia, ib));
+                loops.extend(found.curves);
+                certified_arc_count += found.arc_count;
             } else if let Some((arcs, touches, crossings)) =
                 trace2d::trace_pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &field)?
             {
@@ -531,88 +602,90 @@ fn intersect_with(
     // (`trace2d::trace_local`), the field path without an implicit form.
     let mut leaves: Vec<(&Piece, &Piece)> = Vec::new();
     let mut candidates = 0;
-    for a0 in &pieces_a {
-        for b0 in &pieces_b {
-            if coincident.contains(&(a0.patch, b0.patch))
-                || boxes_apart(a0.bounds(), b0.bounds(), ctx.pad)
-            {
+    let coarse_pairs = pieces_a.iter().flat_map(|a0| {
+        pieces_b
+            .iter()
+            .filter(|b0| !coincident.contains(&(a0.patch, b0.patch)))
+            .map(move |b0| (a0, b0))
+    });
+    for (a0, b0) in coarse_pairs {
+        if boxes_apart(a0.bounds(), b0.bounds(), ctx.pad) {
+            continue;
+        }
+        candidates += 1;
+        let mut stack = vec![(a0, b0)];
+        while let Some((a, b)) = stack.pop() {
+            if let Err(Error::Tangent { detail, .. }) = ctx.visit() {
+                let at = a.evaluate(0.5, 0.5).point;
+                return Err(Error::Tangent {
+                    at: Some(at),
+                    detail: format!(
+                        "{detail}; the last pair was {} and {}",
+                        describe(a),
+                        describe(b)
+                    ),
+                });
+            }
+            if pieces_apart(a, b, ctx.pad) {
                 continue;
             }
-            candidates += 1;
-            let mut stack = vec![(a0, b0)];
-            while let Some((a, b)) = stack.pop() {
-                if let Err(Error::Tangent { detail, .. }) = ctx.visit() {
-                    let at = a.evaluate(0.5, 0.5).point;
-                    return Err(Error::Tangent {
-                        at: Some(at),
-                        detail: format!(
-                            "{detail}; the last pair was {} and {}",
-                            describe(a),
-                            describe(b)
-                        ),
-                    });
+            if loop_free(a, b) {
+                leaves.push((a, b));
+                continue;
+            }
+            if analytic_apart(a, b) {
+                continue;
+            }
+            if local
+                && fields_a.get(a.patch).is_some_and(Option::is_none)
+                && fields_b.get(b.patch).is_some_and(Option::is_none)
+                && a.size().max(b.size()) <= LOCAL_REACH * size
+            {
+                let side = of_patch_mut(&mut sides_b, b)?;
+                if side.is_none() {
+                    *side = Some(Side::with_pieces(
+                        of_patch(body_b, b)?,
+                        b.patch,
+                        of_patch(&sets_b, b)?.clone(),
+                    )?);
                 }
-                if pieces_apart(a, b, ctx.pad) {
-                    continue;
-                }
-                if loop_free(a, b) {
-                    leaves.push((a, b));
-                    continue;
-                }
-                if analytic_apart(a, b) {
-                    continue;
-                }
-                if local
-                    && fields_a.get(a.patch).is_some_and(Option::is_none)
-                    && fields_b.get(b.patch).is_some_and(Option::is_none)
-                    && a.size().max(b.size()) <= LOCAL_REACH * size
-                {
-                    let side = of_patch_mut(&mut sides_b, b)?;
-                    if side.is_none() {
-                        *side = Some(Side::with_pieces(
-                            of_patch(body_b, b)?,
-                            b.patch,
-                            of_patch(&sets_b, b)?.clone(),
-                        )?);
-                    }
-                    if let Some(side) = side {
-                        if let Some((arcs, touches, crossings)) =
-                            trace2d::trace_local(a, b, side, &field)
-                        {
-                            local_arcs.extend(arcs);
-                            vertices.extend(crossings);
-                            for q in touches {
-                                if !points
-                                    .iter()
-                                    .any(|other| norm(sub(other.p, q.p)) < ctx.link)
-                                {
-                                    points.push(q);
-                                }
+                if let Some(side) = side {
+                    if let Some((arcs, touches, crossings)) =
+                        trace2d::trace_local(a, b, side, &field)
+                    {
+                        local_arcs.extend(arcs);
+                        vertices.extend(crossings);
+                        for q in touches {
+                            if !points
+                                .iter()
+                                .any(|other| norm(sub(other.p, q.p)) < ctx.link)
+                            {
+                                points.push(q);
                             }
-                            continue;
                         }
+                        continue;
                     }
                 }
-                let split_a = if a.size() >= b.size() {
-                    a.size() >= ctx.resolution
-                } else {
-                    b.size() < ctx.resolution
-                };
-                let piece = if split_a { a } else { b };
-                if piece.size() < ctx.resolution {
-                    let at = a.evaluate(0.5, 0.5).point;
-                    return Err(Error::Tangent {
-                        at: Some(at),
-                        detail: format!(
-                            "the surfaces touch or coincide near ({:.5}, {:.5}, {:.5})",
-                            at[0], at[1], at[2]
-                        ),
-                    });
-                }
-                let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
-                for half in piece.halves(dir) {
-                    stack.push(if split_a { (half, b) } else { (a, half) });
-                }
+            }
+            let split_a = if a.size() >= b.size() {
+                a.size() >= ctx.resolution
+            } else {
+                b.size() < ctx.resolution
+            };
+            let piece = if split_a { a } else { b };
+            if piece.size() < ctx.resolution {
+                let at = a.evaluate(0.5, 0.5).point;
+                return Err(Error::Tangent {
+                    at: Some(at),
+                    detail: format!(
+                        "the surfaces touch or coincide near ({:.5}, {:.5}, {:.5})",
+                        at[0], at[1], at[2]
+                    ),
+                });
+            }
+            let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+            for half in piece.halves(dir) {
+                stack.push(if split_a { (half, b) } else { (a, half) });
             }
         }
     }
@@ -628,7 +701,7 @@ fn intersect_with(
             &mut ctx,
         )?);
     }
-    let arc_count = arcs.len();
+    let arc_count = arcs.len() + certified_arc_count;
     let mut curves = join_arcs(arcs, &vertices, &ctx);
     curves.extend(loops);
     let mut unique_vertices: Vec<V3> = Vec::new();
@@ -686,7 +759,15 @@ fn describe(piece: &Piece) -> String {
     let p = piece.evaluate(0.5, 0.5).point;
     format!(
         "patch {} [{:.6}, {:.6}] x [{:.6}, {:.6}] (size {:.3e}, {cone}, centre ({:.6}, {:.6}, {:.6}))",
-        piece.patch, piece.u0, piece.u1, piece.v0, piece.v1, piece.size(), p[0], p[1], p[2]
+        piece.patch,
+        piece.u0,
+        piece.u1,
+        piece.v0,
+        piece.v1,
+        piece.size(),
+        p[0],
+        p[1],
+        p[2]
     )
 }
 
@@ -1678,6 +1759,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             closed,
             kind,
             points,
+            exact_certified: false,
         });
     }
     // An open chain may have been started in its middle: join chains whose ends meet.
@@ -1845,6 +1927,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
                 closed: false,
                 kind,
                 points: head,
+                exact_certified: false,
             };
         }
         curves.remove(drop);
