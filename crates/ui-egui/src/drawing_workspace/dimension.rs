@@ -12,7 +12,8 @@
 //! edge of the same view while one is picked takes it as the second pick. A first click on a
 //! pitch circle, nearer than the model line there or as near, picks the circle alone, for its
 //! diameter, the PCD ([`centre_at`]). A centre mark or a centre line picked that way, or one
-//! picked second to a model line, measures between them ([`CentreDraft`]).
+//! picked second to a model line, measures between them ([`CentreDraft`]). Where a centre annotation
+//! lies over a model line, Tab takes the line instead, and Tab again the annotation ([`cycle_pick`]).
 //!
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
 //! and never drives it. The preview is `drawing.dimension.add` itself, dry run with the pointer as
@@ -200,9 +201,19 @@ impl CentreDraft {
 const CENTRE_TIE_MM: f64 = 0.05;
 
 /// The centre annotation a click at `point` takes instead of the model line there (`line`, its
-/// stroke): the one under the pointer, when it is no farther than the line, give or take
-/// [`CENTRE_TIE_MM`].
+/// stroke): the one under the pointer ([`nearest_centre`]), unless Tab asked for the line there
+/// ([`cycle_pick`]).
 fn centre_at(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, line: Option<&[Seg2]>) -> Option<CentreHit> {
+    let hover = app.drawing_workspace.centre_hover.as_ref();
+    if hover.is_some_and(|h| h.line_first && h.sheet == sheet && h.at.dist(point) <= band) {
+        return None;
+    }
+    nearest_centre(app, sheet, point, band, line)
+}
+
+/// The centre annotation under the pointer at `point`, when it is no farther than the model line
+/// there (`line`, its stroke), give or take [`CENTRE_TIE_MM`].
+fn nearest_centre(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, line: Option<&[Seg2]>) -> Option<CentreHit> {
     let hit = solidcraft_engine::drawing_scene::centre_at(&mut app.session, sheet, point, band).ok().flatten()?;
     let off = |seg: &Seg2| seg.point_at(seg.closest_param(point)).dist(point);
     let to_line = line.map_or(f64::INFINITY, |stroke| stroke.iter().map(off).fold(f64::INFINITY, f64::min));
@@ -220,10 +231,13 @@ pub(super) struct CentreHover {
     drawn: u64,
     at: Vec2,
     hit: CentreHit,
+    /// Tab asked for the model line under it instead ([`cycle_pick`]), until the pointer moves on.
+    line_first: bool,
 }
 
 /// The centre annotation a click at `point` would pick ([`centre_at`]), looked up once for each
-/// place the pointer rests. A miss isn't kept, as [`hovered`] keeps none.
+/// place the pointer rests. A miss isn't kept, as [`hovered`] keeps none; one Tab set aside is kept,
+/// for the next Tab to take back, and shades nothing.
 fn hovered_centre(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, line: Option<&[Seg2]>) -> Option<CentreHit> {
     let revision = app.session.revision;
     let drawn = solidcraft_engine::drawing_scene::drawn_serial(&app.session);
@@ -232,10 +246,25 @@ fn hovered_centre(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, ban
         .centre_hover
         .take()
         .filter(|h| h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
-    let hover = kept.or_else(|| centre_at(app, sheet, point, band, line).map(|hit| CentreHover { sheet, revision, drawn, at: point, hit }))?;
-    let hit = hover.hit.clone();
+    let fresh = |app: &mut SolveApp| nearest_centre(app, sheet, point, band, line);
+    let hover = kept.or_else(|| fresh(app).map(|hit| CentreHover { sheet, revision, drawn, at: point, hit, line_first: false }))?;
+    let hit = (!hover.line_first).then(|| hover.hit.clone());
     app.drawing_workspace.centre_hover = Some(hover);
-    Some(hit)
+    hit
+}
+
+/// Tab (#32487): where the pointer rests on a centre annotation that lies over a model line, a click
+/// takes the line instead; Tab again takes the annotation back. Moving the pointer on forgets the
+/// choice. Whether the tool took the key: only while the Dimension tool shades such a pair, so
+/// otherwise Tab is left to the rest of the app.
+pub(crate) fn cycle_pick(app: &mut SolveApp) -> bool {
+    let line_under = app.drawing_workspace.edge_hover.as_ref().is_some_and(super::edge_pick::Hover::has_line);
+    let Some(hover) = app.drawing_workspace.centre_hover.as_mut() else { return false };
+    if !(line_under || hover.line_first) {
+        return false;
+    }
+    hover.line_first = !hover.line_first;
+    true
 }
 
 /// The second end a click at `point` takes for `draft`, on its view: a centre annotation, nearer
