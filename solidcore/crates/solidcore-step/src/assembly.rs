@@ -1128,13 +1128,15 @@ impl<'t> Assembly<'t> {
                 // pcurve allowance) raises neither, whatever its value; one that would take the
                 // tolerance past the most an edge is given is not one the edge can cover. A pair
                 // the kernel does not take (an error other than a cancel is its refusal of the
-                // records) is measured as one it does not enclose.
+                // records) is measured as one it does not enclose. The cutoff is checked again on
+                // the bound: a line's adds its segment's slack after the kernel's cutoff, so it
+                // may come back just past it, and is measured then, as a gap past it is.
                 let held = tolerance.min(edge.pcurve_tolerance);
                 let asked = proving
                     .as_ref()
                     .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR]));
                 let proved = match asked {
-                    Some(Ok(Some(bound))) if bound.is_finite() => Some(bound),
+                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= MAX_TOLERANCE => Some(bound),
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                     _ => None,
                 };
