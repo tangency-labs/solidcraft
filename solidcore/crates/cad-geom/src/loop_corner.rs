@@ -65,7 +65,8 @@ pub fn moved_corner(
         }
         (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
             let l = c0.dist(c1);
-            if !(l > 1e-12) {
+            // (also a NaN distance)
+            if l.is_nan() || l <= 1e-12 {
                 return None;
             }
             let u = (c1 - c0) * (1.0 / l);
