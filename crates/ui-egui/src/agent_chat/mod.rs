@@ -6547,6 +6547,8 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
         let mut release_idle = false;
         if let Some(tab) = bg_target {
             if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
+                // A turn that ends on another tab leaves the queue paused, as when Dedicated is
+                // shown (`after_turn`): parking it behind Main must not send the follow-up there.
                 release_idle |= poll_background_events(
                     dedicated,
                     &mut slot.session,
@@ -6557,7 +6559,7 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     viewport_dark,
                     show_grid,
                     Some(tab),
-                    true,
+                    false,
                 );
                 pump_tools_for(
                     dedicated,
@@ -6656,6 +6658,8 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let Some(slot) = docs.slot_mut(slot_idx) else { continue };
             let fg_held = (!is_dedicated).then_some(control_held);
             take_loaded_on(&mut slot.agent_chat, ctx);
+            // A Dedicated turn that ends away from its owner tab leaves its queue paused, as
+            // `after_turn` does when it is shown; the same below.
             let _ = poll_background_events(
                 &mut slot.agent_chat,
                 session,
@@ -6666,7 +6670,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 viewport_dark,
                 show_grid,
                 Some(active_tab),
-                true,
+                !is_dedicated,
             );
             drain_shared_caches(&mut slot.agent_chat, agent_chat);
             pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, fg_held, None, is_dedicated, lock_ctx.as_ref());
@@ -6694,7 +6698,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 viewport_dark,
                 show_grid,
                 Some(working_tab),
-                true,
+                !is_dedicated,
             );
             drain_shared_caches(&mut owner_slot.agent_chat, agent_chat);
             pump_tools_for(

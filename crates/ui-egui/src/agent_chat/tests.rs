@@ -12427,6 +12427,45 @@ fn parked_main_startup_prompt_stays_bound_to_its_tab() {
     assert_eq!(app.agent_chat.target_tab(), Some(tab_a), "a tab switch keeps Main's turn on tab A");
 }
 
+/// A Dedicated turn that ends on a linked tab leaves the follow-up queued behind it paused, as it
+/// does while Dedicated is shown, whether Dedicated is parked behind Main or behind another tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_follow_up_stays_paused_when_its_turn_ends_on_a_linked_tab_out_of_view() {
+    for behind_another_tab in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "OwnerAsm".into();
+        let owner_tab = app.docs.active_tab();
+        crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+        let child_tab = app.docs.slot(1).unwrap().tab;
+        crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        send(&mut app, &ctx, "work on the child".into());
+        set_dedicated_working_tab(&mut app, owner_tab, child_tab);
+        send(&mut app, &ctx, "follow-up".into());
+        assert_eq!(app.agent_chat.pending.len(), 1, "the follow-up waits for the turn");
+
+        if behind_another_tab {
+            crate::documents::switch(&mut app, 2);
+        } else {
+            switch_chat_view(&mut app, false);
+        }
+        ended(&ded_script, "");
+        poll(&mut app, &ctx);
+
+        let dedicated = dedicated_chat_for_owner(&app, owner_tab).expect("Dedicated stays open");
+        assert!(!dedicated.has_active_turn(), "behind another tab: {behind_another_tab}");
+        assert_eq!(dedicated.pending.len(), 1, "the follow-up stays queued (behind another tab: {behind_another_tab})");
+        assert!(dedicated.stopped, "the queue is paused (behind another tab: {behind_another_tab})");
+        assert_eq!(ded_script.prompts().len(), 1, "the follow-up is not sent on the child (behind another tab: {behind_another_tab})");
+    }
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]
