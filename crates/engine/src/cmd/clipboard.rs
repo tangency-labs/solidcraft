@@ -113,6 +113,21 @@ impl AnchorPaste<'_> {
     }
 }
 
+/// The body names features after the rolled-back marker give their bodies. A copy pasted at the
+/// marker goes in before them: named after one of those bodies, it takes that body's place and the
+/// later features that name it, and the body is renamed.
+pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
+    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
+    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
+    for f in later {
+        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
+            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
+        }
+    }
+    names
+}
+
 /// Origin planes become explicit planes so a translation can move them.
 pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
     match p {
@@ -167,6 +182,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
     let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    used.extend(later_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
     // component, as before), else the target's only (or active) placement.
@@ -527,6 +543,65 @@ mod tests {
         target.foreign_copy = s.foreign_copy.clone();
         let r = run(&mut target, "timeline.paste", json!({"from_design": true}));
         assert_eq!(r["pasted"][0]["name"], "Outline (2)");
+    }
+
+    /// A body copy pasted with the history rolled back skips the names of bodies the features
+    /// after the marker make: named after one of them, it took that body's place and its later
+    /// features, and the body was renamed.
+    #[test]
+    fn a_body_pasted_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let later = run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Cube (2)"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features": ["Box1"]}));
+        run(&mut s, "timeline.paste", json!({}));
+        run(&mut s, "solid.move", json!({"bodies": ["Cube (2)", "Cube (3)"], "translate": [0, 0, 50]}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        let body =
+            |name: &str| state.body(name).unwrap_or_else(|| panic!("no body {name}: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()));
+        assert_eq!(body("Cube (2)").feature, later, "the body the later box makes keeps its name");
+        assert!((body("Cube (2)").mesh().bounds().min.z - 50.0).abs() < 1e-9, "and the move that names it");
+        assert!((body("Cube (3)").mesh().bounds().min.z - 50.0).abs() < 1e-9);
+        assert_eq!(body("Cube (4)").feature, pasted);
+        assert!(body("Cube (4)").mesh().bounds().min.z.abs() < 1e-9);
+        drop(state);
+        // Bodies copied and pasted (Ctrl+C, Ctrl+V on bodies) skip them too.
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        assert_eq!(run(&mut s, "component.copy_bodies", json!({"bodies": ["Cube"]}))["bodies"], json!(["Cube (5)"]));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        assert_eq!(state.body("Cube (2)").map(|b| b.feature), Some(later));
+        assert!(state.body("Cube (2)").is_some_and(|b| (b.mesh().bounds().min.z - 50.0).abs() < 1e-9), "the move still moves it");
+        assert!(state.body("Cube (5)").is_some_and(|b| b.mesh().bounds().min.z.abs() < 1e-9));
+        drop(state);
+        // And so do bodies pasted from another design.
+        let mut other = Session::default();
+        run(&mut other, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube (2)"}));
+        s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&other, vec!["Cube (2)".into()], Vec::new()).unwrap()));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        assert_eq!(run(&mut s, "component.paste_from_design", json!({}))["bodies"], json!(["Cube (2)(2)"]));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(s.model.state().body("Cube (2)").map(|b| b.feature), Some(later));
+        // A Frame Member made later that names its line's body `Frame (2)` keeps that name.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Frame"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [700, 500]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let member =
+            run(&mut s, "frame.member", json!({"sketch": "Rails", "profile": tube, "names": {"l1": "Frame (2)"}}))["feature"].as_u64().unwrap();
+        assert_eq!(s.model.state().body("Frame (2)").map(|b| b.feature), Some(member));
+        run(&mut s, "timeline.copy", json!({"features": ["Box1"]}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        run(&mut s, "timeline.paste", json!({}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        assert_eq!(state.body("Frame (2)").map(|b| b.feature), Some(member), "{:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert!(state.body("Frame (3)").is_some_and(|b| b.mesh().bounds().max.x < 11.0));
     }
 
     /// A pasted feature keeps its own settings, as Paste New and a paste from another design
