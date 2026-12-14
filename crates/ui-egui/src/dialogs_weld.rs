@@ -558,8 +558,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
             json!([start, p.extent_length])
         }),
-        // the row's lengths set on their own (6d), with the row they belong to
-        "sections":(p.spans && p.extent_built() && !p.sections.is_empty()).then_some(&p.sections),
+        // the row's lengths set on their own (6d), with the row they belong to; the tacks or
+        // spots left out (pg2-4)
+        "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then_some(&p.sections),
         "both_sides":both_sides,
         // staggered: a fillet's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,

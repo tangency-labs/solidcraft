@@ -548,10 +548,15 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
         dialog.panel.pick_type(kind);
         let p = params(&dialog).unwrap();
         assert_eq!(p.get("extent").cloned(), sent.then(|| json!(["0", "25"])), "{kind:?}");
+        // pg2-4: a tack or spot left out is saved with its weld
+        if matches!(kind, WeldType::Spot | WeldType::Tack) {
+            dialog.panel.section_mut(false, 2).skip = true;
+            assert_eq!(params(&dialog).unwrap()["sections"][0]["number"], json!(2), "{kind:?}");
+        }
     }
     dialog.panel.pick_type(WeldType::Fillet);
     dialog.panel.closed_run = true;
-    assert!(params(&dialog).unwrap().get("extent").is_none(), "a fillet round its joint has no ends");
+    assert_eq!(params(&dialog).unwrap().get("extent").cloned(), Some(json!(["0", "25"])), "a fillet round its joint takes From/To too (#24180 W10)");
 
     let mut app = app();
     let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
@@ -581,7 +586,7 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
 fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
     use solidcraft_engine::doc::weld_fillet::PlacedSection;
     let at = |x: f64| [x, 0.0, 0.0];
-    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false };
+    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false, along: [a, b] };
     let row = vec![placed(1, 0.0, 10.0), placed(2, 40.0, 50.0), placed(3, 80.0, 90.0)];
     let mut dialog = WeldDialog::default();
     let preview = solidcraft_engine::weld_beads::WeldPreview { sections: vec![([at(0.0), at(100.0)], row)], ..Default::default() };

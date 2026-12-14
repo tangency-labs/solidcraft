@@ -2624,6 +2624,9 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
 
 /// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
 const SECTION_REACH: f32 = 8.0;
+/// How near (px) a run of the row a click still counts as on the weld: its arrows and the
+/// checkboxes above its lengths.
+const RUN_REACH: f32 = 28.0;
 
 /// A length of the Weld panel's intermittent row on screen (6d): (other side, number), its ends,
 /// its own start and length where set, and whether it is left out.
@@ -2635,10 +2638,18 @@ fn weld_section_lines(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec
         .iter()
         .flat_map(|(_, row)| row.iter())
         .filter_map(|s| {
+            let edit = p.sections.iter().find(|e| e.number == s.number && e.other_side == s.other_side);
+            let skip = edit.map_or(s.skip, |e| e.skip);
+            let point = |q: [f64; 3]| proj.to_screen(Vec3::new(q[0], q[1], q[2]));
+            // where the preview laid it (over corners too, #24180 W10); moved by its own start or
+            // length along the run (shortcut: a straight run; upgrade when a row over corners
+            // shows its edits)
+            if edit.is_none_or(|e| e.start.is_none() && e.length.is_none()) {
+                return Some(((s.other_side, s.number), point(s.ends[0])?, point(s.ends[1])?, skip));
+            }
             let span = p.section_span(s.other_side, s.number)?;
             let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
             let n = (b - a).normalized()?;
-            let skip = p.sections.iter().find(|e| e.number == s.number && e.other_side == s.other_side).map_or(s.skip, |e| e.skip);
             Some(((s.other_side, s.number), proj.to_screen(a + n * span.start)?, proj.to_screen(a + n * (span.start + span.length))?, skip))
         })
         .collect()
@@ -2707,17 +2718,38 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             egui::Id::unique("sc_weld_section"),
             egui::Sense::click(),
         );
-        if r.clicked() {
+        // a tack or a spot has no start or length of its own to drag (pg2-4)
+        let instances = p.instances_built();
+        if r.clicked() && !instances {
             p.section_picked = Some(key);
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if let Some(span) = p.section_span(key.0, key.1) {
-            let text = format!("Section {} of {} · {}", key.1, span.of, format_len(doc, span.length));
+            let text = match p.weld_type {
+                crate::weld_panel::WeldType::Tack => format!("Tack {} of {}", key.1, span.of),
+                crate::weld_panel::WeldType::Spot => format!("Spot {} of {}", key.1, span.of),
+                _ => format!("Section {} of {} · {}", key.1, span.of, format_len(doc, span.length)),
+            };
             let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
             let rect = egui::Rect::from_min_size(h + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
             painter.rect_filled(rect, 4.0, t.panel);
             painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
         }
+    }
+    // a click in the view off the weld (on no other length, nor along its runs, where the
+    // arrows and checkboxes stand): back to the whole row.
+    // shortcut: "off" is by screen distance to the runs, not by what the click hits; upgrade
+    // if a drag arrow's value box ever stands farther out
+    let clicked = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(c) = clicked.filter(|c| ui.ctx().layer_id_at(*c) == Some(ui.layer_id()) && ui.clip_rect().contains(*c))
+        && (p.section_picked.is_some() || p.skipping)
+        && under.is_none()
+        && !p.section_runs.iter().any(|(run, _)| {
+            let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
+            a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
+        })
+    {
+        (p.section_picked, p.skipping) = (None, false);
     }
     if p.skipping {
         for &(key, a, b, skip) in &lines {

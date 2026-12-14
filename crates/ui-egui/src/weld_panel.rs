@@ -443,14 +443,19 @@ impl WeldPanelState {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
 
-    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint has no ends to
-    /// measure from.
+    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint too, laid
+    /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
         match self.weld_type {
-            WeldType::Fillet => !self.closed_run,
-            WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
+            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
             _ => false,
         }
+    }
+
+    /// The weld types whose tacks or spots are numbered for Instances to skip, with no row of
+    /// lengths (pg2-4).
+    pub fn instances_built(&self) -> bool {
+        matches!(self.weld_type, WeldType::Tack | WeldType::Spot)
     }
 
     /// The length `number` of a side's row as set on its own (6d), added with nothing set when it
@@ -470,13 +475,12 @@ impl WeldPanelState {
     /// where set: see [`SectionSpan`].
     pub fn section_span(&self, other_side: bool, number: u32) -> Option<SectionSpan> {
         let (run, row) = self.section_runs.iter().find(|(_, row)| row.first().is_some_and(|s| s.other_side == other_side))?;
-        let along = |q: [f64; 3]| (0..3).map(|k| (q[k] - run[0][k]).powi(2)).sum::<f64>().sqrt();
         let mut spans: Vec<(u32, [f64; 2])> = row
             .iter()
             .map(|s| {
                 let edit = self.sections.iter().find(|e| e.number == s.number && e.other_side == other_side);
-                let start = edit.and_then(|e| e.start).unwrap_or_else(|| along(s.ends[0]));
-                let length = edit.and_then(|e| e.length).unwrap_or_else(|| along(s.ends[1]) - along(s.ends[0]));
+                let start = edit.and_then(|e| e.start).unwrap_or(s.along[0]);
+                let length = edit.and_then(|e| e.length).unwrap_or(s.along[1] - s.along[0]);
                 (s.number, [start, length])
             })
             .collect();
@@ -484,7 +488,9 @@ impl WeldPanelState {
         let k = spans.iter().position(|(n, _)| *n == number)?;
         let [start, length] = spans[k].1;
         let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
-        let high = spans.get(k + 1).map_or_else(|| along(run[1]), |(_, s)| s[0]);
+        // the last one's room ends at the path's end (a row over corners: its whole length)
+        let run_end = || self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).powi(2)).sum::<f64>().sqrt());
+        let high = spans.get(k + 1).map_or_else(run_end, |(_, s)| s[0]);
         Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
     }
 
@@ -613,6 +619,12 @@ impl WeldPanelState {
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
         });
+        // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
+        // over to or from them (pg2-4)
+        if self.instances_built() || matches!(weld_type, WeldType::Tack | WeldType::Spot) {
+            self.sections.clear();
+            self.skipping = false;
+        }
         self.weld_type = weld_type;
         self.focus_dimension = None;
         self.process_search.clear();

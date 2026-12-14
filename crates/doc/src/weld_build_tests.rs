@@ -214,6 +214,49 @@ fn a_flare_v_groove_weld_builds_from_its_record() {
     assert!(matches!(shown(&notices).as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
 }
 
+/// #24180 W11: a flare-V or a flare-bevel welded on both sides is the double flare, the channel
+/// across the bars filled too: the one side's section mirrored, so twice its bead, one each side.
+#[test]
+fn a_flare_groove_welded_on_both_sides_fills_both_channels() {
+    let both = |s: &mut WeldSettings, groove: &str| {
+        s.groove = groove.into();
+        s.face = "flat".into();
+        s.both_sides = true;
+    };
+    let rod = |x: f64| solidcraft_kernel::cylinder([x, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+    let total = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    // the beads' lowest and highest along x (`z` false) or z
+    let reach = |bodies: &[Body], z: bool| {
+        let bounds: Vec<_> = bodies.iter().map(|b| b.exact_bounds().unwrap()).collect();
+        let lo = bounds.iter().map(|e| if z { e.min.z } else { e.min.x }).fold(f64::INFINITY, f64::min);
+        (lo, bounds.iter().map(|e| if z { e.max.z } else { e.max.x }).fold(f64::NEG_INFINITY, f64::max))
+    };
+    // flare-V: two bars 1 mm apart picked from above, the channel below as well (z 8 to 18)
+    let (a, b) = (rod(-5.5), rod(5.5));
+    let hit = |r: &Body, x: f64| r.face_hits_by_ray([x, 0.0, 40.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let (ha, hb) = (hit(&a, -5.5), hit(&b, 5.5));
+    let groove = vec![face("a", ha.face, ha.point), face("b", hb.face, hb.point)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| both(s, "flare_v"));
+    let v = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(shown(&v.notices).is_empty(), "{:?}", v.notices);
+    let one = (55.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
+    assert!((total(&v.bodies) - 2.0 * one).abs() <= 1e-6 * one, "flare-V {} against {}", total(&v.bodies), 2.0 * one);
+    let (lo, hi) = reach(&v.bodies, true);
+    assert!((lo - 8.0).abs() < 1e-6 && (hi - 18.0).abs() < 1e-6, "flare-V both channels: z {lo} to {hi}");
+    // flare-bevel: a bar on a plate picked on its +x side, the -x side as well (x -5 to 5)
+    let (bar, plate) = (rod(0.0), block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0]));
+    let side = bar.face_hits_by_ray([30.0, 0.0, 13.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let groove = vec![face("plate", face_at(&plate, UP, top), top), face("rod", side.face, side.point)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| both(s, "flare_bevel"));
+    let fb = build_weld(&s, &[("rod", &bar), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(shown(&fb.notices).is_empty(), "{:?}", fb.notices);
+    let one = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    assert!((total(&fb.bodies) - 2.0 * one).abs() <= 1e-6 * one, "flare-bevel {} against {}", total(&fb.bodies), 2.0 * one);
+    let (lo, hi) = reach(&fb.bodies, false);
+    assert!((lo + 5.0).abs() < 1e-6 && (hi - 5.0).abs() < 1e-6, "flare-bevel both sides: x {lo} to {hi}");
+}
+
 /// T348: the fillet round an M10 stud standing on a plate, throat 3, builds from its record with
 /// the parts laid out at (650, -550) as it does at the origin: flat, the volume Pappus gives;
 /// convex (the Weld panel's default), the bead at the origin moved. Away from the origin it was
@@ -641,7 +684,27 @@ fn on_sheets(weld_type: &str, process: Option<&str>, size: &[(&str, f64)], kind:
 #[test]
 fn a_resistance_spot_weld_builds_from_its_record() {
     let build = |there| on_sheets("spot", None, &[("d", 5.0)], "point", &[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], there);
-    same_moved(&build(false), &build(true), "spot");
+    let both = build(false);
+    same_moved(&both, &build(true), "spot");
+    // pg2-4: spot 1 left out by Instances to skip leaves the second alone, as built on its own
+    let [lower, upper] = sheets(false);
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+    let spot = |points: &[[f64; 3]], skip: &[u32]| {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved("spot", &[("d", 5.0)], vec![("point", picks), ("area", area.clone())], |s| {
+            s.sections = skip.iter().map(|&number| WeldSection { number, skip: true, ..WeldSection::default() }).collect();
+        });
+        build_weld(&s, &[("lower", &lower), ("upper", &upper)])
+    };
+    let left = spot(&[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], &[1]).unwrap().bodies;
+    let alone = spot(&[[-8.0, -6.0, 2.5]], &[]).unwrap().bodies;
+    assert!(!alone.is_empty() && left.len() == alone.len() && left.len() < both.len(), "{} {} {}", left.len(), alone.len(), both.len());
+    for (a, b) in left.iter().zip(&alone) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-6 * vb, "{va} against {vb}");
+    }
+    assert!(spot(&[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], &[1, 2]).is_err(), "every spot left out");
 }
 
 #[test]
@@ -675,8 +738,8 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
             .iter()
             .filter_map(|n| match n {
                 WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
-                // the seam's path turns a corner, told as before
-                WeldNotice::Seam(_) => None,
+                // the seam's path turns a corner, told as before; the spots' places (pg2-4)
+                WeldNotice::Seam(_) | WeldNotice::Sections { .. } => None,
                 n => panic!("{weld_type} {process:?}: {n:?}"),
             })
             .collect();
@@ -705,7 +768,8 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
         });
         let with =
             build_weld(&s, &[("lower", &lower), ("upper", &upper), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{process:?} {look}: {e}"));
-        assert!(with.notices.is_empty(), "{process:?} {look}: {:?}", with.notices);
+        // (the spots' places alone, for the panel's Instances to skip: pg2-4)
+        assert!(with.notices.iter().all(|n| matches!(n, WeldNotice::Sections { .. })), "{process:?} {look}: {:?}", with.notices);
         let without = built(&s, &[("lower", &lower), ("upper", &upper)]);
         assert_eq!(with.bodies.len(), without.len(), "{process:?} {look}");
         for (a, b) in with.bodies.iter().zip(&without) {
@@ -733,8 +797,10 @@ fn a_spot_under_a_tilted_sheet_touching_it_is_exact_and_tells_the_tilt() {
             s.spot_look = "marks_pin".into()
         });
     let got = build_weld(&s, &[("lower", &lower), ("upper", &tilted)]).unwrap();
-    assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
-    for n in &got.notices {
+    // (less the spot's place, for the panel's Instances to skip: pg2-4)
+    let fit: Vec<&WeldNotice> = got.notices.iter().filter(|n| !matches!(n, WeldNotice::Sections { .. })).collect();
+    assert_eq!(fit.len(), 2, "{:?}", got.notices);
+    for n in fit {
         let WeldNotice::FitUp { part, notice: SpotNotice::Tilted { angle, .. }, .. } = n else {
             panic!("{n:?}");
         };
@@ -868,6 +934,27 @@ fn tacks_build_from_their_record() {
     let here = build(false);
     assert_eq!(here.len(), 3, "three tacks");
     same_moved(&here, &build(true), "tack");
+    // pg2-4: tack 2 left out by Instances to skip is not built; the three are told, the second
+    // skipped, the middle one's centre on the joint at x = 0; all three left out is refused
+    let [plate, stem] = [block([-50.0, -30.0, -8.0], [50.0, 30.0, 0.0]), block([-50.0, -4.0, 0.0], [50.0, 4.0, 40.0])];
+    let (p, q) = ([0.0, -20.0, 0.0], [0.0, -4.0, 20.0]);
+    let line = vec![face("plate", face_at(&plate, UP, p), p), face("stem", face_at(&stem, [0.0, 1.0, 0.0], q), q)];
+    let skip = |numbers: &[u32]| {
+        saved("tack", &[("l", 10.0), ("n", 3.0)], vec![("line", line.clone())], |s| {
+            s.tack_mode = "count".into();
+            s.sections = numbers.iter().map(|&number| WeldSection { number, skip: true, ..WeldSection::default() }).collect();
+        })
+    };
+    let got = build_weld(&skip(&[2]), &[("plate", &plate), ("stem", &stem)]).unwrap();
+    assert_eq!(got.bodies.len(), 2, "tack 2 left out");
+    let told = got.notices.iter().find_map(|n| match n {
+        WeldNotice::Sections { sections, .. } => Some(sections.clone()),
+        _ => None,
+    });
+    let told = told.expect("the tacks' places");
+    assert_eq!(told.iter().map(|s| (s.number, s.skip)).collect::<Vec<_>>(), [(1, false), (2, true), (3, false)]);
+    assert!(told[1].ends.iter().all(|e| e[0].abs() <= 5.0 + 1e-9), "{:?}", told[1].ends);
+    assert!(build_weld(&skip(&[1, 2, 3]), &[("plate", &plate), ("stem", &stem)]).is_err(), "every tack left out");
 }
 
 #[test]
@@ -1338,6 +1425,15 @@ fn an_intermittent_fillet_s_lengths_stop_at_the_joint_s_end() {
         "{:?}",
         built.notices
     );
+    // Weld Bead Geometry p43: a path 99 long, pitch 27, lengths of 14 from 6 lay [6,20] [33,47]
+    // [60,74] [87,99], the last cut to 12, with the notice
+    let row = crate::weld_fillet::Row { count: 4, length: 14.0, pitch: 27.0, offset: 6.0, reach: None, sections: Vec::new() };
+    let mut told = Vec::new();
+    let laid = crate::weld_fillet::row_spans(&row, 99.0, 1, &mut told).unwrap_or_else(|e| panic!("{e}"));
+    let got: Vec<[f64; 2]> = laid.iter().map(|l| l.span.map(|t| t * 99.0)).collect();
+    let want = [[6.0, 20.0], [33.0, 47.0], [60.0, 74.0], [87.0, 99.0]];
+    assert!(got.len() == 4 && got.iter().zip(want).all(|(g, w)| (g[0] - w[0]).abs() < 1e-9 && (g[1] - w[1]).abs() < 1e-9), "{got:?}");
+    assert!(matches!(told.as_slice(), [crate::weld_fillet::FilletNotice::RowPastJoint { built: 4, saved: 4, .. }]), "{told:?}");
 }
 
 /// T345: the first time an intermittent fillet builds from its record it saves where its lengths
@@ -1401,10 +1497,10 @@ fn an_intermittent_fillet_s_lengths_start_at_the_end_its_saved_start_touches() {
     }
 }
 
-/// T345: intermittent lengths on a fillet along two edges (both sides of the web) are refused for
-/// now, naming the fix: weld each edge on its own.
+/// T345, #24180 W10: intermittent lengths on a fillet along two edges that do not meet end to end
+/// (both sides of the web) are refused, naming the fix: weld each run on its own.
 #[test]
-fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
+fn an_intermittent_fillet_along_two_edges_apart_is_refused() {
     let [web, base] = web_on_base(false);
     let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
     let x = [1.0, 0.0, 0.0];
@@ -1414,7 +1510,56 @@ fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
         (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
     });
     let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
-    assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralEdges { edges: 2 }))), "{got:?}");
+    assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowNotOnePath { joints: 2 }))), "{got:?}");
+}
+
+/// #24180 W10: an intermittent fillet all around a web's foot (8 x 20) is laid along the foot's
+/// whole 56 mm outline, over its corners: 2 lengths of 10 at a pitch of 30, each a triangle of
+/// area 8 (legs 4), told to the panel at 0 to 10 and 30 to 40 along the path.
+#[test]
+fn an_intermittent_fillet_all_around_is_laid_over_the_corners() {
+    let web = block([-4.0, -10.0, 8.0], [4.0, 10.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.0)], vec![("line", line)], |s| {
+        (s.face, s.all_around, s.spans) = ("flat".into(), true, Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 30.0 }));
+    });
+    let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let v: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    // the two lengths and no more than a corner each, far under the whole outline's 8 x 56
+    assert!((8.0 * 20.0 * 0.99..8.0 * 20.0 + 8.0 * 30.0).contains(&v), "{v}");
+    assert!(built.notices.iter().any(|n| matches!(n, WeldNotice::PathLength { length } if (length - 56.0).abs() < 1e-6)), "{:?}", built.notices);
+    let along: Vec<[f64; 2]> = built
+        .notices
+        .iter()
+        .flat_map(|n| match n {
+            WeldNotice::Sections { sections, .. } => sections.iter().map(|p| p.along).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let want = [[0.0, 10.0], [30.0, 40.0]];
+    assert!(along.len() == 2 && along.iter().zip(want).all(|(a, w)| (a[0] - w[0]).abs() < 1e-6 && (a[1] - w[1]).abs() < 1e-6), "{along:?}");
+
+    // a closed path has no end to start from (Weld Bead Geometry p60): the first build saves a
+    // start on the foot, built again the record keeps it; a start saved half way along the web's
+    // x = 4 side lays the first length from there
+    let parts = [("web", &web), ("base", &base)];
+    let mut here = WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None };
+    super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
+    assert!(matches!(start.as_slice(), [one] if one.face.is_some_and(|p| (p[2] - 8.0).abs() < 1e-6)), "on the foot: {start:?}");
+    super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(here.settings.picks.get("start"), Some(&start), "built again");
+    let p = [4.0, 0.0, 8.0];
+    let mut mid = s.clone();
+    mid.picks.insert("start".into(), vec![face("web", face_at(&web, [1.0, 0.0, 0.0], p), p)]);
+    let built = build_weld(&mid, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let first = built.notices.iter().find_map(|n| match n {
+        WeldNotice::Sections { sections, .. } => sections.first().map(|f| f.ends[0]),
+        _ => None,
+    });
+    assert!(first.is_some_and(|q| (0..3).all(|i| (q[i] - p[i]).abs() < 1e-6)), "first length from {p:?}: {first:?}");
 }
 
 /// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of
@@ -2048,6 +2193,13 @@ fn a_bevelled_web_on_a_plate_takes_a_groove_bead_in_its_bevel_only() {
     let volume = weld.bodies[0].volume_at(1e-9).unwrap_or(0.0);
     assert!(volume > 1500.0 && volume < 3000.0, "volume {volume}, {bead:?}");
     assert!(bead.min.x > -8.0 && bead.max.x < 3.0 + 1e-6 && bead.min.y > -1e-6, "{bead:?}");
+    // #24180 W10 (pg2-7, a T joint's bevel groove): intermittent, 2 lengths of 10 at a pitch of
+    // 30 along its 60 keep a third of the bead
+    let mut row = s.clone();
+    row.spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 30.0 });
+    let cut = build_weld(&row, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let kept: f64 = cut.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((kept - volume / 3.0).abs() < 1e-6 * volume, "{kept} of {volume}, {:?}", cut.notices);
     // a T joint: its arrow line is not broken (ISO 2553:2019 4.6.3)
     assert_eq!(super::prepared_part_of(&s, &parts), None);
 }

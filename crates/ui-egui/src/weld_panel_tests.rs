@@ -1146,6 +1146,8 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
         has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
         "{closed:?}"
     );
+    // #24180 W10: the ring takes From/To and intermittent lengths
+    assert!(has(&closed, "extent") && has(&closed, "spans"), "{closed:?}");
     // the side set in the symbol editor is kept; the editor says the ring has no other side
     assert_eq!((state.side, state.both_sides), (1, false));
     assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
@@ -1157,6 +1159,15 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));
+    // pg2-4: tacks and spots take Instances to skip alone, no From/To or intermittent rows; a
+    // skip does not carry over from another type
+    state.section_mut(false, 2).skip = true;
+    for kind in [WeldType::Tack, WeldType::Spot] {
+        state.pick_type(kind);
+        let ids = shown(&mut state);
+        assert!(has(&ids, "section_skip") && !has(&ids, "spans") && !has(&ids, "extent"), "{kind:?}: {ids:?}");
+        assert!(state.sections.is_empty(), "{kind:?}");
+    }
 }
 
 /// 6a: the Length section shows the path's length its preview told, with or without From/To, and
@@ -1190,4 +1201,105 @@ fn weld_length_section_shows_the_path_length() {
     assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
     state.extent = true;
     assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
+}
+
+/// 6d: a length picked in the view gets its box in the Length section: ‹ › step to the one after
+/// and before (none past the row's ends), its start and end shapes are its own (the weld's shape
+/// is not saved again), the edited ones are listed, Back to the row and Reset all sections clear,
+/// and Instances to skip turns the view's checkboxes on and lists the skipped numbers.
+#[test]
+fn weld_section_box_steps_edits_lists_and_goes_back_to_the_row() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Content, Control, Element, Field, Numeric};
+    use solidcraft_engine::doc::weld_fillet::PlacedSection;
+
+    /// The ids and texts shown; plays the user on `press`: a click, or `number` or `choice` set.
+    #[derive(Default)]
+    struct Host {
+        shown: Vec<(String, String)>,
+        press: &'static str,
+        number: Option<f64>,
+        choice: Option<usize>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for mut field in fields {
+                let hit = field.id == self.press;
+                let mut text = String::new();
+                match &mut field.element {
+                    Element::Action { clicked, row_label, .. } => {
+                        text = row_label.unwrap_or_default().to_owned();
+                        **clicked = hit;
+                    }
+                    Element::Control(Control::Actions { buttons }) => {
+                        for (target, _, enabled, clicked) in buttons.iter_mut() {
+                            **clicked = *target == self.press && *enabled;
+                        }
+                    }
+                    Element::Control(Control::Pick { text: shown, pick, .. }) => {
+                        text = shown.to_string();
+                        **pick = hit;
+                    }
+                    Element::Content(Content::Heading(title)) => text = title.to_string(),
+                    Element::Numeric(Numeric::Number(_, value, ..)) if hit => **value = self.number.unwrap_or(**value),
+                    Element::Choice { selected, .. } if hit => **selected = self.choice.unwrap_or(**selected),
+                    _ => {}
+                }
+                self.shown.push((field.id.to_string(), text));
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let play = |state: &mut WeldPanelState, press: &'static str, number: Option<f64>, choice: Option<usize>| {
+        let mut host = Host { press, number, choice, ..Default::default() };
+        let _event = show_body(&mut host, state);
+        host.shown
+    };
+    let text = |shown: &[(String, String)], id: &str| shown.iter().find(|(key, _)| key == id).map(|(_, text)| text.clone());
+    let at = |x: f64| [x, 0.0, 0.0];
+    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false, along: [a, b] };
+    let row = vec![placed(1, 0.0, 10.0), placed(2, 40.0, 50.0), placed(3, 80.0, 90.0)];
+    let mut state = WeldPanelState { spans: true, section_runs: vec![([at(0.0), at(100.0)], row)], ..Default::default() };
+
+    // nothing picked: no box, nothing skipped
+    let shown = play(&mut state, "", None, None);
+    assert_eq!(text(&shown, "section_title"), None);
+    assert_eq!(text(&shown, "section_skip").as_deref(), Some("None"));
+    // picked in the view: its box, and ‹ › to its neighbours, none past the last
+    state.section_picked = Some((false, 2));
+    let shown = play(&mut state, "weld:section next", None, None);
+    assert_eq!(text(&shown, "section_title").as_deref(), Some("Section 2 of 3"));
+    assert_eq!(state.section_picked, Some((false, 3)));
+    play(&mut state, "weld:section next", None, None);
+    assert_eq!(state.section_picked, Some((false, 3)), "no length after the last");
+    play(&mut state, "weld:section previous", None, None);
+    assert_eq!(state.section_picked, Some((false, 2)));
+    // its own start and start end; the weld's shape chosen again is the weld's
+    play(&mut state, "section_start", Some(45.0), None);
+    assert_eq!(state.section_span(false, 2).map(|s| s.start), Some(45.0));
+    play(&mut state, "section_ends", None, Some(1));
+    assert_eq!(state.sections[0].ends.as_deref(), Some("tapered"));
+    play(&mut state, "section_last_end", None, Some(2));
+    play(&mut state, "section_ends", None, Some(0));
+    assert_eq!((state.sections[0].ends.as_deref(), state.sections[0].last_end.as_deref()), (None, Some("rounded")));
+    assert_eq!(state.sections.len(), 1, "{:?}", state.sections);
+    // Back to the row; the edited one stays listed
+    let shown = play(&mut state, "section_back", None, None);
+    assert_eq!(state.section_picked, None);
+    assert_eq!(text(&shown, "section_reset").as_deref(), Some("Edited: section 2"));
+    assert_eq!(text(&play(&mut state, "", None, None), "section_title"), None);
+    // Instances to skip: the view's checkboxes on (the view ticks 3), its numbers listed
+    play(&mut state, "section_skip", None, None);
+    assert!(state.skipping);
+    state.section_mut(false, 3).skip = true;
+    assert_eq!(text(&play(&mut state, "", None, None), "section_skip").as_deref(), Some("3"));
+    // Reset all sections: edits and skips gone
+    play(&mut state, "section_reset", None, None);
+    assert!(state.sections.is_empty());
+    // no longer intermittent: back to the whole row
+    (state.section_picked, state.spans) = (Some((false, 1)), false);
+    play(&mut state, "", None, None);
+    assert_eq!((state.section_picked, state.skipping), (None, false));
 }

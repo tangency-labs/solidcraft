@@ -813,7 +813,8 @@ impl WeldSettings {
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
         }
-        if !self.sections.is_empty() && self.spans.is_none() {
+        // (a tack's or a spot's are the tacks or spots left out, pg2-4)
+        if !self.sections.is_empty() && self.spans.is_none() && !matches!(self.weld_type.as_str(), "tack" | "spot") {
             return Err("sections are lengths of an intermittent weld: give it spans".into());
         }
         for (k, section) in self.sections.iter().enumerate() {

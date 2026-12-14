@@ -188,6 +188,8 @@ pub struct Tacks {
     /// their own.
     pub length: f64,
     pub notices: Vec<TackNotice>,
+    /// Each tack's two ends on the joint, in `bodies`' order (the Weld panel's Instances to skip).
+    pub places: Vec<[[f64; 3]; 2]>,
 }
 
 /// The joint's path laid out: each piece with where it starts along the path and its length.
@@ -410,7 +412,8 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
     notices.sort_by_key(|n| match *n {
         TackNotice::Cut { tack, .. } | TackNotice::Overlap { tack } | TackNotice::Moved { tack, .. } | TackNotice::Gap { tack, .. } => tack,
     });
-    Ok(Tacks { bodies, length: spans.iter().map(|[a, b]| b - a).sum(), notices })
+    let places = spans.iter().map(|&[a, b]| Ok([path.at(a)?.0, path.at(b)?.0])).collect::<Result<_>>()?;
+    Ok(Tacks { bodies, length: spans.iter().map(|[a, b]| b - a).sum(), notices, places })
 }
 
 /// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and radius `r`
