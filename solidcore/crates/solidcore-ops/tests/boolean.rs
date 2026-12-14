@@ -13797,3 +13797,206 @@ fn issue_32157_thin_spherical_shell_passes_inner_shell_check() {
         failures.join("\n")
     );
 }
+
+/// #31831: cutting a Viviani cylinder from a sphere when the cylinder breaks out past the
+/// sphere's polar axis by a hair (`g = 0.00002` at `R = 10` or `10_000`, `g = 0.0001` at
+/// `R = 10_000`) passes `g` from both poles. Merging the intersection curve's endpoint
+/// into a sphere pole vertex grows that vertex's tolerance and leaves edge UV trims
+/// outside their face domains (`SmBrep::Test #70/#71/#72`, `ValidatePointers`).
+///
+/// The exact volume is the sphere less the cylinder-sphere intersection, computed by
+/// integrating the closed-form `y`-slice area `2 (Y sqrt(A^2 - Y^2) + A^2 asin(Y / A))`
+/// over `x in [g, x_*]` via `x = g + (x_* - g) sin^2(t)` plus the spherical cap over
+/// `[x_*, R]`, where `d = r + g` and `x_* = (R^2 - r^2 + d^2) / (2 d)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form and pole-distance check, not ops computing geometry
+fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
+    fn sphere_minus_cyl_volume(r_sph: f64, r_cyl: f64, g: f64) -> f64 {
+        let d = r_cyl + g;
+        let x_star = (r_sph * r_sph - r_cyl * r_cyl + d * d) / (2.0 * d);
+        let cap = PI
+            * ((r_sph * r_sph * r_sph * (2.0 / 3.0))
+                - (r_sph * r_sph * x_star - x_star * x_star * x_star / 3.0));
+        let integrand = |t: f64| -> f64 {
+            let s = t.sin();
+            let c = t.cos();
+            let x = g + (x_star - g) * s * s;
+            let a2 = (r_sph * r_sph - x * x).max(0.0);
+            let y2 = (r_cyl * r_cyl - (x - d) * (x - d)).max(0.0);
+            let y = y2.sqrt();
+            let a = a2.sqrt();
+            let ratio = if a > 0.0 { (y / a).min(1.0) } else { 0.0 };
+            let area = 2.0 * (y * (a2 - y2).max(0.0).sqrt() + a2 * ratio.asin());
+            area * 2.0 * (x_star - g) * s * c
+        };
+        let n = 4000_usize;
+        let h = (PI * 0.5) / (n as f64);
+        let mut total = integrand(0.0) + integrand(PI * 0.5);
+        for i in 1..n {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            total += weight * integrand((i as f64) * h);
+        }
+        let v_inter = cap + total * h / 3.0;
+        (4.0 / 3.0) * PI * r_sph * r_sph * r_sph - v_inter
+    }
+
+    // Rigid pose applied to both bodies so the cylinder stays parallel to the sphere's
+    // pole axis.
+    let apply_pose = |body: &Body, turned: bool, shift: [f64; 3]| {
+        if turned {
+            body.transform(
+                &solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 2.0], 0.7).unwrap(),
+            )
+            .unwrap();
+        }
+        if shift != [0.0; 3] {
+            body.transform(&solidcore_ops::affine::translation(shift).unwrap())
+                .unwrap();
+        }
+    };
+
+    let cases: &[(&str, f64, f64, bool, [f64; 3])] = &[
+        ("R10 g=2e-5 origin", 10.0, 0.00002, false, [0.0; 3]),
+        ("R10 g=2e-5 turned", 10.0, 0.00002, true, [0.0; 3]),
+        (
+            "R10 g=2e-5 turned+far",
+            10.0,
+            0.00002,
+            true,
+            [100.0, -200.0, 50.0],
+        ),
+        ("R10000 g=2e-5 origin", 10_000.0, 0.00002, false, [0.0; 3]),
+        ("R10000 g=1e-4 origin", 10_000.0, 0.0001, false, [0.0; 3]),
+        (
+            "R10000 g=2e-5 turned+far",
+            10_000.0,
+            0.00002,
+            true,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for &(label, r_sph, g, turned, shift) in cases {
+            let r_cyl = r_sph * 0.5;
+            let want_vol = sphere_minus_cyl_volume(r_sph, r_cyl, g);
+            let a = make_sphere([0.0; 3], r_sph).unwrap();
+            // Match `solid.cylinder`: extrude a full circle starting at SEAM_ANGLE = 0.6131.
+            let seam = 0.6131_f64;
+            let circle = Curve::Arc {
+                center: [r_cyl + g, 0.0, -1.5 * r_sph],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r_cyl,
+                start: seam,
+                end: seam + TAU,
+            };
+            let b = extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                3.0 * r_sph,
+                0.0,
+                DraftCorner::Round,
+                true,
+            )
+            .unwrap();
+            apply_pose(&a, turned, shift);
+            apply_pose(&b, turned, shift);
+            let (ra, _) = a.to_record().unwrap();
+            let (rb, _) = b.to_record().unwrap();
+            let poles: Vec<[f64; 3]> = ra.vertices.iter().map(|v| v.point).collect();
+            let (a, _) = Body::from_record(&ra, true).unwrap();
+            let (b, _) = Body::from_record(&rb, true).unwrap();
+            match boolean(a, b, BooleanOp::Subtract) {
+                Ok(Some(res)) => {
+                    let (rrec, _) = res.to_record().unwrap();
+                    let (res_rt, _) = Body::from_record(&rrec, true).unwrap();
+                    let chk_raw = res.check(CheckLevel::All).unwrap();
+                    let chk = res_rt.check(CheckLevel::All).unwrap();
+                    // Geometrically the cylinder misses both sphere poles by `g` (2e-5 or
+                    // 1e-4, strictly above 1e-5 tolerance), so neither sphere pole vertex
+                    // may be merged into a cylindrical face.
+                    let mut pole_on_cyl = false;
+                    for face in &rrec.faces {
+                        if !matches!(face.surface, Surface::Cylinder { .. }) {
+                            continue;
+                        }
+                        for lp in &face.loops {
+                            let check_vtx = |vi: u32, pole_on_cyl: &mut bool| {
+                                let pt = rrec.vertices[vi as usize].point;
+                                for &pole in &poles {
+                                    let d = ((pt[0] - pole[0]).powi(2)
+                                        + (pt[1] - pole[1]).powi(2)
+                                        + (pt[2] - pole[2]).powi(2))
+                                    .sqrt();
+                                    if d < 0.25 * g {
+                                        *pole_on_cyl = true;
+                                    }
+                                }
+                            };
+                            match lp {
+                                solidcore_record::brep::Loop::Edges { edges } => {
+                                    for oe in edges {
+                                        for vi in rrec.edges[oe.edge as usize].vertices {
+                                            check_vtx(vi, &mut pole_on_cyl);
+                                        }
+                                    }
+                                }
+                                solidcore_record::brep::Loop::Vertex { vertex } => {
+                                    check_vtx(*vertex, &mut pole_on_cyl);
+                                }
+                            }
+                        }
+                    }
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid: {}", chk.text));
+                    } else if !chk_raw.is_valid() {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: raw invalid: {}",
+                            chk_raw.text
+                        ));
+                    } else if pole_on_cyl {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: cylinder face absorbed a sphere pole vertex"
+                        ));
+                    } else if res.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: expected 1 solid, got {}",
+                            res.solid_count().unwrap()
+                        ));
+                    } else {
+                        match res.volume(1e-7) {
+                            Ok(vol) => {
+                                let tol = want_vol * 1e-6;
+                                if !vol.is_finite() || (vol - want_vol).abs() > tol {
+                                    failures.push(format!(
+                                        "{label} all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                failures.push(format!("{label} all_on={all_on}: volume err={e:?}"));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: unexpectedly empty")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "issue #31831 failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
