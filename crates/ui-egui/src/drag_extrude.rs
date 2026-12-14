@@ -2,8 +2,8 @@
 //! has moved far enough upward, or along the surface's normal on screen, Extrude starts on the
 //! pick; the distance follows the pointer along the normal in steps. Moving the pointer sideways
 //! while pulling sets the step: to the right it grows, to the left it shrinks. The step
-//! follows the design's units (0.01 mm or 0.001 in at the fine end). The initial
-//! ladder position still follows camera zoom and the nested viewport grid. The step and distance show beside the pointer. Letting go
+//! follows the design's units. The finest rung is 0.1 µm, and each coarser rung is one
+//! radix of the nested grid. The initial ladder position still follows camera zoom. The step and distance show beside the pointer. Letting go
 //! leaves the Extrude window open to adjust and confirm with OK. A press that goes any other
 //! way stays a box selection.
 
@@ -25,7 +25,11 @@ const ALIGNED: f32 = 0.8;
 /// Screen distance the pointer travels sideways for one step of the ladder.
 const PX_PER_STEP: f32 = 44.0;
 
-/// Sideways step ladder in design units from the nested grid (fine and minor at each level).
+/// Finest sideways rung, in millimetres. A tenth of a micrometre.
+const FINEST_DRAG_RUNG_MM: f64 = 1e-4;
+
+/// Sideways step ladder in the design's units. Each rung is a nested-grid minor step
+/// (successive rungs are one radix apart). Nothing finer than [`FINEST_DRAG_RUNG_MM`] is a rung.
 fn grid_step_ladder(ladder: GridLadder, scale: f64) -> Vec<f64> {
     let n = f64::from(ladder.uniform_factor().max(2));
     let mut out: Vec<f64> = Vec::new();
@@ -33,6 +37,9 @@ fn grid_step_ladder(ladder: GridLadder, scale: f64) -> Vec<f64> {
         let minor = ladder.minor_at_level(k);
         let fine = minor / n;
         for mm in [fine, minor] {
+            if !(mm.is_finite() && mm >= FINEST_DRAG_RUNG_MM) {
+                continue;
+            }
             let u = mm / scale;
             if u.is_finite() && u > 0.0 && !out.iter().any(|s| (*s - u).abs() < u * 1e-9) {
                 out.push(u);
@@ -63,6 +70,15 @@ fn nearest_step(steps: &[f64], step: f64) -> usize {
 fn step_index(steps: &[f64], base: usize, dx: f32) -> usize {
     let moved = (dx / PX_PER_STEP).round() as i64;
     (base as i64 + moved).clamp(0, steps.len().saturating_sub(1) as i64) as usize
+}
+
+/// The rung that quantizes a pull of `travelled` millimetres.
+///
+/// Sideways motion walks a radix ladder, so a short move can ask for a rung coarser than the
+/// pull. Quantizing with that rung rounds the pull to 0. The coarser rung is used once the pull
+/// reaches half of it; until then the zoom rung stays.
+fn quantizing_step(zoom_mm: f64, chosen_mm: f64, travelled: f64) -> f64 {
+    if chosen_mm > zoom_mm && travelled.abs() < chosen_mm * 0.5 { zoom_mm } else { chosen_mm }
 }
 
 /// A press on a surface that may turn into a pull.
@@ -188,10 +204,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     };
     let free = crate::tool_modifiers::manipulator_free();
     let travelled = v - g.grab;
-    // Sideways motion walks a radix ladder, so a short move can ask for a rung coarser than the
-    // pull. Quantizing with that rung rounds the pull to 0. Keep the zoom rung until the pull
-    // reaches half of the coarser one.
-    let step = if chosen > zoom && travelled.abs() < chosen * 0.5 { zoom } else { chosen };
+    let step = quantizing_step(zoom, chosen, travelled);
     g.step = step;
     let travelled = if free { travelled } else { (travelled / g.step).round() * g.step };
     app.viewport.drag_extrude.last_step = Some(g.step);
@@ -259,36 +272,51 @@ pub fn show(app: &SolveApp, painter: &egui::Painter) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_engine::view::GridDrawContext;
 
+    /// The drag ladder is the nested grid's radix, written in the design's unit.
+    /// The finest rung is 0.1 µm in millimetres, centimetres and inches (the unit
+    /// conversion is `step_scale`), and each next rung is one radix coarser.
+    /// A short pull keeps the zoom rung until it reaches half of a coarser one, and
+    /// that zoom rung is still on the ladder after the 0.1 µm clamp.
     #[test]
-    fn drag_steps_follow_design_units() {
-        let mut session = solidcraft_engine::Session::default();
-        assert_eq!(crate::length_input::unit(&session.doc), "mm");
+    fn drag_rungs_are_radix_steps_in_the_design_unit_no_finer_than_a_tenth_of_a_micrometre() {
         let ladder = GridLadder::DEFAULT;
-        let steps = grid_step_ladder(ladder, step_scale(&session.doc));
-        // Level -4's fine rung: base 1 mm / 10^5.
-        let finest_mm = 1e-5;
-        assert!((steps[0] * step_scale(&session.doc) - finest_mm).abs() < 1e-12);
-        let ctx = GridDrawContext::default();
-        let near = nearest_step(&steps, manipulator_snap_step(40.0, ctx) / step_scale(&session.doc));
-        let far = nearest_step(&steps, manipulator_snap_step(400.0, ctx) / step_scale(&session.doc));
-        assert_ne!(near, far, "zoom changes the initial ladder rung");
+        let n = f64::from(ladder.uniform_factor());
+        let mut reference: Vec<f64> = Vec::new();
+        for unit in ["mm", "cm", "in"] {
+            let mut session = solidcraft_engine::Session::default();
+            session.doc_mut().units = unit.to_string();
+            let scale = step_scale(&session.doc);
+            let steps = grid_step_ladder(ladder, scale);
+            let mm: Vec<f64> = steps.iter().map(|u| u * scale).collect();
+            assert!((mm[0] - FINEST_DRAG_RUNG_MM).abs() < 1e-12, "{unit}: finest rung is {mm:?}, want {FINEST_DRAG_RUNG_MM} mm");
+            assert!(mm.iter().all(|s| *s + 1e-12 >= FINEST_DRAG_RUNG_MM), "{unit}: a rung is finer than 0.1 µm");
+            for w in mm.windows(2) {
+                assert!((w[1] / w[0] - n).abs() < 1e-6, "{unit}: {w:?} is not one radix of {n}");
+            }
+            if reference.is_empty() {
+                reference = mm.clone();
+            } else {
+                assert_eq!(mm.len(), reference.len(), "{unit} drops a rung the millimetre ladder has");
+                for (a, b) in reference.iter().zip(&mm) {
+                    assert!((a - b).abs() < 1e-9, "{unit}: the millimetre ladder changed");
+                }
+            }
+            // The stored numbers are the design's unit, so a centimetre or inch document
+            // does not keep the millimetre rung as its own number.
+            if unit != "mm" {
+                assert!((steps[0] - FINEST_DRAG_RUNG_MM).abs() > 1e-9, "{unit} stored the millimetre rung");
+            }
+        }
 
-        session.doc_mut().units = "in".to_string();
-        let scale = step_scale(&session.doc);
-        let steps_in = grid_step_ladder(ladder, scale);
-        assert!(!steps_in.is_empty());
-        assert_ne!(
-            nearest_step(&steps_in, manipulator_snap_step(40.0, ctx) / scale),
-            nearest_step(&steps_in, manipulator_snap_step(400.0, ctx) / scale),
-            "inch designs still change rung with zoom"
-        );
-
-        session.doc_mut().units = "cm".to_string();
-        let scale_cm = step_scale(&session.doc);
-        let steps_cm = grid_step_ladder(ladder, scale_cm);
-        assert!((steps_cm[0] * scale_cm - 1e-5).abs() < 1e-12, "the finest rung is still 1e-5 mm");
+        let steps = grid_step_ladder(ladder, 1.0);
+        let zoom = 0.1;
+        let coarser = 10.0;
+        assert!(steps.iter().any(|s| (*s - zoom).abs() < 1e-9), "the zoom rung survives the clamp");
+        assert!(steps.iter().any(|s| (*s - coarser).abs() < 1e-9));
+        // A 2 mm pull is under half of the 10 mm rung, so the zoom rung stays and the pull is not rounded to 0.
+        assert!((quantizing_step(zoom, coarser, 2.0) - zoom).abs() < 1e-12);
+        assert!((quantizing_step(zoom, coarser, 5.0) - coarser).abs() < 1e-12);
     }
 
     #[test]
@@ -297,7 +325,7 @@ mod tests {
         let steps = grid_step_ladder(ladder, 1.0);
         assert!(steps.windows(2).all(|w| {
             let ratio = w[1] / w[0];
-            (ratio - 10.0).abs() < 1e-9 || (ratio - 1.0).abs() < 1e-9
+            (ratio - 10.0).abs() < 1e-9
         }));
         assert!(!steps.contains(&2.0));
         assert!(!steps.contains(&5.0));
