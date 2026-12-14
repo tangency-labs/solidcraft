@@ -66,7 +66,8 @@ pub struct CentreStyle {
     pub breaks: CentreBreaks,
     /// Whether every other annotation that carries text breaks a centre mark or line that crosses
     /// it too, as a dimension's text does: notes, balloons, GD&T frames and datum boxes, view labels,
-    /// placed symbols' text and revision tags (not tables). Saved only when on.
+    /// detail and section letters, placed symbols' text and revision tags (not tables). Saved only
+    /// when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub break_at_text: bool,
 }

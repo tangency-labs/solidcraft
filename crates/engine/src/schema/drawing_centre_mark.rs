@@ -149,7 +149,8 @@ pub struct StyleParams {
     #[schemars(schema_with = "breaks_schema")]
     pub breaks: Option<CentreBreaks>,
     /// Whether every other annotation that carries text breaks a centre mark or line too, as a
-    /// dimension's text does: notes, balloons, GD&T, view labels, symbols' text and revision tags.
+    /// dimension's text does: notes, balloons, GD&T, view labels, detail and section letters, symbols'
+    /// text and revision tags.
     #[serde(default)]
     pub break_at_text: Option<bool>,
     /// The text a new pitch circle dimension starts with, `{value}` standing for its measured

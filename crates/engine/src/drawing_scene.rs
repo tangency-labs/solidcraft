@@ -2861,6 +2861,16 @@ struct SectionCut {
     half: Vec2,
 }
 
+/// Where a [`SectionCut`] goes on its parent ([`Assembly::cut_mark_place`]), all from the parent's
+/// centre on the sheet, `centre`: the cutting line's `points`, the arrows' `way` (a unit vector), and
+/// each arrowed end with the middle of its letter.
+struct CutPlace {
+    centre: Vec2,
+    points: Vec<Vec2>,
+    way: Vec2,
+    ends: Vec<(Vec2, Vec2)>,
+}
+
 /// Where a detail's letter sits, from its outline's centre: up and to the right, as a reader looks
 /// for it.
 const MARK_DIRECTION: f64 = std::f64::consts::FRAC_PI_4;
@@ -3016,6 +3026,7 @@ fn label_centre(label: &SetLabel, centre: Vec2, boundary: Option<Aabb2>, beside:
 /// Whether an annotation of `kind` carries text that breaks a centre mark or line crossing it when
 /// the drawing's centre style breaks at text ([`CentreStyle::break_at_text`]): the one list. A
 /// dimension's text breaks them whatever the style; a table is a box of cells, not text on a line.
+/// A view's label and a detail's or a section's letters on its parent are all [`ObjectKind::ViewLabel`].
 fn carries_text(kind: ObjectKind) -> bool {
     matches!(
         kind,
@@ -3236,8 +3247,9 @@ impl Assembly {
     /// With the drawing's centre style breaking at text, the boxes of the rest of what carries text
     /// ([`carries_text`]) join what breaks a centre annotation: the GD&T frames and datum features of
     /// the views placed, the sheet's `texts` (its own notes, its revision tags and the placed symbols'
-    /// text), and the views' `labels` where [`Assembly::add_labels`] will put them. A view's notes and
-    /// balloons joined with [`Assembly::add_dimensions`].
+    /// text), and the views' `labels` with each detail's and section's letters on its parent, where
+    /// [`Assembly::add_labels`] will put them. A view's notes and balloons joined with
+    /// [`Assembly::add_dimensions`].
     fn add_text_obstacles(&mut self, s: &Session, drawing: &Drawing, texts: &[SheetText], labels: &[SetLabel]) {
         if !self.centre_style.break_at_text {
             return;
@@ -3252,6 +3264,19 @@ impl Assembly {
             let Some(label) = labels.iter().find(|label| label.view == state.view && !label.group.items.is_empty()) else { continue };
             let beside = self.beside.get(&state.view).map_or(&[][..], Vec::as_slice);
             found.push((ObjectKind::ViewLabel, text_box(label_centre(label, *centre, *boundary, beside), Vec2::X, label.half)));
+        }
+        // Each detail's letter and each section's letters on its parent, where add_labels draws them.
+        for label in labels {
+            if let Some(mark) = &label.mark
+                && let Some((centre, _, letter)) = self.detail_mark_place(mark)
+            {
+                found.push((ObjectKind::ViewLabel, text_box(centre + letter, Vec2::X, mark.half)));
+            }
+            if let Some(cut) = &label.cut
+                && let Some(place) = self.cut_mark_place(cut)
+            {
+                found.extend(place.ends.iter().map(|(_, letter)| (ObjectKind::ViewLabel, text_box(place.centre + *letter, Vec2::X, cut.half))));
+            }
         }
         self.gap_obstacles.boxes.extend(found.into_iter().filter(|(kind, _)| carries_text(*kind)).map(|(_, corners)| corners));
     }
@@ -3357,14 +3382,10 @@ impl Assembly {
     /// Adds detail view `view`'s `mark` on its parent, where the parent is drawn: its outline and its
     /// letter. Nothing is drawn while the parent isn't on the sheet, or the region doesn't fit it.
     fn add_mark(&mut self, view: u64, mark: &DetailMark) {
-        let Some((frame, centre)) = self.placed.get(&mark.parent).copied() else { return };
-        let Ok(detail) = solidcraft_geom::drawing_detail::Detail::new(&frame, mark.boundary, mark.scale, Vec2::ZERO) else { return };
-        let Ok(anchor) = detail.label_anchor(MARK_DIRECTION, MARK_GAP_MM) else { return };
+        let Some((centre, detail, letter)) = self.detail_mark_place(mark) else { return };
         let width_mm = LineKind::Thin.width_mm(mark.line_group);
         let mut items = vec![Item::Stroke { path: detail.outline(), closed: true, width_mm, pattern: None }];
-        // The letter's middle a half its size further out, so its nearest corner meets the gap.
-        let out = Vec2::from_angle(MARK_DIRECTION);
-        items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
+        items.extend(moved(&mark.letter, letter).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         if self.add(&group, &mark.fonts, centre, DrawnFor::View).is_ok() {
             // The outline is the detail's object too, its box its boundary: a click on it picks the
@@ -3381,42 +3402,57 @@ impl Assembly {
     /// and its letter past each arrow. Nothing is drawn while
     /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
-        let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
-        let map = frame.paper_map();
-        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
-        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+        let Some(place) = self.cut_mark_place(cut) else { return };
         let width_mm = LineKind::Thin.width_mm(cut.line_group);
-        let mut items = cutting_line_strokes(&points, cut.line_group);
-        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
-        // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
-        // when the map folds the way onto a point.
-        let (_, arrows) = cut.line.first_way();
-        let Some(first_model) = cut.line.points().first() else { return };
-        let delta = map.apply(*first_model + arrows) - *first;
-        let size = (delta.x * delta.x + delta.y * delta.y).sqrt();
-        if !(size > 0.0) {
-            return;
-        }
-        let way = Vec2::new(delta.x / size, delta.y / size);
-        // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
-        // its base on the line's end and its tip the arrows' way: all point the same way, to the side
-        // the section keeps and sees.
-        let ends: &[Vec2] = if cut.line.last_end_arrowed() { &[*first, *last] } else { &[*first] };
-        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
-        for end in ends {
+        let mut items = cutting_line_strokes(&place.points, cut.line_group);
+        for (end, letter) in &place.ends {
             items.extend(
                 crate::drawing_dimension_paper::ARROW
-                    .place(*end + way * crate::drawing_dimension_paper::ARROW_LEN_MM, *end, width_mm)
+                    .place(*end + place.way * crate::drawing_dimension_paper::ARROW_LEN_MM, *end, width_mm)
                     .map(|(items, _)| items)
                     .unwrap_or_default(),
             );
-            // The letter past the arrow's tip, its middle a half its size further on, so its nearest
-            // corner meets the gap, as the section's own label reads the letter about a dash.
-            let anchor = *end + way * gap;
-            items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+            items.extend(moved(&cut.letter, *letter).items);
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
-        let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
+        let _ = self.add(&group, &cut.fonts, place.centre, DrawnFor::View);
+    }
+
+    /// Where detail mark `mark` goes on its parent: the parent's centre on the sheet, the detail on
+    /// the parent's paper, and the middle of its letter from that centre, at [`MARK_DIRECTION`] past
+    /// the outline and a half its size further out, so its nearest corner meets the gap. None while
+    /// the parent isn't on the sheet, or the region doesn't fit it. The one rule
+    /// [`Assembly::add_mark`] draws by and a centre style that breaks at text reads the letter by.
+    fn detail_mark_place(&self, mark: &DetailMark) -> Option<(Vec2, solidcraft_geom::drawing_detail::Detail, Vec2)> {
+        let (frame, centre) = self.placed.get(&mark.parent).copied()?;
+        let detail = solidcraft_geom::drawing_detail::Detail::new(&frame, mark.boundary, mark.scale, Vec2::ZERO).ok()?;
+        let anchor = detail.label_anchor(MARK_DIRECTION, MARK_GAP_MM).ok()?;
+        let out = Vec2::from_angle(MARK_DIRECTION);
+        Some((centre, detail, cad_geom::vec_geom::label_beyond(anchor, out, mark.half)))
+    }
+
+    /// Where section cut `cut` goes on its parent ([`CutPlace`]). None while the parent isn't on the
+    /// sheet, or when the parent's map folds the arrows' way onto a point. The one rule
+    /// [`Assembly::add_cut_mark`] draws by and a centre style that breaks at text reads the letters by.
+    fn cut_mark_place(&self, cut: &SectionCut) -> Option<CutPlace> {
+        let (frame, centre) = self.placed.get(&cut.parent).copied()?;
+        let map = frame.paper_map();
+        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
+        let (first, last) = (*points.first()?, *points.last()?);
+        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
+        // a unit way (cad-geom's). Nothing to point when the map folds the way onto a point.
+        let (_, arrows) = cut.line.first_way();
+        let first_model = cut.line.points().first()?;
+        let way = circle_points::way_to(first, map.apply(*first_model + arrows))?;
+        // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
+        // its base on the line's end and its tip the arrows' way: all point the same way, to the side
+        // the section keeps and sees. The letter past the arrow's tip, its middle a half its size
+        // further on, so its nearest corner meets the gap, as the section's own label reads the
+        // letter about a dash.
+        let arrowed = if cut.line.last_end_arrowed() { vec![first, last] } else { vec![first] };
+        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
+        let ends = arrowed.into_iter().map(|end| (end, cad_geom::vec_geom::label_beyond(end + way * gap, way, cut.half))).collect();
+        Some(CutPlace { centre, points, way, ends })
     }
 
     /// Adds the sheet's `tables`, each already where it stands on the sheet, in their own paint band
