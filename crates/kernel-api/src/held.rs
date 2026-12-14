@@ -282,6 +282,15 @@ pub trait HeldQueries {
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
 }
 
+/// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
+/// constructions read it: its line (a point on it and its unit direction) when it is straight,
+/// its circle (centre, unit axis, radius) when it is one; `None` for what it is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDatum {
+    pub line: Option<crate::datum::Line>,
+    pub circle: Option<(crate::Vec3, crate::Vec3, f64)>,
+}
+
 /// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
 /// `Body::edge_exact` for any body).
 #[derive(Clone, Debug, PartialEq)]
@@ -633,6 +642,12 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// `[self]` (every face and edge from the one of this body it is, kept). The router checks
     /// every position is a lump before it asks. `None`: the router cuts the record.
     fn parts(&self, _groups: &[Vec<usize>]) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// Edge `edge`'s curve as a datum: its line, its circle ([`EdgeDatum`]). What a datum
+    /// axis or point on a model edge reads. `None`: the router reads the record's.
+    fn edge_datum(&self, _edge: u64) -> Option<Result<EdgeDatum, BackendError>> {
         None
     }
 
