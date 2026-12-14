@@ -1443,6 +1443,44 @@ fn similar_spheres_meet() {
 }
 
 #[test]
+fn body_contact_checks_every_material_region_for_containment() {
+    let remote = box_solid(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(-15.0, 5.0, 5.0)).unwrap();
+    let inner = box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+    let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let pieces = join_apart(&[remote, inner]).unwrap().unwrap();
+
+    // The second region sits 2 mm inside the outer box. Neither boundary crosses the
+    // other body, and the first region of the compound is wholly outside the box.
+    for angle in [0.0, 0.6] {
+        let pieces = transform(&pieces, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let outer = transform(&outer, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let m = measure(&pieces).unwrap();
+        assert_eq!((pieces.material_region_count(), m.faces, m.edges, m.vertices), (2, 12, 24, 16));
+        assert!(pieces.meets(&outer).unwrap(), "compound at {angle} rad");
+        assert!(outer.meets(&pieces).unwrap(), "box at {angle} rad");
+    }
+}
+
+#[test]
+fn body_contact_uses_the_distance_across_a_diagonal_gap() {
+    let size = Vec3::new(10.0, 10.0, 20.0);
+    let a = box_solid(Vec3::ZERO, size).unwrap();
+    for angle in [0.0, 0.6] {
+        let a = transform(&a, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        // The closest points are on the vertical edges. The contact tolerance is
+        // 0.00490 mm at zero rotation and at most 0.00566 mm after rotation.
+        // The gaps are sqrt(2) times the axis offsets, 0.00424 and 0.00636 mm.
+        for (offset, meets) in [(0.003, true), (0.0045, false)] {
+            let min = Vec3::new(10.0 + offset, 10.0 + offset, 0.0);
+            let b = box_solid(min, min + size).unwrap();
+            let b = transform(&b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            assert_eq!(a.meets(&b).unwrap(), meets, "axis offset {offset}, rotation {angle} rad");
+            assert_eq!(b.meets(&a).unwrap(), meets, "swapped at offset {offset}, rotation {angle} rad");
+        }
+    }
+}
+
+#[test]
 fn chamfer_top_loop_mitres() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
     let edges = [Vec3::new(0.0, 15.0, 20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(40.0, 15.0, 20.0), Vec3::new(20.0, 30.0, 20.0)];
