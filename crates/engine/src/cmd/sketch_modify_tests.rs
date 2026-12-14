@@ -5185,6 +5185,56 @@ fn offset_refuses_the_combinations_that_would_be_guesswork() {
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
+/// #32535: a 62 x 48 rectangle with one corner cut off by 0.8 mm, offset inward by 4.5 mm. The
+/// cut's 1.13 mm line has no copy at that distance: the copies of the sides beside it meet at
+/// (57.5, 43.5) before it starts. The whole offset was refused as "larger than the shape allows",
+/// though the shape is 48 mm wide. The short line is left out now and its neighbours meet at their
+/// crossing: the offset is the rectangle (4.5, 4.5) … (57.5, 43.5), four lines. At 0.3 mm the cut
+/// still has its copy (five lines), and a distance the outline has no room for is refused as before.
+#[test]
+fn offset_leaves_out_a_short_line_its_neighbours_run_over() {
+    let outline = |s: &mut Session| run(s, "sketch.line", json!({"points": [[0, 0], [62, 0], [62, 47.2], [61.2, 48], [0, 48]], "closed": true}));
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let made: Vec<String> = o["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!(made.len(), 4, "{o}");
+    let sk = sketch(&s);
+    let mut corners: Vec<(f64, f64)> = Vec::new();
+    for id in &made {
+        let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+        for p in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+            if !corners.iter().any(|c| (c.0 - p.x).abs() < 1e-9 && (c.1 - p.y).abs() < 1e-9) {
+                corners.push((p.x, p.y));
+            }
+        }
+    }
+    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let want = [(4.5, 4.5), (4.5, 43.5), (57.5, 4.5), (57.5, 43.5)];
+    assert_eq!(corners.len(), 4, "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9, "{corners:?}");
+    }
+    // The offset still follows its outline: the bottom side 2 mm lower takes the copy with it.
+    run(&mut s, "sketch.drag", json!({"entity": "l1.start", "from": [0, 0], "to": [0, -2]}));
+    let mut moved = sketch(&s).clone();
+    assert!(moved.refresh_offsets().is_ok(), "{:?}", moved.refresh_offsets());
+
+    // Near enough, the cut keeps its copy.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.3, "side": [47, 6], "chain": true}));
+    assert_eq!(o["curves"].as_array().map(Vec::len), Some(5), "{o}");
+
+    // No room at all: every side is run over, none is left out, and the offset is refused.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let before = sketch(&s).curves.len();
+    let e = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": 30, "side": [47, 6], "chain": true})).unwrap_err().to_string();
+    assert!(e.contains("larger than the shape allows"), "{e}");
+    assert_eq!(sketch(&s).curves.len(), before);
+}
+
 /// An outline with a neck: an inward offset wider than half the neck would pinch it into two,
 /// which one outline can't be. The offset is refused, and the sketch keeps what it had, where
 /// it used to be drawn as a loop back over itself (found by fuzzing). Narrower, it is made; an
