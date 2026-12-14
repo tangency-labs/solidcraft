@@ -81,6 +81,7 @@ pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
 pub use spec::mesh;
 pub use spec::mesh_with_planar;
+pub use spec::{CurvedFaces, FaceModes};
 pub use stats::Cap;
 pub use stats::CappedEdge;
 pub use stats::EdgeCap;

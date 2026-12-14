@@ -129,7 +129,7 @@ impl<'a> Chain<'a> {
     /// [`Wrap::fitted`].
     fn flat_piece(&self, asm: &mut Assembly, k: usize, seg: &Seg2, v: [u32; 6], shell: usize) -> Result<(AUse, AUse, AFace)> {
         let [ba, bb, ta, tb, ra, rb] = v;
-        let f = *self.flat(k)?;
+        let f = self.flat(k)?;
         let (below, above) = (self.plane(k, 0.0)?, self.plane(k, self.depth)?);
         let curve =
             |p: &Plane| solidcraft_kernel::api::brep_values::sketch_record_curve(p, seg).ok_or_else(|| fail("a profile curve on a tangent plane"));

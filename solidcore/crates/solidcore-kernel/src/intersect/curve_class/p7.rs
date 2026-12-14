@@ -4039,30 +4039,13 @@ fn ruling_frame(
     }
     let stations = [domain.min(), domain.mid(), domain.max()];
     let mut points = Vec::with_capacity(3);
-    let mut normals = Vec::with_capacity(3);
     for t in stations {
         let Some(point) = ignored(seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
-        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
-            return Ok(None);
-        };
-        let Some(normal) =
-            ignored(surface.evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Left, Side::Left))?
-        else {
-            return Ok(None);
-        };
         points.push(point);
-        normals.push(normal);
     }
-    let (Some(&p0), Some(&p1), Some(&p2), Some(&n0), Some(&n1), Some(&n2)) = (
-        points.first(),
-        points.get(1),
-        points.get(2),
-        normals.first(),
-        normals.get(1),
-        normals.get(2),
-    ) else {
+    let (Some(&p0), Some(&p1), Some(&p2)) = (points.first(), points.get(1), points.get(2)) else {
         return Ok(None);
     };
     let line = p2 - p0;
@@ -4071,26 +4054,43 @@ fn ruling_frame(
         return Ok(None);
     }
     let direction = line / length;
-    let scale = 1.0 + length;
-    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale;
-    let same_normal = (n1 - n0).length() <= MARGIN && (n2 - n0).length() <= MARGIN;
-    let normal_length = n0.length();
-    if !(straight
-        && same_normal
-        && normal_length > 0.0
-        && (n0 / normal_length).dot(direction).abs() <= MARGIN)
-    {
+    let scale = 1.0 + length.max(p0.max_dimension()).max(p2.max_dimension());
+    let straight_err = (p1 - p0).cross(direction).length();
+    if !straight_err.is_finite() || straight_err > MARGIN * scale {
         return Ok(None);
     }
     // Derive the meridian plane directly from the cone's analytic placement when the
-    // seam is a constant-angle ruling. Every point on the ruling at STEP angle `u`
-    // satisfies `(P - O) · (Z × R(u)) = 0` identically with `R(u) = cos(u) X + sin(u) Y`,
-    // avoiding the `MARGIN * (1 + |p0|)` bloat that swamps `near_miss_dist_3d` (1e-9)
-    // on large or off-origin cylinders and cones.
+    // seam is a constant-angle ruling, before sampling NURB normals: on a small-radius
+    // cylinder or cone far from the origin (`|origin| / radius >> 1`), NURB derivative
+    // cancellation makes `evaluate_normal` vary by > `1e-12` across stations even though
+    // the analytic meridian plane `(P - O) · (Z × R(u)) = 0` is exact, and the fallback's
+    // `MARGIN * (1 + |p0|)` bloat swamps `near_miss_dist_3d` (1e-9).
     if const_angle {
         if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
             return Ok(Some(frame));
         }
+    }
+    let mut normals = Vec::with_capacity(3);
+    for t in stations {
+        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        let Some(normal) =
+            ignored(surface.evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Left, Side::Left))?
+        else {
+            return Ok(None);
+        };
+        normals.push(normal);
+    }
+    let (Some(&n0), Some(&n1), Some(&n2)) = (normals.first(), normals.get(1), normals.get(2))
+    else {
+        return Ok(None);
+    };
+    let same_normal = (n1 - n0).length() <= MARGIN && (n2 - n0).length() <= MARGIN;
+    let normal_length = n0.length();
+    if !(same_normal && normal_length > 0.0 && (n0 / normal_length).dot(direction).abs() <= MARGIN)
+    {
+        return Ok(None);
     }
     let across = (n0 / normal_length).cross(direction);
     let widen = |v: f64| Ivl::new(v - MARGIN * (1.0 + v.abs()), v + MARGIN * (1.0 + v.abs()));
@@ -4180,14 +4180,21 @@ fn analytic_cone_meridian_frame(
         let [ox, oy, oz] = origin;
         let off = [px - ox, py - oy, pz - oz];
         let dist = interval_dot(off, across) / across_len;
-        if dist.mig() > MARGIN * (1.0 + (p - r_o).length()) {
+        let bound = MARGIN * (1.0 + (p - r_o).length().max(p.max_dimension()));
+        if !dist.lo.is_finite() || !dist.hi.is_finite() || dist.mig() > bound {
             return Ok(None);
         }
         seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
     }
     // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
-    // to seam_off from it: widen the origin so the proof covers the seam, not only the plane.
-    let origin = origin.map(|c| Ivl::new(c.lo - seam_off, c.hi + seam_off));
+    // to seam_off from it: widen the origin with outward-rounded interval addition so
+    // small seam offsets below half an ulp of `r_o` are never lost to nearest rounding.
+    let origin = if seam_off > 0.0 {
+        let pad = Ivl::new(-seam_off, seam_off);
+        origin.map(|c| c + pad)
+    } else {
+        origin
+    };
     Ok(Some((origin, across)))
 }
 
@@ -5439,6 +5446,118 @@ mod tests {
             Some(true),
             "seam shifted 2.5e-8 off the meridian plane must not prove analytic-plane line coincident"
         );
+    }
+
+    /// solidcraft#31833: on a small-radius (`r = 5`), far-from-origin (`(100_000, -200_000, 50_000)`)
+    /// cylinder (both axis-aligned and obliquely oriented), NURB normal cancellation across stations
+    /// exceeds `1e-12`, so `ruling_frame` must derive the exact analytic meridian frame before
+    /// sampling NURB normals, proving the exact seam line coincident within `1e-9` while still
+    /// rejecting a line `5e-9` across the seam and carrying a `2.5e-8` seam offset into `origin`.
+    #[test]
+    fn small_far_from_origin_cylinder_seam_proves_coincident_and_rejects_near_miss() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(99_985.0, -200_000.0, 50_000.0);
+        let a = 0.6131_f64;
+        let (ca, sa) = (crate::math::det::cos(a), crate::math::det::sin(a));
+        let cases = [
+            (
+                "axis-aligned",
+                Vec3::new(0.0, ca, sa),
+                Vec3::new(0.0, -sa, ca),
+            ),
+            (
+                "oblique",
+                Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0),
+                Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0),
+            ),
+        ];
+
+        let radius = 5.0;
+        let height = 30.0;
+        let threshold = EFF_ZERO * 1000.0; // 1e-9
+
+        for (label, x_axis, y_axis) in cases {
+            let z_axis = x_axis.cross(y_axis);
+            let mut cyl = Cone::new_cylinder_bounded(
+                origin, x_axis, y_axis, radius, 0.0, 360.0, height, false, false, false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let cone_copy = cyl.clone();
+            let surface = Surface::from(cyl);
+            let seam = surface
+                .create_seam_curve(&k, SurfParamType::U, true)
+                .unwrap()
+                .unwrap();
+            let uv = seam.uv_curve().clone();
+            let domain = seam.natural_interval();
+            let (frame_origin, across) =
+                ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{label}: expected exact analytic meridian frame"));
+
+            let seam_start = origin + x_axis * radius;
+            let seam_end = seam_start + z_axis * height;
+            let exact_line = line(
+                [seam_start.x, seam_start.y, seam_start.z],
+                [seam_end.x, seam_end.y, seam_end.z],
+            );
+            assert_eq!(
+                native_curve_in_strip(
+                    &exact_line,
+                    exact_line.natural_interval(),
+                    frame_origin,
+                    across,
+                    threshold,
+                ),
+                Some(true),
+                "{label}: exact seam line on r=5 far cylinder must prove inside 1e-9 strip"
+            );
+
+            let offset_start = seam_start + y_axis * 5e-9;
+            let offset_end = seam_end + y_axis * 5e-9;
+            let beside_line = line(
+                [offset_start.x, offset_start.y, offset_start.z],
+                [offset_end.x, offset_end.y, offset_end.z],
+            );
+            assert_eq!(
+                native_curve_in_strip(
+                    &beside_line,
+                    beside_line.natural_interval(),
+                    frame_origin,
+                    across,
+                    threshold,
+                ),
+                Some(false),
+                "{label}: line 5e-9 across the seam must still disprove coincidence"
+            );
+
+            let (shifted_origin, shifted_across) = analytic_cone_meridian_frame(
+                &k,
+                &cone_copy,
+                &uv,
+                domain,
+                seam_start,
+                seam_end + y_axis * 2.5e-8,
+            )
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("{label}: shifted seam still within MARGIN * (1 + |p|) of analytic meridian")
+            });
+            assert_ne!(
+                native_curve_in_strip(
+                    &exact_line,
+                    exact_line.natural_interval(),
+                    shifted_origin,
+                    shifted_across,
+                    threshold,
+                ),
+                Some(true),
+                "{label}: seam shifted 2.5e-8 off meridian must not prove analytic-plane line coincident"
+            );
+        }
     }
 
     /// A full circle of radius `r` about `centre` in the plane through `centre` spanned by

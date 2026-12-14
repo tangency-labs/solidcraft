@@ -2184,6 +2184,33 @@ fn linked_configurations_do_not_follow_a_row_made_again_after_undo() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A source that deletes the row a link selected is told apart from one that made the row again
+/// (a recycled id): Update Links used to call both "replaced". The link keeps its row and values.
+#[test]
+fn update_links_says_a_row_the_source_deleted_was_deleted() {
+    let dir = folder("configuration-deleted");
+    let file = dir.join("family.sc");
+    let (mut source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": long}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    assert_variant_length(&mut s, occurrence, 30.0);
+    run(&mut source, "config.row", json!({"name": "Long", "delete": true}));
+    run(&mut source, "file.save", json!({"path": file}));
+    let before = s.doc.clone();
+    let error = s.execute("component.update_links", &json!({"component": component})).unwrap_err().to_string();
+    assert!(error.contains("was deleted from the source design"), "{error}");
+    assert!(!error.contains("replaced"), "{error}");
+    assert_eq!(s.doc, before, "the link keeps its row and values");
+    assert_variant_length(&mut s, occurrence, 30.0);
+    // Break Link keeps the bodies and says the same in its warning about the history.
+    let broken = run(&mut s, "component.break_link", json!({"component": component}));
+    let warnings = broken["warnings"].to_string();
+    assert!(warnings.contains("was deleted from the source design") && !warnings.contains("replaced"), "{warnings}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
@@ -2645,6 +2672,60 @@ fn update_links_keeps_each_body_its_name_when_the_design_lists_its_bodies_in_ano
     std::fs::copy(&v2, &v1).unwrap();
     run(&mut s, "component.update_links", json!({}));
     assert_reordered(&s, component, "update links");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two versions of one design with two steel boxes named `Pin` and `Pin (2)`. In the second,
+/// the boxes hold each other's numbered name, so each name is on the other box.
+fn swapped_pin_versions(dir: &Path) -> (PathBuf, PathBuf) {
+    let (v1, v2) = (dir.join("pins_v1.sc"), dir.join("pins_v2.sc"));
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin", "corner": [0, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Pin (2)", "corner": [50, 0, 0]}));
+    run(&mut part, "material.assign", json!({"bodies": ["Pin", "Pin (2)"], "material": "Steel"}));
+    run(&mut part, "file.save", json!({"path": v1}));
+    run(&mut part, "body.rename", json!({"body": "Pin", "name": "Spare"}));
+    run(&mut part, "body.rename", json!({"body": "Pin (2)", "name": "Pin"}));
+    run(&mut part, "body.rename", json!({"body": "Spare", "name": "Pin (2)"}));
+    run(&mut part, "file.save", json!({"path": v2}));
+    (v1, v2)
+}
+
+/// The assembly links the first version and makes its small box aluminium.
+fn pin_assembly(v1: &Path) -> (Session, u64) {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": v1, "name": "Pins"}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Aluminum"}));
+    assert_pins(&s, component, "before");
+    (s, component)
+}
+
+/// Each box keeps its assembly name, and the aluminium stays on the small box: a numbered name
+/// passed to the other box in the design, but each box is the same body.
+fn assert_pins(s: &Session, component: u64, what: &str) {
+    let want = [("Pin", (1000, "Aluminum")), ("Pin (2)", (8000, "Steel"))];
+    assert_eq!(linked_bodies(s, component), std::collections::BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{what}");
+}
+
+#[test]
+fn update_links_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-update");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    // The design saved over in place.
+    std::fs::copy(&v2, &v1).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert_pins(&s, component, "update links");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relink_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-relink");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    run(&mut s, "component.relink", json!({"component": component, "path": v2}));
+    assert_pins(&s, component, "relink");
     let _ = std::fs::remove_dir_all(dir);
 }
 
