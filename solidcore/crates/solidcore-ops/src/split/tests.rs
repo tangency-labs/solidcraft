@@ -985,8 +985,9 @@ fn slab_and_tower(drop: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
 
 /// The volume of the closed triangle mesh `(points, triangles)` above (`above`) or below the
 /// plane z = `at`: the flux of the field (0, 0, z - at) through its boundary, which is zero on
-/// the cut at z = `at`, so only each triangle's piece on that side counts. Exact for planar
-/// pieces: the integral of z - at over a triangle is its area times its centroid's height.
+/// the cut at z = `at`, so only each triangle's piece on that side counts, and whose divergence
+/// is 1 on either side. Exact for planar pieces: the integral of z - at over a triangle is its
+/// area times its centroid's height.
 fn mesh_volume_beside(
     points: &[solidcore_record::Vec3],
     triangles: &[[u32; 3]],
@@ -1023,11 +1024,7 @@ fn mesh_volume_beside(
             v += flux(piece[0], piece[i], piece[i + 1]);
         }
     }
-    if above {
-        v
-    } else {
-        -v
-    }
+    v
 }
 
 /// A faceted body (a mesh converted facet for facet) split on the plane of its flat top, z = 5,
