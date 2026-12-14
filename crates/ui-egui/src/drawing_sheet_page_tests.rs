@@ -5238,6 +5238,34 @@ fn a_drag_picture_is_drawn_again_for_a_zoom_or_another_object_and_not_otherwise(
     assert!(uploaded.contains(&other) && freed.contains(&again), "uploaded {uploaded:?}, let go {freed:?}");
 }
 
+/// A drag moves by part of a pixel at almost every step: its picture is drawn once for the whole
+/// drag all the same, not again at each step (#30733). 120 steps of 0.37 pixels make it once.
+#[test]
+fn a_drag_by_parts_of_a_pixel_draws_its_picture_once() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // Uploads other than the font atlas's, which egui may upload on any frame, are pictures made.
+    let mut made = 0;
+    let mut shown = Vec::new();
+    for step in 0..120 {
+        // 0.037 mm a step at 10 points a millimetre: 0.37 pixels right and 0.37 down.
+        let way = 0.037 * f64::from(step);
+        let dragged = OnScreen { target: Vec2::new(-way, way), ..at };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            marks.paint_dragged(ui.painter(), &dragged, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        });
+        made += out.textures_delta.set.keys().filter(|id| **id != egui::TextureId::default()).count();
+        shown.extend(textured(&out.shapes).into_iter().map(|(picture, _)| picture.texture_id));
+        out.textures_delta.clear();
+    }
+    assert_eq!(made, 1, "120 steps of 0.37 pixels draw the picture once, not at each step");
+    assert_eq!(shown.len(), 120, "each step shows the picture");
+    assert!(shown.iter().all(|id| *id == shown[0]), "the same picture at every step");
+}
+
 /// A drag's picture changes nothing for what stays put (#30733): in the frames that paint the
 /// still sheet and the drag, the sheet sends the same kept meshes as before the drag, untextured,
 /// and the only picture is the dragged object's.

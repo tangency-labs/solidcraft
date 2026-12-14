@@ -1358,7 +1358,10 @@ struct InkKey {
     tessellated: bool,
     /// Where the sheet's origin lay within its physical pixel, each way, in [`PHASE_STEPS`]ths of
     /// a pixel. Kept meshes move only by whole pixels, so ink made at another phase would be shown
-    /// up to half a pixel from its place (#30733).
+    /// up to half a pixel from its place (#30733). Always 0 for a drag's picture
+    /// ([`KeptAs::Picture`]): a drag moves by part of a pixel at almost every step, and a picture
+    /// made again at each would cost a raster a step. Its preview stays within half a pixel of
+    /// the drag until the release draws the sheet anew.
     phase: [i32; 2],
 }
 
@@ -1377,7 +1380,7 @@ impl InkKey {
             ppp: ppp.to_bits(),
             options: painter.ctx().tessellation_options(|options| *options),
             tessellated: kept_as != KeptAs::Shapes,
-            phase: phase_of(at.screen(Vec2::ZERO), ppp),
+            phase: if kept_as == KeptAs::Picture { [0, 0] } else { phase_of(at.screen(Vec2::ZERO), ppp) },
         }
     }
 
