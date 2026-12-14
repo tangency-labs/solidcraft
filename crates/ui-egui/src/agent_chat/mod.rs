@@ -3035,11 +3035,17 @@ pub(crate) fn rebind_following_dedicated_turn(app: &mut SolveApp, owner_tab: u64
         docs.slot_for_tab_mut(owner_tab).map(|s| &mut s.agent_chat)
     };
     if let Some(chat) = chat {
-        if let Some(turn) = chat.turn.as_mut() {
-            turn.target_tab = Some(tab);
-        }
-        continue_in_document_on(chat, session);
+        rebind_dedicated_turn_on(chat, tab, session);
     }
+}
+
+/// Bind a Dedicated assistant's turn that followed a tab switch to the tab now shown, `tab`, whose
+/// design is `session`.
+pub(crate) fn rebind_dedicated_turn_on(chat: &mut AgentChat, tab: u64, session: &solidcraft_engine::Session) {
+    if let Some(turn) = chat.turn.as_mut() {
+        turn.target_tab = Some(tab);
+    }
+    continue_in_document_on(chat, session);
 }
 
 pub(crate) fn tab_index_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, index: usize) -> bool {

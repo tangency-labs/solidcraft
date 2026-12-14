@@ -12495,6 +12495,69 @@ fn main_plugin_run_ending_on_a_dedicated_tab_behind_is_refused() {
     assert!(reply["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{reply}");
 }
 
+/// An assembly on the shown tab linking `count` saved box parts in a folder of its own, where it is
+/// saved too; with `open`, each part is open in a tab behind it. The folder and, for each part,
+/// its tab (0 when not open), its document id and its component.
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_parts(app: &mut SolveApp, tag: &str, count: usize, open: bool) -> (std::path::PathBuf, Vec<(u64, String, u64)>) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..count {
+        let path = dir.join(format!("part_{i}.solidcraft"));
+        let mut part = solidcraft_engine::Session::default();
+        part.doc_mut().name = format!("Part{i}");
+        part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        part.execute("file.save_as", &json!({"path": path})).unwrap();
+        let component = app.run("component.insert_design", json!({"path": path})).unwrap()["component"].as_u64().unwrap();
+        parts.push((part, component));
+    }
+    app.run("file.save_as", json!({"path": dir.join("owner_asm.solidcraft")})).unwrap();
+    let mut rows = Vec::new();
+    for (i, (part, component)) in parts.into_iter().enumerate() {
+        let id = part.document_id.clone();
+        let tab = if open {
+            let at = app.docs.active + 1 + i;
+            crate::documents::open_tab_behind_at(app, part, at).unwrap();
+            app.docs.slot(at).unwrap().tab
+        } else {
+            0
+        };
+        rows.push((tab, id, component));
+    }
+    (dir, rows)
+}
+
+/// A Dedicated assistant shown on its assembly that brings a linked part to the front with
+/// `document.activate` goes on working on that part, although its conversation stays behind with
+/// the assembly's tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_activate_from_its_shown_assembly_moves_its_turn_to_the_part() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let owner_tab = app.docs.active_tab();
+    let (dir, parts) = linked_parts(&mut app, "dedicated-activate-follows", 1, true);
+    let (part_tab, part_id, _) = parts[0].clone();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "work on the part".into());
+
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the part is shown");
+    assert!(app.docs.slot_for_tab(owner_tab).is_some_and(|slot| slot.dedicated_chat), "Dedicated stays with its assembly");
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(part_tab), "Dedicated's turn works on the part it activated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]
