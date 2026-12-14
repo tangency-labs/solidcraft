@@ -2209,6 +2209,44 @@ fn a_ring_groove_grows_beside_a_wall_and_stays_refused_where_it_would_break_thro
     assert!(rel(volume(&body), expected) < 1e-9, "{}", volume(&body));
 }
 
+/// A half ball on a block's top with no ring beside it moves as it did before a ring's faces
+/// moved, also with a ring elsewhere on the block: to the half ball of its new radius.
+#[test]
+fn a_half_ball_with_no_ring_beside_it_moves_to_its_new_radius() {
+    all_fixes();
+    for groove in [false, true] {
+        let mut body = make_box([-20.0, -20.0, -10.0], [80.0, 40.0, 10.0]).unwrap();
+        let ball = make_sphere([0.0; 3], 6.0).unwrap();
+        body = crate::boolean::boolean(body, ball, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        if groove {
+            let ring = crate::make_torus([40.0, 0.0, 0.0], 8.0, 2.0).unwrap();
+            body = crate::boolean::boolean(body, ring, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let (record, _) = body.to_record().unwrap();
+        let caps: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                matches!(
+                    record.faces[i].surface,
+                    solidcore_record::brep::Surface::Sphere { .. }
+                )
+            })
+            .collect();
+        let before = volume(&body);
+        let o = order(&body);
+        offset_faces(&body, &o, &caps, 0.5).unwrap();
+        let grown = 2.0 / 3.0 * PI * (6.5_f64.powi(3) - 216.0);
+        assert!(
+            rel(volume(&body) - before, grown) < 1e-8,
+            "groove {groove}: {} for {grown}",
+            volume(&body) - before
+        );
+    }
+}
+
 /// (solidcraft#32412) A ball on a block's top beside a ring groove about a hole. Its foot
 /// ends inside the groove; grown by 0.5 it would pass the groove's outer rim onto the part
 /// of the top it did not touch, a face that is not its neighbour, with new edges no bound

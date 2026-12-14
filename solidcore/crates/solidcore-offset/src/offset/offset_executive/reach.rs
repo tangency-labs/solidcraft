@@ -2076,7 +2076,7 @@ fn torus_distance(torus: &Implicit, x: Dv) -> Option<Di> {
 
 /// The distance from every point of `x` to the surface `c`, from below: a plane's height
 /// over its normal's length; a cylinder's, a sphere's and a ring's distance
-/// ([`quadric_gap`]). 0 (nothing known) for a cone, whose own nappe that distance is not
+/// ([`quadric_gap`], a cylinder's less [`cylinder_axis_slack`]). 0 (nothing known) for a cone, whose own nappe that distance is not
 /// measured to, for a net, and where the enclosure is not finite.
 fn surface_gap(c: &Exact, x: Dv) -> f64 {
     let far = match c {
@@ -2085,15 +2085,53 @@ fn surface_gap(c: &Exact, x: Dv) -> f64 {
             let height = x.sub(Dv::constant(flat.point)).dot(n).v / n.dot(n).v.sqrt();
             Ivl::new(height.mig(), height.mag())
         }
-        Exact::Quadric(q @ (Implicit::Sphere { .. } | Implicit::Cone { tan_angle: 0.0, .. }))
-        | Exact::Torus(q) => quadric_gap(q, x),
+        Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. }) => {
+            let far = quadric_gap(q, x);
+            let Some(slack) = cylinder_axis_slack(q, x, far.hi) else {
+                return 0.0;
+            };
+            far - Ivl::from(slack)
+        }
+        Exact::Quadric(q @ Implicit::Sphere { .. }) | Exact::Torus(q) => quadric_gap(q, x),
         Exact::Quadric(_) | Exact::Net(_) => return 0.0,
     };
     if far.is_finite() {
-        far.lo
+        far.lo.max(0.0)
     } else {
         0.0
     }
+}
+
+/// How much nearer to the points `x` than [`quadric_gap`] says, `far` at the most, the
+/// equation of the cylinder `c` can be, `|v|² − (v·a)² = r²` on its axis `a` as stored
+/// (`|a|² = 1 + δ`), rounded up: `|δ| (|v| + (|v| + far)² / r)`, 0 for `δ = 0`. With `h` the
+/// height along `a`'s direction and `ρ` the distance from the axis the equation is
+/// `ρ² = r² + δ h²`, so its surface at the height `h` is at most `|δ| h² / r` from the radius
+/// `r`, and a point of it nearer than `far` to `x` is at most `|v| + far` high. The projection
+/// [`quadric_gap`] measures is `v` less `(v·a) a`, at most `|δ h|` off the one square to the
+/// axis. `None` for any other kind, a radius that is not positive and a slack not bounded.
+fn cylinder_axis_slack(c: &Implicit, x: Dv, far: f64) -> Option<f64> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    } = *c
+    else {
+        return None;
+    };
+    let delta = quadric::norm_defect(axis)?.mag();
+    if delta == 0.0 {
+        return Some(0.0);
+    }
+    if radius.is_nan() || radius <= 0.0 {
+        return None;
+    }
+    let v = x.sub(Dv::constant(origin));
+    let high = Ivl::from(v.dot(v).v.sqrt().mag());
+    let past = high + Ivl::from(far);
+    let slack = (Ivl::from(delta) * (high + past * past / Ivl::from(radius))).hi;
+    slack.is_finite().then_some(slack)
 }
 
 /// Whether the ring torus `ring` is proved farther than `tolerance` from every surface of
@@ -2219,10 +2257,52 @@ fn moved_face_clear(
             },
         }
     };
+    moved_face_clear_by(k, b, own, new, &class, tolerance)
+}
+
+/// [`moved_face_clear`], the faces' classes read by `class`. A ball's neighbours are read
+/// first, and no other face where none of them is a torus.
+fn moved_face_clear_by(
+    k: &Kernel,
+    b: &Brep,
+    own: FaceId,
+    new: &Exact,
+    class: &dyn Fn(FaceId) -> Result<Option<Exact>>,
+    tolerance: f64,
+) -> Result<bool> {
     let same = |c: &Exact| match (new, c) {
         (Exact::Torus(a), Exact::Torus(b)) | (Exact::Quadric(a), Exact::Quadric(b)) => a == b,
         _ => false,
     };
+    let around = |f: FaceId| -> Result<Vec<FaceId>> {
+        let mut near = Vec::new();
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            near.extend(edge::faces(b, e, None)?);
+        }
+        Ok(near)
+    };
+    if !matches!(new, Exact::Torus(_)) {
+        // a ball with no ring beside it is moved as it was: the faces around its piece of the
+        // surface are read, and around each further piece they lead to. (A piece no edge leads
+        // to is a moved face too, and is asked about itself.)
+        let (mut on, mut seen, mut beside) = (vec![own], vec![own], false);
+        while let Some(f) = on.pop() {
+            for g in around(f)? {
+                if seen.contains(&g) {
+                    continue;
+                }
+                seen.push(g);
+                match class(g)? {
+                    Some(Exact::Torus(_)) => beside = true,
+                    Some(c) if same(&c) => on.push(g),
+                    _ => {}
+                }
+            }
+        }
+        if !beside {
+            return Ok(true);
+        }
+    }
     // the faces on this surface, and the others with their classes
     let (mut on, mut off) = (vec![own], Vec::new());
     for g in b.faces().ids().collect::<Vec<_>>() {
@@ -2236,9 +2316,7 @@ fn moved_face_clear(
     }
     let mut near: Vec<FaceId> = Vec::new();
     for f in &on {
-        for e in crate::topology::face::p4::edges(b, *f, None, false, None)? {
-            near.extend(edge::faces(b, e, None)?);
-        }
+        near.extend(around(*f)?);
     }
     let beside_a_torus = off
         .iter()
@@ -7146,6 +7224,43 @@ mod tests {
         assert!(point_distance(Vec3::new(0.0, 0.0, 1.0), &Exact::Torus(ring(30.0, 8.0))).is_none());
     }
 
+    /// The distance from a cylinder is bounded on its equation with the axis as stored. On an
+    /// axis 1e-6 too long the surface is √(25 + δ h²) from the axis at the height h, 0.196
+    /// outside its radius 5 at h = 1000; on a unit axis the bound is the plain distance.
+    #[test]
+    fn a_cylinders_distance_is_bounded_on_its_axis_as_stored() {
+        let still = V3 {
+            x: Ivl::from(0.0),
+            y: Ivl::from(0.0),
+            z: Ivl::from(0.0),
+        };
+        let at = Dv::of(
+            V3 {
+                x: Ivl::from(10.0),
+                y: Ivl::from(0.0),
+                z: Ivl::from(1000.0),
+            },
+            still,
+        );
+        let gap = |length: f64| {
+            let axis = Vec3::new(0.0, 0.0, length);
+            let pin = Implicit::Cone {
+                origin: Point3::ZERO,
+                axis,
+                radius: 5.0,
+                tan_angle: 0.0,
+            };
+            surface_gap(&Exact::Quadric(pin), at)
+        };
+        assert!(within(gap(1.0), 5.0));
+        let length = 1.0 + 1e-6;
+        let delta = length * length - 1.0;
+        let nearest = 10.0 - f64::sqrt(25.0 + delta * 1e6);
+        assert!(nearest < 4.81);
+        let found = gap(length);
+        assert!(found < nearest && found > nearest - 0.3, "{found}");
+    }
+
     /// (solidcraft#32412) A ring `(8, 2.5)` flat about the origin is proved clear of a wall 6
     /// from its centre circle, of a pin and a ball 7 and 9.8 from it, and of a second ring's
     /// tube 3.1 from it; not of any of them 2.4 from the circle (inside the tube), nor of a
@@ -7392,6 +7507,46 @@ mod tests {
         let (tight, many) = ask(Slack::Tolerance, &mut EdgeBounds::default());
         assert!(tight <= reach && tight >= 0.5 - 1e-9, "{tight}");
         assert!(many > 8 * pieces, "{many} against {pieces}");
+    }
+
+    /// A ball on a block with no ring beside it moves without a proof of any face it does not
+    /// touch: of the block's six faces only the top, which its foot is on, is read.
+    #[test]
+    fn a_moved_ball_with_no_ring_beside_it_reads_no_face_but_its_neighbours() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-20.0, -20.0, -10.0), 40.0, 40.0, 10.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::ZERO, 6.0).unwrap();
+        let b = boolean_union(&mut k, block, ball).unwrap();
+        let tol = b.tolerance();
+        let surface = |f: FaceId| b.face(f).unwrap().surface.as_ref().unwrap();
+        let is_ball = |f: &FaceId| {
+            matches!(
+                exact_class(&k, surface(*f), tol).unwrap(),
+                Some(Exact::Quadric(Implicit::Sphere { .. }))
+            )
+        };
+        let all = bp1::faces(&b, None).unwrap();
+        let caps: Vec<FaceId> = all.iter().copied().filter(is_ball).collect();
+        assert_eq!((all.len() - caps.len(), caps.is_empty()), (6, false));
+        let new = Exact::Quadric(Implicit::Sphere {
+            centre: Point3::ZERO,
+            radius: 6.5,
+        });
+        for &own in &caps {
+            let read = std::cell::RefCell::new(Vec::new());
+            let class = |g: FaceId| {
+                read.borrow_mut().push(g);
+                if caps.contains(&g) {
+                    return Ok(Some(new.clone()));
+                }
+                exact_class(&k, surface(g), tol)
+            };
+            assert!(moved_face_clear_by(&k, &b, own, &new, &class, tol).unwrap());
+            let flat = |g: &&FaceId| !caps.contains(g);
+            assert_eq!(read.borrow().iter().filter(flat).count(), 1);
+        }
     }
 
     #[test]
