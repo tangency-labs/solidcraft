@@ -111,6 +111,33 @@ fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
     assert!(same_mesh(&a.mesh_with_plan(&t, &plan).unwrap(), &b.mesh(&t).unwrap()));
 }
 
+/// A placed copy's mesh is made of the plan its share made of the original at that tolerance:
+/// the viewport asks for a copy's display plan first and its mesh next, and the original was
+/// planned a second time for the mesh (every new shared part of a large assembly twice, on the
+/// window thread). Here the share holds, under the display tolerance, the original's plan at a
+/// coarser one, so a mesh made of that plan is told apart from one planned again.
+#[test]
+fn a_placed_copys_mesh_takes_the_plan_its_share_made() {
+    let part = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let t = display_tolerance(part.size());
+    let coarse = crate::MeshTolerance { chord: t.chord * 20.0, angle: None };
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let share = DisplayShare::new(part.clone());
+    let copy = crate::transform(&part, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap().with_display_share(&share, at);
+    let held = share.0.original.mesh_plan_untimed(&coarse).map(MadePlan::new).unwrap();
+    share.0.plans.lock().unwrap().push((t.key(), std::sync::Arc::new(held)));
+    let want = part.mesh(&coarse).unwrap();
+    let afresh = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap().mesh(&t).unwrap();
+    assert_ne!(want.triangles.len(), afresh.triangles.len(), "the two tolerances mesh differently");
+    let mesh = copy.mesh(&t).unwrap();
+    assert_eq!(mesh.triangles, want.triangles, "the copy's mesh planned the original again");
+    assert_eq!(mesh.tri_face, want.tri_face);
+    // Moved into the copy's place, as before.
+    let placed = placed_mesh(&want, &at).unwrap();
+    let far = mesh.positions.iter().zip(&placed.positions).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+    assert!(far < 1e-9, "{far}");
+}
+
 /// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
 /// clamped), and a mesh body gives its own triangles with nothing to report.
 #[test]
@@ -211,4 +238,129 @@ fn compact_planar_faces_leave_a_curved_wall_as_it_was() {
     };
     let (vc, vd) = (volume(&compact), volume(&default));
     assert!((vc - vd).abs() < 1e-6 * vd.abs(), "{vc} against {vd}");
+}
+
+/// A part, a copy of it moved by `at`'s translation that shows the part's shared display, and
+/// the share.
+fn copy_sharing_its_display() -> (Body, Body, DisplayShare) {
+    let part = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let share = DisplayShare::new(part.clone());
+    let copy = crate::transform(&part, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap().with_display_share(&share, at);
+    (part, copy, share)
+}
+
+/// A refinement planning a part finer through one of its placed copies, on its own thread,
+/// holds nothing another copy's display plan needs: the window asked for that plan meanwhile
+/// and waited on the share's lock until the fine plan was made, tens of seconds on a large part
+/// (#32123). The fine plan's making is held here until the display plan has come; a display
+/// plan that waits for it fails the test after 20 s.
+#[test]
+fn a_copys_display_plan_does_not_wait_for_a_finer_plan_being_made() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let fine = crate::MeshTolerance { chord: t.chord / 16.0, angle: t.angle };
+    let (shared, copy, t, fine) = (&share.0, &copy, &t, &fine);
+    let (started, making) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let got = std::thread::scope(|s| {
+        let maker = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                let _ = started.send(());
+                let _ = held.recv();
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .is_ok()
+        });
+        making.recv().unwrap();
+        s.spawn(move || {
+            let _ = answer.send(copy.mesh_plan_shared(t).is_ok());
+        });
+        let got = answered.recv_timeout(std::time::Duration::from_secs(20));
+        // The fine plan goes on whatever came, so that every thread ends.
+        let _ = release.send(());
+        assert!(maker.join().unwrap(), "the fine plan");
+        got
+    });
+    assert_eq!(got, Ok(true), "the copy's display plan waited for a finer plan being made");
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.iter().any(|(k, _)| *k == t.key()) && kept.iter().any(|(k, _)| *k == fine.key()), "both plans kept");
+}
+
+/// Threads asking a share for the same plan at once still plan the part once: the second takes
+/// the first's plan, the same allocation, whether it came while the plan was being made (and
+/// waited for it) or after.
+#[test]
+fn threads_asking_a_share_for_the_same_plan_plan_it_once() {
+    let (part, _, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let fine = crate::MeshTolerance { chord: t.chord / 16.0, angle: t.angle };
+    let (shared, fine) = (&share.0, &fine);
+    let (started, making) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let again = std::sync::atomic::AtomicBool::new(false);
+    let again = &again;
+    let (first, second) = std::thread::scope(|s| {
+        let first = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                let _ = started.send(());
+                let _ = held.recv();
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .unwrap()
+        });
+        making.recv().unwrap();
+        let second = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                again.store(true, std::sync::atomic::Ordering::SeqCst);
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .unwrap()
+        });
+        let _ = release.send(());
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(!again.load(std::sync::atomic::Ordering::SeqCst), "the part was planned twice");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(share.0.plans.lock().unwrap().len(), 1);
+}
+
+/// The plan a share's copies are drawn from stays kept while refinement plans the part finer
+/// step after step (the application's four steps, each halving the chord, and one more): the
+/// next copy takes it rather than plan the part again on the window thread (#32123).
+#[test]
+fn refined_plans_leave_a_shares_display_plan_kept() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    copy.mesh_plan_shared(&t).unwrap();
+    for k in 1..=5 {
+        let fine = crate::MeshTolerance { chord: t.chord / f64::from(1u32 << k), angle: t.angle };
+        copy.mesh_plan_shared(&fine).unwrap();
+    }
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.len() <= MEMO_MESHES);
+    assert!(kept.iter().any(|(k, _)| *k == t.key()), "a refined plan pushed the display plan out");
+}
+
+#[test]
+fn a_full_memo_keeps_the_finer_plan_it_just_made() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let at = |k: u32| crate::MeshTolerance { chord: t.chord / f64::from(1u32 << k), angle: t.angle };
+    for k in 0..MEMO_MESHES as u32 {
+        copy.mesh_plan_shared(&at(k)).unwrap();
+    }
+    let finer = at(MEMO_MESHES as u32);
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..2 {
+        remembered(&share.0.plans, &finer, || {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            share.0.original.mesh_plan_untimed(&finer).map(MadePlan::new)
+        })
+        .unwrap();
+    }
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "the finer plan just made was pushed out at once");
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.iter().any(|(k, _)| *k == t.key()), "the display plan was pushed out");
 }
