@@ -51,15 +51,26 @@ pub fn projected_endpoints_are_distinct(origin: [f64; 3], axes: [[f64; 3]; 2], e
 /// Two orthogonal strokes through a circle's centre, each reaching beyond its radius by
 /// `overshoot`. The strokes must fit within the permitted paper coordinates.
 pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[f64; 2]; 2]; 2]> {
-    if !valid(centre) || !radius.is_finite() || radius <= 0.0 || !(0.0..=MAX_MARGIN).contains(&overshoot) {
+    centre_cross_ends(centre, radius, [overshoot; 4])
+}
+
+/// [`centre_cross`] with each arm its own `overshoot` past the circle, by +x, +y, -x and -y. The
+/// first stroke runs from the -x end to the +x end, the second from the -y end to the +y end. With
+/// every overshoot the same, the strokes are [`centre_cross`]'s to the bit.
+pub fn centre_cross_ends(centre: [f64; 2], radius: f64, overshoot: [f64; 4]) -> Option<[[[f64; 2]; 2]; 2]> {
+    if !valid(centre) || !radius.is_finite() || radius <= 0.0 || !overshoot.iter().all(|o| (0.0..=MAX_MARGIN).contains(o)) {
         return None;
     }
-    let half = radius + overshoot;
-    if half <= EPS || centre.iter().any(|coordinate| coordinate.abs() + half > LIMIT) {
+    let [px, py, nx, ny] = overshoot.map(|o| radius + o);
+    // Each stroke must fit by its longer arm.
+    if [px, py, nx, ny].iter().any(|half| *half <= EPS) || centre[0].abs() + px.max(nx) > LIMIT || centre[1].abs() + py.max(ny) > LIMIT {
         return None;
     }
     let centre = Vec2::from(centre);
-    Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).into(), (centre + delta).into()]))
+    Some([
+        [(centre - Vec2::new(nx, 0.0)).into(), (centre + Vec2::new(px, 0.0)).into()],
+        [(centre - Vec2::new(0.0, ny)).into(), (centre + Vec2::new(0.0, py)).into()],
+    ])
 }
 
 pub(super) fn line_edge(p: [f64; 2], q: [f64; 2]) -> Result<(Vec2, Vec2, Vec2)> {
@@ -303,9 +314,18 @@ pub fn cut_arc(
 /// # Errors
 /// Rejects non-finite input or output, an out-of-range `overshoot`, and ends that coincide.
 pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f64; 2])> {
+    extend_ends(a, b, [overshoot; 2])
+}
+
+/// [`extend`] with its own `overshoot` past each end: past `a`, then past `b`. With both the same,
+/// the ends are [`extend`]'s to the bit.
+///
+/// # Errors
+/// As [`extend`], for either overshoot.
+pub fn extend_ends(a: [f64; 2], b: [f64; 2], overshoot: [f64; 2]) -> Result<([f64; 2], [f64; 2])> {
     let bad = || Refused { operation: "geom::paper_gaps::extend", reason: "non-finite or coincident paper stroke ends" };
     let finite = |p: [f64; 2]| p.into_iter().all(f64::is_finite);
-    if !finite(a) || !finite(b) || !overshoot.is_finite() || !(0.0..=MAX_MARGIN).contains(&overshoot) {
+    if !finite(a) || !finite(b) || !overshoot.iter().all(|o| o.is_finite() && (0.0..=MAX_MARGIN).contains(o)) {
         return Err(bad());
     }
     let (a, b) = (Vec2::from(a), Vec2::from(b));
@@ -314,8 +334,8 @@ pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f6
     if !length.is_finite() || length <= EPS {
         return Err(bad());
     }
-    let along = d * (overshoot / length);
-    let (start, end) = ((a - along).into(), (b + along).into());
+    let [before, after] = overshoot.map(|o| d * (o / length));
+    let (start, end) = ((a - before).into(), (b + after).into());
     if !finite(start) || !finite(end) {
         return Err(bad());
     }
