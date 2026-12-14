@@ -1826,7 +1826,7 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
 }
 
 #[test]
-fn cylinder_cross_hole_reads_back_with_kernel_trims() {
+fn cylinder_cross_hole_reads_back() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{Body, BooleanOp, CheckLevel, make_cylinder};
     use solidcore_step::write::product::{ExportBody, Header, bodies};
@@ -1849,7 +1849,7 @@ fn cylinder_cross_hole_reads_back_with_kernel_trims() {
         &Header::default(),
     )
     .unwrap();
-    let read = solidcore_step::topology::read_solids_with(&p21::parse(&text).unwrap(), &solidcore_ops::pcurve::KernelTrims);
+    let read = solidcore_step::topology::read_solids(&p21::parse(&text).unwrap());
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     assert_eq!(read.solids.len(), 1);
     let (body, _) = Body::from_record(&read.solids[0].brep, false).unwrap();

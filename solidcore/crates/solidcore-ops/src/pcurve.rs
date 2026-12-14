@@ -316,6 +316,13 @@ pub trait Trims {
     /// # Errors
     /// Why the face's pcurves could not be made.
     fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String>;
+
+    /// Whether this maker is asked for the pcurve of a use, with no closed form, of an edge on
+    /// `curve` on a face of `surface`. A face with a use it does not take is refused as with no
+    /// maker at all.
+    fn takes(&self, _surface: &Surface, _curve: &Curve) -> bool {
+        true
+    }
 }
 
 /// Pcurves made by the kernel's existing bare-use trim construction.
@@ -401,20 +408,19 @@ fn trim_sheet(
                 position: p,
                 upper: !u.forward,
             });
-            let pcurve = match &u.pcurve {
-                Some(pc) => pc.clone(),
-                None => {
-                    bare.push((0, li, p));
-                    // Not read: the use goes without a trim (`Body::from_record_bare`).
-                    Curve2::Spline {
-                        knots: vec![
-                            edge.interval[0],
-                            edge.interval[0],
-                            edge.interval[1],
-                            edge.interval[1],
-                        ],
-                        points: vec![[0.0; 2]; 2],
-                    }
+            let pcurve = if let Some(pc) = &u.pcurve {
+                pc.clone()
+            } else {
+                bare.push((0, li, p));
+                // Not read: the use goes without a trim (`Body::from_record_bare`).
+                Curve2::Spline {
+                    knots: vec![
+                        edge.interval[0],
+                        edge.interval[0],
+                        edge.interval[1],
+                        edge.interval[1],
+                    ],
+                    points: vec![[0.0; 2]; 2],
                 }
             };
             uses.push(OrientedEdge {
