@@ -735,6 +735,10 @@ fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
 /// with the bottom `l1` and ends on the right side; extruded 5 mm, picked by index (saved by its curves and their sides). With
 /// `split` the right side is drawn as two lines, `l2` and `l5`, meeting halfway up, bent 0.5 mm out.
 fn sloped_quad(a: &str, split: bool) -> Session {
+    sloped_quad_picked(a, split)
+}
+
+fn sloped_quad_picked(a: &str, split: bool) -> Session {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "A", "expression": a}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
@@ -799,4 +803,58 @@ fn a_pick_whose_region_splits_off_a_sliver_keeps_the_piece_on_the_same_sides() {
         assert_eq!(result(&s, "E1"), (None, None), "split {split}, {degrees} deg");
         assert!((volume(&s) - quad).abs() < 1e-6, "split {split}, {degrees} deg");
     }
+}
+
+/// What the sides decide is saved with the design: the small shape built at 30 degrees builds the
+/// same after the design is written and read again, at 30 degrees and back at 20.
+#[test]
+fn a_pick_that_kept_the_piece_on_its_sides_builds_the_same_after_save_and_reopen() {
+    let mut s = sloped_quad("20 deg", false);
+    let quad = volume(&s);
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+    let triangle = volume(&s);
+    assert!((triangle - 0.5 * (10.0 * 3f64.sqrt()) * 10.0 * 5.0).abs() < 0.05, "{triangle}");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(result(&again, "E1").0, None);
+    assert!((volume(&again) - triangle).abs() < 1e-6, "{}", volume(&again));
+    run(&mut again, "parameters.change", json!({"name": "A", "expression": "20 deg"}));
+    assert_eq!(result(&again, "E1"), (None, None));
+    assert!((volume(&again) - quad).abs() < 1e-6);
+}
+
+/// Take the saved sides out of every pick of a design, as designs saved before they existed have it.
+fn without_sides(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("sides");
+            map.values_mut().for_each(without_sides);
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_sides),
+        _ => {}
+    }
+}
+
+/// A design saved without sides: when its region splits into a sliver and a triangle that tie on
+/// the curves they share, nothing says which one was meant, and that stays an error: no guess.
+#[test]
+fn a_pick_without_saved_sides_whose_region_splits_into_a_tie_stays_refused() {
+    let s = sloped_quad("20 deg", false);
+    let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    without_sides(&mut json);
+    assert!(!json.to_string().contains("\"sides\""));
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
+    assert_eq!(result(&old, "E1"), (None, None));
+    run(&mut old, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+    let (error, _) = result(&old, "E1");
+    assert!(error.is_some_and(|e| e.contains("no profile of s is bounded by exactly")), "refused");
+}
+
+/// A size that turns the sketch over (a negative angle) keeps working as before: the pick has no
+/// region on its sides, so none is dropped wrongly and the old rules decide.
+#[test]
+fn a_pick_with_saved_sides_still_builds_when_a_size_turns_the_sketch_over() {
+    let mut s = sloped_quad("20 deg", false);
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "-20 deg"}));
+    let (error, warning) = result(&s, "E1");
+    assert_eq!(error, None, "{warning:?}");
 }
