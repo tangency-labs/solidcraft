@@ -6075,6 +6075,27 @@ fn edit_pattern_and_mirror_of_bodies_keep_copying_every_placement() {
         longer["count1"] = json!(4);
         h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": longer})).unwrap();
         assert_eq!(copies(&h.app), before + if twice { 2 } else { 1 }, "placed twice: {twice}: one more copy at each placement");
+        // A copy skipped by that edit is left out at every placement, and stays out after another OK.
+        let places = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let mut places: Vec<String> = state.bodies.iter().map(|b| format!("{:?}", b.mesh().bounds())).collect();
+            places.sort();
+            places
+        };
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": line})).unwrap();
+        let mut kept = places(&h.app);
+        // The copies one step along, 30 mm past the bodies at y 15.
+        kept.retain(|at| !at.starts_with("Aabb3 { min: Vec3 { x: 140.0, y: 45.0,") && !at.starts_with("Aabb3 { min: Vec3 { x: -80.0, y: 45.0,"));
+        assert_eq!(places(&h.app).len() - kept.len(), if twice { 2 } else { 1 }, "placed twice: {twice}: the copies to skip");
+        let mut skipping = line.clone();
+        skipping["skip_members"] = json!([[2, 0, 0]]);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": skipping})).unwrap();
+        assert_eq!(places(&h.app), kept, "placed twice: {twice}: the skipped copy is gone at each placement");
+        let before = shown(&h.app, pattern);
+        h.app.edit_feature(pattern);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("no dialog after a skip"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(shown(&h.app, pattern), before, "placed twice: {twice}: an unchanged OK after a skip");
         if twice {
             // The body picked at the other placement is a choice of that placement, and is kept.
             let mut other = line.clone();

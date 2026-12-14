@@ -6149,6 +6149,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     if names.is_empty() {
         return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
     }
+    // Redefining a pattern or mirror of bodies saved with no placement, with its own names sent
+    // back: each is a body of its component, copied wherever the part stands. Read as a shown name
+    // it would resolve to the first placement and pin the copies there. Decided here, before the
+    // skipped copies are keyed by placement.
+    if let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
+        && placements.is_empty()
+        && bodies.iter().map(AsRef::<str>::as_ref).eq(names.iter().map(String::as_str))
+    {
+        return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
+    }
     if s.doc.occurrences.is_empty() {
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for name in &names {
