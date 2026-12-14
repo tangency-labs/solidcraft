@@ -231,9 +231,8 @@ fn a_mirrored_bends_tube_is_drawn_as_a_torus() {
     let surfaces: Vec<&brep::Surface> = record.faces.iter().map(|f| &f.surface).collect();
     assert_eq!(tori.len(), 1, "one torus face: {surfaces:?}");
     assert!((tori[0].0 - 40.).abs() < 1e-9 && (tori[0].1 - 12.).abs() < 1e-9, "{tori:?}");
-    let def = hlr::prepare_body_unless_freeform(&body, &Options::default(), &|| false)
-        .unwrap()
-        .unwrap_or_else(|| panic!("a freeform face: {surfaces:?}"));
+    let def =
+        hlr::prepare_body_unless_freeform(&body, &Options::default(), &|| false).unwrap().unwrap_or_else(|| panic!("a freeform face: {surfaces:?}"));
     let report = &def.report;
     assert!(report.freeform_faces.is_empty() && report.unsupported_trims.is_empty(), "{report:?}");
     assert_eq!(report.surfaces.get("torus"), Some(&1), "{report:?}");
