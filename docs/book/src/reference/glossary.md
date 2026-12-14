@@ -98,6 +98,18 @@ The part of the 2D Timeline that lists a design's joints in order, with a row fo
 - **Elsewhere:** joint track.
 - **For translators:** not an assembly, which is a design with several components.
 
+### automatic centre marks
+
+Centre marks, centre lines and bolt circles a drawing view works out from the model each time it
+is drawn, when they are on for that view. Its kinds (holes, other round edges, axes seen from the
+side, bolt circles) and sizes (a radius range, the least arc angle) are its own, else its parent
+view's, else the drawing's. A mark hidden on a view stays hidden when the rule is applied again.
+
+- **In SolidCraft:** `drawing.auto_center_mark.set`, `drawing.auto_center_mark.defaults`,
+  `drawing.auto_center_mark.hide`, a view's `centre_marks` and the drawing's `auto_centres`.
+- **Elsewhere:** automated centerlines.
+- **For translators:** not manual centre marks, which are placed one by one.
+
 ### base feature
 
 A timeline feature that holds bodies as fixed B-rep, with no steps that rebuild them.
