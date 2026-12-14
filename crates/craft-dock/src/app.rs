@@ -7,7 +7,7 @@
 //! - started normally: a window (eframe), the host's bar with its file menu, the app's own
 //!   interface, and optionally a partner app opened in a panel;
 //! - started by a host (see [`crate::is_docked`]): no window at all, the same interface drawn
-//!   into shared textures.
+//!   into shared textures; a window of its own only while the host has undocked it.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,7 +22,8 @@ use crate::{Error, Result};
 /// What an app tells its interface code about the mode it is running in.
 pub struct AppEnv {
     /// True when drawn inside another app. The app should then leave out its title bar and file
-    /// menu: the host owns those.
+    /// menu: the host owns those. False again while its host has undocked it into a window of its
+    /// own ([`crate::undock::undocked`]).
     pub docked: bool,
     /// The tool sets currently shown.
     pub enabled_tool_sets: Vec<String>,
@@ -97,15 +98,18 @@ pub fn run(app: impl DockableApp, partner: Option<Partner>) -> Result<()> {
 
 fn run_docked(mut app: impl DockableApp) -> Result<()> {
     let mut guest = Guest::connect(&shell_app(&app), app.tool_sets())?;
-    let mut offscreen = OffscreenUi::new(&guest);
+    let mut offscreen = OffscreenUi::new(&guest, app.name());
     let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
 
-    crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
+    crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, target, step| {
         // The host's choice; an empty one is the app's own docked default.
         if let Some(enabled) = step.tool_sets {
             env.enabled_tool_sets = if enabled.is_empty() { app.docked_default() } else { enabled };
         }
-        let repaint_delay = offscreen.frame(guest, index, |ui| app.ui(ui, &mut env))?;
+        let repaint_delay = offscreen.frame(guest, target, |ui| {
+            env.docked = !crate::undock::undocked(ui.ctx());
+            app.ui(ui, &mut env);
+        })?;
         if std::mem::take(&mut env.changed) {
             guest.tool_sets_changed(env.enabled_tool_sets.clone())?;
         }

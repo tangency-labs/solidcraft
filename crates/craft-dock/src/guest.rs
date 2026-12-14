@@ -6,7 +6,7 @@
 //! it is ready. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -168,6 +168,9 @@ enum Asked {
     Hello,
 }
 
+/// Wakes whatever the runner waits on besides the channel.
+type Waker = Box<dyn Fn() + Send + Sync>;
+
 pub struct Guest {
     peer: Peer<Shared, Asked>,
     /// What goes to the host in the order the GPU finishes it: frames once drawn, and the removal of
@@ -176,6 +179,8 @@ pub struct Guest {
     /// How long the last announced frame took on the GPU, from its submission (microseconds).
     gpu_time_us: Arc<AtomicU64>,
     rx: mpsc::Receiver<Received<Envelope, Fd>>,
+    /// Called by the channel's reader after each message it queues ([`Guest::wake_with`]).
+    wake: Arc<OnceLock<Waker>>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
@@ -234,11 +239,16 @@ impl Guest {
     ) -> Result<Guest> {
         let (tx, receiver) = desktop::connect_to_host()?;
         let (forward, rx) = mpsc::channel();
+        let wake: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
+        let waker = wake.clone();
         receiver.listen(move |received: Received<Envelope, Fd>| {
             if let Received::Closed(reason) | Received::Malformed(reason) = &received {
                 log::info!("host channel closed: {reason}");
             }
             let _ = forward.send(received);
+            if let Some(wake) = waker.get() {
+                wake();
+            }
         })?;
 
         let features: Features =
@@ -261,6 +271,7 @@ impl Guest {
             gpu_waiter,
             gpu_time_us,
             rx,
+            wake,
             instance,
             adapter,
             device,
@@ -281,6 +292,12 @@ impl Guest {
         };
         guest.new_pool(Surface::Panel, false)?;
         Ok(guest)
+    }
+
+    /// Have every message from the host call `wake` once it is queued for [`Guest::wait`], for a
+    /// runner that waits on something else as well (its own window's event loop). Set once.
+    pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.wake.set(Box::new(wake)).map_err(|_| Error("the guest already has a waker".into()))
     }
 
     /// Whether the session agreed `feature` at its version or a later one.

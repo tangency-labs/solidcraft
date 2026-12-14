@@ -23,6 +23,7 @@
 //! - [`input`]: the host's egui input as the protocol's pointer and key notes, and back.
 //! - [`eframe_guest`]: a real `eframe::App` run as a guest, with its window's MSAA and depth.
 //! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
+//! - `window`: the guest's own window while its host has undocked it ([`undock`]).
 //! - [`stats`]: frame-rate counters in the log.
 //! - [`app`]: a ready-made shell so one `ui` function runs standalone, hosts, or is hosted.
 
@@ -45,7 +46,9 @@ pub mod surfaces;
 pub mod tool_sets;
 pub mod transport;
 pub mod ui;
+pub mod undock;
 pub mod view;
+mod window;
 
 use std::fmt;
 

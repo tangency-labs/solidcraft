@@ -1442,6 +1442,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "egui-winit",
  "libc",
  "log",
  "objc2 0.6.5",
@@ -1453,6 +1454,7 @@ dependencies = [
  "serde_json",
  "wgpu",
  "windows",
+ "winit",
 ]
 
 [[package]]
