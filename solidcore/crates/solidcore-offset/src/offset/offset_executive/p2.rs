@@ -3438,7 +3438,8 @@ impl OffsetExecutive {
         self.record_extension_reach(kernel, original, id, faceuse)?;
         // Not upstream (solidcraft#17130): a plane strip between two plane faces (a chamfer)
         // whose inset is empty between its rails gets no offset face either: the faces
-        // beside it are mated across it, as across a collapsed round below
+        // beside it are mated across it, as across a collapsed round below. Nor
+        // does (solidcraft#31609) the chamfer's cone round a rounded corner
         if extended
             && self.inset()
             && self.extend_convex_edges()
@@ -3446,7 +3447,7 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             let unmoved = self.shell_faces().to_vec();
-            if let Some(rails) = super::eliminated_strip::rails(
+            if let Some(eliminated) = super::eliminated_strip::rails(
                 kernel,
                 original,
                 id,
@@ -3455,7 +3456,9 @@ impl OffsetExecutive {
                 &unmoved,
             )? {
                 self.collapsed_faces.push(id);
-                self.eliminated_strips.insert(id, rails);
+                if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {
+                    self.eliminated_strips.insert(id, rails);
+                }
                 return Ok(());
             }
         }

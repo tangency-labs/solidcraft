@@ -26,7 +26,7 @@ pub use cad_geom::rigid::{Rigid2, Rigid3};
 pub use cad_geom::ring::*;
 /// The vector maths is `cad-geom`'s (`vec_geom`), named here until this crate's callers name it
 /// there.
-pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, span_along};
+pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, nearest_on_polylines, span_along};
 pub use cad_geom::{Aabb2, Box2};
 pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 
