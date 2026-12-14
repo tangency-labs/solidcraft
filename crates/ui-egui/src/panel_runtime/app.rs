@@ -346,8 +346,11 @@ impl AppPanelRuntime {
         catalogue.remember(&envelope, None, registry)?;
         self.restore_preference_catalogue(session, catalogue.state().clone(), envelope)?;
         if let Some(state) = &mut self.preferences {
-            let original = record.value();
-            state.rejected = record.rejected.or(Some(original));
+            // The record that waited is not kept beside the reset layouts (#32618): the next
+            // start would read it there, restore it over whatever was saved since, and wait
+            // again where it still cannot be placed. Its named layouts and other workspaces are
+            // in the catalogue above; only the arrangement the reset replaces is let go.
+            state.rejected = record.rejected;
             state.legacy = record.legacy;
             state.unread = record.unread;
             state.pending = None;

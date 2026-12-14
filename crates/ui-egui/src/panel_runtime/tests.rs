@@ -1173,6 +1173,36 @@ fn reset_layout_is_available_and_named_while_a_saved_layout_waits_to_be_restored
     assert_eq!(reset.rule, Rule::NoSpace, "{}", reset.detail);
 }
 
+/// #32618: Reset Layout during the wait kept the record that waited beside the reset layouts,
+/// and the next start read it there, restored it over whatever had been saved since, and
+/// waited again. The wait is set by hand here on a window the default fits in (the record is
+/// the app's own, as a start would hold one it could not place yet): Reset Layout ends it,
+/// nothing is kept aside, and a layout saved afterwards is there at the next start, which
+/// does not wait.
+#[test]
+fn reset_layout_ends_a_waiting_restore_for_good() {
+    let mut app = remembered_preference_fixture();
+    let waiting = app.panel_runtime.as_ref().unwrap().preference_record().unwrap();
+    app.panel_runtime.as_mut().unwrap().preferences.as_mut().unwrap().pending = Some(waiting);
+    assert!(layout_preferences_view(&app).unwrap().restore_pending);
+    app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap();
+    let state = app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed, "the reset ends the wait");
+    assert!(state.rejected.is_none(), "the record that waited is not kept aside: {:?}", state.rejected);
+    app.run_panel_command("layout.save", &serde_json::json!({"name":"After reset"})).unwrap();
+    let saved = app.prefs();
+    let stored = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[PREFERENCES_KEY].clone();
+    assert!(stored.get("rejected").is_none(), "{stored}");
+    let mut next = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    next.load_prefs(&saved);
+    super::specimen::control_specimen(&mut next, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    prepare_preference_fixture(&mut next);
+    let state = next.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed && state.rejected.is_none(), "the next start does not wait");
+    assert_eq!(user_preset_names(&next), ["After reset"], "what was saved after the reset is kept");
+    assert!(!layout_preferences_view(&next).unwrap().restore_pending);
+}
+
 #[test]
 fn preference_restore_retains_live_controller_draft_and_failed_admission_is_atomic() {
     let mut fixture = PanelMountHarness::new(false).unwrap();
