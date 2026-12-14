@@ -521,6 +521,61 @@ fn issue_32442_shell_chamfered_ball_pocket_across_positions() {
                 let body = rt(&body);
                 let report = body.check(CheckLevel::All).unwrap();
                 if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 14 {
+                        failures.push(format!("{label}: faces={faces} vs want=14"));
+                    }
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: shell failed: {e:?}")),
+        }
+    }
+
+    // Control: at t = 0.9 the chamfer still survives (15 faces, strictly smaller cavity than
+    // the collapsed-chamfer formula).
+    {
+        let (body, _) = build_pocket(0.0, 0.0, r, d);
+        let bottom = pick::faces(&body, &[[-19.0, -19.0, 0.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &bottom, -0.9).expect("control t=0.9 should build");
+        let body = rt(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let [faces, _, _] = body.counts().unwrap();
+        assert_eq!(
+            faces, 15,
+            "control t=0.9 must retain the inner chamfer face"
+        );
+    }
+
+    // Other pocket radii and chamfer sizes reported in #32442.
+    for &(label, rad, ch, t) in &[
+        ("r=4 d=0.5 t=1", 4.0, 0.5, 1.0),
+        ("r=5 d=1.0 t=2.5", 5.0, 1.0, 2.5),
+        ("r=8 d=1.0 t=2", 8.0, 1.0, 2.0),
+    ] {
+        let (body, v_outer) = build_pocket(0.0, 0.0, rad, ch);
+        let want = v_outer - cavity_vol(rad, t, false);
+        let bottom = pick::faces(&body, &[[-19.0, -19.0, 0.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match shell(&body, &order, &bottom, -t) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 14 {
+                        failures.push(format!("{label}: faces={faces} vs want=14"));
+                    }
                     let got = body.volume(1e-7).unwrap();
                     if !got.is_finite() || (got - want).abs() > 1e-5 * want {
                         failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
@@ -546,6 +601,10 @@ fn issue_32442_shell_chamfered_ball_pocket_across_positions() {
                 let body = rt(&body);
                 let report = body.check(CheckLevel::All).unwrap();
                 if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 15 {
+                        failures.push(format!("{label}: faces={faces} vs want=15"));
+                    }
                     let got = body.volume(1e-7).unwrap();
                     if !got.is_finite() || (got - want).abs() > 1e-5 * want {
                         failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
