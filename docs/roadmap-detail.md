@@ -31,6 +31,9 @@ handoff between the apps.
 - A curvature-continuous (G2) fillet takes straight edges between planar faces, with one
   planar face at each end. Curved edges and intersecting corner blends are outside this
   operation's supported geometry. [Modelling guide](book/src/guide/features.md)
+- After you shell an already shelled body, SolidCraft can no longer identify its faces
+  individually. You cannot attach a sketch to one or mark it as a print face for the
+  slicer. [Print faces and Send to Slicer](book/src/guide/files.md)
 - Contact sets check tessellated bodies along a motion. The contact tolerance and the spacing
   of checks matter for thin obstacles and small details. [Contact sets](contact-sets.md)
 - Interchange formats preserve different parts of a design. For example, a STEP import can
