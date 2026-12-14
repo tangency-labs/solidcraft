@@ -31,6 +31,7 @@ use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextSt
 
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
+
 /// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
 /// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
