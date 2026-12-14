@@ -5115,10 +5115,11 @@ impl Body {
 
     /// A box every point of the body lies in, for culling and ordering rays
     /// ([`Body::ray_meets_exact_bounds`], [`Body::ray_bounds_entry`]): the exact box
-    /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's loose box
-    /// (`solidcore_ops::Body::loose_bounds`: its vertices' and its edges' and faces' own boxes,
-    /// each grown by its tolerance, with no extremum solved), worked out once and kept with the
-    /// body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
+    /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's ray box
+    /// (`solidcore_ops::Body::ray_bounds`: its vertices' and its edges' and faces' own boxes,
+    /// each grown by its tolerance, and the surface box of each face linear in one direction,
+    /// which the vertices and edges alone do not hold where it bulges between interior knots;
+    /// no extremum solved), worked out once and kept with the body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
     /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
     /// screw), all of it on the first pick. A body with no kernel form of its own takes the
     /// exact box as before, and so do a body another kernel holds (its kernel gives the box
@@ -5139,7 +5140,7 @@ impl Body {
         }
         match self.ops_body() {
             Some(form) => {
-                let (lo, hi) = form.0.loose_bounds().ok()?;
+                let (lo, hi) = form.0.ray_bounds().ok()?;
                 let bb = Aabb3 { min: v3(lo), max: v3(hi) };
                 Some(*self.ray_kept.bounds.get_or_init(|| bb))
             }
