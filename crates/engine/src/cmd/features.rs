@@ -338,6 +338,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "spacing (between instances) | distance (first to last); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
+            "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
             "flip?: bool (run from the path's other end); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
         )),
@@ -3981,7 +3982,10 @@ fn separate_placements(
     let mut done: Vec<(String, String, Vec3)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut target_component = None;
-    for (name, is_target, key) in keys {
+    for i in 0..keys.len() {
+        let Some((name, is_target, key)) = keys.get(i).cloned() else {
+            break;
+        };
         let Some((comp, path, source)) = key else {
             names.push(name);
             continue;
@@ -4025,8 +4029,9 @@ fn separate_placements(
                 format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
             ));
         }
-        // Which body of the part it is, to find its copy in the independent one.
-        let index = frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
+        // The bodies of the placement, to find each one's copy in the independent one.
+        let bodies: Vec<String> = frames.iter().filter(|f| f.2 == comp && f.3 == path).map(|f| f.1.clone()).collect();
+        let index = bodies.iter().position(|b| *b == source);
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
@@ -4034,12 +4039,20 @@ fn separate_placements(
         s.refresh();
         frames = combine_frames(s);
         placements = None;
-        let copy = {
-            let first = copy_occurrence.map(|o| vec![o]);
-            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
-            found.map(|f| f.0.clone())
+        let first = copy_occurrence.map(|o| vec![o]);
+        let copies: Vec<_> = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).collect();
+        let copy = copies.get(index.unwrap_or(0)).map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+        // The placement is gone: a later body named at it is the same body of the copy. Looked up
+        // where it was, its name would mean another placement's body, or none.
+        for (_, _, later) in keys.iter_mut().skip(i.saturating_add(1)) {
+            if let Some((c, p, b)) = later
+                && *c == comp
+                && *p == path
+                && let Some(theirs) = bodies.iter().position(|x| x == b).and_then(|k| copies.get(k))
+            {
+                (*c, *p, *b) = (theirs.2, theirs.3.clone(), theirs.1.clone());
+            }
         }
-        .ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
         if is_target {
             target_component = Some(copy_comp);
         }
@@ -5271,7 +5284,35 @@ pub(super) fn normalize_pattern_exclusions(
             Some(Some(choice)) => kept_members.push(choice.member.clone()),
             Some(None) => return Err(bad(command, "`skip_members` matches several nested copies; use the saved placement steps to select one")),
             None if old_members.contains(&selection) => kept_members.push(selection),
-            None => return Err(bad(command, "`skip_members` names a placement, source or member that is not a current copy of this pattern")),
+            None => {
+                // A current copy of a source of this pattern that offers no members at all.
+                let number = match &selection.0 {
+                    PatternAddress::Ordinal(number) => by_number.get(number),
+                    PatternAddress::Steps(_) => by_address.get(&selection.0),
+                }
+                .map(|choice| choice.number);
+                let memberless = features.contains(&selection.1) && catalogue.members.iter().all(|c| c.member.1 != selection.1);
+                if let (Some(number), true, Some(source)) = (number, memberless, s.doc.feature(selection.1.0)) {
+                    // As `tool_keys` reads it: only these take members from sketch profiles.
+                    use solidcraft_doc::FeatureKind as Source;
+                    let split = match &source.kind {
+                        Source::Extrude { sketch, thin: None, .. } | Source::Revolve { sketch, .. } | Source::Sweep { sketch, .. } => {
+                            state.sketch(sketch.0).is_some_and(|sk| sk.profiles.iter().any(|p| p.whole_curve_boundaries().is_none()))
+                        }
+                        _ => false,
+                    };
+                    let why = if split {
+                        ": its sketch profile is a region split by other sketch lines; draw the splitting lines as construction lines, make the region one closed outline, or"
+                    } else {
+                        ";"
+                    };
+                    return Err(bad(
+                        command,
+                        format!("`{}` in copy {number} has no single members to skip{why} skip the whole copy with `skip`", source.name),
+                    ));
+                }
+                return Err(bad(command, "`skip_members` names a placement, source or member that is not a current copy of this pattern"));
+            }
         }
     }
     // Keep group exclusions separate from individual identities.
@@ -5690,6 +5731,11 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         Some("path" | "path_direction" | "along_path") => true,
         Some(o) => return Err(bad(cmd, format!("unknown orientation `{o}` (identical or path)"))),
     };
+    let straight_spacing = match str_(p, "spacing_measured") {
+        None | Some("along_path") => false,
+        Some("straight") => true,
+        Some(m) => return Err(bad(cmd, format!("unknown spacing_measured `{m}` (along_path or straight)"))),
+    };
     let flip = bool_(p, "flip").unwrap_or(false);
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
@@ -5731,6 +5777,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         from_seed: true,
         skip,
         skip_members,
+        straight_spacing,
     };
     Ok((features, pattern, bodies))
 }
@@ -5890,7 +5937,8 @@ impl Session {
         let local_p = mapped.as_ref().unwrap_or(p);
         let plane = mirror_plane(self, local_p, cmd)?;
         let state = self.model.state();
-        let (vals, _) = self.doc.param_values();
+        // As the Mirror builds its plane: `1 - w` in an inch design is in inches (#9015).
+        let vals = self.doc.evaluation_values();
         let placed_doc = self.placed_document();
         let pl_world = match &plane {
             solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
@@ -6158,6 +6206,17 @@ fn resolve_explicit_placements(s: &Session, names: Vec<String>, placements: Vec<
 /// placements emit a warning naming all placements.
 fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedBodies> {
     if names.is_empty() {
+        return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
+    }
+    // Redefining a pattern or mirror of bodies saved with no placement, with its own names sent
+    // back: each is a body of its component, copied wherever the part stands. Read as a shown name
+    // it would resolve to the first placement and pin the copies there. Decided here, before the
+    // skipped copies are keyed by placement.
+    if let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
+        && placements.is_empty()
+        && bodies.iter().map(AsRef::<str>::as_ref).eq(names.iter().map(String::as_str))
+    {
         return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
     }
     if s.doc.occurrences.is_empty() {
@@ -7722,6 +7781,14 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
     (s.doc.model_body_component(body) != s.active_component).then(|| body.name.clone())
 }
 
+/// The model body under a vertex, face or edge pick (`{vertex|face|edge: p}`), when the running
+/// command picked it on the placed model (the first body [`crate::frames::picked`] gives).
+fn picked_body(s: &Session, v: &Value) -> Option<String> {
+    let p = ["vertex", "face", "edge"].iter().find_map(|k| v.get(*k).and_then(crate::params::vec3))?;
+    let under = crate::frames::picked(p)?.into_iter().next()?;
+    s.model.state().bodies.iter().find(|b| b.definition_name() == under).map(|b| b.name.clone())
+}
+
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
 pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
@@ -8002,7 +8069,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
     let pull = p.get("pull").and_then(direction3).unwrap_or_else(|| pl.normal());
     add_face_feature(
@@ -8546,7 +8613,13 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
             let st = s.model.state();
-            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.point_by_ref(pt).is_some()) {
+            // A sketch that is not built here (a redefined loft reads the design at its own place
+            // in the timeline, where a later sketch has no points yet) is refused for that, in the
+            // words a profile section's sketch is (#32220), not as a point it lacks.
+            let Some(ss) = st.sketch(sketch) else {
+                return Err(bad(cmd, format!("unknown sketch `{}` (it must come earlier in the timeline)", s.doc.feature_label(sketch))));
+            };
+            if ss.sketch.point_by_ref(pt).is_none() {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
             let tip = match sec.get("tip") {
@@ -9018,7 +9091,14 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) if p.get("origin").is_some_and(|o| !o.is_null()) => return Err(bad(cmd, "give `origin` or `about`, not both")),
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
-        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
+        // A pick on the placed model is named on the body under it, which the pick was taken into
+        // the frame of: another body whose own frame has a face there is not taken instead.
+        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick {
+            at: match picked_body(s, v) {
+                Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
+                None => super::construct::geo(s, Some(v), cmd, "about")?,
+            },
+        }),
     };
     add_feature(
         s,
