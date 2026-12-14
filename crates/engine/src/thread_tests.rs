@@ -400,7 +400,10 @@ fn unified_threads_refuse_mismatched_shafts_and_suggest_a_catalogued_size() {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius":5,"height":10}));
         let before = s.doc.to_json();
-        let error = s.execute("solid.thread", &json!({"face":[5,0,5],"designation":"1/4-20 UNC","modeled":modeled,"fit_face":false})).unwrap_err().to_string();
+        let error = s
+            .execute("solid.thread", &json!({"face":[5,0,5],"designation":"1/4-20 UNC","modeled":modeled,"fit_face":false}))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not fit a 10.00 mm shaft") && error.contains("this shaft takes 3/8-16 UNC"), "{error}");
         assert_eq!(s.doc.to_json(), before);
         let error = s.execute("solid.thread", &json!({"face":[5,0,5],"designation":"3/8-16 UNC-2B","modeled":modeled})).unwrap_err().to_string();
@@ -4300,7 +4303,8 @@ fn a_hole_with_wall_for_the_groove_is_set_to_the_minor_diameter_with_no_warning(
     assert!(s.model.result(made["feature"].as_u64().unwrap()).and_then(|r| r.warning.clone()).is_none());
     assert!((across_crests(&s, "Blk") - (12.0 - 1.082532 * 1.75)).abs() < 1e-6, "{}", across_crests(&s, "Blk"));
     let mut s = block_with_bore(20.0);
-    let e = s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true, "fit_face": false})).unwrap_err().to_string();
+    let e =
+        s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true, "fit_face": false})).unwrap_err().to_string();
     assert!(e.contains("does not fit a 20.00 mm hole") && e.contains("takes M20"), "{e}");
 }
 
