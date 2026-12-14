@@ -2836,6 +2836,61 @@ mod tests {
         assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
     }
 
+    /// The faces of `body` as (area, unit normal), from `model.faces`.
+    fn flat_faces(s: &mut Session, body: &str) -> Vec<(f64, [f64; 3])> {
+        let listed = run(s, "model.faces", json!({"body": body}));
+        let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+        listed["faces"]
+            .as_array()
+            .map(|faces| {
+                faces
+                    .iter()
+                    .map(|f| (number(&f["area"]), [number(&f["plane_normal"][0]), number(&f["plane_normal"][1]), number(&f["plane_normal"][2])]))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Unstitch and Reverse Normal take the face the point lies on, however near it is to an edge
+    /// of a long face. A 100 × 100 × 1 plate: (50, 1, 1) is on its top, 1 mm from the front wall,
+    /// whose display triangle has a middle and corners nearer the point than the top's have.
+    #[test]
+    fn a_face_pick_beside_an_edge_of_a_long_face_takes_that_face() {
+        for (point, z) in [([50.0, 1.0, 1.0], 1.0), ([1.0, 50.0, 1.0], 1.0), ([50.0, 3.0, 0.0], 0.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 100]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 1}));
+            run(&mut s, "surface.unstitch", json!({"body": "Body1", "faces": [point]}));
+            let taken = bbox(&s, "Body2");
+            assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "{point:?}: {} mm2 taken", area(&s, "Body2"));
+            assert!((taken.min.z - z).abs() < 1e-9 && (taken.max.z - z).abs() < 1e-9, "{point:?}: {taken:?}");
+
+            // The five faces left are one sheet: turn over the other wide face, picked the same way.
+            let other = [point[0], point[1], 1.0 - z];
+            let before = flat_faces(&mut s, "Body1");
+            run(&mut s, "surface.reverse_normal", json!({"body": "Body1", "faces": [other]}));
+            let after = flat_faces(&mut s, "Body1");
+            let turned: Vec<f64> = before.iter().zip(&after).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+            assert!(turned.len() == 1 && (turned[0] - 10_000.0).abs() < 1e-6, "{point:?}: turned faces of area {turned:?}");
+        }
+    }
+
+    /// `unstitch-face-near-edge-0.64.0.sc`: the plate above unstitched at (50, 1, 1) by SolidCraft
+    /// 0.64.0, which took the 100 mm² front wall. It opens showing what it saved; the rebuild
+    /// beside the window takes the top the point lies on, says so, and Undo shows it.
+    #[test]
+    fn an_unstitch_saved_by_0_64_beside_an_edge_rebuilds_once() {
+        let mut s = opened_0_62_0("unstitch-face-near-edge-0.64.0.sc");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "the top, on which the point lies");
+    }
+
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
     #[test]
     fn stitch_does_not_count_a_periodic_seam_as_open() {

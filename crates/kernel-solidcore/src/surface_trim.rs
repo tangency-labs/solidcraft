@@ -518,7 +518,7 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
 /// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
 /// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
 /// kernel can't measure.
-fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
+pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
     let form = body.ops_body()?;
     let (lo, hi) = form.0.bounds().ok()?;
     let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).ok()?;
