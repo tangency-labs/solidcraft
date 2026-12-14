@@ -497,7 +497,7 @@ fn measure(
     copying: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
-    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
+    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, thread_clearance, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     // Measured as the evaluator drills it: a hole at sketch points in its sketch's frame, meeting
@@ -574,11 +574,13 @@ fn measure(
     // groove (`eval_thread.rs`): to its minor diameter, the middle of the class's limits with a
     // class, else the basic one; the wall left between the turns of the groove is there. A taper
     // thread's hole keeps its drill, as does one of a design saved before then (`face_as_drawn`).
+    // A thread clearance (#32585) sets the wall that much further out.
+    let clearance = thread_clearance.as_deref().map(|e| crate::eval::val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
     let sized = match &tapped {
         Some(t) if *modeled && !*face_as_drawn && t.taper.is_none() => t.modelled_crest_diameter(true, thread_class.as_deref()).ok(),
         _ => None,
     }
-    .map(|d| d / 2.0);
+    .map(|d| d / 2.0 + clearance);
     // The hand the feature cuts its thread with (`eval_thread.rs`): the one it keeps, left where
     // the designation ends in `LH` (`M8x1-LH`). The designation shown names the size alone, and
     // the text writes the hand after it.

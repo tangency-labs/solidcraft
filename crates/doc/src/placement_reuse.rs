@@ -657,6 +657,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            thread_clearance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()

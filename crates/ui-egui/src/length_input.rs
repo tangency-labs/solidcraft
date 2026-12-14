@@ -321,7 +321,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             values
         }
         D::Hole { diameter, depth, cb_diameter, cb_depth, cs_diameter, opts, .. } => {
-            vec![
+            let mut lengths = vec![
                 diameter,
                 depth,
                 cb_diameter,
@@ -331,7 +331,12 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,
-            ]
+            ];
+            // A thread clearance not typed (or emptied) stays so: the command leaves it out.
+            if !opts.thread_clearance.trim().is_empty() {
+                lengths.push(&mut opts.thread_clearance);
+            }
+            lengths
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
