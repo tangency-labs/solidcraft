@@ -101,8 +101,10 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let v = x.sub(Dv::constant(centre));
             let a = Dv::constant(axis);
             let along = v.dot(a);
-            let g = v.dot(v) + Di::constant(major * major - minor * minor);
-            let rr4 = Di::constant(4.0 * major * major);
+            // products of the radii round: taken as intervals, not as rounded points
+            let (major, minor) = (Di::constant(major), Di::constant(minor));
+            let g = v.dot(v) + (major * major - minor * minor);
+            let rr4 = two * two * major * major;
             let radial = v.sub(a.scale(along));
             let f = g * g - rr4 * (v.dot(v) - along * along);
             let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));

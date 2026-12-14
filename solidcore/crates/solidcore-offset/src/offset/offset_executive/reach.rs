@@ -2024,7 +2024,8 @@ fn torus_gap2(torus: &Implicit, x: Dv) -> Option<Di> {
     else {
         return None;
     };
-    Some(torus_circle2(centre, axis, major, x) - Di::constant(minor * minor))
+    let r = Di::constant(minor);
+    Some(torus_circle2(centre, axis, major, x) - r * r)
 }
 
 /// `dist(x, C)²` of the points `x` from the circle `C` of radius `R` about `c` square to
@@ -7472,6 +7473,24 @@ mod tests {
                 "d {d}: {volume} against {expected}"
             );
         }
+    }
+
+    /// The torus's equation encloses the rounding of its radii's products. At the centre it is
+    /// `(R² − r²)²`; with `R` the double above `r` = 0.3, `R² − r² = (R − r)(R + r)` and
+    /// `R − r` is exact, while `R * R - r * r` in plain arithmetic is off by a sixth of it.
+    #[test]
+    fn a_toruss_equation_encloses_the_rounding_of_its_radii() {
+        let (major, minor) = (0.1 + 0.2, 0.3);
+        let torus = Implicit::Torus {
+            centre: Vec3::ZERO,
+            axis: Vec3::Z,
+            major,
+            minor,
+        };
+        let (f, _) = quadric::value_and_gradient(&torus, [Ivl::from(0.0); 3]).unwrap();
+        let root = Ivl::from(major - minor) * (Ivl::from(major) + Ivl::from(minor));
+        let want = root * root;
+        assert!(f.lo <= want.lo && want.hi <= f.hi, "{f:?} against {want:?}");
     }
 
     /// A ring's rim on the wall beside it is as far from the moved tube all along it, so
