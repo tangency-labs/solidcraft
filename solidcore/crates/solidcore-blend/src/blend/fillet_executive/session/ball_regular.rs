@@ -42,21 +42,21 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::blend::fillet_exact::{CollapsedBallZone, ball_zone_state};
+use crate::blend::fillet_exact::{ball_zone_state, CollapsedBallZone};
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
-use crate::error::{EntityRef, Failure, Result, SM_ERR_NULL_POINTER, SolidError};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{BIG_DOUBLE, EFF_ZERO, Point3, Vec3};
+use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
@@ -64,7 +64,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{Brep, EdgeId, edge};
+use crate::topology::{edge, Brep, EdgeId};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
 
@@ -126,12 +126,20 @@ const REFINE_PROBES: usize = 16;
 
 /// `smos_Max` of two doubles.
 fn smos_max(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// `smos_Min` of two doubles.
 fn smos_min(a: f64, b: f64) -> f64 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 /// The first check of a station that fails (`SmBallStation::SM_BS_*`).
@@ -455,7 +463,11 @@ fn support_jet(
 /// The curvature toward the centre of an edge jet along its curve: `sv` vanishes there, so
 /// [`largest_curvature_toward_ball`] would divide by zero.
 fn edge_curvature_toward_ball(j: &FaceJet) -> f64 {
-    if j.e >= j.g { j.l / j.e } else { j.nn / j.g }
+    if j.e >= j.g {
+        j.l / j.e
+    } else {
+        j.nn / j.g
+    }
 }
 
 /// `sm_LargestCurvatureTowardBall`: the largest root `k` of
