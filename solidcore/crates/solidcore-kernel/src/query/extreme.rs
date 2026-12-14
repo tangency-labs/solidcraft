@@ -424,9 +424,9 @@ pub enum Measure {
     /// The top along a direction ([`support`]): a linear extremum.
     Along(Vec3),
     /// The greatest distance from a point or a line ([`farthest`]): a spherical or a
-    /// cylindrical extremum.
+    /// cylindrical extremum; or from a plane.
     Farthest(Centre),
-    /// The least distance from a point or a line ([`nearest`]).
+    /// The least distance from a point, a line or a plane ([`nearest`]).
     Nearest(Centre),
 }
 

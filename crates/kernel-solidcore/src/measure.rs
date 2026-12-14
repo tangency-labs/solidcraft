@@ -260,6 +260,7 @@ pub fn extreme(b: &Body, faces: &[usize], edges: &[usize], measure: ExtremeMeasu
     let centre = |c: ExtremeCentre| match c {
         ExtremeCentre::Point(p) => ops_extreme::ExtremeCentre::Point(arr(p)),
         ExtremeCentre::Axis { origin, direction } => ops_extreme::ExtremeCentre::Axis { origin: arr(origin), direction: arr(direction) },
+        ExtremeCentre::Plane { origin, normal } => ops_extreme::ExtremeCentre::Plane { origin: arr(origin), normal: arr(normal) },
     };
     let measure = match measure {
         ExtremeMeasure::Along(d) => ops_extreme::ExtremeMeasure::Along(arr(d)),
