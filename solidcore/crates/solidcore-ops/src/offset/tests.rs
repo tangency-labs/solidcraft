@@ -10448,6 +10448,89 @@ fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
     );
 }
 
+/// solidcraft#31610: the block |x| <= 30, |y| <= 20, 0 <= z <= 12, its upright edges rounded at
+/// 8 and its bottom edge at `r`, with a step 15 wide and 8 deep cut into its front (y = -20)
+/// down to z = `h` about each x of `steps`, shelled `t` inward, open at the top or closed. Where
+/// t = h - r the ceiling under a step (z = h - t) is level with the top of the inset round
+/// (z = r): the front wall's inset has no height left there, its outline runs back along its own
+/// lower edge and falls into one piece on each side of the step. Those walls were refused as "not
+/// a manifold solid", the walls just to either side built. Each body is shelled as it was made and
+/// as read back from its record: read back, the closed shell's wall comes as a net on its plane.
+///
+/// Closed form, by z-slices: at z the part inset by t is the block's outline inset by s(z),
+/// (60 - 2 s)(40 - 2 s) - (4 - pi)(8 - s)^2, with s = t from z = r up and
+/// s = r - sqrt((r - t)^2 - (r - z)^2) on the round below, less 15 + 2 t by 8 + t - s(z) for each
+/// step above z = h - t. The shell is that for t = 0 up to z = 12, less that for t up to the open
+/// top or to z = 12 - t. On the round it is integrated over the angle a, z = r - (r - t) sin a.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_stepped_box_shells_where_the_ceiling_under_the_step_is_level_with_the_bottom_round() {
+    all_fixes();
+    let inset = |r: f64, h: f64, steps: f64, t: f64, top: f64| {
+        let p = r - t;
+        let outline = |s: f64| (60.0 - 2.0 * s) * (40.0 - 2.0 * s) - (4.0 - PI) * (8.0 - s).powi(2);
+        let step = |s: f64| (15.0 + 2.0 * t) * (8.0 + t - s);
+        let on_round = |from: f64, area: &dyn Fn(f64) -> f64| {
+            let end = ((r - from) / p).clamp(0.0, 1.0).asin();
+            integral(0.0, end, |a| area(r - p * a.cos()) * p * a.cos())
+        };
+        on_round(t, &outline) + outline(t) * (top - r)
+            - steps * (on_round(h - t, &step) + step(t) * (top - r.max(h - t)))
+    };
+    let check = |r: f64, h: f64, steps: &[f64], t: f64, open: bool, reread: bool| {
+        let what = format!("r {r}, h {h}, steps {steps:?}, t {t}, open {open}, reread {reread}");
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 12.0]).unwrap();
+        let around = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = around.map(|(x, y)| edge_at(&b, [30.0 * x, 20.0 * y, 6.0]));
+        blend(&b, Blend::Round, &upright, &[8.0], &[], Corners::Filled).unwrap();
+        let d = 8.0 * 0.5_f64.sqrt();
+        let mut rim: Vec<usize> = around
+            .map(|(x, y)| edge_at(&b, [(22.0 + d) * x, (12.0 + d) * y, 0.0]))
+            .to_vec();
+        for p in [[0.0, -20.0], [0.0, 20.0], [-30.0, 0.0], [30.0, 0.0]] {
+            rim.push(edge_at(&b, [p[0], p[1], 0.0]));
+        }
+        blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
+        let b = steps.iter().fold(b, |b, x| {
+            let cut = make_box([x - 7.5, -24.0, h], [15.0, 12.0, 13.0 - h]).unwrap();
+            crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        let n = steps.iter().map(|_| 1.0).sum();
+        let part = inset(r, h, n, 0.0, 12.0);
+        assert!(rel(volume(&b), part) < 1e-9, "{what}: part {}", volume(&b));
+        let b = if reread {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let o = order(&b);
+        let top = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-9);
+        let opened: &[usize] = if open { &[top] } else { &[] };
+        shell(&b, &o, opened, -t).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let want = part - inset(r, h, n, t, if open { 12.0 } else { 12.0 - t });
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{what}: {got} vs {want}");
+    };
+    for open in [true, false] {
+        for reread in [true, false] {
+            for (r, h) in [(5.0, 6.0), (4.5, 6.0), (4.0, 6.0), (5.0, 7.0)] {
+                for t in [h - r - 0.01, h - r, h - r + 0.005] {
+                    check(r, h, &[0.0], t, open, reread);
+                }
+            }
+            // two steps at one level pinch the wall twice: three pieces
+            check(5.0, 6.0, &[-12.0, 11.0], 1.0, open, reread);
+        }
+    }
+}
+
 /// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
 /// one plane, shelled 1 inward open at the left half. The right half is the open face's
 /// neighbour on its plane, its normal the open face's, and its edge with the front face lies
