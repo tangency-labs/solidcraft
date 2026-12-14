@@ -1306,7 +1306,7 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
-        cache.keep_dimensions(records, lines, &state, view_serial, &lettering, revision);
+        cache.keep_dimensions(d, records, lines, &state, view_serial, &lettering, revision);
     }
     cache.keep_within(SHEET_KEPT_BYTES);
 }
@@ -1625,12 +1625,11 @@ impl Annotation {
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, a
-    /// balloon's number its parts list and the design's parts, and a dimension on centre annotations
-    /// those annotations: where they are, and how far their strokes run along its extension lines.
+    /// drawing's unit and language, and a
+    /// balloon's number its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
-            Annotation::Dimension(d) => !d.kind.centre_annotations().is_empty(),
+            Annotation::Dimension(_) => false,
             Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
@@ -4114,18 +4113,57 @@ impl Entry {
 }
 
 /// A dimension's last drawing, or a note's or a balloon's, and what it was drawn from: its record, the
-/// world state, its view's drawing (by serial, which holds its frame), the drawing's lettering and, for
-/// one that reads the document, the document's revision ([`Annotation::reads_document`]). Kept as a
-/// view's entry is ([`Entry`]).
+/// world state, its view's drawing (by serial, which holds its frame), the centre annotations it
+/// measures, the drawing's lettering and, for one that reads the document, the document's revision
+/// ([`Annotation::reads_document`]). Kept as a view's entry is ([`Entry`]).
 #[derive(Clone)]
 struct DimensionEntry {
     state: Arc<ModelState>,
     record: Annotation,
     view_serial: u64,
+    centres: Vec<Option<MeasuredCentre>>,
     lettering: Lettering,
     revision: u64,
     drawn: DrawnDimension,
     serial: u64,
+}
+
+/// A centre annotation a dimension measures, as the drawing held it when the dimension was read: a
+/// dimension reads where it is and how far its strokes run along the extension lines, so an edit of it
+/// reads the dimension again, and an edit of anything else on the sheet doesn't. Held, so an `Arc` the
+/// drawing still shares is the same record, as [`Annotation::is`] holds a dimension's.
+#[derive(Clone)]
+enum MeasuredCentre {
+    Mark(Arc<solidcraft_doc::drawing::centre_mark::CentreMark>),
+    Line(Arc<solidcraft_doc::drawing::centre_line::CentreLine>),
+    Circle(Arc<solidcraft_doc::drawing::centre_circle::CentreCircle>),
+}
+
+impl MeasuredCentre {
+    /// The centre annotations `record` measures in `d`, in `DimensionKind::centre_annotations`'s
+    /// order, each none once deleted: none at all for any other record.
+    fn of(d: &Drawing, record: &Annotation) -> Vec<Option<MeasuredCentre>> {
+        let Annotation::Dimension(dimension) = record else { return Vec::new() };
+        let held = |id: u64| {
+            let mark = d.centre_marks.index_of(id).and_then(|at| d.centre_marks.get(at)).map(|m| MeasuredCentre::Mark(m.clone()));
+            let line = || d.centre_lines.index_of(id).and_then(|at| d.centre_lines.get(at)).map(|l| MeasuredCentre::Line(l.clone()));
+            let circle = || d.centre_circles.index_of(id).and_then(|at| d.centre_circles.get(at)).map(|c| MeasuredCentre::Circle(c.clone()));
+            mark.or_else(line).or_else(circle)
+        };
+        dimension.kind.centre_annotations().into_iter().map(held).collect()
+    }
+
+    /// Whether `was` and `now` hold the same records, each the same `Arc`.
+    fn same(was: &[Option<MeasuredCentre>], now: &[Option<MeasuredCentre>]) -> bool {
+        let one = |pair: (&Option<MeasuredCentre>, &Option<MeasuredCentre>)| match pair {
+            (Some(MeasuredCentre::Mark(a)), Some(MeasuredCentre::Mark(b))) => Arc::ptr_eq(a, b),
+            (Some(MeasuredCentre::Line(a)), Some(MeasuredCentre::Line(b))) => Arc::ptr_eq(a, b),
+            (Some(MeasuredCentre::Circle(a)), Some(MeasuredCentre::Circle(b))) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        was.len() == now.len() && was.iter().zip(now).all(one)
+    }
 }
 
 /// What a scene is assembled from: the sheet's record, the projection and line group of its symbol,
@@ -4421,10 +4459,12 @@ impl Cache {
         (source, context)
     }
 
-    /// Keeps `records` as `lines` drew them, at the document's `revision`, numbered with the cache's
-    /// serial.
+    /// Keeps `records` as `lines` drew them from the centre annotations of `d`, at the document's
+    /// `revision`, numbered with the cache's serial.
+    #[allow(clippy::too_many_arguments)]
     fn keep_dimensions(
         &mut self,
+        d: &Drawing,
         records: Vec<Annotation>,
         lines: Vec<DrawnDimension>,
         state: &Arc<ModelState>,
@@ -4434,7 +4474,8 @@ impl Cache {
     ) {
         let serial = self.serial;
         for (record, drawn) in records.into_iter().zip(lines) {
-            let entry = DimensionEntry { state: state.clone(), record, view_serial, lettering: lettering.clone(), revision, drawn, serial };
+            let centres = MeasuredCentre::of(d, &record);
+            let entry = DimensionEntry { state: state.clone(), record, view_serial, centres, lettering: lettering.clone(), revision, drawn, serial };
             self.dimensions.insert(entry.record.id(), entry);
         }
     }
@@ -4492,6 +4533,7 @@ impl Cache {
                 e.record.is(record)
                     && Arc::ptr_eq(&e.state, state)
                     && e.view_serial == serial
+                    && MeasuredCentre::same(&e.centres, &MeasuredCentre::of(d, record))
                     && e.lettering == *lettering
                     && e.drawn.neighbours == kept_off
             };
@@ -5327,10 +5369,12 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let holds = s.revision == ticket.revision
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && s.drawing(CMD).ok().and_then(|d| drawn_view(s, d, ticket.view).ok()).is_some_and(|view| view == ticket.resolved);
-    if !holds {
+    // The drawing it was asked from, held: its dimensions keep the centre annotations they measure.
+    let drawing = s.drawing(CMD).ok().filter(|_| holds).cloned();
+    let Some(drawing) = drawing else {
         s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
         return false;
-    }
+    };
     let cache = &mut s.drawing_scenes;
     if shown.is_some() {
         cache.shown = shown;
@@ -5347,7 +5391,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
     let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
-    cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision);
+    cache.keep_dimensions(&drawing, dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision);
     // Include the new view's optional original strokes, also when it was the last view to draw
     // (a sheet with none waiting asks [`next`] nothing more).
     cache.keep_within(SHEET_KEPT_BYTES);
@@ -5391,7 +5435,7 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
     let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, shape, false);
     let cache = &mut s.drawing_scenes;
     cache.serial = cache.serial.wrapping_add(1);
-    cache.keep_dimensions(these, lines, state, view_serial, &lettering, revision);
+    cache.keep_dimensions(d, these, lines, state, view_serial, &lettering, revision);
 }
 
 /// The views of `on` whose copy evaluates the design ([`Choice::evaluates`]): the window's frame paths
@@ -5444,7 +5488,7 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
     for (record, drawn) in set {
         let Some(view_serial) = cache.dimensions.get(&record.id()).map(|e| e.view_serial) else { continue };
         cache.serial += 1;
-        cache.keep_dimensions(vec![record], vec![drawn], state, view_serial, lettering, revision);
+        cache.keep_dimensions(d, vec![record], vec![drawn], state, view_serial, lettering, revision);
     }
     handed_back
 }
