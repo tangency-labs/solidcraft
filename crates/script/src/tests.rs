@@ -214,6 +214,9 @@ fn closures_count_toward_the_value_depth_and_sizes() {
     assert_eq!(limit_of(run("let f = Fn(\"x\"); for i in range(0, 20) { f = f.curry(f); } 1")), Limit::ArraySize);
     let text = "let s = \"x\"; for i in range(0, 11) { s += s; } let f = Fn(\"x\"); for i in range(0, 3) { f = f.curry(s); } let g = f; 1";
     assert_eq!(limit_of(run(text)), Limit::StringSize);
+    // The keys of a captured map are text too.
+    let keys = "let s = \"x\"; for i in range(0, 11) { s += s; } s += \"y\"; let a = #{}; a[s] = 1; let b = #{}; b[s] = 1; let f = Fn(\"x\").curry(a).curry(b); let g = f; 1";
+    assert_eq!(limit_of(run(keys)), Limit::StringSize);
     // Closures within the limits still work.
     assert_eq!(run("let k = 2; let f = |x| x * k; let g = |x| f.call(x) + 1; [1, 2].map(g)").unwrap(), json!([3, 5]));
 }

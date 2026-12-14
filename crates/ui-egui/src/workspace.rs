@@ -744,7 +744,12 @@ pub const SECTIONS: &[Section] = &[
     // GD&T sits next to the dimensions (#26059); it may become its own tab once it has five tools.
     Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
-    Section { tab: "DRAWING ANNOTATE", panel: "SYMBOLS", promoted: 3, ids: &["drawing.centre_mark", "drawing.surface_texture", "drawing.weld"] },
+    Section {
+        tab: "DRAWING ANNOTATE",
+        panel: "SYMBOLS",
+        promoted: 4,
+        ids: &["drawing.centre_mark", "drawing.centre_line", "drawing.surface_texture", "drawing.weld"],
+    },
     Section {
         tab: "DRAWING ANNOTATE",
         panel: "ARRANGE",
@@ -1300,6 +1305,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("surface.extrude", "Extrude"),
     ("surface.revolve", "Revolve"),
     ("surface.sweep", "Sweep"),
+    ("surface.loft", "Loft"),
     ("timeline.dependents", "Dependents"),
     ("view.apply", "Restore View"),
     ("view.save", "Save View"),
@@ -1563,6 +1569,9 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     if crate::render_workspace::active(app) {
         return Vec::new();
     }
+    if !app.toolbar_custom.tab_order.is_empty() {
+        return ordered_tabs(app, &app.toolbar_custom.tab_order);
+    }
     let mut tabs: Vec<_> = TABS.iter().copied().filter(|tab| tab_turned_on(app, tab)).collect();
     if app.preferences.sketch_tab_always {
         // Right after MODEL, whether a sketch is open or not (#7904).
@@ -1575,6 +1584,27 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
         tabs.push(ASSEMBLE_MODE_TAB);
     }
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
+    tabs
+}
+
+/// [`visible_tabs`] in the person's order (`toolbar.tab_order`): the tabs it lists first, in its
+/// order, then the others in their usual order. SKETCH, kept shown, stays right after MODEL (the
+/// first tab while MODEL is hidden); opened by a sketch, it comes after the others, and so does
+/// Assemble mode's tab. Hidden tabs stay hidden; a listed tab this version lacks is passed over.
+fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
+    let rank = |tab: &str| order.iter().position(|t| t == tab).unwrap_or(order.len());
+    let mut tabs: Vec<&'static str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
+    // A stable sort: tabs the order leaves out keep their usual order after the listed ones.
+    tabs.sort_by_key(|tab| rank(tab));
+    if app.preferences.sketch_tab_always {
+        let at = tabs.iter().position(|t| *t == "MODEL").map_or(0, |i| i + 1);
+        tabs.insert(at, "SKETCH");
+    } else if focused_sketch(app).is_some() {
+        tabs.push("SKETCH");
+    }
+    if assemble_mode_tab(app) {
+        tabs.push(ASSEMBLE_MODE_TAB);
+    }
     tabs
 }
 
@@ -2609,6 +2639,13 @@ mod tests {
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
+    }
+
+    #[test]
+    fn surface_loft_has_compact_ribbon_label() {
+        let command = solidcraft_engine_app::find_command("surface.loft").unwrap();
+        assert_eq!(ribbon_button_label(command), "Loft");
+        assert_eq!(command.label, "Surface Loft");
     }
 
     /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).

@@ -77,6 +77,9 @@ impl Mode {
 pub enum Outcome {
     /// It drew and read back the picture, on this adapter ([`adapter_summary`]).
     Passed(String),
+    /// It drew and read back the picture on OpenGL after retrying with `GlFenceBehavior::AutoFinish`
+    /// because `glClientWaitSync` timed out on this driver (#30977).
+    PassedAutoFinish(String),
     /// It crashed or failed, and why.
     Failed(String),
     /// It did not finish in time. Once is kept only for the next launch to test again (a busy
@@ -95,6 +98,8 @@ pub struct Record {
     pub detail: String,
     /// It failed by not finishing in time, once: the next launch tests again.
     pub hung: bool,
+    /// OpenGL fences timed out during the probe; the driver passed with `GlFenceBehavior::AutoFinish`.
+    pub gl_auto_finish: bool,
 }
 
 impl Record {
@@ -104,11 +109,23 @@ impl Record {
         let passed = value.get("passed")?.as_bool()?;
         let detail = value.get("detail").and_then(serde_json::Value::as_str).unwrap_or_default().chars().take(1024).collect();
         let hung = value.get("hung").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        Some(Self { key, passed, detail, hung })
+        let gl_auto_finish = value.get("gl_auto_finish").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        Some(Self { key, passed, detail, hung, gl_auto_finish })
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::json!({ "key": self.key, "passed": self.passed, "detail": self.detail, "hung": self.hung }).to_string()
+        if self.gl_auto_finish {
+            serde_json::json!({
+                "key": self.key,
+                "passed": self.passed,
+                "detail": self.detail,
+                "hung": self.hung,
+                "gl_auto_finish": true
+            })
+            .to_string()
+        } else {
+            serde_json::json!({ "key": self.key, "passed": self.passed, "detail": self.detail, "hung": self.hung }).to_string()
+        }
     }
 }
 
@@ -123,6 +140,8 @@ pub struct Choice {
     pub confirm: Option<PathBuf>,
     /// The adapter it passed on ([`adapter_summary`]), kept or tested now.
     pub adapter: Option<String>,
+    /// OpenGL fences timed out during the probe; start OpenGL with `GlFenceBehavior::AutoFinish`.
+    pub gl_auto_finish: bool,
     /// How long this launch waited for the test (zero when a kept result was used).
     pub waited: Duration,
 }
@@ -148,6 +167,7 @@ pub fn wgpu_environment() -> Vec<(&'static str, Option<String>)> {
         "WGPU_POWER_PREF",
         "WGPU_DX12_COMPILER",
         "WGPU_GLES_MINOR_VERSION",
+        "WGPU_GL_FENCE_BEHAVIOR",
         "DRI_PRIME",
         "__NV_PRIME_RENDER_OFFLOAD",
         "__GLX_VENDOR_LIBRARY_NAME",
@@ -180,7 +200,7 @@ pub fn decide(
     let hung_before = kept.is_some_and(|r| r.hung);
     if let Some(record) = kept.filter(|r| !r.hung) {
         let choice = if record.passed {
-            Choice { confirm: Some(PathBuf::new()), adapter: Some(record.detail.clone()), ..Choice::default() }
+            Choice { confirm: Some(PathBuf::new()), adapter: Some(record.detail.clone()), gl_auto_finish: record.gl_auto_finish, ..Choice::default() }
         } else {
             Choice { software: true, why: Some(record.detail.clone()), ..Choice::default() }
         };
@@ -192,15 +212,19 @@ pub fn decide(
     match outcome {
         Outcome::Passed(adapter) => (
             Choice { confirm: Some(PathBuf::new()), adapter: Some(adapter.clone()), waited, ..Choice::default() },
-            Some(Some(Record { key: key.to_string(), passed: true, detail: adapter, hung: false })),
+            Some(Some(Record { key: key.to_string(), passed: true, detail: adapter, hung: false, gl_auto_finish: false })),
+        ),
+        Outcome::PassedAutoFinish(adapter) => (
+            Choice { confirm: Some(PathBuf::new()), adapter: Some(adapter.clone()), gl_auto_finish: true, waited, ..Choice::default() },
+            Some(Some(Record { key: key.to_string(), passed: true, detail: adapter, hung: false, gl_auto_finish: true })),
         ),
         Outcome::Failed(why) => (
             Choice { software: true, why: Some(why.clone()), waited, ..Choice::default() },
-            Some(Some(Record { key: key.to_string(), passed: false, detail: why, hung: false })),
+            Some(Some(Record { key: key.to_string(), passed: false, detail: why, hung: false, gl_auto_finish: false })),
         ),
         Outcome::Hung(why) => (
             Choice { software: true, why: Some(why.clone()), waited, ..Choice::default() },
-            Some(Some(Record { key: key.to_string(), passed: false, detail: why, hung: !hung_before })),
+            Some(Some(Record { key: key.to_string(), passed: false, detail: why, hung: !hung_before, gl_auto_finish: false })),
         ),
         // Not the driver's fault: start as before, and test again next launch.
         // A first hang kept for this launch is forgotten too: the hang was not seen twice in a row.
@@ -366,6 +390,12 @@ pub fn run_child(mut command: std::process::Command, timeout: Duration) -> Outco
     let line = answer.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
     let said = line.strip_prefix(ANSWER).map(str::trim).unwrap_or_default();
     // It drew and read back the picture: a pass, even if the driver then failed on the way out.
+    if let Some(adapter) = said.strip_prefix("ok-auto-finish ") {
+        if let Some(status) = status.filter(|s| !s.success()) {
+            log::warn!("graphics: the start-up test passed, then its process ended with {}", describe(&status));
+        }
+        return Outcome::PassedAutoFinish(adapter.trim().to_string());
+    }
     if let Some(adapter) = said.strip_prefix("ok ") {
         if let Some(status) = status.filter(|s| !s.success()) {
             log::warn!("graphics: the start-up test passed, then its process ended with {}", describe(&status));
@@ -519,6 +549,17 @@ pub fn drivers_fingerprint() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Switches an OpenGL configuration to `GlFenceBehavior::AutoFinish` unless the user explicitly
+/// overrode `WGPU_GL_FENCE_BEHAVIOR`.
+pub fn apply_gl_auto_finish(config: &mut eframe::egui_wgpu::WgpuConfiguration) {
+    if eframe::wgpu::GlFenceBehavior::from_env().is_some() {
+        return;
+    }
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        setup.instance_descriptor.backend_options.gl.fence_behavior = eframe::wgpu::GlFenceBehavior::AutoFinish;
+    }
+}
+
 /// The child: `args` follow [`ARG`] (the API choice, maybe empty). Prints one [`ANSWER`] line and
 /// ends the process; never returns.
 pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration) -> ! {
@@ -558,23 +599,27 @@ pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgp
         _ => {}
     }
     let backend = args.first().map(String::as_str).filter(|b| !b.trim().is_empty());
-    let tested = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&options(backend)))) {
+    let tested = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_or_auto_finish(|| options(backend)))) {
         // Automatic on Windows found no GPU on Direct3D 12, only WARP: OpenGL's GPU, if it draws,
         // else WARP as before. A panic in this try is not the test's failure.
-        Ok(Ok((warp, device))) if opengl_after_d3d12(cfg!(target_os = "windows"), backend, device) => {
+        Ok(Ok((warp, device, _))) if opengl_after_d3d12(cfg!(target_os = "windows"), backend, device) => {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
-            let opengl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&options(Some(OPENGL)))));
+            let opengl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_or_auto_finish(|| options(Some(OPENGL)))));
             std::panic::set_hook(hook);
             match opengl {
-                Ok(Ok((gpu, device))) if device != eframe::wgpu::DeviceType::Cpu => Ok(Ok((gpu, device))),
-                _ => Ok(Ok((warp, device))),
+                Ok(Ok((gpu, device, auto_finish))) if device != eframe::wgpu::DeviceType::Cpu => Ok(Ok((gpu, device, auto_finish))),
+                _ => Ok(Ok((warp, device, false))),
             }
         }
         tested => tested,
     };
     match tested {
-        Ok(Ok((adapter, _))) => {
+        Ok(Ok((adapter, _, true))) => {
+            say(format!("ok-auto-finish {adapter}"));
+            std::process::exit(0);
+        }
+        Ok(Ok((adapter, _, false))) => {
             say(format!("ok {adapter}"));
             std::process::exit(0);
         }
@@ -582,7 +627,7 @@ pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgp
             say(format!("unavailable {}", one_line(&why)));
             std::process::exit(2);
         }
-        Ok(Err(Failure::Driver(why))) => {
+        Ok(Err(Failure::Driver(why) | Failure::GlFenceTimeout(why))) => {
             say(format!("fail {}", one_line(&why)));
             std::process::exit(2);
         }
@@ -602,6 +647,40 @@ enum Failure {
     Unavailable(String),
     /// The driver made a device and then failed with it.
     Driver(String),
+    /// OpenGL's `glClientWaitSync` timed out on `Normal` fences while waiting for readback.
+    /// Older Windows drivers (such as Intel HD Graphics 4000 `10.18.10.4252`) leave `GLsync`
+    /// unsignaled even though rendering and `glMapBufferRange` complete normally.
+    GlFenceTimeout(String),
+}
+
+enum RenderError {
+    Timeout(String),
+    Other(String),
+}
+
+/// Runs [`draw`]; if an OpenGL driver times out waiting on `Normal` fences and the user did not
+/// explicitly configure `WGPU_GL_FENCE_BEHAVIOR`, retries once with `GlFenceBehavior::AutoFinish`.
+/// Returns `(adapter_summary, device_type, needs_auto_finish)`.
+fn draw_or_auto_finish(make_config: impl Fn() -> eframe::egui_wgpu::WgpuConfiguration) -> Result<(String, eframe::wgpu::DeviceType, bool), Failure> {
+    let config = make_config();
+    let env_set = eframe::wgpu::GlFenceBehavior::from_env().is_some();
+    let already_auto_finish = match &config.wgpu_setup {
+        eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backend_options.gl.fence_behavior.is_auto_finish(),
+        _ => false,
+    };
+    match draw(&config) {
+        Ok((summary, device)) => Ok((summary, device, false)),
+        Err(Failure::GlFenceTimeout(why)) if !already_auto_finish && !env_set => {
+            let mut retry = make_config();
+            apply_gl_auto_finish(&mut retry);
+            match draw(&retry) {
+                Ok((summary, device)) => Ok((summary, device, true)),
+                Err(Failure::Driver(err) | Failure::GlFenceTimeout(err)) => Err(Failure::Driver(err)),
+                Err(Failure::Unavailable(_)) => Err(Failure::Driver(why)),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Make the device `config` describes, as eframe makes the window's (without a surface), draw a
@@ -633,7 +712,10 @@ fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<(String, eframe
     if lost.is_lost() {
         return Err(Failure::Driver(format!("{summary}: device lost ({})", lost.reason().unwrap_or_default())));
     }
-    let pixel = pixel.map_err(|e| Failure::Driver(format!("{summary}: {e}")))?;
+    let pixel = pixel.map_err(|e| match e {
+        RenderError::Timeout(msg) if info.backend == wgpu::Backend::Gl => Failure::GlFenceTimeout(format!("{summary}: {msg}")),
+        RenderError::Timeout(msg) | RenderError::Other(msg) => Failure::Driver(format!("{summary}: {msg}")),
+    })?;
     let close = pixel.iter().zip(PROBE_COLOUR).all(|(got, want)| got.abs_diff(want) <= 3);
     if !close {
         return Err(Failure::Driver(format!("{summary}: drew {pixel:?}, not {PROBE_COLOUR:?}")));
@@ -641,7 +723,7 @@ fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<(String, eframe
     Ok((summary, info.device_type))
 }
 
-fn render(device: &eframe::wgpu::Device, queue: &eframe::wgpu::Queue) -> Result<[u8; 4], String> {
+fn render(device: &eframe::wgpu::Device, queue: &eframe::wgpu::Queue) -> Result<[u8; 4], RenderError> {
     use eframe::wgpu;
     const SHADER: &str = "
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -719,10 +801,16 @@ fn render(device: &eframe::wgpu::Device, queue: &eframe::wgpu::Queue) -> Result<
     queue.submit([encoder.finish()]);
     let slice = read.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("waiting for the picture: {e}"))?;
-    let bytes = slice.get_mapped_range().map_err(|e| format!("reading the picture back: {e}"))?;
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| match e {
+        wgpu::PollError::Timeout => RenderError::Timeout(format!("waiting for the picture: {e}")),
+        other => RenderError::Other(format!("waiting for the picture: {other}")),
+    })?;
+    let bytes = slice.get_mapped_range().map_err(|e| RenderError::Other(format!("reading the picture back: {e}")))?;
     let middle = (PROBE_SIZE / 2 * row + PROBE_SIZE / 2 * 4) as usize;
-    bytes.get(middle..middle + 4).and_then(|p| <[u8; 4]>::try_from(p).ok()).ok_or_else(|| "the picture read back short".to_string())
+    bytes
+        .get(middle..middle + 4)
+        .and_then(|p| <[u8; 4]>::try_from(p).ok())
+        .ok_or_else(|| RenderError::Other("the picture read back short".to_string()))
 }
 
 #[cfg(test)]
@@ -730,7 +818,7 @@ mod tests {
     use super::*;
 
     fn passed(key: &str) -> Record {
-        Record { key: key.into(), passed: true, detail: "Vulkan card".into(), hung: false }
+        Record { key: key.into(), passed: true, detail: "Vulkan card".into(), hung: false, gl_auto_finish: false }
     }
 
     #[test]
@@ -746,7 +834,7 @@ mod tests {
 
     #[test]
     fn a_kept_failure_starts_on_software_without_testing_again() {
-        let kept = Record { key: "k".into(), passed: false, detail: "crashed".into(), hung: false };
+        let kept = Record { key: "k".into(), passed: false, detail: "crashed".into(), hung: false, gl_auto_finish: false };
         let ran = std::cell::Cell::new(false);
         let (choice, keep) = decide(Mode::Auto, Some(&kept), "k", false, || {
             ran.set(true);
@@ -765,7 +853,7 @@ mod tests {
             });
             assert!(ran.get(), "{key} {previous_failed} {mode:?}");
             assert!(choice.software);
-            assert_eq!(keep, Some(Some(Record { key: key.into(), passed: false, detail: "hung".into(), hung: false })));
+            assert_eq!(keep, Some(Some(Record { key: key.into(), passed: false, detail: "hung".into(), hung: false, gl_auto_finish: false })));
         }
     }
 
@@ -904,7 +992,7 @@ mod tests {
         assert_eq!(window_api(true, None, Some("Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x")), None);
         assert_eq!(window_api(true, None, None), None);
         // A kept pass on OpenGL is used without testing again; its adapter reaches `main`.
-        let kept = Record { key: "k".into(), passed: true, detail: gl.into(), hung: false };
+        let kept = Record { key: "k".into(), passed: true, detail: gl.into(), hung: false, gl_auto_finish: false };
         let (choice, _) = decide(Mode::Auto, Some(&kept), "k", false, unreachable_run);
         assert_eq!(window_api(true, None, choice.adapter.as_deref()), Some("gl"));
         let (choice, _) = decide(Mode::Auto, None, "k", false, || Outcome::Passed(gl.into()));
@@ -931,8 +1019,15 @@ mod tests {
         let b = key("0.52 abc", "f", Some("vulkan"), &[("WGPU_BACKEND", None)]);
         let c = key("0.52 abc", "f", None, &[("WGPU_BACKEND", Some("gl".into()))]);
         assert!(a != b && a != c && b != c);
-        let record = Record { key: a, passed: false, detail: "why".into(), hung: true };
+        let record = Record { key: a, passed: false, detail: "why".into(), hung: true, gl_auto_finish: false };
         assert_eq!(Record::parse(&record.to_json()), Some(record));
+        let af = Record { key: "af".into(), passed: true, detail: "Gl Intel".into(), hung: false, gl_auto_finish: true };
+        assert_eq!(Record::parse(&af.to_json()), Some(af));
+        // Old records without `gl_auto_finish` default to false.
+        assert_eq!(
+            Record::parse(r#"{"key":"old","passed":true,"detail":"Gl card","hung":false}"#),
+            Some(Record { key: "old".into(), passed: true, detail: "Gl card".into(), hung: false, gl_auto_finish: false })
+        );
         assert_eq!(Record::parse("{\"key\":1}"), None);
         assert_eq!(Record::parse("not json"), None);
         assert_eq!(timeout(None), TIMEOUT);
@@ -966,6 +1061,7 @@ mod tests {
         let Ok(what) = std::env::var(FAKE_CHILD) else { return };
         match what.as_str() {
             "pass" => println!("{ANSWER} ok Fake adapter"),
+            "pass-auto-finish" => println!("{ANSWER} ok-auto-finish Gl Intel HD 4000"),
             "fail" => {
                 println!("{ANSWER} fail no adapter");
                 std::process::exit(2);
@@ -1004,6 +1100,13 @@ mod tests {
     #[test]
     fn a_probe_that_crashes_hangs_or_fails_is_a_failure_and_one_that_draws_passes() {
         assert_eq!(run_child(fake("pass"), Duration::from_secs(30)), Outcome::Passed("Fake adapter".into()));
+        assert_eq!(run_child(fake("pass-auto-finish"), Duration::from_secs(30)), Outcome::PassedAutoFinish("Gl Intel HD 4000".into()));
+        let (choice, keep) = decide(Mode::Auto, None, "k", false, || Outcome::PassedAutoFinish("Gl Intel HD 4000".into()));
+        assert!(!choice.software && choice.gl_auto_finish && choice.adapter.as_deref() == Some("Gl Intel HD 4000"));
+        let Some(Some(kept)) = keep else { panic!("{keep:?}") };
+        assert!(kept.passed && kept.gl_auto_finish);
+        let (reused, _) = decide(Mode::Auto, Some(&kept), "k", false, unreachable_run);
+        assert!(!reused.software && reused.gl_auto_finish);
         let failed = |outcome: Outcome, words: &str| match outcome {
             Outcome::Failed(why) => assert!(why.contains(words), "{why}"),
             other => panic!("{other:?}"),

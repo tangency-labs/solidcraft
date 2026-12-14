@@ -973,6 +973,8 @@ crates/solidcore-kernel/src/query/poly.rs	PolyBrep::face_normal	int-rem	3	proven
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::link_radials	int-rem	1	proven	(i + 1) % n	inside edges.iter().enumerate(), so n = edges.len() > 0
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::link_radials	int-rem	2	proven	(i + n - 1) % n	inside edges.iter().enumerate(), so n = edges.len() > 0
 crates/solidcore-kernel/src/query/tess.rs	TessSrfCache::implant_uv_segment	Vec::insert	1	proven	insert(0, TessHandle::PolyEdge(segment))	index 0 is never past the end
+crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::apply	Vec::insert	1	proven	insert(k, k_pole)	work.get(k)? established k < len without an intervening mutation. Initial capacity reserves input.len() + insertions.len() using checked_add and try_reserve_exact, and exactly one pole is added per insertion.
+crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::new	Vec::insert	1	proven	insert(at, t)	at = k.checked_add(1)?; the preceding guard rejects at > knots.len(), and knots.try_reserve(1) succeeds before insertion.
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
@@ -1291,8 +1293,8 @@ crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	i
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-div	2	proven	(found_index - 1) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	1	proven	found_index % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	2	proven	found_index % 2	constant non-zero divisor
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(idx + 1, new_curve)	idx is position() in self.curves, so idx + 1 <= len()
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(idx + 1, o)	returns Err when idx + 1 > self.orients.len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(at, new_curve)	at is idx or idx + 1 with idx = position() in self.curves, so at <= len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(at, o)	returns Err when at > self.orients.len()
 crates/solidcore-local/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
 crates/solidcore-step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
 crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)
