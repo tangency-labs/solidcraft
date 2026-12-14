@@ -771,8 +771,9 @@ pub struct DimensionResult {
     /// Whether a measured line leaves the view's plane, so the view shows it shorter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreshortened: Option<bool>,
-    /// What it shows: its text with `{value}` filled in, else the number in the drawing's units;
-    /// none for a chain or a set, which show their members'.
+    /// What it shows: its text with `{value}` filled in and each GD&T symbol as its character
+    /// (`{position}` as ⌖), else the number in the drawing's units; none for a chain or a set, which
+    /// show their members'.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own, whenever it is measured: what a

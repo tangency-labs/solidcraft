@@ -6637,6 +6637,63 @@ fn the_dimension_windows_gap_to_line_runs_the_edit() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "the field holds the gap saved: nothing left to apply");
 }
 
+/// The window's GD&T group (#32090) offers each of the 14 symbols, drawn, under its frame's name. A
+/// click puts the symbol's name in at the value line's caret (at its end while it has never had
+/// one), the caret then after it, so the next click and the next key follow it.
+#[test]
+fn the_gdt_group_inserts_each_symbols_token_at_the_caret() {
+    use solidcraft_engine::doc::drawing::dimension::symbol_name;
+    use solidcraft_engine::geom::gdt::Characteristic;
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    for &c in Characteristic::ALL {
+        let handle = format!("dimension_window:gdt:{}", symbol_name(c));
+        let rect = crate::scenario::rect_of(&handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+        let name = crate::drawing_workspace::gdt::name(c);
+        assert_eq!(crate::scenario::rect_of(&format!("dialog:button::{name}")), Some(rect), "{handle} is called {name}");
+    }
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:position"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:flatness"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"text": " TYP"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}{position}{flatness} TYP", "each at the caret, in turn");
+}
+
+/// A GD&T symbol put in from the window (#32090) goes to the dimension through one
+/// `drawing.dimension.edit` on Apply, one undo step, as its frame's name; the preview and the sheet
+/// draw it with strokes, and its mark is in no text.
+#[test]
+fn the_dimension_windows_gdt_symbol_runs_the_edit() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    let strokes = |items: &[solidcraft_engine::geom::paper::Item]| {
+        items.iter().filter(|item| matches!(item, solidcraft_engine::geom::paper::Item::Stroke { .. })).count()
+    };
+    let before = strokes(&drawn_group(&mut h, id).items);
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:position"}})).unwrap();
+    h.frames(3);
+    let shown = match crate::drawing_workspace::dimension_window::preview(&h.app) {
+        Some(Ok(scene)) => scene.groups.clone(),
+        other => panic!("a preview: {:?}", other.map(|shown| shown.map(|scene| scene.groups.len()))),
+    };
+    assert!(strokes(&shown[0].items) >= before + 3, "the preview draws position's strokes");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}{position}", "its frame's name");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let drawn = drawn_group(&mut h, id);
+    assert!(strokes(&drawn.items) >= before + 3, "the sheet draws position's strokes");
+    let marked = |text: &str| text.chars().any(|c| ('\u{FDD0}'..='\u{FDDD}').contains(&c));
+    assert!(!drawn.items.iter().any(|item| matches!(item, solidcraft_engine::geom::paper::Item::Text(run) if marked(&run.text))));
+}
+
 /// A double-click on a one-line dimension text still edits it where it is drawn; on a text of
 /// several lines, which that box can't hold, it opens the Edit Dimension window (#32090).
 #[test]

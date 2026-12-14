@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, TEXT_TOKENS, VALUE_TOKEN};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_dimension_paper::{self as paper, GAP_MM};
+use solidcraft_engine::geom::gdt::{self, Characteristic};
 
 use crate::drawing_sheet_page::Marks;
 use crate::{SolveApp, ui_kit};
@@ -145,6 +146,8 @@ pub(super) struct DimensionWindow {
     preview: Option<Preview>,
     /// Why the last Apply or OK was refused, until the draft changes.
     refused: Option<(Draft, String)>,
+    /// The GD&T symbols the window puts in, each laid out once as its feature control frame draws it.
+    symbols: Vec<(Characteristic, gdt::Layout)>,
 }
 
 /// Open dimension `dimension`'s window, finishing an open sketch first as every editor does. A
@@ -166,6 +169,7 @@ pub(crate) fn open(app: &mut SolveApp, dimension: u64) {
         read,
         preview: None,
         refused: None,
+        symbols: Characteristic::ALL.iter().filter_map(|&c| Some((c, gdt::symbol(c, gdt::Style::default()).ok()?))).collect(),
     });
 }
 
@@ -209,6 +213,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         tolerance_decimals: open.read.tolerance_decimals,
         preview,
         refused,
+        symbols: &open.symbols,
     };
     let title = solidcraft_ui_text::tr("ui.drawing_dimension_window.title");
     let icon = solidcraft_engine::find_command(EDIT).map_or("", |c| c.icon);

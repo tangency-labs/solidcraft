@@ -522,6 +522,41 @@ fn an_edit_sets_a_dimensions_text_gap_and_refuses_one_out_of_range() {
     assert_eq!(gap(&mut s), None, "null keeps the usual gap again");
 }
 
+/// A GD&T symbol goes in a dimension's text by its feature control frame's name (#32090), in one
+/// edit and one undo step. Inspect reads it as its character, and the sheet draws it with the
+/// frame's strokes at the text's height, never as text. A misspelt name is refused, and the
+/// drawing stays as it was.
+#[test]
+fn an_edit_puts_a_gdt_symbol_in_a_dimensions_text_and_inspect_reads_it() {
+    use cad_values::Seg2;
+    use solidcraft_geom::paper::Item;
+    let (mut s, view) = front_view();
+    let id = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &id, json!({"override_text": "{position} {value}"}))["changed"], json!(["override_text"]));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let read = run(&mut s, INSPECT, json!({"dimension": id}));
+    assert_eq!((read["text"].as_str(), &read["record"]["override_text"]), (Some("⌖ 80.00"), &json!("{position} {value}")), "{read}");
+    // Position's circle: 0.4 of the 3.5 mm text height across, its line a tenth of that height.
+    let sheet = shown_now(&mut s);
+    let dimension = ids::decode(id.as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == dimension).unwrap();
+    let circle = |item: &Item| match item {
+        Item::Stroke { path, width_mm, .. } => {
+            (width_mm - 0.35).abs() < 1e-12 && matches!(path.as_slice(), [Seg2::Arc { radius, .. }] if (radius - 1.4).abs() < 1e-9)
+        }
+        _ => false,
+    };
+    assert!(group.items.iter().any(circle), "{:?}", group.items);
+    let marked = |text: &str| text.chars().any(|c| c == '⌖' || ('\u{FDD0}'..='\u{FDDD}').contains(&c));
+    assert!(!group.items.iter().any(|item| matches!(item, Item::Text(run) if marked(&run.text))), "strokes, not text: {:?}", group.items);
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let p = json!({"dimension": id, "set": {"override_text": "{flatnes} {value}"}});
+    let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+    assert!(e.contains("`{flatnes}` is not something a dimension's text can show"), "{p}: {e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "nothing refused was kept");
+}
+
 /// A radial dimension on a hole through the box is a diameter by default (its rim is two halves,
 /// each half a turn), and on a fillet's quarter arc a radius; as asked, the hole reads its radius,
 /// and an edit turns one into the other and back. It takes no direction, reading or side.

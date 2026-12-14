@@ -1,6 +1,7 @@
 //! The Edit Dimension window's fields: one function that reads and writes the draft alone, so
 //! another arrangement of the same fields replaces this file and nothing else.
-use solidcraft_engine::doc::drawing::dimension::{MAX_DECIMALS, MAX_TEXT_BYTES, QUANTITY_TOKEN, VALUE_TOKEN};
+use solidcraft_engine::doc::drawing::dimension::{MAX_DECIMALS, MAX_TEXT_BYTES, QUANTITY_TOKEN, VALUE_TOKEN, symbol_name};
+use solidcraft_engine::geom::gdt::{Characteristic, Layout};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::tr;
 
@@ -19,6 +20,8 @@ pub(super) struct Context<'a> {
     pub(super) preview: Option<Result<&'a Marks, &'a str>>,
     /// Why the last Apply or OK was refused, while the draft is the one refused.
     pub(super) refused: Option<&'a str>,
+    /// The GD&T symbols offered, each laid out as its feature control frame draws it.
+    pub(super) symbols: &'a [(Characteristic, Layout)],
 }
 
 /// What the fields ask of the window beyond the draft.
@@ -30,7 +33,8 @@ pub(super) enum Action {
 
 /// The symbols of a dimension's text the palette puts in at the value line's caret: the dimension
 /// group, each with what it is called. Only glyphs the paper's lettering draws (its own font, and
-/// the bundled drawing symbols for ↧ ⌴ ⌵); none of the GD&T characteristics.
+/// the bundled drawing symbols for ↧ ⌴ ⌵). The GD&T characteristics, which no font draws as the
+/// frame does, are their own group ([`Context::symbols`]).
 const SYMBOLS: [(&str, &str); 13] = [
     ("Ø", "ui.diameter"),
     ("R", "ui.radius"),
@@ -91,6 +95,19 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
         let quantity = ui_kit::button(ui, tr("ui.drawing_dimension_window.quantity"), ui_kit::Button::Small);
         if quantity.on_hover_text(tr("ui.drawing_dimension_window.quantity_hint")).clicked() {
             insert(ui.ctx(), line, &mut draft.line, QUANTITY_TOKEN);
+        }
+    });
+    // The GD&T symbols (#32090), each drawn as its feature control frame draws it: a click puts in its
+    // frame's name (`{position}`), which the sheet draws with the frame's own strokes.
+    ui.horizontal_wrapped(|ui| {
+        ui_kit::text(ui, tr("ui.drawing_dimension_window.geometric_characteristics"), ui_kit::Text::Inline);
+        for (symbol, laid) in context.symbols {
+            let icon = |painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32| super::super::gdt::paint_layout(painter, rect, laid, ink);
+            let button = ui_kit::painted_button(ui, super::super::gdt::name(*symbol), &icon, ui_kit::Button::Small);
+            crate::scenario::publish_target(&format!("dimension_window:gdt:{}", symbol_name(*symbol)), button.rect);
+            if button.clicked() {
+                insert(ui.ctx(), line, &mut draft.line, &format!("{{{}}}", symbol_name(*symbol)));
+            }
         }
     });
     field(ui, "ui.drawing_dimension_window.notes_below", "below", &mut draft.below, 2);

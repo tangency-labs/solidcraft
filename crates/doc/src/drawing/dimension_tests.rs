@@ -1127,6 +1127,91 @@ fn a_text_template_holds_its_holes_quantity_and_keeps_its_lines() {
     assert_eq!(text_shown(&text_with_quantity(noted, Some(2)), Some("Ø6.00")), "TYP\n2× Ø6.00\nSEE NOTE 2");
 }
 
+/// The mark a shown text holds `c`'s symbol by, as [`text_shown`] writes it.
+fn mark_of(c: Characteristic) -> String {
+    text_shown(&format!("{{{}}}", symbol_name(c)), None)
+}
+
+/// A dimension's text holds a GD&T symbol by its feature control frame's own saved name (#32090):
+/// `{flatness}` and the other 13. Any other spelling is refused as an unknown name is. The shown
+/// text holds the symbol as one mark, which a reader turns back into its character; ⌒ typed is
+/// still words (an arc length). The token is what the drawing saves, and it reads back.
+#[test]
+fn a_dimensions_text_holds_a_gdt_symbol_by_its_frame_name() {
+    assert_eq!(TEXT_TOKENS.len(), SYMBOLS_FROM + Characteristic::ALL.len());
+    for c in Characteristic::ALL.iter().copied() {
+        let name = symbol_name(c);
+        assert_eq!(serde_json::to_value(c).unwrap(), json!(name), "the frame's own name");
+        assert!(TEXT_TOKENS.contains(&name), "{name}: a token the text field keeps whole");
+        assert_eq!(text_pieces(&format!("{{{name}}}")), Ok(vec![TextPiece::Symbol(c)]), "{name}");
+        let shown = mark_of(c);
+        assert_eq!((shown.chars().count(), shown_pieces(&shown)), (1, vec![Shown::Symbol(c)]), "{name}: one mark");
+        assert_eq!(readable(&shown), c.text(), "{name}");
+    }
+    for name in ["Flatness", "flat", "gdt.flatness", " flatness", "flatness ", "FLATNESS"] {
+        let why = text_pieces(&format!("{{{name}}} {{value}}")).unwrap_err();
+        assert!(why.starts_with(&format!("`{{{name}}}` is not something a dimension's text can show")), "{name}: {why}");
+    }
+    assert_eq!(text_shown("⌒{value}", Some("12.00")), "⌒12.00", "⌒ typed is an arc length's words");
+    assert!(!holds_symbol(&text_shown("⌒ ○ ⟂ {value}", Some("1"))));
+    let shown = text_shown("{position} {value}", Some("Ø20.00"));
+    assert_eq!(shown_pieces(&shown), vec![Shown::Symbol(Characteristic::Position), Shown::Words(" Ø20.00")]);
+    assert_eq!(readable(&shown), "⌖ Ø20.00");
+    assert_eq!(text_with_quantity("{position} {qty}× {value}", Some(2)), "{position} 2× {value}", "the count written in, the symbol kept");
+
+    let (mut d, [linear, ..]) = measured();
+    let id = ids::encode(linear);
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).override_text = Some("{position} {value}".into());
+    d.validate().unwrap();
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &id)["override_text"], json!("{position} {value}"), "the token is saved");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d, "and reads back");
+    assert!(refused(&d, |v| dim(v, &id)["override_text"] = json!("{flatnes} {value}")).contains("`{flatnes}` is not something"));
+}
+
+/// A mark typed among a text's words (U+FDD0 to U+FDDD, which only a symbol's token puts there)
+/// shows as U+FFFD, so it never draws a symbol: in a template, beside a stacked tolerance, and in
+/// a text that isn't a template.
+#[test]
+fn a_typed_internal_mark_never_draws_a_symbol() {
+    for code in 0xFDD0..=0xFDDD {
+        let typed = char::from_u32(code).unwrap();
+        let text = format!("A{typed}B {{value}}");
+        let shown = text_shown(&text, Some("1"));
+        assert_eq!(shown, "A\u{FFFD}B 1", "U+{code:04X}");
+        assert!(!holds_symbol(&shown) && shown_pieces(&shown) == vec![Shown::Words(&shown)], "U+{code:04X}");
+        assert_eq!(split_single_value_template(&text), Some(("A\u{FFFD}B ".to_owned(), String::new())), "U+{code:04X}");
+        assert_eq!(text_shown(&format!("{typed} {{"), None), "\u{FFFD} {", "U+{code:04X}: not a template");
+    }
+}
+
+/// A symbol beside a stacked tolerance (#32090) goes with the words before or after the number,
+/// as its mark: before the nominal in `before`, after the stack in `after`, never in the
+/// deviations; with limits, before the diameter sign.
+#[test]
+fn a_symbol_beside_a_stacked_tolerance_goes_in_its_before_or_after() {
+    let (d, [linear, ..]) = measured();
+    let mut dimension = Dimension::clone(d.dimension(linear).unwrap());
+    let read = |dimension: &Dimension, label| {
+        let measured = Some(Measured { value: 40.0, foreshortened: false });
+        resolve_display(dimension, Some("{position} {value} {flatness}"), measured, Some(label), Some("40.00"), "mm", LengthFormat::Decimal)
+    };
+    let (position, flatness) = (mark_of(Characteristic::Position), mark_of(Characteristic::Flatness));
+    dimension.tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.2, minus: 0.1 });
+    let (text, tolerance, _) = read(&dimension, LabelKind::Length);
+    let Some(ResolvedTolerance::Stacked { before, upper, lower, after }) = tolerance else { panic!("stacked: {tolerance:?}") };
+    assert_eq!((before, after), (format!("{position} 40.00"), format!(" {flatness}")));
+    assert!(!holds_symbol(&upper) && !holds_symbol(&lower), "{upper} {lower}");
+    assert_eq!(text.map(|text| readable(&text)), Some(format!("⌖ 40.00 {upper}/{lower} {}", Characteristic::Flatness.text())));
+
+    dimension.tolerance = Some(DimensionTolerance::Limits { upper: 40.1, lower: 39.9 });
+    let (_, tolerance, _) = read(&dimension, LabelKind::Diameter);
+    let Some(ResolvedTolerance::Limits { before, upper, lower, after }) = tolerance else { panic!("limits: {tolerance:?}") };
+    assert_eq!((before, after), (format!("{position} Ø"), format!(" {flatness}")));
+    assert!(!holds_symbol(&upper) && !holds_symbol(&lower), "{upper} {lower}");
+}
+
 // A sphere's contour and a cone's silhouette end where the faces do, whatever curves the faces'
 // rim edges are (#13011). Each body is turned so its sphere sits at the origin and its cone's axis
 // runs along z; each expected value is a closed form. Where a rim edge is a circle, a line or an

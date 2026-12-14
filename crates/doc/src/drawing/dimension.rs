@@ -80,6 +80,7 @@ use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured,
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
+use solidcraft_geom::gdt::Characteristic;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -218,8 +219,110 @@ pub const VALUE_TOKEN: &str = "{value}";
 pub const QUANTITY_TOKEN: &str = "{qty}";
 
 /// The names of the tokens a dimension's text can hold, as a template field takes them: `value`
-/// ([`VALUE_TOKEN`]) and `qty` ([`QUANTITY_TOKEN`]).
-pub const TEXT_TOKENS: &[&str] = &["value", "qty"];
+/// ([`VALUE_TOKEN`]), `qty` ([`QUANTITY_TOKEN`]), then each GD&T characteristic's symbol (#32090),
+/// by the name a feature control frame saves it under, in [`Characteristic::ALL`]'s order
+/// ([`symbol_name`]).
+pub const TEXT_TOKENS: &[&str] = &[
+    "value",
+    "qty",
+    "straightness",
+    "flatness",
+    "roundness",
+    "cylindricity",
+    "line_profile",
+    "surface_profile",
+    "parallelism",
+    "perpendicularity",
+    "angularity",
+    "position",
+    "concentricity",
+    "symmetry",
+    "circular_runout",
+    "total_runout",
+];
+
+/// How many of [`TEXT_TOKENS`] come before the GD&T symbols' names.
+const SYMBOLS_FROM: usize = 2;
+
+/// The first of the marks a shown text holds a GD&T symbol by ([`shown_pieces`]): U+FDD0, the first
+/// of the noncharacters Unicode keeps for a program's own use, which no font draws. Each symbol's
+/// mark is this plus its place in [`Characteristic::ALL`].
+const FIRST_MARK: u32 = 0xFDD0;
+
+/// The characteristic whose symbol a dimension's text names `{name}` by, if any.
+fn symbol_named(name: &str) -> Option<Characteristic> {
+    let at = TEXT_TOKENS.iter().skip(SYMBOLS_FROM).position(|token| *token == name)?;
+    Characteristic::ALL.get(at).copied()
+}
+
+/// The name a dimension's text holds `characteristic`'s symbol by (`flatness` for `{flatness}`): the
+/// name its feature control frame is saved under.
+pub fn symbol_name(characteristic: Characteristic) -> &'static str {
+    let at = Characteristic::ALL.iter().position(|c| *c == characteristic);
+    at.and_then(|at| TEXT_TOKENS.get(SYMBOLS_FROM + at)).copied().unwrap_or_default()
+}
+
+/// The mark a shown text holds `characteristic`'s symbol by.
+fn symbol_mark(characteristic: Characteristic) -> char {
+    let at = Characteristic::ALL.iter().position(|c| *c == characteristic).and_then(|at| u32::try_from(at).ok());
+    at.and_then(|at| char::from_u32(FIRST_MARK + at)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The characteristic whose symbol `mark` stands for in a shown text, if it is one's mark.
+fn marked(mark: char) -> Option<Characteristic> {
+    let at = u32::from(mark).checked_sub(FIRST_MARK)?;
+    Characteristic::ALL.get(usize::try_from(at).ok()?).copied()
+}
+
+/// `c` as typed words show it: a GD&T symbol's mark typed among them is U+FFFD, so it never draws one.
+fn unmarked(c: char) -> char {
+    if marked(c).is_some() { char::REPLACEMENT_CHARACTER } else { c }
+}
+
+/// A piece of a dimension's shown text ([`Resolved::text`] and its tolerance's words): words to set
+/// in the drawing's lettering, or a GD&T symbol to draw as its feature control frame draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown<'a> {
+    Words(&'a str),
+    Symbol(Characteristic),
+}
+
+/// `shown` (a dimension's shown text) piece by piece, in reading order: the words between its GD&T
+/// symbols, and the symbols. A text without one is one piece of words; an empty one has none.
+pub fn shown_pieces(shown: &str) -> Vec<Shown<'_>> {
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for (at, c) in shown.char_indices() {
+        let Some(symbol) = marked(c) else { continue };
+        if let Some(words) = shown.get(from..at).filter(|words| !words.is_empty()) {
+            pieces.push(Shown::Words(words));
+        }
+        pieces.push(Shown::Symbol(symbol));
+        from = at + c.len_utf8();
+    }
+    if let Some(words) = shown.get(from..).filter(|words| !words.is_empty()) {
+        pieces.push(Shown::Words(words));
+    }
+    pieces
+}
+
+/// Whether `shown` (a dimension's shown text) holds a GD&T symbol.
+pub fn holds_symbol(shown: &str) -> bool {
+    shown.chars().any(|c| marked(c).is_some())
+}
+
+/// `shown` (a dimension's shown text) for a person or an agent to read: each GD&T symbol as its
+/// character ([`Characteristic::text`], ⌖ for position).
+pub fn readable(shown: &str) -> String {
+    let mut out = String::with_capacity(shown.len());
+    for piece in shown_pieces(shown) {
+        match piece {
+            Shown::Words(words) => out.push_str(words),
+            Shown::Symbol(symbol) => out.push_str(symbol.text()),
+        }
+    }
+    out
+}
 
 /// The text a dimension keeps for `template`: none (its number, measured) for an empty one or
 /// `{value}` alone, which say nothing the number doesn't, else the template as it is.
@@ -228,17 +331,19 @@ pub fn own_text(template: &str) -> Option<&str> {
 }
 
 /// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, the measured
-/// number, or the hole's count.
+/// number, the hole's count, or a GD&T symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TextPiece {
     Words(String),
     Value,
     Quantity,
+    Symbol(Characteristic),
 }
 
 /// A dimension's text read as a template: `{value}` is the measured number, `{qty}` the count of
-/// the hole it measures, `{{` and `}}` are a brace each, everything else is itself. A brace on its
-/// own, or a name in braces other than `value` and `qty`, is refused, saying which.
+/// the hole it measures, `{flatness}` and the other names of [`TEXT_TOKENS`] a GD&T symbol, `{{` and
+/// `}}` are a brace each, everything else is itself. A brace on its own, or a name in braces that
+/// isn't one of [`TEXT_TOKENS`], is refused, saying which.
 fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
     let mut pieces = Vec::new();
     let mut words = String::new();
@@ -256,11 +361,15 @@ fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
             let piece = match &tail[1..end] {
                 "value" => TextPiece::Value,
                 "qty" => TextPiece::Quantity,
-                name => {
-                    return Err(format!(
-                        "`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number, `{{qty}}` its hole's count"
-                    ));
-                }
+                name => match symbol_named(name) {
+                    Some(symbol) => TextPiece::Symbol(symbol),
+                    None => {
+                        return Err(format!(
+                            "`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number, `{{qty}}` its hole's count, \
+                             `{{straightness}}` to `{{total_runout}}` a GD&T symbol by its feature control frame's name"
+                        ));
+                    }
+                },
             };
             if !words.is_empty() {
                 pieces.push(TextPiece::Words(std::mem::take(&mut words)));
@@ -283,18 +392,30 @@ pub fn text_shows_value(text: &str) -> bool {
 }
 
 /// `text` as a dimension shows it, with `number` where it says `{value}` (a question mark while
-/// there is nothing measured to show), and a question mark where it says `{qty}` and no count was
-/// written in ([`text_with_quantity`]). A text that can't be read as a template is shown as typed.
+/// there is nothing measured to show), a question mark where it says `{qty}` and no count was
+/// written in ([`text_with_quantity`]), and each GD&T symbol as its mark ([`shown_pieces`]). A text
+/// that can't be read as a template is shown as typed.
 pub fn text_shown(text: &str, number: Option<&str>) -> String {
-    let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            TextPiece::Words(words) => words.as_str(),
-            TextPiece::Value => number.unwrap_or("?"),
-            TextPiece::Quantity => "?",
-        })
-        .collect()
+    match text_pieces(text) {
+        Ok(pieces) => shown_text(&pieces, number),
+        Err(_) => text.chars().map(unmarked).collect(),
+    }
+}
+
+/// `pieces` as [`text_shown`] shows them: one rule for a whole text and for the words beside a
+/// stacked tolerance ([`split_single_value_template`]). A mark typed among the words shows as
+/// U+FFFD, so only a symbol's token draws a symbol.
+fn shown_text(pieces: &[TextPiece], number: Option<&str>) -> String {
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            TextPiece::Words(words) => out.extend(words.chars().map(unmarked)),
+            TextPiece::Value => out.push_str(number.unwrap_or("?")),
+            TextPiece::Quantity => out.push('?'),
+            TextPiece::Symbol(symbol) => out.push(symbol_mark(*symbol)),
+        }
+    }
+    out
 }
 
 /// Whether `text` shows the count of the hole it measures somewhere ([`QUANTITY_TOKEN`]).
@@ -314,6 +435,7 @@ pub fn text_with_quantity(text: &str, count: Option<usize>) -> String {
             TextPiece::Words(words) => text_literal(words),
             TextPiece::Value => VALUE_TOKEN.to_owned(),
             TextPiece::Quantity => count.clone(),
+            TextPiece::Symbol(symbol) => format!("{{{}}}", symbol_name(*symbol)),
         })
         .collect()
 }
@@ -788,7 +910,8 @@ pub struct Resolved {
     pub measured: Option<Measured>,
     /// What it shows: the text given instead of its number, else the number in the drawing's
     /// units with its decimals (degrees for an angle, after R or Ø for a radius or a diameter, SR
-    /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'.
+    /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'. A GD&T
+    /// symbol in it is a mark ([`shown_pieces`]): [`readable`] gives the text to read.
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own (R, the diameter sign and the
     /// degree sign included), whenever it was measured; none for a chain.
@@ -2919,25 +3042,16 @@ pub fn tolerance_decimals(d: &Dimension, units: &str) -> Option<u8> {
     Some(deviation_decimals(d.decimals, a, b, scale))
 }
 
-/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`.
+/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`, each
+/// shown as [`text_shown`] shows it: a count not written in ([`text_with_quantity`]) a question mark,
+/// a GD&T symbol its mark.
 fn split_single_value_template(text: &str) -> Option<(String, String)> {
     let pieces = text_pieces(text).ok()?;
     let pos = pieces.iter().position(|p| *p == TextPiece::Value)?;
     if pieces[pos + 1..].contains(&TextPiece::Value) {
         return None;
     }
-    let collect = |slice: &[TextPiece]| -> String {
-        slice
-            .iter()
-            .filter_map(|p| match p {
-                TextPiece::Words(w) => Some(w.as_str()),
-                TextPiece::Value => None,
-                // A count not written in ([`text_with_quantity`]) reads as `text_shown` reads it.
-                TextPiece::Quantity => Some("?"),
-            })
-            .collect()
-    };
-    Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+    Some((shown_text(&pieces[..pos], None), shown_text(&pieces[pos + 1..], None)))
 }
 
 /// Formats `d`'s displayed text from `template` (its text with its hole's count written in,
