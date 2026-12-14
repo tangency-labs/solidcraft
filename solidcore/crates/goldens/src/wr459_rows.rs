@@ -53,6 +53,11 @@
 //! `corner_arc`'s geometry block 1 keeps its sum and absolute sum to the bit and moves only its
 //! index-weighted sum, so it lists the same geometry in another order again. Statuses and trim
 //! counts are main's. Each line is that branch's run, and the hashes come from those lines.
+//! `disc_wall`'s line then carries tangency-labs/solidcraft#31931's exact polar-to-NURB reading of
+//! a short arc span (the plate's disc is a surface of revolution): its three mass properties that
+//! are zero by the plate's mirror symmetry (`mass_properties` 3, 10 and 11) move by rounding,
+//! 3.4e-17, 2.0e-13 and 3.0e-12 absolute against moments of about 1e6 (each under one ulp of the
+//! largest moment, 2.3e-10), and nothing else in the line moves past the comparator.
 
 use std::collections::BTreeMap;
 
@@ -220,7 +225,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0x2244_b917_1924_39f2,
+        0xb6f2_38d9_fef6_3ac8,
         &[
             (1, 2, 1),
             (2, 2, 1),

@@ -5897,7 +5897,8 @@ impl Session {
         let local_p = mapped.as_ref().unwrap_or(p);
         let plane = mirror_plane(self, local_p, cmd)?;
         let state = self.model.state();
-        let (vals, _) = self.doc.param_values();
+        // As the Mirror builds its plane: `1 - w` in an inch design is in inches (#9015).
+        let vals = self.doc.evaluation_values();
         let placed_doc = self.placed_document();
         let pl_world = match &plane {
             solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
@@ -8028,7 +8029,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
     let pull = p.get("pull").and_then(direction3).unwrap_or_else(|| pl.normal());
     add_face_feature(
@@ -8572,7 +8573,13 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
             let st = s.model.state();
-            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.point_by_ref(pt).is_some()) {
+            // A sketch that is not built here (a redefined loft reads the design at its own place
+            // in the timeline, where a later sketch has no points yet) is refused for that, in the
+            // words a profile section's sketch is (#32220), not as a point it lacks.
+            let Some(ss) = st.sketch(sketch) else {
+                return Err(bad(cmd, format!("unknown sketch `{}` (it must come earlier in the timeline)", s.doc.feature_label(sketch))));
+            };
+            if ss.sketch.point_by_ref(pt).is_none() {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
             let tip = match sec.get("tip") {

@@ -3642,7 +3642,7 @@ pub fn fix_uv_trim_curves_notified(
     let vertex_point = b.vertex(vertex)?.point;
     let curr_face =
         eu1::face(b, eu_current)?.ok_or_else(|| null("FixUVTrimCurves: edge use without face"))?;
-    let _ = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
+    let nat_domain = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
 
     let curr_edge = edge_deref(b, eu_current)?;
     let prev_edge = edge_deref(b, eu_previous)?;
@@ -3675,7 +3675,84 @@ pub fn fix_uv_trim_curves_notified(
     // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
     // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
     // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
-    let uv_vertex = uv_domain.clamp_point(uv_vertex);
+    let mut uv_vertex = uv_domain.clamp_point(uv_vertex);
+
+    // If either incident trim is an iso-curve lying strictly on a periodic seam boundary,
+    // keep the target UV point on that seam boundary when the periodic direction collapses
+    // at the vertex (so pinning shifts the vertex by <= 1e-2 * tol_3d) while pulling the
+    // seam trim off its boundary would amplify that parameter noise across the face's fast
+    // interior (e.g. a sphere's equator) by more than 10x and > 1e-2 * tol_3d. Non-singular
+    // seams (cylinders, cones away from the apex) have uniform speed along the seam and are
+    // left untouched.
+    {
+        let surf = surface_deref(b, curr_face)?;
+        let closed_u = surf
+            .is_closed(k, &nat_domain, SurfParamType::U, None, false)?
+            .0;
+        let closed_v = surf
+            .is_closed(k, &nat_domain, SurfParamType::V, None, false)?
+            .0;
+        if closed_u || closed_v {
+            let curr_c = held_curve(b, curr_holder)?;
+            let prev_c = held_curve(b, prev_holder)?;
+            let mut candidate = uv_vertex;
+            let mut seam_trim: Option<&Curve> = None;
+            if closed_u {
+                for bound in [nat_domain.min().x, nat_domain.max().x] {
+                    if (uv_vertex.x - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
+                    }
+                }
+            }
+            if closed_v {
+                for bound in [nat_domain.min().y, nat_domain.max().y] {
+                    if (uv_vertex.y - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
+                    }
+                }
+            }
+            if candidate != uv_vertex {
+                if let Some(trim) = seam_trim {
+                    let before_3d = surf.evaluate_point(k, uv_vertex)?;
+                    let snapped_3d = surf.evaluate_point(k, candidate)?;
+                    let shift_at_vtx = snapped_3d.distance(before_3d);
+                    if shift_at_vtx <= 1e-2 * tol_3d {
+                        let ivl = trim.natural_interval();
+                        let mid = trim.evaluate_point(k, 0.5 * (ivl.min() + ivl.max()))?;
+                        let mid_uv = Point2::new(mid.x, mid.y);
+                        let tilted_uv = uv_domain.clamp_point(Point2::new(
+                            mid_uv.x + 0.5 * (uv_vertex.x - candidate.x),
+                            mid_uv.y + 0.5 * (uv_vertex.y - candidate.y),
+                        ));
+                        let mid_3d = surf.evaluate_point(k, mid_uv)?;
+                        let tilted_3d = surf.evaluate_point(k, tilted_uv)?;
+                        let tilt_at_mid = tilted_3d.distance(mid_3d);
+                        if tilt_at_mid > 10.0 * shift_at_vtx && tilt_at_mid > 1e-2 * tol_3d {
+                            uv_vertex = candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -3754,6 +3831,35 @@ pub fn fix_uv_trim_curves_notified(
 
     // all done
     Ok(true)
+}
+
+/// Whether every control point (or both ends of a line) of UV trim `curve` lies on the
+/// iso-parameter line `u == bound` (`iso_u`) or `v == bound` (`!iso_u`) within scaled
+/// `EFF_ZERO`.
+fn trim_lies_on_iso(k: &Kernel, curve: &Curve, iso_u: bool, bound: f64) -> Result<bool> {
+    use crate::nurbs::math::NOW;
+    let zero = EFF_ZERO * (1.0 + bound.abs());
+    let coord = |x: f64, y: f64| if iso_u { x } else { y };
+    match curve.kind() {
+        CurveKind::BSpline(c) => {
+            let Some(nurb) = c.gw_nurb() else {
+                return Ok(false);
+            };
+            let cpts = nurb.cpts();
+            Ok(!cpts.is_empty()
+                && cpts.iter().all(|p| {
+                    let w = if p.w == NOW { 1.0 } else { p.w };
+                    w != 0.0 && (coord(p.x / w, p.y / w) - bound).abs() <= zero
+                }))
+        }
+        CurveKind::Line(_) => {
+            let ivl = curve.natural_interval();
+            let a = curve.evaluate_point(k, ivl.min())?;
+            let b = curve.evaluate_point(k, ivl.max())?;
+            Ok((coord(a.x, a.y) - bound).abs() <= zero && (coord(b.x, b.y) - bound).abs() <= zero)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Not upstream (#18162): the UV trim held at `holder` for `eu`, copied for evaluation, the
