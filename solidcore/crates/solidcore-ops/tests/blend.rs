@@ -10043,9 +10043,9 @@ fn issue_13911_rails(
 }
 
 /// #13911: chamfers and rounds of the inner top outline of the issue's phone case build at
-/// every size from 0.05 to 1, and each result passes `CheckLevel::All` but for the one failure
-/// the input body already has (a cylinder's generator-line scale off by 4.1e-11 against
-/// 2e-12, untouched by the blend). From 0.34 they failed with status 1001: the near-straight
+/// every size from 0.05 to 1, and each result passes `CheckLevel::All` (the cylinder
+/// generator-line scale rounding that previously failed `Test #5` on record load is now
+/// normalised in `AnalyticSupport::on_form`, #32347). From 0.34 they failed with status 1001: the near-straight
 /// arc-to-spline corners were mitred (#16627's bound), and two rails crossing 3.4e-3 degrees
 /// apart do not meet. There the Join's section lies over the second blend, 1.8e-9 times the
 /// size off it (`blend_corner::join_gap`), so the corners join.
@@ -10064,13 +10064,7 @@ fn the_inner_top_outline_of_13911_chamfers_and_rounds_at_every_size() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let (input, _) = issue_13911_body();
     let before = input.check(CheckLevel::All).unwrap();
-    let known = before.to_string();
-    assert!(
-        !before.is_valid()
-            && known.contains("SmCone::Test #5")
-            && known.contains("[owner SmCylinder]"),
-        "{known}"
-    );
+    assert!(before.is_valid(), "{before}");
     // the loop, picked natively at the issue's points (the record's edges, independently)
     let picks: Vec<usize> = [
         [34.215, 7.4e-12, 9.41],
@@ -10119,7 +10113,7 @@ fn the_inner_top_outline_of_13911_chamfers_and_rounds_at_every_size() {
             )
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             let report = b.check(CheckLevel::All).unwrap();
-            assert_eq!(report.to_string(), known, "{what}");
+            assert!(report.is_valid(), "{what}: {report}");
             // on the vertical walls under the plane, the section reaches `size` along each face
             let [top, wall] = issue_13911_rails(&input, &picks, &b, size, size);
             let slack = 2.0 * 17.0 * xsect;
