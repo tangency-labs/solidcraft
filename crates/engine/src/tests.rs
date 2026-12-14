@@ -6542,10 +6542,19 @@ fn step_assembly_export_can_omit_occurrence_instance_suffix() {
     assert!(clean_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Ratio 2:1','Ratio 2:1',"), "{clean_text}");
     assert!(!clean_text.contains("Ratio 2:1:1"), "{clean_text}");
 
-    // `file.export` honours `instance_suffix` for STEP and ignores it for non-STEP formats.
+    // `file.export` honours `instance_suffix` for STEP (both native and cadmpeg writers) and ignores it for non-STEP formats.
     run(&mut s, "file.export", json!({"path": via_export, "instance_suffix": false}));
     let export_text = std::fs::read_to_string(&via_export).unwrap();
     assert_eq!(export_text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Pin','Pin',").count(), 2, "{export_text}");
+    let cadmpeg_default = dir.path().join("cadmpeg-default.step");
+    let cadmpeg_clean = dir.path().join("cadmpeg-clean.step");
+    run(&mut s, "file.export", json!({"path": cadmpeg_default, "writer": "cadmpeg"}));
+    let cadmpeg_default_text = std::fs::read_to_string(&cadmpeg_default).unwrap();
+    assert!(cadmpeg_default_text.contains("Pin:1") && cadmpeg_default_text.contains("Pin:2"), "{cadmpeg_default_text}");
+    run(&mut s, "file.export", json!({"path": cadmpeg_clean, "writer": "cadmpeg", "instance_suffix": false}));
+    let cadmpeg_clean_text = std::fs::read_to_string(&cadmpeg_clean).unwrap();
+    assert!(!cadmpeg_clean_text.contains("Pin:1") && !cadmpeg_clean_text.contains("Pin:2"), "{cadmpeg_clean_text}");
+    assert!(cadmpeg_clean_text.contains("Ratio 2:1") && !cadmpeg_clean_text.contains("Ratio 2:1:1"), "{cadmpeg_clean_text}");
     let bad_err = s.execute("file.export_step", &json!({"path": clean_path, "instance_suffix": "no"})).unwrap_err().to_string();
     assert!(bad_err.contains("instance_suffix"), "{bad_err}");
     run(&mut s, "file.export", json!({"path": dir.path().join("part.obj"), "instance_suffix": "no"}));

@@ -2691,7 +2691,7 @@ impl Default for StepAssemblyOptions {
 /// Export name for an assembly occurrence: either its full occurrence name or, with
 /// `instance_suffix == false`, the base name with a trailing `:<digits>` index suffix stripped
 /// unless that exact string is the component's own name.
-fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrence, instance_suffix: bool) -> String {
+pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrence, instance_suffix: bool) -> String {
     if instance_suffix {
         return o.name.clone();
     }
