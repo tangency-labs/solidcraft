@@ -1029,7 +1029,8 @@ mod tests {
             // shuffled order with radii from 0.5 to 1.5 mm (fixed seed).
             let n = 12;
             let at = |k: usize| std::f64::consts::TAU * k as f64 / n as f64;
-            let outline: Vec<Vec2> = (0..n).map(|k| Vec2::new(30.0 * at(k).cos(), 30.0 * at(k).sin())).collect();
+            use cad_geom::det::DetMath;
+            let outline: Vec<Vec2> = (0..n).map(|k| Vec2::new(30.0 * at(k).det_cos(), 30.0 * at(k).det_sin())).collect();
             let prism = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
             let mut seed = 28646_u64;
             let mut next = || {
@@ -1044,7 +1045,7 @@ mod tests {
             assert_eq!(both(&cur), (0, 0, 0));
             for (step, &k) in order.iter().enumerate() {
                 let radius = 0.5 + (next() % 1001) as f64 / 1000.0;
-                cur = fillet(&cur, &[Vec3::new(30.0 * at(k).cos(), 30.0 * at(k).sin(), 5.0)], radius).unwrap();
+                cur = fillet(&cur, &[Vec3::new(30.0 * at(k).det_cos(), 30.0 * at(k).det_sin(), 5.0)], radius).unwrap();
                 // L levels: the old walk composed L (L - 1) / 2 + L - 1 times, the new one L - 1.
                 let l = step + 1;
                 assert_eq!(both(&cur), (l, l * (l - 1) / 2 + l - 1, l - 1), "step {step}");
