@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use cad_geom::rigid::Rigid2;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::bom::Tree;
@@ -235,28 +236,18 @@ fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<
 }
 
 /// The box round `run`'s ink, turned with its baseline, as its four corners on the sheet: a slanted
-/// text's box is no bigger than its text. None when its font isn't on the scene or it has no ink.
+/// text's box is no bigger than its text. Its outline is moved by the rigid motion that lays its
+/// baseline along the x axis from the origin ([`Rigid2`]), boxed there, and the box's corners moved
+/// back. None when its font isn't on the scene or it has no ink.
 fn run_box(run: &TextRun, fonts: &[Font]) -> Option<[Vec2; 4]> {
     let font = font_in(fonts, &run.font)?;
-    let (sin, cos) = cad_geom::det::sin_cos(run.angle);
-    let along = |p: Vec2| {
-        let q = p - run.origin;
-        Vec2::new(q.x * cos + q.y * sin, q.y * cos - q.x * sin)
-    };
-    let back = |q: Vec2| run.origin + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos);
-    let mut ink = Aabb2::EMPTY;
-    for ring in run.outlines(font) {
-        for seg in &ring.segs {
-            let b = seg.bounds();
-            for corner in [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)] {
-                ink.add(along(corner));
-            }
-        }
-    }
+    let to_sheet = Rigid2::turn(run.angle).then_shift(run.origin);
+    let to_run = to_sheet.inverse();
+    let ink = run.outlines(font).flat_map(|ring| ring.segs).fold(Aabb2::EMPTY, |ink, seg| ink.union(&to_run.seg(&seg).bounds()));
     if ink.is_empty() {
         return None;
     }
-    Some([ink.min, Vec2::new(ink.max.x, ink.min.y), ink.max, Vec2::new(ink.min.x, ink.max.y)].map(back))
+    Some([ink.min, Vec2::new(ink.max.x, ink.min.y), ink.max, Vec2::new(ink.min.x, ink.max.y)].map(|corner| to_sheet.point(corner)))
 }
 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or
