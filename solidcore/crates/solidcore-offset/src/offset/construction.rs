@@ -9,12 +9,13 @@
 //! |-------------------|----------|
 //! | [`arrangement`]   | none (S3: cell complex arrangement of `∂B ∪ Σ` and coincident multiplicities) |
 //! | [`bernstein`]     | none     |
+//! | [`labels`]        | none (S4: winding-number cavity rule, sealed voids, and `NO_ROOM` / `WALLS_TOUCH`) |
 //! | [`mitres`]        | none (S2: per-edge mitres, per-vertex mitre graphs, `build_raw_offset_surface`) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
 //!
-//! Built so far: S1 ([`sheets`]), S2 ([`mitres`]), and S3 ([`arrangement`]). Stages S4–S5
-//! (winding-number cavity rule, extraction, and switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
-//! over while deleting its legacy mitre/step-wall/vertex-cap code) follow in this series.
+//! Built so far: S1 ([`sheets`]), S2 ([`mitres`]), S3 ([`arrangement`]), and S4 ([`labels`]).
+//! Stage S5 (extraction, and switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
+//! over while deleting its legacy mitre/step-wall/vertex-cap code) follows in this series.
 //! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
 //! faces whose offset is not proved regular are refused, naming the largest wall that works
 //! where a radius bounds it ([`crate::error::offset::OffsetFailure::Folds`],
@@ -26,6 +27,7 @@
 //! Deviations: not upstream.
 
 pub mod arrangement;
+pub mod labels;
 pub mod mitres;
 
 pub use solidcore_kernel::offset::construction::bernstein;
