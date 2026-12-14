@@ -384,8 +384,9 @@ fn get(out: &[Vec3], idx: usize) -> Result<Vec3> {
 ///
 /// Returns `false`, writing nothing, and the existing path runs: where the base cannot give
 /// the order `hod + 2`; where `|Bu x Bv|` is not negligible against `G` over the inward
-/// `span` (the point is regular and keeps the normal of its actual tangents); and where
-/// `|G| < tol` (no limit normal), as main's limit declines.
+/// `span` (the point is regular and keeps the normal of its actual tangents); where
+/// `|G| < tol` (no limit normal), as main's limit declines; and where `uv` is `gap` off the
+/// boundary and the limit's normal would move the offset point by more than `tol`.
 #[allow(clippy::too_many_arguments)]
 fn collapsed_boundary_limit(
     k: &Kernel,
@@ -397,6 +398,7 @@ fn collapsed_boundary_limit(
     only_upper_half: bool,
     (across_u, sign): (bool, f64),
     span: f64,
+    gap: f64,
     tol: f64,
     offset_distance: f64,
     out: &mut [Vec3],
@@ -410,7 +412,8 @@ fn collapsed_boundary_limit(
     let defect = |why: &'static str| -> SolidError {
         Failure::new(OP_EVAL, SurfaceFailure::Defect { why }).into_error()
     };
-    let order = hod + 2;
+    // off the boundary, the check below needs the normal's derivative across it (order 3)
+    let order = if gap > 0.0 { (hod + 2).max(3) } else { hod + 2 };
     let m = match surface.evaluate_simple(
         k,
         uv,
@@ -483,6 +486,16 @@ fn collapsed_boundary_limit(
         return Ok(false);
     }
     let n = c / m_len;
+    if gap > 0.0 {
+        // Beside the boundary the limit's normal is off by about its derivative across the
+        // boundary times `gap`. Next to a steep pole that moves the offset point off the
+        // surface: the existing path runs there.
+        let turn = if across_u { g(1, 0)? } else { g(0, 1)? };
+        let error = offset_distance.abs() * ((turn - n.dot(turn) * n) / m_len).length() * gap;
+        if error.is_nan() || error > tol {
+            return Ok(false);
+        }
+    }
     put(out, 0, d(0, 0)? + offset_distance * n)?;
 
     let zero = Vec3::new(0.0, 0.0, 0.0);
@@ -592,10 +605,16 @@ fn collapsed_pole_limit(
     let Some(across) = across else {
         return Ok(false);
     };
-    let span = if across.0 {
-        domain.x_length()
+    let (span, inward) = if across.0 {
+        (domain.x_length(), uv.x)
     } else {
-        domain.y_length()
+        (domain.y_length(), uv.y)
+    };
+    let side = match (across.0, across.1 > 0.0) {
+        (true, true) => domain.u_min(),
+        (true, false) => domain.u_max(),
+        (false, true) => domain.v_min(),
+        (false, false) => domain.v_max(),
     };
     collapsed_boundary_limit(
         k,
@@ -607,6 +626,7 @@ fn collapsed_pole_limit(
         only_upper_half,
         across,
         span,
+        (inward - side).abs(),
         tol,
         offset_distance,
         out,
@@ -4778,7 +4798,7 @@ mod tests {
     }
 
     /// A point within main's boundary tolerance `10 * EFF_ZERO * (1 + span)` of the pole takes
-    /// the limit too.
+    /// the limit too, where the limit normal is good there.
     #[test]
     fn issue_13610_point_within_the_boundary_tolerance_takes_the_limit() {
         assert_dome_limit(
@@ -4790,6 +4810,126 @@ mod tests {
                 ((1, 1), 0, DOME_13610_C),
             ],
         );
+    }
+
+    /// A parameter one rounding step off a pole, on either side of it, gives the offset point
+    /// and derivatives of the pole. At `v = 0.5` the dome's generator from the apex is along
+    /// `r = (0, sqrt(3) / 6, -1 / 9)` and turns along `(-2 / 3, 0, 0)`, so the base normal
+    /// is along their cross product, `(0, 2 / 27, sqrt(3) / 9)`.
+    #[test]
+    fn issue_13610_point_one_rounding_step_off_a_pole_is_on_the_offset() {
+        let k = &Kernel::default();
+        let n = Vec3::new(0.0, 2.0 / 27.0, 3.0f64.sqrt() / 9.0)
+            .unitize()
+            .unwrap();
+        let want = Vec3::new(0.0, 0.0, 1.0) + 0.2 * n;
+        let (a, b, c) = (DOME_13610_A, DOME_13610_B, DOME_13610_C);
+        let tiny = f64::from_bits(1);
+        let across_u = |b: f64, c: f64| [((0, 1), 0, a), ((1, 0), 1, b), ((1, 1), 0, c)];
+        let across_v = |b: f64, c: f64| [((1, 0), 0, a), ((0, 1), 1, b), ((1, 1), 0, c)];
+        for (off, uvs, derivs) in [
+            (
+                dome_13610(),
+                [Point2::new(tiny, 0.5), Point2::new(-tiny, 0.5)],
+                across_u(b, c),
+            ),
+            (
+                dome_13610_reversed(),
+                [
+                    Point2::new(1.0f64.next_down(), 0.5),
+                    Point2::new(1.0f64.next_up(), 0.5),
+                ],
+                across_u(-b, -c),
+            ),
+            (
+                dome_13610_transposed(),
+                [Point2::new(0.5, tiny), Point2::new(0.5, -tiny)],
+                across_v(b, c),
+            ),
+            (
+                dome_13610_transposed_reversed(),
+                [
+                    Point2::new(0.5, 1.0f64.next_down()),
+                    Point2::new(0.5, 1.0f64.next_up()),
+                ],
+                across_v(-b, -c),
+            ),
+        ] {
+            for uv in uvs {
+                let m = off
+                    .evaluate_simple(k, uv, 1, 1, flags(false, false))
+                    .unwrap();
+                assert!(
+                    (m[0][0] - want).length() < 1e-9,
+                    "{uv:?}: {:?}, want {want:?}",
+                    m[0][0]
+                );
+                assert_dome_limit(&off, uv, derivs);
+            }
+        }
+    }
+
+    /// Where the normal turns within `10 * EFF_ZERO` of a pole, a point beside it is not given
+    /// the pole's limit normal. On the steep patch `B(u, v) = (u v, 100 v, 100 + 5e13 v^2)`,
+    /// `[0, 1] x [0, 1e-6]`, whose pole is the `v = 0` row, the unit normal is along
+    /// `(0, -a v, 1)` with `a = 1e12`.
+    #[test]
+    fn issue_13610_point_beside_a_steep_pole_keeps_its_own_normal() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = &Kernel::default();
+        let c = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, NOW);
+        let net = vec![
+            vec![c(0.0, 0.0, 100.0), c(0.0, 5e-5, 100.0), c(0.0, 1e-4, 150.0)],
+            vec![
+                c(0.0, 0.0, 100.0),
+                c(5e-7, 5e-5, 100.0),
+                c(1e-6, 1e-4, 150.0),
+            ],
+        ];
+        let base = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                2,
+                3,
+                5,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1e-6, 1e-6, 1e-6],
+            )
+            .unwrap(),
+        );
+        let (d, a) = (2.0, 1e12);
+        let off = OffsetSurface::new(k, d, base, true, SS_UNKNOWN).unwrap();
+        for v in [0.0, 1e-14, 1e-13, 1e-12] {
+            let uv = Point2::new(0.5, v);
+            let b = Vec3::new(0.5 * v, 100.0 * v, 100.0 + 5e13 * v * v);
+            let n = Vec3::new(0.0, -a * v, 1.0).unitize().unwrap();
+            // O_u = B_u: the normal does not depend on u. O_v beside the pole is still wrong
+            // on the path that runs there (#13610), so it is not asserted.
+            let ou = Vec3::new(v, 0.0, 0.0);
+            for (hu, hv) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let m = off
+                    .evaluate_simple(k, uv, hu, hv, flags(false, false))
+                    .unwrap();
+                assert!(
+                    (m[0][0] - (b + d * n)).length() < 1e-9,
+                    "v = {v:e} ({hu},{hv}): {:?}, want {:?}",
+                    m[0][0],
+                    b + d * n
+                );
+                if hu == 1 && v > 0.0 {
+                    assert!(
+                        (m[1][0] - ou).length() < 1e-6,
+                        "v = {v:e} ({hu},{hv}): O_u {:?}, want {ou:?}",
+                        m[1][0]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
