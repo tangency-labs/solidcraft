@@ -54,6 +54,10 @@ pub enum Kind {
     BevelBroadRootButt,
     SingleUButt,
     SingleJButt,
+    /// A flare-V: the groove between two round faces (ISO 2553:2019 Table 1 No. 8).
+    FlareVButt,
+    /// A flare bevel: the groove between a flat face and a round one (ISO 2553:2019 Table 1 No. 9).
+    FlareBevelButt,
     Edge,
     /// A plug or a slot weld.
     Plug,
@@ -84,6 +88,8 @@ impl Kind {
             Self::BevelBroadRootButt => "single-bevel butt with broad root face",
             Self::SingleUButt => "single-U butt",
             Self::SingleJButt => "single-J butt",
+            Self::FlareVButt => "flare-V butt",
+            Self::FlareBevelButt => "flare-bevel butt",
             Self::Edge => "edge",
             Self::Plug => "plug",
             Self::Spot => "spot",
@@ -108,6 +114,8 @@ impl Kind {
                 | Self::BevelBroadRootButt
                 | Self::SingleUButt
                 | Self::SingleJButt
+                | Self::FlareVButt
+                | Self::FlareBevelButt
         )
     }
 
@@ -642,6 +650,10 @@ fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
         (Kind::BevelBroadRootButt, _) => (0.75 * g, 1.3 * v_height()?),
         (Kind::SingleUButt, _) => (g, 1.1 * g),
         (Kind::SingleJButt, _) => (0.5 * g, 1.1 * g),
+        // two quarter rounds 0.75 g with 0.5 g between their feet, as ISO 2553:2019 Table 1
+        // No. 8 and 9 and AWS A2.4:2012 Figure 1 draw them
+        (Kind::FlareVButt, _) => (2.0 * g, 0.75 * g),
+        (Kind::FlareBevelButt, _) => (1.25 * g, 0.75 * g),
         (Kind::Edge, _) => (0.6 * g, g),
         (Kind::Plug | Kind::BackingStrip, _) => (1.2 * g, 0.6 * g),
         (Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud, _) => (g, g),
@@ -707,6 +719,23 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
                 false,
                 d,
             );
+        }
+        // the round faces curve away from the root: each a quarter round standing on the line,
+        // its centre on the line at the symbol's outer edge
+        Kind::FlareVButt | Kind::FlareBevelButt => {
+            let (sign, radius) = (h.signum(), h.abs());
+            let quarter = -sign * std::f64::consts::FRAC_PI_2;
+            if kind == Kind::FlareVButt {
+                stroke(
+                    items,
+                    vec![Seg2::Arc { center: Vec2::new(x, y), radius, start: sign * std::f64::consts::FRAC_PI_2, sweep: quarter }],
+                    false,
+                    d,
+                );
+            } else {
+                stroke(items, vec![line(x, y, x, y + h)], false, d);
+            }
+            stroke(items, vec![Seg2::Arc { center: Vec2::new(x + w, y), radius, start: std::f64::consts::PI, sweep: quarter }], false, d);
         }
         Kind::Edge => {
             for at in [x, x + w / 2.0, x + w] {

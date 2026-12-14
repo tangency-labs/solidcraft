@@ -2237,9 +2237,17 @@ fn a_single_bevel_butt_weld_names_the_bevelled_plate_for_its_broken_arrow_line()
     let toward = tie.prepared.unwrap_or_else(|| panic!("no prepared side: {:?}", super::prepared_part_of(&s, &parts)));
     assert!(toward[0] > 0.99, "toward the bevelled plate: {toward:?}");
     // an X or a K welded from one side shows the side welded only, as its bead does; from both
-    // sides, the shape on each
+    // sides, the shape on each. A flare groove the same (#24180 W11, ISO 2553:2019 Table 6 No. 1.6,
+    // AWS A2.4:2012 Figure 22 (E)).
     use solidcraft_feature_weld::symbol_drawing::Kind;
-    for (groove, kind) in [("x", Kind::SingleVButt), ("k", Kind::SingleBevelButt), ("uu", Kind::SingleUButt), ("jj", Kind::SingleJButt)] {
+    for (groove, kind) in [
+        ("x", Kind::SingleVButt),
+        ("k", Kind::SingleBevelButt),
+        ("uu", Kind::SingleUButt),
+        ("jj", Kind::SingleJButt),
+        ("flare_v", Kind::FlareVButt),
+        ("flare_bevel", Kind::FlareBevelButt),
+    ] {
         let mut s = weld(&square, &bevelled, groove);
         let sides = |s: &WeldSettings| {
             let symbol = s.symbol().unwrap();

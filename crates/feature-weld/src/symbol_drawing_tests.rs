@@ -712,7 +712,7 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     unpatterned(draw(&n, a(IdentificationLine::Above)));
 }
 
-const EVERY_KIND: [Kind; 18] = [
+const EVERY_KIND: [Kind; 20] = [
     Kind::Fillet,
     Kind::SquareButt,
     Kind::SingleVButt,
@@ -721,6 +721,8 @@ const EVERY_KIND: [Kind; 18] = [
     Kind::BevelBroadRootButt,
     Kind::SingleUButt,
     Kind::SingleJButt,
+    Kind::FlareVButt,
+    Kind::FlareBevelButt,
     Kind::Edge,
     Kind::Plug,
     Kind::Spot,
@@ -749,6 +751,60 @@ fn every_kind_draws_on_either_side_in_every_convention() {
                 let expected = matches!(c, Convention::Iso2553_2019A { .. }) && arrow != other && !kind.is_centred();
                 assert_eq!(dashed, expected, "{kind:?} in {c:?}");
             }
+        }
+    }
+}
+
+/// #24180 W11: a flare-V is two quarter rounds, a flare bevel an upright and one quarter round,
+/// each round centred on the line and curving away from the root (ISO 2553:2019 Table 1 No. 8 and 9,
+/// AWS A2.4:2012 Figure 1); on both sides, mirrored across the line (ISO 2553:2019 Table 6 No. 1.6,
+/// AWS A2.4:2012 Figure 22 (E)).
+#[test]
+fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
+    for (kind, rounds) in [(Kind::FlareVButt, 2), (Kind::FlareBevelButt, 1)] {
+        let side = WeldSide { kind, size: Some(Size::ButtPenetration(4.0)), length_mm: None, intermittent: None, contour: None };
+        let n = Weld { arrow_side: Some(side.clone()), other_side: Some(side), all_round: false, field: false, tail: None };
+        for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+            let d = draw(&n, c);
+            let arcs: Vec<_> = d
+                .items
+                .iter()
+                .flat_map(|i| match i {
+                    Item::Stroke { path, .. } => path.as_slice(),
+                    _ => &[],
+                })
+                .filter_map(|s| match *s {
+                    Seg2::Arc { center, radius, start, sweep } => Some((center, radius, start, sweep)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(arcs.len(), 2 * rounds, "{kind:?} in {c:?}");
+            // each round's foot on the line, its top a radius off it above the centre: (foot x, top)
+            let ends: Vec<(f64, Vec2)> = arcs
+                .iter()
+                .map(|&(center, radius, start, sweep)| {
+                    assert!(center.y.abs() < 1e-12 && (sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{kind:?} in {c:?}");
+                    let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
+                    let (a, b) = (at(start), at(start + sweep));
+                    let (foot, top) = if a.y.abs() < 1e-9 { (a, b) } else { (b, a) };
+                    assert!(foot.y.abs() < 1e-9 && (top.y.abs() - radius).abs() < 1e-9 && (top.x - center.x).abs() < 1e-9, "{kind:?} in {c:?}");
+                    (foot.x, top)
+                })
+                .collect();
+            for below in [false, true] {
+                let side: Vec<_> = ends.iter().filter(|(_, top)| (top.y < 0.0) == below).collect();
+                assert_eq!(side.len(), rounds, "one shape each side: {kind:?} in {c:?}");
+                // the root: between a flare-V's feet, or a flare bevel's upright on this side
+                let root = if rounds == 2 {
+                    (side[0].0 + side[1].0) / 2.0
+                } else {
+                    lines(&d).iter().find(|(a, b)| a.x == b.x && ((a.y + b.y) < 0.0) == below).map(|(a, _)| a.x).unwrap()
+                };
+                for (foot, top) in side {
+                    assert!((top.x - root).abs() > (foot - root).abs() + 1e-9, "curving away from the root: {kind:?} in {c:?}");
+                }
+            }
+            assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, if c == Convention::AwsA2_4_2020 { "(4)" } else { "4" });
         }
     }
 }

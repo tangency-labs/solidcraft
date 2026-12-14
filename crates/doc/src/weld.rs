@@ -582,6 +582,9 @@ impl WeldSettings {
             ("butt", "k") => (Kind::SingleBevelButt, true),
             ("butt", "uu") => (Kind::SingleUButt, true),
             ("butt", "jj") => (Kind::SingleJButt, true),
+            // welded on both sides (the double flare), the shape on each side as the other grooves
+            ("butt", "flare_v") => (Kind::FlareVButt, false),
+            ("butt", "flare_bevel") => (Kind::FlareBevelButt, false),
             ("edge", _) => (Kind::Edge, false),
             ("plug", _) => (Kind::Plug, false),
             ("spot", _) => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
