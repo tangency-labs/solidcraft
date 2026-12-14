@@ -1471,17 +1471,22 @@ fn len_driven() -> (Harness, std::sync::mpsc::Sender<crate::ControlRequest>) {
 /// An agent's `edit.restore_checkpoint`, sent alone or as a batch's last step, is computed ahead
 /// as an undo is: the copy takes the checkpoint and evaluates the design it goes back to, and the
 /// run on the window thread finds it all, even once the evaluation cache dropped it. The window
-/// thread evaluated the whole design again, and froze for seconds on a large one. The reply and
-/// the design are those of the same request run at once on the window thread.
+/// thread evaluated the whole design again, and froze for seconds on a large one. The reply (but
+/// for how many features the window thread recomputed or took from the cache), the design and the
+/// history are those of the same request run at once on the window thread.
 #[test]
 fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
-    fn untimed(v: &mut serde_json::Value) {
+    // A reply without its times (`ms`, `*_ms`) and without the counts of features the window
+    // thread recomputed or took from the cache (`recomputed`, `restored` of the batch's
+    // `parameters.change`): computed ahead, the window recomputes none, which is the point. The
+    // restore's own `restored` (true) stays.
+    fn comparable(v: &mut serde_json::Value) {
         match v {
             serde_json::Value::Object(o) => {
-                o.retain(|k, _| k != "ms" && !k.ends_with("_ms"));
-                o.values_mut().for_each(untimed);
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
             }
-            serde_json::Value::Array(list) => list.iter_mut().for_each(untimed),
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
             _ => {}
         }
     }
@@ -1533,7 +1538,7 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let v = volume(&mut h);
             let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
             assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
-            untimed(&mut r);
+            comparable(&mut r);
             seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
         }
         let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
