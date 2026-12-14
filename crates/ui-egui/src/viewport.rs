@@ -28505,6 +28505,46 @@ mod grid_plane_tests {
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
 
+    /// #32218: opening the Joint tool while the Origin is hidden must not force the Origin
+    /// (planes, axes or point) visible, across both snap and alignment inputs as well as As-built
+    /// Joint; when the Origin is shown it remains visible as before.
+    #[test]
+    fn joint_tool_keeps_hidden_origin_hidden() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.set_origin_shown(false);
+
+        app.start("joint.create");
+        assert!(app.dialog.is_some(), "Joint dialog opens");
+        for input in 0..4 {
+            app.dialog.as_mut().unwrap().active = input;
+            assert!(app.picking_plane() && app.picking_axis(), "input {input} still accepts planes and axes from the browser");
+            assert!(!app.origin_visible(), "#32218: hidden origin stays hidden on Joint input {input}");
+            assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden on Joint input {input}");
+            assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden on Joint input {input}");
+            assert!(!origin_point_shown(&app), "hidden origin point stays hidden on Joint input {input}");
+        }
+
+        // When Origin is shown, Joint respects it and leaves planes, axes and point visible.
+        app.set_origin_shown(true);
+        assert!(app.origin_visible(), "shown origin stays visible in Joint");
+        assert_eq!(origin_planes(&app).len(), 3);
+        assert_eq!(origin_axes(&app).len(), 3);
+        assert!(origin_point_shown(&app));
+
+        // As-built Joint's Position (SNAPS) input also leaves a hidden Origin hidden.
+        app.set_origin_shown(false);
+        app.dialog = None;
+        app.start("joint.as_built");
+        app.dialog.as_mut().unwrap().active = 1;
+        assert!(!app.origin_visible() && origin_planes(&app).is_empty() && origin_axes(&app).is_empty() && !origin_point_shown(&app));
+
+        // Plane/axis dialogs like Mirror and Create Sketch still reveal a hidden Origin as before.
+        app.dialog = None;
+        app.start("sketch.create");
+        assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still reveals origin planes");
+    }
+
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.
     fn top_view(target: Vec3, distance: f64, fov: f64) -> Camera {
         Camera { target, yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, roll: 0.0, distance, fov, ..Default::default() }
