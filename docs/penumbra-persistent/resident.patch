@@ -1,0 +1,146 @@
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+index b7b9aeb..5e75263 100644
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -396,6 +396,8 @@ pub(super) struct BondDiagnosticHit {
+ mod pipeline_reuse_private;
+ // Private standalone render qualification only. Do not register from the application.
+
++#[path="resident.rs"]
++mod resident;
+ const RT_BINDING:u32=15;
+ pub static LAB:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+ static PRIVATE_RT_TOKEN:std::sync::OnceLock<wgpu::ExperimentalFeatures>=std::sync::OnceLock::new();
+@@ -404,6 +406,7 @@ pub fn install_private_rt_token(value:wgpu::ExperimentalFeatures)->bool {
+     PRIVATE_RT_TOKEN.set(value).is_ok()
+ }
+ pub(super) struct Device {
++    resident: Mutex<Option<Arc<resident::Scene>>>,
+     private_rt_mode:u32,
+     private_pipeline_reuse: bool,
+     private_pipeline_last: pipeline_reuse_private::LastPipeline<RunPipelines>,
+@@ -517,7 +520,7 @@ impl Device {
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { private_rt_mode, private_pipeline_reuse: std::env::var("SOLIDCRAFT_PRIVATE_PIPELINE_REUSE").as_deref()==Ok("1"), private_pipeline_last:Default::default(),info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
++        Ok(Self { resident:Mutex::new(None),private_rt_mode, private_pipeline_reuse: std::env::var("SOLIDCRAFT_PRIVATE_PIPELINE_REUSE").as_deref()==Ok("1"), private_pipeline_last:Default::default(),info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+     }
+     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
+@@ -842,7 +845,7 @@ impl RunPipelines {
+ }
+
+ pub(super) struct Run {
+-    _private_rt:Option<wgpu::Tlas>,
++    _private_rt:Option<Arc<wgpu::Tlas>>,
+     gpu: Arc<Device>,
+     params: wgpu::Buffer,
+     indirect: Option<wgpu::Buffer>,
+@@ -924,10 +927,24 @@ impl Run {
+             eprintln!("private_rt_scene fallback=optics-or-envelope triangles={}",geometry.len());
+         }
+         super::film::stage_stamp("bvh-and-pack");
+-        let (geo, node) = match layout {
+-            Some((cache, eligible)) => cache.pack(geometry, eligible)?,
+-            None => pack(geometry)?,
++        let persistent=rt_candidate && std::env::var("PENUMBRA_RT_PERSISTENT").as_deref()==Ok("1")
++            && geometry.len() as u64 * 320 <= 1024*1024*1024;
++        let old=if persistent {gpu.resident.lock().ok().and_then(|v|v.clone())} else {None};
++        let started=std::time::Instant::now();
++        let same=old.as_ref().filter(|v|v.matches(&geometry));
++        let (geo,node,layout_key)=if let Some(v)=same {
++            (pack_triangles(geometry.len(),v.layout.order.iter().map(|&i|geometry[i as usize]))?, v.layout.tree.clone(),Some(v.layout.clone()))
++        } else if persistent {
++            resident::prepare(geometry)?
++        } else {
++            let (g,n)=match layout {
++                Some((cache, eligible)) => cache.pack(geometry, eligible)?,
++                None => pack(geometry)?,
++            };
++            (g,Arc::new(n),None)
+         };
++        let material_hit=same.filter(|v|v.packed==geo);
++        let pack_us=started.elapsed().as_micros();
+         super::film::stage_stamp("bvh-and-pack-return");
+         let binding_limit = gpu.geometry_binding_limit();
+         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
+@@ -1042,8 +1059,8 @@ impl Run {
+         } else {
+             source
+         };
+-        let private_rt=if rt_candidate {
+-            match private_rt_geometry(&gpu,&geo) {Ok(v)=>Some(v),Err(e)=>{eprintln!("private_rt_scene fallback=build {e}");None}}
++        let private_rt=if let Some(v)=same {Some(v.tlas.clone())} else if rt_candidate {
++            match private_rt_geometry(&gpu,&geo) {Ok(v)=>Some(Arc::new(v)),Err(e)=>{eprintln!("private_rt_scene fallback=build {e}");None}}
+         } else {None};
+         let source = if private_rt.is_some() {
+             const HOOK:&str="let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;";
+@@ -1080,8 +1097,8 @@ impl Run {
+         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+         super::film::stage_stamp("buffers");
+         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
+-        let triangles = init("triangles", &geo, B::STORAGE);
+-        let bvh = init("nodes", &node, B::STORAGE);
++        let triangles = material_hit.map(|v|v.triangles.clone()).unwrap_or_else(||init("triangles", &geo, B::STORAGE));
++        let bvh = same.map(|v|v.bvh.clone()).unwrap_or_else(||init("nodes", &node, B::STORAGE));
+         super::film::stage_stamp("geometry-upload-return");
+         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
+         let mode=std::env::var("TEST_MODE").unwrap_or_default();
+@@ -1125,6 +1142,13 @@ impl Run {
+         let even = group(&q0, &q1);
+         let odd = group(&q1, &q0);
+         finish_setup_scopes(validation, allocation)?;
++        eprintln!("resident enabled={persistent} layout={} material={} upload={} pack_us={pack_us}",same.is_some(),material_hit.is_some(),
++            if material_hit.is_some(){0}else{geo.len()} + if same.is_some(){0}else{node.len()});
++        if persistent && material_hit.is_none() && gpu.available()
++            && let (Some(layout),Some(tlas))=(layout_key,private_rt.as_ref())
++            && let Ok(mut slot)=gpu.resident.lock() {
++            *slot=Some(Arc::new(resident::Scene{layout,packed:geo,triangles,bvh,tlas:tlas.clone()}));
++        }
+         if missing && gpu.private_pipeline_reuse && gpu.available() {
+             gpu.private_pipeline_last.publish_validated(source.as_ref(),recipe,&pipes);
+         }
+diff --git a/crates/gpu/src/wavefront/resident.rs b/crates/gpu/src/wavefront/resident.rs
+new file mode 100644
+index 0000000..555d120
+--- /dev/null
++++ b/crates/gpu/src/wavefront/resident.rs
+@@ -0,0 +1,37 @@
++// Immutable device-local snapshot. Never retain camera, film, paths or per-job state.
++use super::{Arc,Triangle,geometry_key,Result,build_layout,pack_triangles};
++pub(super) struct Layout {
++    key: Vec<[u32;10]>,
++    threaded: bool,
++    pub order: Vec<u32>,
++    pub tree: Arc<Vec<u8>>,
++}
++pub(super) struct Scene {
++    pub layout: Arc<Layout>,
++    pub packed: Vec<u8>,
++    pub triangles: wgpu::Buffer,
++    pub bvh: wgpu::Buffer,
++    pub tlas: Arc<wgpu::Tlas>,
++}
++fn threaded(ts:&[Triangle])->bool {
++    ts.iter().any(|t|t.retained_crossing) && std::env::var("ASTRA").as_deref()==Ok("B")
++}
++impl Scene {
++    pub fn matches(&self,ts:&[Triangle])->bool {
++        self.layout.threaded==threaded(ts) && self.layout.key.len()==ts.len()
++            && ts.iter().map(geometry_key).eq(self.layout.key.iter().copied())
++    }
++}
++pub(super) fn prepare(mut ts:Vec<Triangle>)->Result<(Vec<u8>,Arc<Vec<u8>>,Option<Arc<Layout>>)>{
++    let mut key=Vec::new();
++    key.try_reserve_exact(ts.len())?;
++    key.extend(ts.iter().map(geometry_key));
++    let threaded=threaded(&ts);
++    for (i,t) in ts.iter_mut().enumerate(){t.capture_index=i as u32;}
++    let tree=Arc::new(build_layout(&mut ts)?);
++    let mut order=Vec::new();
++    order.try_reserve_exact(ts.len())?;
++    order.extend(ts.iter().map(|t|t.capture_index));
++    let packed=pack_triangles(ts.len(),ts)?;
++    Ok((packed,tree.clone(),Some(Arc::new(Layout{key,threaded,order,tree}))))
++}
