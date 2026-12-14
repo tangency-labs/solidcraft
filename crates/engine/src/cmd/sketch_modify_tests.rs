@@ -4234,7 +4234,7 @@ fn fillet_circle_and_radial_line() {
     let li = sk.curve_index(&line).unwrap();
     let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
     // External tangency: |C| = 10 + 2, Cy = 2, hence Cx² = 140.
-    let x = 140.0_f64.det_sqrt();
+    let x = 140.0_f64.sqrt();
     let center = sk.center(fi).unwrap();
     assert!(center.dist(Vec2::new(x, 2.0)) < 1e-6, "{center:?}");
     assert!((sk.radius(fi).unwrap() - 2.0).abs() < 1e-7);
@@ -4268,7 +4268,7 @@ fn fillet_circle_and_radial_line_keeps_picked_side() {
     // to -alpha. Both retained sweeps are 2pi-alpha. The fillet itself
     // sweeps pi/2-alpha between the downward/upward line normal and
     // the inward circle normal. Reversing a/b must not change this.
-    let x = 140.0_f64.det_sqrt();
+    let x = 140.0_f64.sqrt();
     let alpha = (1.0_f64 / 6.0).det_asin();
     for sign in [1.0, -1.0] {
         for reverse in [false, true] {
