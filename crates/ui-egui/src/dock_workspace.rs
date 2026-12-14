@@ -183,6 +183,7 @@ mod desktop {
     use std::path::PathBuf;
     use std::process::Command;
 
+    use craft_dock::AppInfo;
     use craft_dock::host::{Host, HostConfig, HostEvent};
     use craft_dock::locate::Known;
     use craft_dock::protocol::{Grid, GridPlane, Look, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
@@ -313,6 +314,7 @@ mod desktop {
         })?;
         close(app);
         let config = HostConfig {
+            app: AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION")),
             // A first guess; the panel tells the app its real size on the first frame it shows.
             width: 800,
             height: 600,
@@ -573,15 +575,16 @@ mod desktop {
     }
 
     /// Take in everything the app sent, adding what it says for the status line to `said`; the
-    /// reply to command `serial` (0: none awaited), once it came, is returned.
-    fn take_events_until(hosted: &mut Hosted, said: &mut Said, serial: u32) -> Option<Result<Value, String>> {
+    /// reply to command request `serial` (0: none awaited), once it came, is returned.
+    fn take_events_until(hosted: &mut Hosted, said: &mut Said, serial: u64) -> Option<Result<Value, String>> {
         let events = hosted.host.poll();
         handle_events(hosted, said, events, serial)
     }
 
     /// Handle what the app sent ([`Host::poll`]'s events), adding what it says for the status line
-    /// to `said`; the reply to command `serial` (0: none awaited), when among them, is returned.
-    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, serial: u32) -> Option<Result<Value, String>> {
+    /// to `said`; the reply to command request `serial` (0: none awaited), when among them, is
+    /// returned.
+    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, serial: u64) -> Option<Result<Value, String>> {
         let label = hosted.known.label;
         let mut answer = None;
         for event in events {
@@ -601,24 +604,27 @@ mod desktop {
                 }
                 HostEvent::Warning(message) => log::warn!("dock: {message}"),
                 HostEvent::View(view) => hosted.view = Some(view),
-                HostEvent::LookTaken { result: Err(reason), .. } => log::warn!("dock: {label} kept its own look: {reason}"),
+                HostEvent::LookTaken { result: Err(failure), .. } => log::warn!("dock: {label} kept its own look: {failure}"),
                 HostEvent::LookTaken { result: Ok(()), .. } => {}
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("dock: {label} answered a save: {outcome:?}");
                     said.push(match outcome {
-                        SaveOutcome::Saved { path } => (tr!("ui.dock_saved", app = label, path = &path).to_string(), false),
-                        SaveOutcome::Cancelled => (tr!("ui.dock_save_cancelled", app = label).to_string(), true),
-                        SaveOutcome::Failed { reason } => (tr!("ui.dock_save_failed", app = label, reason = &reason).to_string(), true),
+                        Ok(SaveOutcome::Saved { path }) => (tr!("ui.dock_saved", app = label, path = &path).to_string(), false),
+                        Ok(SaveOutcome::Cancelled) => (tr!("ui.dock_save_cancelled", app = label).to_string(), true),
+                        Err(failure) => (tr!("ui.dock_save_failed", app = label, reason = &failure.to_string()).to_string(), true),
                     });
                 }
-                HostEvent::Design { result: Err(reason), .. } => {
-                    log::warn!("dock: {label} could not open the design: {reason}");
-                    said.push((tr!("ui.dock_design_refused", app = label, reason = &reason).to_string(), true));
+                HostEvent::Design { result: Err(failure), .. } => {
+                    log::warn!("dock: {label} could not open the design: {failure}");
+                    said.push((tr!("ui.dock_design_refused", app = label, reason = &failure.to_string()).to_string(), true));
                 }
                 HostEvent::Design { result: Ok(()), .. } => log::info!("dock: {label} opened the design"),
-                HostEvent::Ran { serial: answered, result } if answered == serial && serial != 0 => answer = Some(result),
+                HostEvent::Ran { serial: answered, result } if answered == serial && serial != 0 => {
+                    answer = Some(result.map_err(|failure| failure.to_string()));
+                }
                 HostEvent::Ran { serial: answered, .. } => log::warn!("dock: {label} answered command {answered}, which nobody waits for"),
-                HostEvent::Frame | HostEvent::ToolSetsChanged(_) => {}
+                // The app's unsaved work and progress are not shown yet: its own panel shows both.
+                HostEvent::Frame | HostEvent::ToolSetsChanged(_) | HostEvent::Modified(_) | HostEvent::Progress(_) => {}
             }
         }
         answer
@@ -762,7 +768,7 @@ mod desktop {
         share_design(app, true);
         // The app takes the area Design's view takes, under the floating ribbon, so one camera
         // draws one picture in both; what it draws over its view keeps to the part SolidCraft's
-        // cards and controls leave uncovered (`Resize`'s `clear`).
+        // cards and controls leave uncovered (`surface.resize`'s `clear`).
         let rect = ui.max_rect();
         app.viewport.rect = Some(rect);
         let clear = uncovered(rect, &crate::shell::covered_rects(app));
@@ -805,7 +811,7 @@ mod desktop {
     }
 
     /// The part of `rect` that `covered` leaves free, `[x, y, width, height]` from `rect`'s corner,
-    /// as `Resize` carries it; `None` when nothing covers it (or nothing is left).
+    /// as `surface.resize` carries it; `None` when nothing covers it (or nothing is left).
     fn uncovered(rect: egui::Rect, covered: &[egui::Rect]) -> Option<[f32; 4]> {
         let free = crate::viewport_layout::free_rect(rect, covered);
         (free != rect && free.is_positive() && rect.contains_rect(free))
