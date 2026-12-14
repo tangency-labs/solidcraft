@@ -670,17 +670,9 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     h.frames(1);
     assert_ne!(h.app.session.document_id, doc_a);
     let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
-    // The check the first design went to the background with. A frame that waits for it on the
-    // window thread gets it ended after a while, so the test fails rather than hangs.
+    // The check the first design went to the background with. Only the test ends it: a frame
+    // that waits for it on the window thread hangs, and the test runner's timeout fails the test.
     let end = slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO);
-    let end = std::sync::Arc::new(std::sync::Mutex::new(Some(end)));
-    let watchdog = std::sync::Arc::clone(&end);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(20));
-        if let Some(end) = watchdog.lock().unwrap().take() {
-            end();
-        }
-    });
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_rx = Some(rx);
     let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
@@ -705,9 +697,7 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     );
     assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
     assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
-    if let Some(end) = end.lock().unwrap().take() {
-        end();
-    }
+    end();
     let mut read_got = None;
     for _ in 0..3000 {
         h.frames(1);
