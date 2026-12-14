@@ -1162,13 +1162,13 @@ mod smlib {
     fn a_draft_leaving_a_top_too_thin_says_its_width_and_where_its_sides_meet() {
         let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
         let sides = [Vec3::new(0.0, 20.0, 12.5), Vec3::new(60.0, 20.0, 12.5), Vec3::new(30.0, 0.0, 12.5), Vec3::new(30.0, 40.0, 12.5)];
-        // the top is left 40 - 50 tan(a) = 0.000005 wide
-        let a = cad_geom::det::atan((40.0 - 0.000_005) / 50.0);
+        // the top is left 40 - 50 tan(a) = 0.000015 wide
+        let a = cad_geom::det::atan((40.0 - 0.000_015) / 50.0);
         let e = offset_backend::draft(&block, &sides, &Plane::XY, Vec3::Z, a).unwrap_err();
         assert_eq!(
             e.to_string(),
             crate::KernelError::Invalid(
-                "draft: at this angle the face at (30, 20, 25) is left 0.000005 mm wide, too thin to keep; \
+                "draft: at this angle the face at (30, 20, 25) is left 0.000015 mm wide, too thin to keep; \
                  the faces on both sides of it meet at 38.659808°, so use a smaller angle"
                     .into()
             )

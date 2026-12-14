@@ -1669,7 +1669,7 @@ mod tests {
 
     /// #30007: a 60 x 40 x 25 block's four sides leaning in about its bottom leave the top
     /// 40 - 50 tan(a) wide between the long ones, which meet over it at atan(40/50) at any
-    /// draft angle. Left 5e-6 wide it is named with both, near the origin and far from it; left
+    /// draft angle. Left 1.5e-5 wide it is named with both, near the origin and far from it; left
     /// 1 mm wide, drafted past the ridge, leaning out, or with one long side drafted, nothing is.
     #[test]
     fn a_top_left_thin_is_named_with_its_width_and_where_its_sides_meet() {
@@ -1689,17 +1689,17 @@ mod tests {
             };
             let leaves = |w: f64| det::atan((40.0 - w) / 50.0);
             let all = [front, ends[0], back, ends[1]];
-            let found = thin(&all, leaves(5e-6)).unwrap();
+            let found = thin(&all, leaves(1.5e-5)).unwrap();
             assert_eq!((found.face, found.sides), (top, [front, back]));
-            assert!((found.width - 5e-6).abs() < 1e-12, "{found:?}");
+            assert!((found.width - 1.5e-5).abs() < 1e-12, "{found:?}");
             assert!((found.meet - det::atan(0.8)).abs() < 1e-14, "{found:?}");
             let middle = Point3::new(x + 30.0, y + 20.0, z + 25.0);
             assert!((found.at - middle).length() < 1e-12, "{found:?}");
             for (faces, angle) in [
                 (&all[..], leaves(1.0)),
                 (&all[..], leaves(-1e-5)),
-                (&all[..], -leaves(5e-6)),
-                (&[front, ends[0], ends[1]][..], leaves(5e-6)),
+                (&all[..], -leaves(1.5e-5)),
+                (&[front, ends[0], ends[1]][..], leaves(1.5e-5)),
             ] {
                 assert_eq!(thin(faces, angle), None, "{faces:?} {angle}");
             }

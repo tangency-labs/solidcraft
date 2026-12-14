@@ -7556,7 +7556,7 @@ mod drafts {
     }
 
     /// #30007: the four sides of a block x by y by h drafted in by `angle` about its bottom leave
-    /// its top y - 2 h tan(angle) wide. Left less than the block's tolerance wide the draft is
+    /// its top y - 2 h tan(angle) wide. Left between one and two tolerances wide the draft is
     /// refused, naming the top, its width and where the long sides meet, atan(y / 2 h) =
     /// atan(0.8): on the 60 x 40 x 25 block, on one a hundred times smaller, and on one all but
     /// square, where the short sides are left 0.00003 further apart and are not the ones named.
@@ -7578,10 +7578,10 @@ mod drafts {
         };
         // the angle is atan((y - width) / 2 h), the double nearest it
         for ([x, y, h], width, angle) in [
-            ([60.0, 40.0, 25.0], 5e-6, 0.674_740_881_247_94),
-            ([60.0, 40.0, 25.0], 2e-6, 0.674_740_917_833_308_3),
-            ([0.6, 0.4, 0.25], 5e-6, 0.674_734_844_632_832_8),
-            ([40.00003, 40.0, 25.0], 5e-6, 0.674_740_881_247_94),
+            ([60.0, 40.0, 25.0], 1.2e-5, 0.674_740_795_882_072_1),
+            ([60.0, 40.0, 25.0], 1.5e-5, 0.674_740_759_296_696_7),
+            ([0.6, 0.4, 0.25], 1.5e-5, 0.674_722_649_272_926_2),
+            ([40.00003, 40.0, 25.0], 1.5e-5, 0.674_740_759_296_696_7),
         ] {
             let b = make_box([0.0; 3], [x, y, h]).unwrap();
             let o = order(&b);
