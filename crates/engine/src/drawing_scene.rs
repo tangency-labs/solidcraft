@@ -2468,6 +2468,9 @@ const LABEL_GAP_MM: f64 = 2.0;
 #[derive(Clone, Debug, PartialEq)]
 struct SetLabel {
     view: u64,
+    /// Whether it reads anything ([`Drawing::label_text`]): a section whose letter is hidden and that
+    /// reads nothing else draws no label, only its cutting line.
+    reads: bool,
     group: Group,
     fonts: Vec<Font>,
     half: Vec2,
@@ -2501,7 +2504,8 @@ struct SectionCut {
     parent: u64,
     line: CuttingLine,
     line_group: LineGroup,
-    letter: Group,
+    /// None while the section's letter is hidden: the line and its arrows are still drawn (#32740).
+    letter: Option<Group>,
     fonts: Vec<Font>,
     half: Vec2,
 }
@@ -2564,20 +2568,25 @@ fn cutting_line_strokes(points: &[Vec2], group: LineGroup) -> Vec<Item> {
     items
 }
 
-/// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
-/// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
-/// search's thread (`wait` false).
+/// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`, with
+/// the marks and cutting lines they draw on their parents; and whether a text waits for a font to
+/// fall back to, which only the window's sheet leaves to the search's thread (`wait` false).
 fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering: &Lettering, wait: bool) -> (Vec<SetLabel>, bool) {
-    let read = |view: &View| Some((view.id, d.label_text(view.id)?, view.label.as_ref()?.offset.map(Vec2::from)));
-    let texts: Vec<(u64, String, Option<Vec2>)> = views.filter_map(read).collect();
+    // A section that reads nothing (its letter hidden) still draws its cutting line (#32740).
+    let read = |view: &View| {
+        let text = d.label_text(view.id);
+        let offset = view.label.as_ref()?.offset.map(Vec2::from);
+        (text.is_some() || matches!(view.kind, ViewKind::Section { .. })).then_some((view.id, text, offset))
+    };
+    let texts: Vec<(u64, Option<String>, Option<Vec2>)> = views.filter_map(read).collect();
     if texts.is_empty() {
         return (Vec::new(), false);
     }
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let cap_mm = crate::drawing_note_paper::label_cap_mm(d.gdt_standard_in_use());
     let mut pending = false;
-    let mut set = |(view, text, offset): (u64, String, Option<Vec2>)| {
-        let (paper, half) = crate::drawing_note_paper::label_group(view, &text, cap_mm, &fonts);
+    let mut set = |(view, text, offset): (u64, Option<String>, Option<Vec2>)| {
+        let (paper, half) = crate::drawing_note_paper::label_group(view, text.as_deref().unwrap_or_default(), cap_mm, &fonts);
         pending |= paper.pending;
         let mark = detail_mark(d, view, cap_mm, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
@@ -2585,6 +2594,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
         SetLabel {
             view,
+            reads: text.is_some(),
             group: paper.group,
             fonts: paper.fonts,
             half,
@@ -2618,16 +2628,21 @@ fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Optio
     Some((mark, paper.pending))
 }
 
-/// Section view `view`'s cutting line on its parent, its letter set in `fonts` at `cap_mm`, and
-/// whether that text waits for a font: none for any other view, or one whose letter isn't shown.
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts` at `cap_mm` unless it is
+/// hidden, and whether that text waits for a font: none for any other view, or one whose label isn't
+/// shown.
 fn section_cut(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
     let record = d.view(view)?;
     let ViewKind::Section { parent, line } = &record.kind else { return None };
-    let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+    let label = record.label.as_ref().filter(|label| label.shown)?;
     let resolved = d.resolve_view(view).ok()?;
+    let mut cut =
+        SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: None, fonts: Vec::new(), half: Vec2::ZERO };
+    if !label.show_letter {
+        return Some((cut, false));
+    }
     let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
-    let cut =
-        SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
+    (cut.letter, cut.fonts, cut.half) = (Some(paper.group), paper.fonts, half);
     Some((cut, paper.pending))
 }
 
@@ -2882,7 +2897,7 @@ impl Assembly {
     fn add_labels(&mut self, labels: &[SetLabel]) {
         for (at, (centre, boundary)) in std::mem::take(&mut self.around).into_iter().enumerate() {
             let Some(view) = self.states.get(at).map(|state| state.view) else { continue };
-            let Some(label) = labels.iter().find(|label| label.view == view) else { continue };
+            let Some(label) = labels.iter().find(|label| label.view == view && label.reads) else { continue };
             let beside = self.beside.remove(&view).unwrap_or_default();
             let drawn = self.add_label(label, centre, boundary, &beside);
             if let Some(state) = self.states.get_mut(at) {
@@ -2944,7 +2959,7 @@ impl Assembly {
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
     /// through its points ([`cutting_line_strokes`]), an arrow at each end that crosses the arrows' way
     /// ([`CuttingLine::last_end_arrowed`]), pointing that way (the side the section keeps and sees),
-    /// and its letter past each arrow. Nothing is drawn while
+    /// and its letter past each arrow unless it is hidden. Nothing is drawn while
     /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
@@ -2978,8 +2993,10 @@ impl Assembly {
             );
             // The letter past the arrow's tip, its middle a half its size further on, so its nearest
             // corner meets the gap, as the section's own label reads the letter about a dash.
-            let anchor = *end + way * gap;
-            items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+            if let Some(letter) = &cut.letter {
+                let anchor = *end + way * gap;
+                items.extend(moved(letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+            }
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
