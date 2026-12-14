@@ -1601,11 +1601,13 @@ impl Session {
 
     pub(crate) fn clear_pending_move(&mut self, id: u64) {
         self.pending_moves.remove(&id);
+        self.exploded.remove(&id);
         self.pending_move_records.retain(|r| r.occurrence != id);
     }
 
     pub(crate) fn clear_pending_moves(&mut self) {
         self.pending_moves.clear();
+        self.exploded.clear();
         self.pending_move_records.clear();
     }
 

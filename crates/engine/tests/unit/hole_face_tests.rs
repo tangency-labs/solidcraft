@@ -2337,6 +2337,7 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 20.0, 20.0, 16.0));
 }
 
+#[cfg(feature = "solidcore")]
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
 fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
@@ -2407,6 +2408,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     (s, base_vol)
 }
 
+#[cfg(feature = "solidcore")]
 /// Countersunk holes sketched on a plane tangent to a cylindrical face succeed and preserve
 /// continuous removed volume when the cylinder protrudes past the sketch plane by sub-tolerance
 /// amounts (1e-9 .. 1e-6 mm) as well as below and above the tolerance band.
@@ -2447,6 +2449,7 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band(
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Flipping a countersunk hole sketched on a plane tangent to a cylindrical face (so it drills away
 /// from the cylinder into air) succeeds cleanly across the sub-tolerance band instead of failing in
 /// boolean radial-sector culling.
