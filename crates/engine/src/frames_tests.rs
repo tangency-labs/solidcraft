@@ -3022,7 +3022,12 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
 /// the part, the root or another component active, the moves captured or left pending: the edge
 /// is picked where the part is shown. With the root or another component active and the moves
 /// pending, it was looked for where the design has the part, and both were refused ("no edge
-/// near a picked point"). A 4 mm tube along the block's 40 mm edge holds pi * 2^2 * 40 mm3.
+/// near a picked point"). A 4 mm tube along the block's 40 mm edge holds pi * 2^2 * 40 mm3. The
+/// point is given as `[x, y, z]` and as `{x, y, z}`.
+///
+/// The tube is a body of the active component, built where the design has the block's edge. It
+/// lies on the edge as shown, except with the root or another component active and the moves
+/// pending: then it lies on the edge once the move is reverted, as a construction picked there does.
 #[test]
 fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
     let build = |s: &mut Session| {
@@ -3033,19 +3038,69 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
     };
     let want = std::f64::consts::PI * 4.0 * 40.0;
     for placing in PLACINGS {
-        let (mut s, frame) = turned_part(build, true, placing);
-        let edge = json!({"path_body": "Block", "path_edges": [shown(&frame, 20.0, 0.0, 0.0)], "operation": "new"});
-        let mut pipe = edge.clone();
-        pipe["diameter"] = json!(4);
-        pipe["body_name"] = json!("Tube");
-        run(&mut s, "solid.pipe", pipe);
-        let mut sweep = edge;
-        sweep["sketch"] = json!("Prof");
-        sweep["body_name"] = json!("Rail");
-        run(&mut s, "solid.sweep", sweep);
-        for body in ["Tube", "Rail"] {
-            let got = body_volume(&s, body);
-            assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
+        for object in [false, true] {
+            let (mut s, frame) = turned_part(build, true, placing);
+            let at = shown(&frame, 20.0, 0.0, 0.0);
+            let at = if object { json!({"x": at[0], "y": at[1], "z": at[2]}) } else { at };
+            let edge = json!({"path_body": "Block", "path_edges": [at], "operation": "new"});
+            let mut pipe = edge.clone();
+            pipe["diameter"] = json!(4);
+            pipe["body_name"] = json!("Tube");
+            run(&mut s, "solid.pipe", pipe);
+            let mut sweep = edge;
+            sweep["sketch"] = json!("Prof");
+            sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep);
+            for body in ["Tube", "Rail"] {
+                let got = body_volume(&s, body);
+                assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
+            }
+            let (active, captured) = placing;
+            let designed = Vec3::new(20.0, 0.0, 0.0);
+            let shown_middle = solidcraft_doc::apply_point(&frame, designed);
+            let lies_about = |s: &Session, about: Vec3| {
+                for body in ["Tube", "Rail"] {
+                    let (lo, hi) = world_bbox(s, body);
+                    let middle = (lo + hi) * 0.5;
+                    assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
+                }
+            };
+            lies_about(&s, if captured || matches!(active, Active::Part) { shown_middle } else { designed });
+            if !captured {
+                run(&mut s, "component.revert_position", json!({}));
+                lies_about(&s, designed);
+            }
+        }
+    }
+}
+
+/// Align to a plane given as a plane object, or from one, on a part moved and turned in the
+/// assembly, with the part, the root or another component active, the moves captured or left
+/// pending: the plane is read where the part is shown, as the picked faces are. The plane stayed
+/// in the world while the bodies were found in the part's frame, so the peg turned and landed off
+/// the plane. A 5 mm peg at x 50 sits flat on the block's 20 mm top at (50, 0, 20)..(55, 5, 25).
+#[test]
+fn align_to_a_plane_object_lands_on_it_in_a_moved_and_turned_part() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Peg"}));
+    };
+    for placing in PLACINGS {
+        for from_plane in [false, true] {
+            let (mut s, frame) = turned_part(build, true, placing);
+            let up = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+            let p = if from_plane {
+                // The peg's bottom, as a plane facing down, onto the block's top face.
+                json!({"bodies": ["Peg"], "from_plane": {"origin": shown(&frame, 50.0, 0.0, 0.0), "normal": [-up.x, -up.y, -up.z]}, "to_face": shown(&frame, 20.0, 15.0, 20.0)})
+            } else {
+                json!({"bodies": ["Peg"], "from_face": shown(&frame, 52.0, 2.0, 0.0), "to_plane": {"origin": shown(&frame, 0.0, 0.0, 20.0), "normal": [up.x, up.y, up.z]}})
+            };
+            run(&mut s, "solid.align", p);
+            let (lo, hi) = own_bounds(&s, "Peg");
+            assert!(
+                near(lo, Vec3::new(50.0, 0.0, 20.0)) && near(hi, Vec3::new(55.0, 5.0, 25.0)),
+                "{placing:?}, from a plane {from_plane}: the peg lies at {lo:?} {hi:?}"
+            );
         }
     }
 }

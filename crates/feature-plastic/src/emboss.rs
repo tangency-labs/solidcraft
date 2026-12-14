@@ -821,6 +821,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             "profile crosses a cylinder seam or endcap boundary"
                         }));
                     }
+                    // Past a seam, on the plane's own outline: a cut may have notched it.
+                    if flats.iter().any(|f| !f.holds(*s, tol, &mut 256)) {
+                        return Err(fail("profile crosses an edge of a plane tangent to the cylindrical face"));
+                    }
                 }
             }
             // Every profile, not only the first, lies on this face.
@@ -3323,6 +3327,37 @@ mod tests {
                 assert!((change - want).abs() < 1e-5 * region.area(), "shape {i} depth {depth}: {change} vs {want}");
             }
         }
+    }
+
+    /// A cut that notches the tangent plane (#21423's case table): the wrap carries on onto the
+    /// plane where its material is, as on a plane without the notch, and a profile reaching into
+    /// the notch is refused.
+    #[test]
+    fn a_wrap_carries_on_onto_a_tangent_plane_a_cut_has_notched() {
+        let seam = 5. * std::f64::consts::PI;
+        let body = round_ended(15.);
+        let notch = |x0: f64, z0: f64| {
+            let tool = solidcraft_kernel::box_solid(Vec3::new(x0, -11., z0), Vec3::new(x0 + 2., -9., 21.)).unwrap();
+            solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        // From 12 to 20 along the wall, heights 7 to 13: on the plane y = -10, x 0 to 20 - 5π.
+        let rect =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(12., -3.), Vec2::new(20., -3.), Vec2::new(20., 3.), Vec2::new(12., 3.)]), holes: vec![] };
+        // The notch at the plane's top edge, clear of the profile.
+        let notched = notch(10., 17.);
+        let before = volume(&notched);
+        for depth in [0.5, -0.5] {
+            let result = emboss_cylinder(&notched, &on_round_end(), std::slice::from_ref(&rect), depth).unwrap();
+            assert_eq!(result.shell_count(), 1);
+            assert!(result.validity().is_empty());
+            let rr: f64 = 10. + depth;
+            let want = depth.signum() * (seam - 12.) * 6. * (rr * rr - 100.).abs() / 20. + depth * (20. - seam) * 6.;
+            let change = volume(&result) - before;
+            assert!((change - want).abs() < 1e-6, "depth {depth}: {change} vs {want}");
+        }
+        // The notch down to height 12, over the profile's part on the plane.
+        let e = emboss_cylinder(&notch(2., 12.), &on_round_end(), std::slice::from_ref(&rect), 0.5).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("an edge of a plane tangent"), "{e}");
     }
 
     #[test]

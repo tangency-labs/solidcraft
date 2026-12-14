@@ -524,7 +524,22 @@ pub(super) fn paste(
     parent: u64,
     params: &Value,
 ) -> Result<Value> {
-    let (scratch, out) = build(s, &Source::of(s), component, source_occurrence, transform, parent, None, params)?;
+    // An edited Combine needs the part as it was just before the Combine. Only the
+    // source ends there. Keep the full destination for names, folders and later features.
+    let mut origin = Source::of(s);
+    let mut before;
+    // Only Combine runs its input copies with the marker immediately before the
+    // edited feature. A Move that copies a component still needs the whole history.
+    if let Some(at) = s.doc.marker
+        && let Some(id) = s.redefining
+        && s.doc.features.get(at).is_some_and(|f| f.id == id && f.suppressed)
+    {
+        before = (*s.doc).clone();
+        before.features.truncate(at);
+        before.marker = None;
+        origin.doc = &before;
+    }
+    let (scratch, out) = build(s, &origin, component, source_occurrence, transform, parent, None, params)?;
     s.accept_computed(scratch)?;
     Ok(out)
 }
@@ -834,6 +849,12 @@ fn build_to(
     let mut used_components: BTreeSet<String> = s.doc.components.iter().map(|c| c.name.clone()).collect();
     let mut used_features: BTreeSet<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
     let mut used_bodies: BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    // Bodies made later are absent from the rolled-back model but still own their names.
+    if let Some(at) = s.doc.marker {
+        for f in s.doc.features.iter().skip(at) {
+            used_bodies.extend(f.body_names.iter().chain(&f.kept_names).cloned());
+        }
+    }
     let mut new_ids = Vec::new();
     let mut frozen = Vec::new();
     // Allocate definitions, discarding their automatic placeholder occurrence except root.
@@ -1842,9 +1863,11 @@ fn build_to(
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects
     // against that same evaluation's source prefix, not older shared B-rep pointers.
-    if scratch.doc.features.get(..s.doc.features.len()) != Some(s.doc.features.as_slice())
-        || scratch.doc.params.get(..s.doc.params.len()) != Some(s.doc.params.as_slice())
-    {
+    // A copy normally goes at the end. When inserted at a Combine, check the original
+    // history on both sides of the inserted features.
+    let at = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
+    let original = scratch.doc.features.iter().take(at).chain(scratch.doc.features.iter().skip(at + new_ids.len()));
+    if original.ne(&s.doc.features) || scratch.doc.params.get(..s.doc.params.len()) != Some(s.doc.params.as_slice()) {
         return Err(bad(CMD, "copy would change original feature history or parameters"));
     }
     let original_state = new_ids.first().map(|id| scratch.model.state_before(*id)).unwrap_or_else(|| copied.clone());

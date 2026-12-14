@@ -43,6 +43,7 @@ use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
 use solidcore::topology::brep::side_extend::extended_side;
+use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use solidcore::topology::brep::trim_extend::extend_trim;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
@@ -688,6 +689,124 @@ fn side_extended(
     finish(k, r, Expect::FACES)
 }
 
+/// How far each of the record edges `edges` of the sheet `sheet` (each on one face's outer
+/// loop) moves across its face, in order, when they are extended `distance` together as `how`
+/// says, so that faces whose picked edges meet at a side they share (a corner) end on one point
+/// of it: the kernel's [`corner_distances`]. Each face then grows alone by its distance, by
+/// [`extend_sheet`]'s route for it, and the caller sews them.
+///
+/// Ops tells the kernel which faces grow their trim within their surfaces (the faces
+/// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_on_surface`]): only
+/// corners with such a face are solved; a corner of faces that grow their surfaces past a side of
+/// their boxes keeps `distance` on both, as they meet today. It computes nothing.
+///
+/// # Errors
+/// - [`Error::Argument`]: a distance not finite and positive, no edges, an edge past the record's
+///   list or of no face;
+/// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (a face
+///   with another picked edge that must move on to meet a corner, a face that would move more than four times the distance to meet a corner, faces that carry their
+///   shared side along different curves, corners that do not settle) and those of each face's
+///   grown trim ([`extend_trim`], [`extend_trim_on_surface`]);
+/// - [`Error::NotExact`]: an offset or a corner not met to the kernel's stop;
+/// - the kernel's errors.
+pub fn extend_distances_at_corners(
+    sheet: &Body,
+    order: &Order,
+    edges: &[usize],
+    distance: f64,
+    how: Continuation,
+) -> Result<Vec<f64>> {
+    if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
+        return Err(Error::Argument);
+    }
+    let picked = edges
+        .iter()
+        .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
+        .collect::<Result<Vec<EdgeId>>>()?;
+    let how = match how {
+        Continuation::Natural => Continuity::Natural,
+        Continuation::Tangent => Continuity::Tangent,
+        Continuation::Curvature => Continuity::Curvature,
+    };
+    read_body("extend_distances_at_corners", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let mut picks = Vec::new();
+        let mut trimmed = Vec::new();
+        for &e in &picked {
+            let mut of = None;
+            for &f in &faces {
+                if face_p4::edges(b, f, None, false, None)?.contains(&e) {
+                    if of.is_some() {
+                        return Ok(Err(Error::Unsupported("an edge between two faces")));
+                    }
+                    of = Some(f);
+                }
+            }
+            let Some(f) = of else {
+                return Ok(Err(Error::Argument));
+            };
+            picks.push((f, e));
+            trimmed.push(grows_its_trim(k, b, f, e, how, distance)?);
+        }
+        Ok(
+            match corner_distances(k, b, &picks, &trimmed, distance, how) {
+                Ok(d) => Ok(d),
+                Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+                Err(e) => Err(refused(e)),
+            },
+        )
+    })
+    .and_then(|r| r)
+}
+
+/// Whether [`extend_sheet`] grows face `f` of `b` past its edge `picked` by its trim within its
+/// surface ([`trim_grown`], [`curved_trim_grown`]) rather than its surface past a side of its box
+/// ([`surface_grown`]), as [`one_face`] routes it: a face with holes or that is not its surface's
+/// whole box; a plane that is its whole box whose edge is not all of one side of it, or whose
+/// widening by `distance` is refused (the plane's trim grows instead: a sloping top of a wall whose
+/// outline still fills its plane's box); a curved face whose edge is not all of one side of its
+/// box. A plane that widens does not, nor one whose distance is below the side's resolution (no
+/// extension either way); nor a curved face whose side is undecided (as [`surface_grown`]
+/// refuses it).
+fn grows_its_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<bool> {
+    let Some(surf) = face_p2::surface(b, f)?.cloned() else {
+        return Ok(false);
+    };
+    if face_p2::loops(b, f, false, None)?.len() != 1 {
+        return Ok(true);
+    }
+    let dom = face_p2::uv_domain(b, f)?;
+    if !surf.is_whole_box(k, &dom)? {
+        return Ok(true);
+    }
+    let edges = face_p4::edges(b, f, None, false, None)?;
+    if surf.reaches_past_trims() {
+        // [`one_face`]: the plane widened past the side its edge is all of, its trim grown where
+        // that is refused (the edge no whole side, or the widening itself), not where the
+        // distance is below the side's resolution
+        let Ok(grow) = grown_side(k, b, &surf, &dom, &edges, picked, near(b))? else {
+            return Ok(true);
+        };
+        return Ok(matches!(
+            extension(surf.extended_by_distance(k, &dom, grow, how, distance))?,
+            Err(e) if e != Error::NoEffect
+        ));
+    }
+    Ok(
+        match grown_side(k, b, &surf, &dom, &edges, picked, near(b))? {
+            Ok(_) => false,
+            Err(e) => trimmed_within(&e),
+        },
+    )
+}
+
 #[cfg(test)]
 // The tests build their sheets and closed forms (placements, pi); ops itself computes none.
 #[allow(clippy::disallowed_methods)]
@@ -867,6 +986,30 @@ mod tests {
         }
         assert_eq!(
             extend_sheet(&sheet, &order, 99, 1.0, Continuation::Natural).err(),
+            Some(Error::Argument)
+        );
+    }
+
+    /// Extending edges together refuses what it cannot take before the kernel sees it: a
+    /// distance not finite and positive, no edges, an edge past the record's list (#31079).
+    #[test]
+    fn bad_asks_for_corner_distances_are_refused() {
+        let (sheet, order) = quarter();
+        let top = edge_at(&sheet, &order, [9.84807753012208, 1.7364817766693033, 20.0]);
+        for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                extend_distances_at_corners(&sheet, &order, &[top], d, Continuation::Natural).err(),
+                Some(Error::Argument),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            extend_distances_at_corners(&sheet, &order, &[], 1.0, Continuation::Natural).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            extend_distances_at_corners(&sheet, &order, &[top, 99], 1.0, Continuation::Natural)
+                .err(),
             Some(Error::Argument)
         );
     }
