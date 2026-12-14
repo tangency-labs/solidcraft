@@ -72,7 +72,7 @@ impl Key<'_> {
 }
 
 /// The heap a mesh holds, near enough to bound the cache.
-fn bytes(m: &Mesh) -> usize {
+pub(crate) fn bytes(m: &Mesh) -> usize {
     let v = std::mem::size_of::<Vec3>();
     (m.positions.len() + m.normals.len()) * v
         // a triangle's three indices and its face, one face per triangle

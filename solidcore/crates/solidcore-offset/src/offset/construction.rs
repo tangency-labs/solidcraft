@@ -7,14 +7,13 @@
 //!
 //! | Rust              | Upstream |
 //! |-------------------|----------|
+//! | [`arrangement`]   | none (S3: cell complex arrangement of `∂B ∪ Σ` and coincident multiplicities) |
 //! | [`bernstein`]     | none     |
-//! | [`mitres`]        | none (S2 part (a): core types, S1 sheet prep, certified closedness) |
+//! | [`mitres`]        | none (S2: per-edge mitres, per-vertex mitre graphs, `build_raw_offset_surface`) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
 //!
-//! Built so far: S1 ([`sheets`]) and S2 part (a) ([`mitres`]: core types, per-face sheet
-//! preparation, and certified closedness verification). The remaining S2 parts (edges,
-//! vertices + `build_raw_offset_surface`) and S3–S5 (arrangement, winding-number cavity
-//! rule, extraction, and switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
+//! Built so far: S1 ([`sheets`]), S2 ([`mitres`]), and S3 ([`arrangement`]). Stages S4–S5
+//! (winding-number cavity rule, extraction, and switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
 //! over while deleting its legacy mitre/step-wall/vertex-cap code) follow in this series.
 //! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
 //! faces whose offset is not proved regular are refused, naming the largest wall that works
@@ -26,6 +25,7 @@
 //!
 //! Deviations: not upstream.
 
+pub mod arrangement;
 pub mod mitres;
 
 pub use solidcore_kernel::offset::construction::bernstein;
