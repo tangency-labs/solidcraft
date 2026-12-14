@@ -881,13 +881,16 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
     solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
+        viewport_height_px: 0,
     }
 }
 
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
-    solidcraft_engine::capture::rgba(&view_scene(app, window_guides(app))?, &app.cam, w, h).map(|p| p.rgba)
+    let mut guides = window_guides(app);
+    guides.viewport_height_px = h;
+    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.
@@ -927,7 +930,11 @@ pub(crate) fn view_png_for(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>, String> {
-    let guides = solidcraft_engine::view::Guides { grid: session.active_sketch.is_some() || show_grid, axes: origin_shown_for(session, preferences) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: session.active_sketch.is_some() || show_grid,
+        axes: origin_shown_for(session, preferences),
+        viewport_height_px: h,
+    };
     let scene = view_scene_for(session, cam, preferences, dark, guides)?;
     let rgba = solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)?;
     solidcraft_viewport::png(w as usize, h as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())
@@ -2223,7 +2230,7 @@ fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
     let shown = window_guides(app);
-    let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes) };
+    let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes), viewport_height_px: h };
     // A path outside the request's folders is refused before anything is drawn.
     if let Some(Err(e)) = q.path.as_deref().map(vfs::check) {
         return err(e);
@@ -2635,6 +2642,7 @@ fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: 
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
+        viewport_height_px: h,
     };
     if let Some(Err(e)) = q.path.as_deref().map(vfs::check) {
         return err(e);

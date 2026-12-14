@@ -4654,20 +4654,26 @@ mod tests {
             let step = snap_step(hh, ctx);
             assert!((step - lattice(hh, ctx)).abs() < 1e-9, "half height {hh} snaps to {step}, not the fine lattice");
         }
+        // The first half of the 1 mm to 10 mm fade still reports grid_step's minor as 1 mm, so
+        // minor / N is the next lattice below the lines. Once grid_step has switched to 10 mm,
+        // minor / N is the 1 mm level that is still drawn.
         let in_fade = (1..400)
             .map(|h| h as f64)
             .find(|hh| {
                 let levels = solidcraft_engine::view::grid_levels(*hh);
                 let partial = |minor: f64| levels.iter().any(|g| (g.minor - minor).abs() < 1e-6 && g.weight > 0.2 && g.weight < 0.8);
-                partial(1.0) && partial(10.0)
+                let (step, _) = ctx.grid_step(*hh);
+                partial(1.0) && partial(10.0) && (step - 10.0).abs() < 1e-6
             })
-            .expect("the 1 mm and 10 mm levels cross-fade");
+            .expect("the 1 mm and 10 mm levels cross-fade after grid_step has switched to 10 mm");
         let (drawn, fine) = solidcraft_engine::view::sketch_grid_step_with(in_fade, ctx);
+        let (step, _) = ctx.grid_step(in_fade);
         let n = f64::from(ctx.ladder.uniform_factor().max(2));
-        assert!((fine - lattice(in_fade, ctx)).abs() < 1e-9, "the fine lattice is grid_step's minor divided by the radix");
-        assert!((snap_step(in_fade, ctx) - fine).abs() < 1e-12);
-        assert!((drawn - fine).abs() < 1e-9, "during the cross-fade the lattice is the lines on screen");
-        assert!((fine - drawn / n).abs() > 1e-3, "the lattice is not another radix below the lines on screen");
+        assert!((fine - lattice(in_fade, ctx)).abs() < 1e-9, "half height {in_fade}: lattice {fine}, grid_step minor {step} / {n}");
+        let snapped = snap_step(in_fade, ctx);
+        assert!((snapped - fine).abs() < 1e-12, "half height {in_fade}: snap {snapped}, lattice {fine}");
+        assert!((drawn - fine).abs() < 1e-9, "half height {in_fade}: drawn {drawn}, lattice {fine}, grid_step minor {step}");
+        assert!((fine - drawn / n).abs() > 1e-3, "half height {in_fade}: lattice {fine} is another radix below the drawn step {drawn}");
         let ladder = solidcraft_engine::view::GridLadder::sanitized(1.0, 5);
         let custom = solidcraft_engine::view::GridDrawContext { ladder, viewport_height_px: 0.0 };
         assert!((snap_step(10.0, custom) - lattice(10.0, custom)).abs() < 1e-9, "a radix of 5 still snaps to minor / N");

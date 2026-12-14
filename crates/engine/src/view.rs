@@ -1240,11 +1240,15 @@ pub struct Guides {
     /// The origin's axes. An axis hidden with `browser.visibility` (`X`, `Y`, `Z`, or the whole
     /// `origin` folder) stays hidden whatever this says, as in the viewport.
     pub axes: bool,
+    /// Picture height in pixels. Minor grid lines fade by their spacing on a picture of this
+    /// height, as they do in the window. `0` leaves them at full strength: the caller has no
+    /// picture size.
+    pub viewport_height_px: u32,
 }
 
 impl Default for Guides {
     fn default() -> Self {
-        Guides { grid: true, axes: true }
+        Guides { grid: true, axes: true, viewport_height_px: 0 }
     }
 }
 
@@ -1397,8 +1401,11 @@ fn build_scene(
         let origin = open_sketch_plane(s)?.map_or(Vec3::ZERO, |pl| pl.origin);
         let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
         // Two lines through the point `c + u * t`: one along v, one along u.
+        // Minor lines fade by their spacing on the picture, as they do in the window. With no
+        // picture height they stay at full strength.
+        let grid_ctx = GridDrawContext { ladder: GridLadder::DEFAULT, viewport_height_px: f64::from(guides.viewport_height_px) };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            for line in grid_lines_with(cam.half_height(), at, fade.end, 400, GridDrawContext::default()) {
+            for line in grid_lines_with(cam.half_height(), at, fade.end, 400, grid_ctx) {
                 let t = line.offset;
                 // The viewport's widths (pixels). The headless picture keeps the palette's two
                 // grid colours: a line two levels share with different kinds is drawn as both,
@@ -2264,11 +2271,11 @@ mod tests {
         assert_eq!(count(&all, &axes), 3);
         assert_eq!(all.lines.len(), scene_with_guides(&s, &cam, &s.section, Guides::default()).unwrap().lines.len());
         let render = |g: Guides| scene_with_guides(&s, &cam, &s.section, g).unwrap();
-        let no_grid = render(Guides { grid: false, axes: true });
+        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0 });
         assert_eq!((count(&no_grid, &grid), count(&no_grid, &axes), count(&no_grid, &[colors::EDGE])), (0, 3, edges));
-        let no_axes = render(Guides { grid: true, axes: false });
+        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0 });
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
-        let bare = render(Guides { grid: false, axes: false });
+        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0 });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
     }
 
@@ -2289,7 +2296,7 @@ mod tests {
         assert_eq!(shown(&s), [colors::AXIS_X, colors::AXIS_Z]);
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": false})).unwrap();
         assert!(shown(&s).is_empty());
-        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true }).unwrap();
+        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0 }).unwrap();
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);

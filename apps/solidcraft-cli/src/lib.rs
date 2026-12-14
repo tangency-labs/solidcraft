@@ -2056,7 +2056,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         Some(cam) => cam,
         None => solidcraft_engine::view::home_camera(&s).map_err(|e| e.to_string())?,
     };
-    let guides = Guides { grid: !args.iter().any(|a| a == "--no-grid"), axes: !args.iter().any(|a| a == "--no-axes") };
+    let guides = Guides { grid: !args.iter().any(|a| a == "--no-grid"), axes: !args.iter().any(|a| a == "--no-axes"), viewport_height_px: h };
     let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
     let transparent = args.iter().any(|a| a == "--transparent");
     let (png, labels) = if label_bodies {
