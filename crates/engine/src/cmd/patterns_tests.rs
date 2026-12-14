@@ -6415,8 +6415,8 @@ fn a_stitch_onto_a_copied_sheet_sews_into_that_copy() {
 /// and the Boundary Surface's `Patch` sewn into the block, which stays closed at 15820.
 #[test]
 fn mirror_of_a_surface_whose_sheet_is_gone_still_makes_the_copy() {
-    let fence = (42.0 * 5.0f64.hypot(5.0), [-21.0, -21.0, 6.0, -16.0, 21.0, 11.0]);
-    let patch = (40.0 * 3.0f64.hypot(3.0), [-20.0, -20.0, 7.0, -17.0, 20.0, 10.0]);
+    let fence = (42.0 * 5.0f64.det_hypot(5.0), [-21.0, -21.0, 6.0, -16.0, 21.0, 11.0]);
+    let patch = (40.0 * 3.0f64.det_hypot(3.0), [-20.0, -20.0, 7.0, -17.0, 20.0, 10.0]);
     for (name, (area, at)) in [("SurfaceLoft1", fence), ("Boundary1", patch)] {
         let mut s = block_with_a_flat_corner();
         assert!(sheets(&s).is_empty(), "{name}: no sheet is left: {:?}", sheets(&s));
