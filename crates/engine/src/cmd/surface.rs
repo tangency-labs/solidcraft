@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1194,6 +1194,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     let up_to = match p.get("up_to").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(b)) if b.trim() == "bounds" => Some(ExtendTo::Bounds),
+        Some(Value::String(b)) if b.trim() == "each_other" => Some(ExtendTo::EachOther),
         Some(t @ Value::Object(o)) if o.contains_key("body") => {
             let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`up_to.body` must name a body"))?.to_string();
             if s.model.state().body(&tb).is_none() {
@@ -1215,6 +1216,17 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
+    }
+    if up_to == Some(ExtendTo::EachOther) {
+        if mode == ExtendMode::Law {
+            return Err(bad(
+                cmd,
+                "`up_to: \"each_other\"` continues each face in its own surface (mode natural, tangent or curvature): a law extension builds a new strip off the edges",
+            ));
+        }
+        if edges.len() != 2 {
+            return Err(bad(cmd, "`up_to: \"each_other\"` takes two `edges`: the end edge of each of two faces at the corner they share"));
+        }
     }
     let distance = match (optional_expr(p, "distance", cmd)?, &up_to) {
         (Some(d), _) => d,
@@ -2134,6 +2146,30 @@ mod tests {
         assert_eq!(faces(&cold, "Swept"), 1);
     }
 
+    /// #32051: the side of an extruded closed spline, whose smallest radius of curvature is 4.8 mm
+    /// on its inside, offset inwards. Under the radius it builds; at it and past it the refusal
+    /// says why and names the limit, not a bare kernel status. Outwards it builds at any distance.
+    #[test]
+    fn an_offset_past_a_spline_faces_radius_says_so_and_names_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "nC"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "nC", "curves": ["s1"], "distance": 20, "body_name": "Sx", "name": "Sx"}));
+        let offset = |s: &mut Session, distance: f64, name: &str| {
+            s.execute("surface.offset", &json!({"faces": [[70, -8, 10]], "body": "Sx", "distance": distance, "body_name": name, "name": name}))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        offset(&mut s, 4.79, "In").unwrap();
+        offset(&mut s, -6.0, "Out").unwrap();
+        for (distance, why) in [(6.0, "fold over itself"), (4.9, "fold over itself"), (4.8, "collapses to a line")] {
+            let e = offset(&mut s, distance, "Past").unwrap_err();
+            assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
+            assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
+        }
+    }
+
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
     /// offset of it) still finds that face when the spline changes shape. The path runs from the
     /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
@@ -2575,6 +2611,132 @@ mod tests {
             let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
             assert_eq!(adopted.result(id).unwrap().warning.as_deref(), Some(expected.as_str()));
         }
+    }
+
+    /// Two 10 × 10 sheets side by side, A in the root (x 0…10) and B in a part moved 7 mm along
+    /// x: B is drawn at x 3…13 so that it is shown at x 10…20, beside A. They are sewn where they
+    /// are shown, along their shared side: one sheet of two faces and 7 edges, 200 in area, as
+    /// two sheets of one component are. Read where B is drawn, the two would overlap and not be
+    /// sewn (8 edges). Picked the other way round, the result is kept in B's part, shown at the
+    /// same place.
+    #[test]
+    fn stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown() {
+        for (bodies, kept) in [(["A", "B"], "A"), (["B", "A"], "B")] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            let check = |s: &Session| {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), 1, "{bodies:?}");
+                let body = &st.body(kept).unwrap().body;
+                assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{bodies:?}: sewn along the shared side");
+                assert!((area(s, kept) - 200.0).abs() < 1e-9, "{bodies:?}: {}", area(s, kept));
+                let bb = bbox(s, kept);
+                assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9, "{bodies:?}: {bb:?}");
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+            // Moving B's part 5 mm up afterwards parts the sheets: the stitch is made again (they
+            // no longer meet), as a fresh evaluation with no cache makes it.
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [0, 0, 5]}));
+            let mut fresh = solidcraft_doc::Model::new();
+            fresh.no_cache = true;
+            fresh.evaluate(&s.doc);
+            let made = |st: &solidcraft_doc::ModelState| {
+                let b = &st.body(kept).unwrap().body;
+                let bb = solidcraft_kernel::measure(b).unwrap().bbox;
+                (b.face_count(), b.edge_count(), [bb.min.x, bb.min.z, bb.max.x, bb.max.z].map(|v| (v * 1e6).round()))
+            };
+            let kept_now = made(&s.model.state());
+            assert_eq!(kept_now, made(&fresh.state()), "{bodies:?}: the kept stitch against a fresh evaluation");
+            assert_ne!(kept_now.1, 7, "{bodies:?}: parted sheets are not sewn");
+        }
+    }
+
+    /// Sheets placed by a body offset (as an imported or linked part's bodies are) are sewn
+    /// where they are shown too. A and B side by side in one part moved 7 mm along x, both
+    /// placed by the same offset of -5 mm along x: they meet as drawn, and are sewn (7 edges)
+    /// at x 2…22. Then A alone in the root, drawn at x 5…15 and placed by that offset at x 0…10,
+    /// and B in a part moved 7 mm, shown at x 10…20: sewn at x 0…20 whichever is picked first.
+    #[test]
+    fn stitch_sews_sheets_placed_by_a_body_offset_where_they_are_shown() {
+        let offset = solidcraft_doc::rigid(cad_values::Vec3::new(-5.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        let sewn = |s: &Session, kept: &str, x: [f64; 2], what: &str| {
+            let st = s.world_state().unwrap();
+            assert_eq!(st.bodies.len(), 1, "{what}");
+            let body = &st.body(kept).unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{what}: sewn along the shared side");
+            assert!((area(s, kept) - 200.0).abs() < 1e-9, "{what}: {}", area(s, kept));
+            let bb = bbox(s, kept);
+            assert!((bb.min.x - x[0]).abs() < 1e-9 && (bb.max.x - x[1]).abs() < 1e-9, "{what}: {bb:?}");
+        };
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        for name in ["A", "B"] {
+            s.doc_mut().body_offsets.insert(name.into(), offset);
+        }
+        s.refresh();
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        sewn(&s, "A", [2.0, 22.0], "one part, one offset");
+        for (bodies, kept) in [(["A", "B"], "A"), (["B", "A"], "B")] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [5.0, 0.0], [15.0, 10.0]);
+            s.doc_mut().body_offsets.insert("A".into(), offset);
+            s.refresh();
+            run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            sewn(&s, kept, [0.0, 20.0], &format!("{bodies:?}"));
+        }
+    }
+
+    /// A pattern of that Stitch copies the sheet it sewed in from where that sheet is shown too.
+    /// B is drawn at x 3…13 in a part moved 7 mm, so shown at x 10…20: its copy 30 mm along x is
+    /// at x 40…50 (at 33…43 from where it is modelled).
+    #[test]
+    fn a_pattern_of_a_stitch_copies_a_sheet_in_a_placed_component_from_where_it_is_shown() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+        sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let bb = bbox(&s, "A");
+        assert!((area(&s, "A") - 300.0).abs() < 1e-9 && bb.min.x.abs() < 1e-9 && (bb.max.x - 50.0).abs() < 1e-9, "{} {bb:?}", area(&s, "A"));
+        // Moving B's part 2 mm further afterwards takes the copy with it.
+        run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [2, 0, 0]}));
+        let bb = bbox(&s, "A");
+        assert!((bb.max.x - 52.0).abs() < 1e-9, "after moving the part: {bb:?}");
+    }
+
+    /// `stitch-moved-part-0.62.0.sc`: the design of
+    /// `stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown` (A first), saved by
+    /// SolidCraft 0.62.0, which sewed B where it is modelled: 2 faces and 10 edges, not sewn.
+    /// It opens showing what it saved, and the rebuild beside the window, which sews B where it
+    /// is shown, says that A came out differently; Undo shows the rebuilt sheet (7 edges).
+    #[test]
+    fn a_stitch_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!(edge_count(&s, "A"), 10, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("10 edges saved, 7 rebuilt"), "{said}");
+        assert_eq!(edge_count(&s, "A"), 10, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
     }
 
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
@@ -5251,6 +5413,49 @@ mod tests {
         assert_eq!(s.doc.features.len(), before);
     }
 
+    /// Two law strips at a base's corner (#31078, the issue's script): the square 0…20, strips off
+    /// x = 20 (30°, 5 long) and y = 20 (15°, 8 long), 400 + 100 + 160 = 660. The first strip's
+    /// end edge at the corner extends 5 by a distance, alone, its side running on free past the
+    /// corner: 660 + 5 × 5. Up to each other, each strip runs on in its plane to the other's: the
+    /// 30° strip grows by 5² sin 30° / (2 tan 15°), the 15° one by 8² sin 15° / (2 tan 30°), the
+    /// sheet still three faces. The `up_to` is saved as `"each_other"` and read back; law mode
+    /// and one edge are refused, leaving the design as it was.
+    #[test]
+    fn extend_two_strips_at_each_other() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": 5, "mode": "law", "angle": "30 deg"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 20, 0]], "distance": 8, "mode": "law", "angle": "15 deg"}));
+        assert!((area(&s, "Sheet") - 660.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let (a, b) = (30f64.to_radians(), 15f64.to_radians());
+        let first = [20.0 + 2.5 * a.det_cos(), 20.0, 2.5 * a.det_sin()];
+        let second = [20.0, 20.0 + 4.0 * b.det_cos(), 4.0 * b.det_sin()];
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [first], "distance": 5}));
+        assert!((area(&s, "Sheet") - 685.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
+        let before = s.doc.features.len();
+        for p in [
+            json!({"body": "Sheet", "edges": [first], "up_to": "each_other"}),
+            json!({"body": "Sheet", "edges": [first, second], "up_to": "each_other", "mode": "law"}),
+        ] {
+            assert!(s.execute("surface.extend", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [first, second], "up_to": "each_other"}));
+        let want = 660.0 + 25.0 * a.det_sin() / (2.0 * b.det_tan()) + 64.0 * b.det_sin() / (2.0 * a.det_tan());
+        assert!((area(&s, "Sheet") - want).abs() < 1e-9, "{} vs {want}", area(&s, "Sheet"));
+        assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 3);
+        // The 30° strip is the taller (2.5 against 8 sin 15° = 2.07): it runs on to y = 20 + 2.5 / tan 15°.
+        assert!((bbox(&s, "Sheet").max.y - (20.0 + 2.5 / b.det_tan())).abs() < 1e-9, "{:?}", bbox(&s, "Sheet"));
+        let saved = s.doc.to_json();
+        assert!(saved.contains("\"each_other\""), "the limit is saved");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!((area(&cold, "Sheet") - want).abs() < 1e-9);
+    }
+
     /// Law extension up to a face, as the Extend window sends it (#22415): the square sheet's edge
     /// at x = 10 at 30° up to a box's bottom face at z = 2 (its plane extended) stops the strip 4
     /// long: 100 + 10 × 4 = 140, its far edge at z = 2, x = 10 + 4 cos 30° = 13.464102. A refused
@@ -6764,6 +6969,53 @@ mod tests {
         for p in bad {
             assert!(s.execute("surface.loft", &p).is_err(), "hostile loft params: {p}");
         }
+    }
+
+    /// #23066: a loft between the top edges of parallel sheets, 1 apart across their normal, runs
+    /// straight across from one edge to the next: an end at G0 and an interior section are held
+    /// by position alone, so the sheets' normal pointing at the next section is no reason to
+    /// refuse it. The strip between the 10 mm edges is 10 x 1, or 10 x 2 through a third sheet.
+    /// An end at G1 leaves through its sheet, which it cannot do across the sheet's normal: still
+    /// refused.
+    #[test]
+    fn surface_loft_between_edges_of_parallel_sheets_runs_across_their_normal() {
+        let mut s = Session::default();
+        for (name, y) in [("A", 0.0), ("B", 1.0), ("C", 2.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            let l = run(&mut s, "sketch.line", json!({"points": [[0.0, y], [10.0, y]]}));
+            let l = l["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": name, "curves": [l], "distance": 20, "body_name": name}));
+        }
+        let edge = |body: &str, y: f64| json!({"body": body, "edges": [[5.0, y, 20.0]]});
+        run(&mut s, "surface.loft", json!({"sections": [edge("A", 0.0), edge("B", 1.0)], "body_name": "Across"}));
+        assert!((area(&s, "Across") - 10.0).abs() < 1e-6, "{}", area(&s, "Across"));
+        run(&mut s, "surface.loft", json!({"sections": [edge("A", 0.0), edge("B", 1.0), edge("C", 2.0)], "body_name": "Through"}));
+        assert!((area(&s, "Through") - 20.0).abs() < 1e-6, "{}", area(&s, "Through"));
+        let e = s.execute("surface.loft", &json!({"sections": [edge("A", 0.0), edge("B", 1.0)], "continuity": ["g1", "g0"]})).unwrap_err();
+        assert!(e.to_string().contains("lies in no face at the picked edges"), "{e}");
+    }
+
+    /// An end held at G1 leaves through its sheet, here down the wall of the first sheet, while the
+    /// far end, held by position, lies across the second sheet's normal: it builds as one face
+    /// through both edges' ends.
+    #[test]
+    fn surface_loft_with_a_g1_end_and_a_far_end_across_a_sheets_normal_builds() {
+        let mut s = Session::default();
+        for (name, y) in [("A", 0.0), ("C", 1.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            let l = run(&mut s, "sketch.line", json!({"points": [[0.0, y], [10.0, y]]}));
+            let l = l["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": name, "curves": [l], "distance": 20, "body_name": name}));
+        }
+        let sections = json!([{"body": "A", "edges": [[5.0, 0.0, 20.0]]}, {"body": "C", "edges": [[5.0, 1.0, 0.0]]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "continuity": ["g1", "g0"], "body_name": "Through"}));
+        let body = s.world_state().unwrap().body("Through").unwrap().body.clone();
+        assert!(body.is_surface() && body.face_count() == 1, "{}", body.face_count());
+        let bb = bbox(&s, "Through");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "{bb:?}");
+        assert!(bb.min.z <= 1e-6 && bb.max.z >= 20.0 - 1e-6 && bb.min.y <= 1e-6 && bb.max.y >= 1.0 - 1e-6, "{bb:?}");
     }
 
     /// `surface.stitch` honours `body_name` (including after `surface.unstitch`), reports the

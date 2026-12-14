@@ -1907,7 +1907,8 @@ pub fn run() -> eframe::Result {
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
-        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
