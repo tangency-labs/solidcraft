@@ -39,7 +39,7 @@ fn schemas_and_the_key_check_agree() {
             "translate",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
     assert_keys(
         input_schema_for::<RelinkParams>(),
         &["component", "configuration", "configuration_identity", "flexible", "names", "occurrence", "parameters", "path", "structure"],
@@ -141,6 +141,9 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({}), true),
             (json!({"component": "Plate"}), true),
             (json!({"components": ["Plate", 3]}), true),
+            (json!({"allow_failing_features": true}), true),
+            (json!({"allow_failing_features": false}), true),
+            (json!({"allow_failing_features": "yes"}), false),
             (json!({"component": 1, "components": [1]}), false),
             (json!({"components": []}), false),
             (json!({"components": [true]}), false),

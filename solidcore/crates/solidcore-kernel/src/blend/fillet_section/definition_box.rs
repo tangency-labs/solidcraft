@@ -1285,6 +1285,8 @@ fn centred_on_with(
     Ok((out, extra))
 }
 
+pub mod rows;
+
 #[cfg(test)]
 mod tests {
     use super::*;
