@@ -314,6 +314,10 @@ pub struct WeldSettings {
     /// spot. Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spots_grouped: bool,
+    /// How its symbol looks in the 3D view (W79): a part left unset takes the design's default
+    /// ([`crate::weld_symbol_place::Look`]). Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_look: Option<crate::weld_symbol_place::Look>,
     /// The stretch of its joint the weld runs along, where another part stands on the joint and
     /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
     /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
@@ -393,6 +397,7 @@ impl Default for WeldSettings {
             filler: None,
             plain_texture: false,
             spots_grouped: false,
+            symbol_look: None,
             stretch: None,
             contact: None,
             other_side: None,
@@ -693,6 +698,9 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if let Some(look) = &self.symbol_look {
+            look.validate()?;
         }
         if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
             return Err("a source id belongs to a spot weld's point".into());

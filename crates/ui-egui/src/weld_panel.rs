@@ -291,6 +291,10 @@ pub struct WeldPanelState {
     pub spots_grouped: bool,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
     pub spot_points: Vec<[f64; 3]>,
+    /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
+    pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
+    /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
+    pub symbol_colour: String,
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
@@ -386,6 +390,8 @@ impl Default for WeldPanelState {
             spot_look: 0,
             spots_grouped: false,
             spot_points: Vec::new(),
+            symbol_look: Default::default(),
+            symbol_colour: String::new(),
             passes_shown: false,
             passes_layout: String::new(),
             penetration_shown: false,
@@ -699,6 +705,8 @@ pub enum WeldPanelEvent {
     SizeUpTo,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
+    /// The panel's symbol look made the design's default (W79).
+    SymbolLookDefault,
 }
 
 pub(super) fn tr(id: &str) -> &str {

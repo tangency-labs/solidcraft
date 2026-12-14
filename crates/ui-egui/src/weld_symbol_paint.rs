@@ -8,7 +8,7 @@
 //! This app-layer adapter uses geom::weld::Drawing. Shared viewport-egui/ui-kit cannot depend
 //! on geom (L0), and geom cannot depend on egui; the overlay's app host calls this module.
 use cad_values::Seg2;
-use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
+use egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
 use solidcraft_engine::geom::{
     Seg2Geom,
     paper::{Dashes, Item},
@@ -36,7 +36,7 @@ pub fn fit_into_rect(drawing: &weld::Drawing, rect: Rect, painter: &Painter) -> 
     if !rect.is_finite() || !rect.is_positive() {
         return None;
     }
-    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER));
+    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional));
     if !bounds.is_finite() || !bounds.is_positive() {
         return None;
     }
@@ -49,7 +49,7 @@ pub fn centre_in_rect(drawing: &weld::Drawing, rect: Rect, pixels_per_mm: f32, p
     if !rect.is_finite() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
         return None;
     }
-    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER));
+    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional));
     if !bounds.is_finite() || !bounds.is_positive() {
         return None;
     }
@@ -69,10 +69,23 @@ fn bounds(shapes: &[Shape]) -> Rect {
 /// clamped to 0..=1; invalid opacity or a nonpositive/non-finite scale paints nothing.
 /// Text stays legible at `pixels_per_mm`, with its baseline rotated by the local mapping.
 pub fn paint(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, opacity: f32, painter: &Painter) -> Rect {
+    paint_in(drawing, map, pixels_per_mm, ink, opacity, &FontFamily::Proportional, painter)
+}
+
+/// As [`paint`], its lettering in `family` (a 3D symbol's look, W79).
+pub fn paint_in(
+    drawing: &weld::Drawing,
+    map: impl Fn([f64; 2]) -> Pos2,
+    pixels_per_mm: f32,
+    ink: Color32,
+    opacity: f32,
+    family: &FontFamily,
+    painter: &Painter,
+) -> Rect {
     if !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 || !opacity.is_finite() {
         return Rect::NOTHING;
     }
-    let mut shapes = shapes(painter, drawing, ink.gamma_multiply(opacity.clamp(0.0, 1.0)));
+    let mut shapes = shapes(painter, drawing, ink.gamma_multiply(opacity.clamp(0.0, 1.0)), family);
     let place = |point: Pos2| map([f64::from(point.x), -f64::from(point.y)]);
     for shape in &mut shapes {
         match shape {
@@ -178,7 +191,7 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
     shapes
 }
 
-fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32) -> Vec<Shape> {
+fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &FontFamily) -> Vec<Shape> {
     let mut shapes = Vec::new();
     for item in &drawing.items {
         match item {
@@ -202,7 +215,7 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32) -> Vec<Sha
         }
     }
     for label in &drawing.text {
-        let galley = painter.layout_no_wrap(label.text.clone(), FontId::proportional(label.height_mm as f32), color);
+        let galley = painter.layout_no_wrap(label.text.clone(), FontId::new(label.height_mm as f32, family.clone()), color);
         let baseline = galley.rows.first().and_then(|r| r.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(0.0);
         let at = pos2(label.baseline.x as f32, -label.baseline.y as f32 - baseline);
         shapes.push(Shape::galley(at, galley, color));

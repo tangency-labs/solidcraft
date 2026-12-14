@@ -260,3 +260,26 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
     }
     defined
 }
+
+/// The 3D symbol look the panel stands for (W79): its font, size and line width, and the colour
+/// typed, #RRGGBB (empty: the design's).
+pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
+    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour(&state.symbol_colour)?, ..state.symbol_look })
+}
+
+fn colour(text: &str) -> Result<Option<[u8; 3]>, String> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.is_empty() {
+        return Ok(None);
+    }
+    let byte = |at: usize| hex.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+    match (hex.len(), hex.bytes().all(|b| b.is_ascii_hexdigit()), byte(0), byte(2), byte(4)) {
+        (6, true, Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
+        _ => Err("The symbol colour must be #RRGGBB, for example #1F6FD1.".to_owned()),
+    }
+}
+
+/// A colour as the panel's colour box shows it.
+pub(crate) fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}

@@ -16,9 +16,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use cad_values::Vec3;
-use egui::{FontId, Stroke, vec2};
+use egui::{Color32, FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::WeldRecord;
-use solidcraft_engine::doc::weld_symbol_place::{Resolved, spot_ties, weld_tie};
+use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, spot_ties, weld_tie};
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
 
@@ -48,6 +48,8 @@ pub(crate) struct Shown {
     place: Option<Resolved>,
     /// A spot weld's spots, each where its own symbol stands (empty for another type).
     spots: Vec<Resolved>,
+    /// Its own look (W79); what it leaves unset comes from the design's.
+    look: Look,
 }
 
 thread_local! {
@@ -94,7 +96,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&placement));
             let spots = spot_ties(&record.settings).iter().map(|tie| tie.resolve(&placement)).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, spots })
+            let look = record.settings.symbol_look.unwrap_or_default();
+            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, spots, look })
         })
         .collect();
     let shown = Arc::new(shown);
@@ -123,28 +126,38 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let t = Tokens::get();
-    let pixels_per_mm = PIXELS_PER_UNIT;
-    let height = f64::from(t.font_body).clamp(1.0, 20.0);
-    let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
-    let ink = t.text;
+    // the symbol is laid out at the body font's height and scaled to its look's font size
+    let base = f64::from(t.font_body).clamp(1.0, 20.0);
+    let design = app.session.doc.weld_symbol_look.unwrap_or_default();
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Weld(state)) => state
-            .editing
-            .zip(crate::weld_panel::symbol::record(&state.panel).ok())
-            .map(|(id, symbol)| (id, symbol, crate::weld_panel::symbol::convention(&state.panel))),
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
+            // a colour still being typed shows the saved one
+            let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or(state.panel.symbol_look);
+            (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)
+        }),
         _ => None,
     };
     for w in worked(app).iter() {
-        let (symbol, convention) = match &live {
-            Some((id, symbol, convention)) if *id == w.id => (symbol, *convention),
-            _ => (&w.symbol, w.convention),
+        let (symbol, convention, look) = match &live {
+            Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.or(design)),
+            _ => (&w.symbol, w.convention, w.look.or(design)),
         };
+        // W79: the font size scales the whole symbol; one line width for the arrow line, the
+        // reference line and the symbol (ISO 2553:2019 4.1), else a tenth of the lettering height
+        // (ISO 3098-2 lettering B), within what the drawing takes (a quarter of it)
+        let scale = look.font_size.map_or(1.0, |h| h / base);
+        let width = look.line_width.map_or(base / 10.0, |d| d / scale).clamp(0.01, base / 4.0);
+        let style = weld::Style { height_mm: base, width_mm: width };
+        let pixels_per_mm = PIXELS_PER_UNIT * scale as f32;
+        let ink = look.colour.map_or(t.text, |[r, g, b]| Color32::from_rgb(r, g, b));
+        let family = if look.font == Some(Font::Monospace) { FontFamily::Monospace } else { FontFamily::Proportional };
         // each spot its own symbol, unless the weld labels its row once (its spot sides counted)
         let grouped = [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(|s| s.kind.is_spot() && s.intermittent.is_some());
         let places: Vec<Resolved> = if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() };
-        let measure = |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::proportional(height as f32), ink).size().x);
+        let measure =
+            |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::new(height as f32, family.clone()), ink).size().x);
         let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
         let mut all = egui::Rect::NOTHING;
         for place in places {
@@ -152,17 +165,19 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             // The elbow where its saved place puts it, else up and to the right of the arrow.
             let elbow = match place.elbow {
                 Some(e) => proj.to_screen(Vec3::from(e)),
-                None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP)),
+                None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP) * scale as f32),
             };
             let Some(elbow) = elbow else { continue };
-            // The leader, with its arrowhead on the joint.
-            painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
-            let ink_box = crate::weld_symbol_paint::paint(
+            let head = base as f32 * pixels_per_mm;
+            let knee = place.prepared.and_then(|toward| knee(proj, &place, arrow, toward, head));
+            leader(painter, elbow, knee, arrow, head, Stroke::new(width as f32 * pixels_per_mm, ink));
+            let ink_box = crate::weld_symbol_paint::paint_in(
                 &drawing,
                 |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm,
                 pixels_per_mm,
                 ink,
                 1.0,
+                &family,
                 painter,
             );
             let rect = ink_box.union(egui::Rect::from_two_pos(elbow, arrow));
@@ -173,6 +188,48 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), all);
         }
     }
+}
+
+/// Where a broken arrow line bends (ISO 2553:2019 4.6.3): its last leg comes off the leader's side
+/// and leans toward the member prepared alone, `toward` (unit, model), so it points at that member;
+/// two arrowheads long. None where the view looks along the joint's side or across it.
+fn knee(proj: &Proj, place: &Resolved, arrow: Pos2, toward: [f64; 3], head: f32) -> Option<Pos2> {
+    // a step on the model long enough to show a direction on the screen at any zoom a symbol is read at
+    const STEP: f64 = 10.0;
+    let on_screen = |d: [f64; 3]| {
+        let at = place.arrow;
+        let v = proj.to_screen(Vec3::from([at[0] + STEP * d[0], at[1] + STEP * d[1], at[2] + STEP * d[2]]))? - arrow;
+        (v.length() > 1e-3).then(|| v.normalized())
+    };
+    let (up, over) = (on_screen(place.side)?, on_screen(toward)?);
+    // looking along one of them leaves the other two the same line on the screen
+    if up.dot(over).abs() > 0.95 {
+        return None;
+    }
+    let into = (over - up).normalized();
+    Some(arrow - into * 2.0 * head)
+}
+
+/// The arrow line from the elbow to the joint, through `knee` where it breaks, completed with a
+/// closed filled arrowhead (ISO 2553:2019 4.6.1): 30° included angle, as long as the lettering is
+/// high (ISO 129-1:2018 Annex A, Figure A.1 a). A last leg shorter than its head is drawn as the
+/// line alone.
+fn leader(painter: &egui::Painter, elbow: Pos2, knee: Option<Pos2>, arrow: Pos2, head: f32, stroke: Stroke) {
+    let from = knee.unwrap_or(elbow);
+    if let Some(knee) = knee {
+        painter.line_segment([elbow, knee], stroke);
+    }
+    let along = arrow - from;
+    let length = along.length();
+    if !length.is_finite() || length <= head || head <= 0.0 {
+        painter.line_segment([from, arrow], stroke);
+        return;
+    }
+    let direction = along / length;
+    let back = arrow - direction * head;
+    let half = direction.rot90() * head * 15f32.to_radians().tan();
+    painter.line_segment([from, back], stroke);
+    painter.add(Shape::convex_polygon(vec![arrow, back + half, back - half], stroke.color, Stroke::NONE));
 }
 
 /// How many symbols weld `id` drew last (one per spot, or one).

@@ -4489,6 +4489,13 @@ fn level_span(read: &PlateRead, faces: &[usize], up: Up) -> f64 {
 /// higher than a third of the groove a Y or an HY, faces opening both ways an X or a K. `None`
 /// where no groove is read.
 pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<&'static str> {
+    groove_read(parts, picks).map(|(shape, _)| shape)
+}
+
+/// [`groove_shape_for`]'s shape, and the part (its place in `parts`) prepared alone where the
+/// joint is between two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY or
+/// K): the member a broken arrow line points at (ISO 2553:2019 4.6.3).
+fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<(&'static str, Option<usize>)> {
     let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
     let first = picks.first()?;
     let a = part_of(first.0)?;
@@ -4528,7 +4535,10 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
     let prepared = |p: (bool, bool, bool, bool)| p.0 || p.1;
     let double = |p: (bool, bool, bool, bool)| p.0 && p.1;
     let both = prepared(pa) && prepared(pb);
-    Some(if !prepared(pa) && !prepared(pb) {
+    // two plates read (a T joint's through part reads none), flat, one of them cut
+    let alone = (reads.len() == 2 && reads.iter().all(|(read, _)| read.round.is_none()) && prepared(pa) != prepared(pb))
+        .then(|| if prepared(pa) { a } else { b });
+    let shape = if !prepared(pa) && !prepared(pb) {
         "square"
     } else if double(pa) || double(pb) {
         if both { "x" } else { "k" }
@@ -4540,7 +4550,8 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
         "v"
     } else {
         "bevel"
-    })
+    };
+    Some((shape, alone))
 }
 
 /// [`groove_shape_for`] for a butt weld's settings: the shape of the groove its picks name, as
@@ -4553,6 +4564,18 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
     let groove = picked(settings, "groove", parts).ok()?;
     let picks: Vec<(&str, usize, bool, [f64; 3])> = groove.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
     groove_shape_for(parts, &picks)
+}
+
+/// The part (its place in `parts`) a butt weld's broken arrow line points at: the plate prepared
+/// alone, for a weld whose groove is cut on one member (bevel, J, HY, K; ISO 2553:2019 4.6.3).
+/// `None` for another weld or groove, a T joint, tubes, or plates both or neither cut as placed.
+pub fn prepared_part_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<usize> {
+    if settings.weld_type != "butt" || !["bevel", "j", "hy", "k"].contains(&settings.groove.as_str()) {
+        return None;
+    }
+    let groove = picked(settings, "groove", parts).ok()?;
+    let picks: Vec<(&str, usize, bool, [f64; 3])> = groove.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
+    groove_read(parts, &picks)?.1
 }
 
 /// The arrow side and the other side of one plate's groove, `up` the arrow side's direction:

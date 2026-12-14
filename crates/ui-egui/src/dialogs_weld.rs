@@ -566,6 +566,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "process":p.process,
         "spot_look":spot_look,
         "spots_grouped":p.spots_grouped && p.weld_type == WeldType::Spot,
+        // a colour still being typed does not stop the preview: Done refuses it
+        "symbol_look":crate::weld_panel::symbol::look(p).unwrap_or(p.symbol_look),
         "reference_plane":"sketch",
         "density":(!p.density.trim().is_empty()).then_some(&p.density),
         "overlap":(overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap),
@@ -838,6 +840,9 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.spots_grouped = s.spots_grouped;
+    let look = s.symbol_look.unwrap_or_default();
+    p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
+    p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
     // the other side's own weld, in a panel of its own
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();
@@ -1033,7 +1038,12 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     match event {
         WeldPanelEvent::Cancel => return false,
         WeldPanelEvent::Done | WeldPanelEvent::NewBead => {
-            let result = request(d).and_then(|p| app.run("weld.create", p));
+            let result = request(d).and_then(|p| {
+                if let Kind::Weld(state) = &d.kind {
+                    crate::weld_panel::symbol::look(&state.panel)?;
+                }
+                app.run("weld.create", p)
+            });
             match result {
                 Ok(created) => {
                     // what the builder said of the weld just made, from the beads the evaluation
@@ -1068,6 +1078,17 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::PicksChanged => chips(d, true),
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
+        // W79: the panel's symbol look as the design's default, one undo step of its own
+        WeldPanelEvent::SymbolLookDefault => {
+            let look = match &d.kind {
+                Kind::Weld(state) => crate::weld_panel::symbol::look(&state.panel),
+                _ => return true,
+            };
+            match look.and_then(|look| app.run("weld.symbol.look", json!({ "look": look }))) {
+                Ok(_) => d.error = None,
+                Err(error) => d.refuse(app, error),
+            }
+        }
         _ => {}
     }
     true

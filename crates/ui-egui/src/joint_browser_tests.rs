@@ -1414,6 +1414,32 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
     assert_eq!(crate::model_weld_symbols::drawn_count(once), 1, "the panel keeps the row grouped");
 }
 
+/// W79: the design's default font size scales every weld symbol on the model, a weld's own size wins
+/// over it, and the look set in the open panel shows before Done.
+#[test]
+fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let spot = |at: i32, look: serde_json::Value| json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [at, 20, 30]}]}, "symbol_look": look});
+    let plain = h.app.run("weld.create", spot(20, serde_json::Value::Null)).unwrap()["id"].as_u64().unwrap();
+    let own = h.app.run("weld.create", spot(60, json!({"font_size": 10}))).unwrap()["id"].as_u64().unwrap();
+    h.frames(3);
+    let height = |id: u64| crate::model_weld_symbols::drawn_rect(id).expect("drawn").height();
+    let (plain_before, own_before) = (height(plain), height(own));
+    h.app.run("weld.symbol.look", json!({"look": {"font_size": 40, "colour": [200, 30, 30]}})).unwrap();
+    h.frames(2);
+    assert!(height(plain) > 1.8 * plain_before, "the design's size scales it: {plain_before} -> {}", height(plain));
+    assert!((height(own) - own_before).abs() < 0.5, "its own size wins: {own_before} -> {}", height(own));
+    crate::dialogs_weld::edit(&mut h.app, own);
+    h.frames(2);
+    if let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        state.panel.symbol_look.font_size = Some(40.0);
+    }
+    h.frames(2);
+    assert!(height(own) > 1.8 * own_before, "the panel's size shows before Done: {own_before} -> {}", height(own));
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

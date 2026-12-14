@@ -90,6 +90,35 @@ fn hostile_ties_and_placements_are_refused_and_a_default_saves_nothing() {
 }
 
 #[test]
+fn a_symbol_s_look_takes_the_design_s_default_where_it_sets_nothing_and_hostile_looks_are_refused() {
+    let own = Look { colour: Some([200, 30, 30]), font_size: Some(20.0), ..Default::default() };
+    let design = Look { colour: Some([0, 0, 0]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: None };
+    assert_eq!(own.or(design), Look { colour: Some([200, 30, 30]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: Some(20.0) });
+    for bad in [
+        Look { font_size: Some(f64::NAN), ..Default::default() },
+        Look { font_size: Some(1000.0), ..Default::default() },
+        Look { line_width: Some(0.0), ..Default::default() },
+        Look { line_width: Some(f64::INFINITY), ..Default::default() },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    assert_eq!(serde_json::to_string(&Look::default()).unwrap(), "{}");
+    assert_eq!(serde_json::to_string(&Look { font: Some(Font::Monospace), ..Default::default() }).unwrap(), r#"{"font":"monospace"}"#);
+    assert!(serde_json::from_str::<Look>(r#"{"glow":1}"#).is_err());
+    // saved on the weld (refused when out of range) and on the design (dropped when out of range)
+    let mut settings = WeldSettings { symbol_look: Some(own), ..Default::default() };
+    assert!(settings.validate().is_ok());
+    settings.symbol_look = Some(Look { line_width: Some(-1.0), ..Default::default() });
+    assert!(settings.validate().is_err());
+    let mut doc = crate::Document::new("Looked");
+    assert!(!serde_json::to_string(&doc).unwrap().contains("weld_symbol_look"), "the view's own look saves nothing");
+    doc.weld_symbol_look = Some(Look { font_size: Some(18.0), ..Default::default() });
+    let text = serde_json::to_string(&doc).unwrap();
+    assert_eq!(crate::format::read(&text).unwrap().weld_symbol_look, doc.weld_symbol_look);
+    assert_eq!(crate::format::read(&text.replace(r#""font_size":18.0"#, r#""font_size":-3.0"#)).unwrap().weld_symbol_look, None);
+}
+
+#[test]
 fn a_fillet_s_symbol_is_tied_to_its_joint_leaning_into_the_weld_s_corner() {
     let (base, plate) = tee();
     let tie = tie_of(&fillet(&base, &plate, "arrow"), &base, &plate).unwrap();

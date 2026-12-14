@@ -271,6 +271,33 @@ fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     assert_eq!(app.session.doc.welds.len(), 1);
 }
 
+/// W79: the panel's symbol look is saved with the weld (a colour that is not #RRGGBB refused),
+/// opens again with it, and "Make this the design's default" sets the design's look, one undo step.
+#[test]
+fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
+    use solidcraft_engine::doc::weld_symbol_place::{Font, Look};
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.symbol_colour = "#12ab".into();
+    state.panel.symbol_look = Look { font: Some(Font::Monospace), font_size: Some(20.0), ..Default::default() };
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    assert!(app.session.doc.welds.is_empty() && d.error.is_some(), "a bad colour is refused, nothing saved");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.symbol_colour = "#12ab34".into();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let saved = Look { colour: Some([0x12, 0xab, 0x34]), font: Some(Font::Monospace), font_size: Some(20.0), line_width: None };
+    assert_eq!(app.session.doc.welds[0].settings.symbol_look, Some(saved));
+    let id = app.session.doc.welds[0].id;
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.panel.symbol_colour.as_str(), state.panel.symbol_look), ("#12AB34", Look { colour: None, ..saved }));
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SymbolLookDefault));
+    assert_eq!(app.session.doc.weld_symbol_look, Some(saved));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.weld_symbol_look, None, "one undo step");
+}
+
 #[test]
 fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     use crate::weld_panel::WeldType;

@@ -1925,6 +1925,31 @@ fn a_bevelled_web_on_a_plate_takes_a_groove_bead_in_its_bevel_only() {
     let volume = weld.bodies[0].volume_at(1e-9).unwrap_or(0.0);
     assert!(volume > 1500.0 && volume < 3000.0, "volume {volume}, {bead:?}");
     assert!(bead.min.x > -8.0 && bead.max.x < 3.0 + 1e-6 && bead.min.y > -1e-6, "{bead:?}");
+    // a T joint: its arrow line is not broken (ISO 2553:2019 4.6.3)
+    assert_eq!(super::prepared_part_of(&s, &parts), None);
+}
+
+/// W79, ISO 2553:2019 4.6.3: a single-bevel butt weld between two plates names the bevelled plate,
+/// which its arrow line breaks to point at; a V (both cut) and two square plates name none.
+#[test]
+fn a_single_bevel_butt_weld_names_the_bevelled_plate_for_its_broken_arrow_line() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let corners = [[41.0, -10.0], [1.0, -10.0], [1.0, -8.0], [9.0, 0.0], [41.0, 0.0]];
+    let outline: Vec<Curve> = (0..corners.len()).map(|i| l(corners[i], corners[(i + 1) % corners.len()])).collect();
+    let bevelled = profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 60.0, true).unwrap();
+    let square = block([-41.0, -10.0, 0.0], [-1.0, 0.0, 60.0]);
+    let (lo, ro) = ([-30.0, 0.0, 30.0], [30.0, 0.0, 30.0]);
+    let weld = |left: &Body, right: &Body, groove: &str| {
+        let picks = vec![face("left", face_at(left, [0.0, 1.0, 0.0], lo), lo), face("right", face_at(right, [0.0, 1.0, 0.0], ro), ro)];
+        let groove = groove.to_owned();
+        saved("butt", &[("h", 1.0)], vec![("groove", picks)], move |s| (s.face, s.groove) = ("flat".into(), groove))
+    };
+    let parts = [("left", &square), ("right", &bevelled)];
+    assert_eq!(super::prepared_part_of(&weld(&square, &bevelled, "bevel"), &parts), Some(1));
+    assert_eq!(super::prepared_part_of(&weld(&square, &bevelled, "v"), &parts), None, "a V's arrow line stays straight");
+    let other = block([1.0, -10.0, 0.0], [41.0, 0.0, 60.0]);
+    let plain = [("left", &square), ("right", &other)];
+    assert_eq!(super::prepared_part_of(&weld(&square, &other, "bevel"), &plain), None, "neither plate cut: no preference");
 }
 
 /// Every groove shape the panel offers ([`crate::weld::GROOVES`]), each between two 10 mm plates
