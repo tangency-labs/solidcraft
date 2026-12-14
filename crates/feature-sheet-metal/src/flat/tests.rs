@@ -64,6 +64,7 @@ fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
         ends: ZoneEnds { near: span, far: span },
         tails: (Tail::Keep, Tail::Trim),
         relief: (Relief::None, Relief::None),
+        k_factor: None,
     }
 }
 
@@ -144,6 +145,31 @@ fn an_l_bracket_lays_out_with_its_bend_deduction() {
     let fb = bounds(band);
     assert!(fb.min.x < 0.0 && fb.max.x > 100.0 && (fb.min.y - (4.0 - ba)).abs() < 1e-9, "{fb:?}");
     assert!(dev.loops.is_empty());
+}
+
+/// #32315: a bend with a K-factor of its own lays out by it, whatever the sheet's (0.5 here): the
+/// flange's sharp lands 8 - BA below the base's and the zone is BA wide, BA = pi / 2 x (2 + K x 2).
+/// A K-factor outside 0 to 1, as a measured bend allowance gives (1.59, or -0.4), lays out the
+/// same way. One that leaves no neutral arc (R + K T at 0 or below), or is not finite, is refused.
+#[test]
+fn a_bend_with_a_k_factor_of_its_own_lays_out_by_it() {
+    let own = |k: f64| bracket(Bend { k_factor: Some(k), ..bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)) });
+    for k in [0.0, 0.3, 0.9, 1.59, -0.4] {
+        let sheet = own(k);
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
+        let ba = FRAC_PI_2 * (R + k * T);
+        let Some(Some(flange)) = dev.placements.get(1) else { panic!("K {k}: the flange is placed: {dev:?}") };
+        let Some(region) = sheet.panels.get(1).map(|p| flange.region(&p.region)) else { panic!() };
+        let b = bounds(&region);
+        assert!((b.max.y - (8.0 - ba)).abs() < 1e-9 && (b.min.y - (8.0 - ba - 20.0)).abs() < 1e-9, "K {k}: {b:?}");
+        let [zone] = dev.zones.as_slice() else { panic!("K {k}: one zone: {dev:?}") };
+        assert!((zone.region.area() - 100.0 * ba).abs() < 1e-9, "K {k}: {}", zone.region.area());
+    }
+    // The sheet's own K-factor still has to be one: a bend's own does not excuse it.
+    for k in [-R / T, -2.0, f64::NAN, f64::INFINITY] {
+        let refused = develop(&own(k), &[(0, Rigid2::IDENTITY)]);
+        assert_eq!(refused, Err(Refusal::Joint { joint: 0, why: JointRefusal::BendNeutral }), "K {k}");
+    }
 }
 
 /// Laid out from the flange instead, the base lands where the flange's chart puts it: the two
