@@ -418,11 +418,11 @@ completed drawings publish atomically. The browser still exports synchronously.
   of a body that is already shelled, no face of that body has an exact name, and none can be
   marked (`body.print_face` says so). Fixing it needs the shell to report its face history,
   which is kernel work, done in `solidcore/` (CONTRIBUTING.md, "Kernel work goes in solidcore/").
-- G2 fillets: curvature-continuous blends (with the same section area as the circular round)
-  of straight edges between planar faces, with one planar end face at each end, including
-  sloped ends (#2708). The UI and `solid.fillet` expose
-  `curvature` (alias `g2`); the size is an equivalent circular setback. Curved faces/edges,
-  multi-face ends and corner junctions remain unsupported.
+- G2 fillets match the curvature of both adjacent faces (#2708). Examples include
+  straight edges between planes, edges between lofted spline faces and the closed rim
+  of an extruded periodic spline. Choose **Curvature (G2)** in the Fillet dialog or
+  `type: "curvature"` (alias `g2`) in `solid.fillet`. The radius sets the equivalent
+  circular setback. Only exact fit is available.
 - Fillets and chamfers: constant, variable-radius and chord-length fillets; a radius per edge,
   rounds next to earlier rounds of another radius, and smooth corner patches where three rounds
   meet (a sphere for equal radii); perpendicular corner fillets after a closed ring of earlier
