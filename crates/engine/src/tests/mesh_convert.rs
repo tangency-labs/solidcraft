@@ -297,7 +297,7 @@ fn a_solid_converted_in_a_component_takes_its_new_name_there() {
     }
 }
 
-/// Up to 0.63.0 the solid always had its mesh's name and a stored one was ignored: such a design
+/// Up to 0.64.0 the solid always had its mesh's name and a stored one was ignored: such a design
 /// opens as it was, with the features that use the shown name (#31973).
 #[test]
 fn an_older_design_keeps_its_converted_solids_shown_name() {
@@ -308,8 +308,7 @@ fn an_older_design_keeps_its_converted_solids_shown_name() {
     file["features"][1]["body_names"] = json!(["block"]);
     let open = |file: &serde_json::Value| Session::new(Document::from_json(&file.to_string()).unwrap());
     assert_eq!(body_names(&open(&file)), ["block"], "a design of this format uses the stored name");
-    let pending = file["format_pending"].as_array_mut().expect("this change is pending or released");
-    pending.retain(|change| change != "mesh-convert-body-name");
+    crate::format_test_util::saved_without(&mut file, "mesh-convert-body-name");
     let older = open(&file);
     assert_no_errors(&older);
     assert_eq!(body_names(&older), ["Mesh"]);

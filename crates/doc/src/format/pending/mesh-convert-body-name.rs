@@ -1,5 +1,5 @@
 //! Convert Mesh gives its solid the name in the feature's own `body_names`, which Rename Body
-//! stores (#31973). Releases up to 0.63.0 ignored that name and always named the solid after the
+//! stores (#31973). Releases up to 0.64.0 ignored that name and always named the solid after the
 //! mesh (`body`), and later features refer to it so. This step drops a stored name that differs
 //! from the mesh's, and the requested names, so an older design keeps the name it showed. The
 //! last release warns about the newer format, opens the design and names the solid after the mesh.
