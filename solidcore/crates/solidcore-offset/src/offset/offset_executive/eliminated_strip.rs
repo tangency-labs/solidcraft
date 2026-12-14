@@ -92,17 +92,20 @@ use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::query::api_queries::brep_bounding_box;
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::brep::local_operation::Meridian;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use solidcore_kernel::eval::ray_tensor::Interval;
 
 /// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
 /// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
@@ -120,11 +123,8 @@ fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
-/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
-/// N2 are parallel, where the normal of `p` is not strictly between theirs (a or b not
-/// positive: `p` is no chamfer of their wedge), or the value is not finite.
-fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+/// Positive weights for the strip's normal in the span of its neighbours' normals.
+fn wedge_weights(p: Plane, n1: Plane, n2: Plane) -> Option<[f64; 2]> {
     let g = n1.normal.dot(n2.normal);
     let across = 1.0 - g * g;
     if across.is_nan() || across <= 0.0 {
@@ -134,9 +134,15 @@ fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
     // n = a n1 + b n2
     let a = (c1 - g * c2) / across;
     let b = (c2 - g * c1) / across;
-    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
-        return None;
-    }
+    (a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0).then_some([a, b])
+}
+
+/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
+/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
+/// N2 are parallel, where the normal of `p` is not strictly between theirs, or the value is
+/// not finite.
+fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+    let [a, b] = wedge_weights(p, n1, n2)?;
     let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
         - d * (a + b - 1.0);
     value.is_finite().then_some(value)
@@ -149,6 +155,65 @@ fn plane_pair_closes(strip: Plane, n1: Plane, n2: Plane, d: f64, tol: f64, paral
         && rail_from(strip, n1, n2).is_some_and(|r| r < -tol)
         && rail_from(strip, n2, n1).is_some_and(|r| r < -tol)
         && ridge_outside(strip, n1, n2, d).is_some_and(|r| r <= tol)
+}
+
+fn coords(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+fn point_box(p: Point3, error: f64) -> [Interval; 3] {
+    let rounding = Interval {
+        lo: -error,
+        hi: error,
+    };
+    coords(p).map(|x| Interval::point(x).add(rounding))
+}
+
+fn position_box(extent: Extent3d) -> [Interval; 3] {
+    let min = coords(extent.min());
+    let max = coords(extent.max());
+    [0, 1, 2].map(|i| Interval {
+        lo: min[i],
+        hi: max[i],
+    })
+}
+
+fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
+    coords(p.normal)
+        .into_iter()
+        .zip(coords(p.origin))
+        .zip(point)
+        .fold(Interval::ZERO, |sum, ((normal, origin), x)| {
+            sum.add(Interval::point(normal).mul(x.sub(Interval::point(origin))))
+        })
+}
+
+/// Bound the strip's plane value by a nonnegative combination of the two rails' values.
+/// Interval arithmetic retains the normal component along the ridge, even on a long body
+/// whose three normals are coplanar only to rounding.
+fn wedge_closes_in_box(p: Plane, n1: Plane, n2: Plane, d: f64, bounds: Extent3d, tol: f64) -> bool {
+    let Some([a, b]) = wedge_weights(p, n1, n2) else {
+        return false;
+    };
+    let (a, b, d) = (Interval::point(a), Interval::point(b), Interval::point(d));
+    let origin = point_box(p.origin, 0.0);
+    let at_origin = d
+        .sub(a.mul(plane_value(n1, origin).add(d)))
+        .sub(b.mul(plane_value(n2, origin).add(d)));
+    let residual = coords(p.normal)
+        .into_iter()
+        .zip(coords(n1.normal))
+        .zip(coords(n2.normal));
+    let domain = position_box(bounds).into_iter().zip(origin);
+    let upper = residual
+        .zip(domain)
+        .fold(at_origin, |sum, (((n, x), y), (span, at))| {
+            let slope = Interval::point(n)
+                .sub(a.mul(Interval::point(x)))
+                .sub(b.mul(Interval::point(y)));
+            sum.add(slope.mul(span.sub(at)))
+        });
+    upper.hi <= tol
 }
 
 /// A planar chamfer whose end was cut by other faces can keep its two rails even when
@@ -194,6 +259,7 @@ fn clipped_plane_rails(
     }
     let tol = b.tolerance();
     let parallel = det::sin(tan_tol_deg.to_radians());
+    let mut bounds = None;
     let mut result = None;
     for (i, &(e1, n1)) in candidates.iter().enumerate() {
         k.check_cancelled("offset::eliminated_strip::clipped_plane_rails")?;
@@ -203,6 +269,20 @@ fn clipped_plane_rails(
                     n1.normal.dot(v - n1.origin) <= tol && n2.normal.dot(v - n2.origin) <= tol
                 })
             {
+                continue;
+            }
+            let bounds = match bounds {
+                Some(input) => input,
+                None => {
+                    if !crate::topology::brep::p2::is_manifold_solid(b)? {
+                        return Ok(None);
+                    }
+                    let input = brep_bounding_box(k, b, false)?;
+                    bounds = Some(input);
+                    input
+                }
+            };
+            if !wedge_closes_in_box(strip, n1, n2, d, bounds, tol) {
                 continue;
             }
             if result.is_some() {
@@ -683,8 +763,33 @@ pub(super) fn band(
 
 #[cfg(test)]
 mod tests {
-    use super::{crossing_radius, rail_from, ridge_outside, Plane};
+    use super::{crossing_radius, rail_from, ridge_outside, wedge_closes_in_box, Plane};
+    use crate::geom::extent3d::Extent3d;
     use crate::math::{Point3, Vec3};
+
+    /// With the walls inset to x = y = 2, the strip's signed plane value on their
+    /// ridge is `(1.17156 - 4 + 4e-15 z) / sqrt(2) + 2` to rounding. It is below
+    /// the tolerance at z = 0 and above it at z = 1e10, even though the angle
+    /// between the ridge and strip is smaller than the normal's roundoff bound.
+    #[test]
+    fn a_long_ridge_can_leave_a_nearly_parallel_chamfer_inset_nonempty() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let strip = Plane {
+            origin: Point3::new(1.17156, 0.0, 0.0),
+            normal: Vec3::new(-s, -s, 4e-15 * s),
+        };
+        let x = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+        };
+        let y = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(0.0, -1.0, 0.0),
+        };
+        let bounds = |z| Extent3d::from_points(Point3::ZERO, Point3::new(4.0, 4.0, z));
+        assert!(wedge_closes_in_box(strip, x, y, 2.0, bounds(10.0), 1e-5));
+        assert!(!wedge_closes_in_box(strip, x, y, 2.0, bounds(1e10), 1e-5));
+    }
 
     /// A 0.5 chamfer between the wall x = 0 (material at x > 0) and the top z = 0
     /// (material below): its plane through (0, 0, -0.5) and (0.5, 0, 0). Each rail is 0.5
