@@ -186,9 +186,8 @@ fn a_fastener_goes_into_a_hole_drilled_into_a_curved_surface() {
         let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
         let mut hole = json!({"position": [0, 30, 25], "diameter": 6});
-        match depth {
-            Some(d) => hole["depth"] = json!(d),
-            None => {}
+        if let Some(d) = depth {
+            hole["depth"] = json!(d);
         }
         run(&mut s, "solid.hole", hole);
         let world = s.world_state().unwrap();
