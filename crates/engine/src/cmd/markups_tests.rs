@@ -124,6 +124,20 @@ fn what_a_markup_is_on_comes_from_the_call_the_selection_or_the_view() {
     assert!(refusal(&mut s, "markup.add", json!({"text": "On what?"})).contains("say what the markup is on"));
 }
 
+/// A feature name two features share is refused with both ids, as `timeline.*` refuses it,
+/// instead of marking the first of them; an id still marks either.
+#[test]
+fn a_feature_name_two_features_share_marks_neither() {
+    let (mut s, _dir) = session("shared-name");
+    let a = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Peg"}))["feature"].as_u64().unwrap();
+    let b = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "name": "Peg"}))["feature"].as_u64().unwrap();
+    let e = refusal(&mut s, "markup.add", json!({"feature": "Peg", "text": "Which one?"}));
+    assert!(e.contains(&format!("several features are called `Peg` (ids {a}, {b})")), "{e}");
+    assert!(listed(&mut s).is_empty(), "nothing is marked");
+    let m = run(&mut s, "markup.add", json!({"feature": b, "text": "This one."}));
+    assert_eq!(m["anchor"]["feature"], b, "{m}");
+}
+
 #[test]
 fn an_edge_named_without_a_point_is_marked_at_a_point_on_it() {
     let (mut s, _dir) = session("edge-point");

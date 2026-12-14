@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Drag subassembly</title>
+  <path d="M5 57A12 10 0 0 1 29 57Z" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.15 46.61L32.15 14.61A5.4 5.4 0 0 0 21.85 11.39L11.85 43.39A5.4 5.4 0 0 0 22.15 46.61Z" fill="#ffffff" stroke="#ffffff" stroke-width="9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.15 46.61L32.15 14.61A5.4 5.4 0 0 0 21.85 11.39L11.85 43.39A5.4 5.4 0 0 0 22.15 46.61Z" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.23 18.1L48.23 26.1A5.4 5.4 0 0 0 51.77 15.9L28.77 7.9A5.4 5.4 0 0 0 25.23 18.1Z" fill="#ffffff" stroke="#ffffff" stroke-width="9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.23 18.1L48.23 26.1A5.4 5.4 0 0 0 51.77 15.9L28.77 7.9A5.4 5.4 0 0 0 25.23 18.1Z" fill="currentColor" stroke="currentColor" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.88 22.71L48.88 34.71A5.4 5.4 0 0 0 59.12 31.29L55.12 19.29A5.4 5.4 0 0 0 44.88 22.71Z" fill="#ffffff" stroke="#ffffff" stroke-width="9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.88 22.71L48.88 34.71A5.4 5.4 0 0 0 59.12 31.29L55.12 19.29A5.4 5.4 0 0 0 44.88 22.71Z" fill="currentColor" stroke="currentColor" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

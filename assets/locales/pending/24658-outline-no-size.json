@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.outline_no_size": "This outline has no size of its own to dimension: pick an edge, or the outline of a cylinder, a cone or a sphere."
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.outline_no_size": "لا يوجد لهذا المحيط بُعد خاص به يمكن وضع بُعد له: اختر حافة، أو محيط أسطوانة أو مخروط أو كرة."
+  },
+  "de": {
+    "ui.drawing_dimension_tool.outline_no_size": "Diese Umrisslinie hat kein eigenes Maß, das sich bemaßen lässt: Wählen Sie eine Kante oder die Umrisslinie eines Zylinders, Kegels oder einer Kugel."
+  },
+  "he": {
+    "ui.drawing_dimension_tool.outline_no_size": "לקו המתאר הזה אין מידה משלו שאפשר לסמן: בחרו קצה, או קו מתאר של גליל, חרוט או כדור."
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.outline_no_size": "この輪郭線にはそれ自体の寸法がありません。エッジか、円柱、円錐または球の輪郭線を選んでください。"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.outline_no_size": "이 윤곽선에는 치수를 붙일 자체 크기가 없습니다. 모서리나 원통, 원뿔 또는 구의 윤곽선을 선택하세요."
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.outline_no_size": "Đường bao này không có kích thước riêng để ghi: hãy chọn một cạnh, hoặc đường bao của một hình trụ, hình nón hay hình cầu."
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.outline_no_size": "此轮廓线没有可标注的自身尺寸：请选择一条边，或圆柱、圆锥或球的轮廓线。"
+  }
+}

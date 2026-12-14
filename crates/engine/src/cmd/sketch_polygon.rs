@@ -7,7 +7,7 @@ use super::*;
 const EDIT: &str = "sketch.polygon.edit";
 
 enum Support {
-    New { center: Vec2, radius: f64 },
+    New { center: Vec2, radius: f64, exprs: PointExprs },
     Existing(usize),
 }
 
@@ -21,11 +21,11 @@ struct Kept {
 }
 
 fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, kept: Kept, cmd: &str) -> Result<SketchPolygon> {
-    let (center, radius) = match support {
-        Support::New { center, radius } => (center, radius),
+    let (center, radius) = match &support {
+        Support::New { center, radius, .. } => (*center, *radius),
         Support::Existing(index) => (
-            sk.center(index).ok_or_else(|| bad(cmd, "missing polygon centre"))?,
-            sk.radius(index).ok_or_else(|| bad(cmd, "missing polygon support circle radius"))?,
+            sk.center(*index).ok_or_else(|| bad(cmd, "missing polygon centre"))?,
+            sk.radius(*index).ok_or_else(|| bad(cmd, "missing polygon support circle radius"))?,
         ),
     };
     let n = polygon.sides;
@@ -58,7 +58,11 @@ fn build_outline(sk: &mut Sketch, mut polygon: SketchPolygon, support: Support, 
         }
     }
     let circ = match support {
-        Support::New { .. } => construction_circle(sk, center, radius)?,
+        Support::New { exprs, .. } => {
+            let circle = construction_circle(sk, center, radius)?;
+            place_point(sk, curve_centre(sk, circle).as_ref(), exprs);
+            circle
+        }
         Support::Existing(index) => index,
     };
     polygon.support_circle = sk.curves.get(circ).ok_or_else(|| bad(cmd, "missing polygon support circle"))?.id.clone();
@@ -192,13 +196,14 @@ struct Shape {
 
 fn create(s: &mut Session, p: &Value, cmd: &str, shape: Shape) -> Result<Value> {
     let Shape { support, sides, mode, rotation, size } = shape;
-    let radius = match support {
-        Support::New { radius, .. } => radius,
+    let radius = match &support {
+        Support::New { radius, .. } => *radius,
         Support::Existing(_) => 0.0,
     };
     let paper = s.sheet_sketching();
+    let centre_placed = matches!(&support, Support::New { exprs, .. } if places(exprs));
     let mut support_circle = None;
-    let (out, info) = draw(s, p, cmd, |sk, doc| {
+    let (out, info) = draw_leaving(s, p, cmd, |sk, doc| {
         let init = empty_polygon(sk.fresh("polygon")?, sides, mode, rotation);
         let polygon = build_outline(sk, init, support, Kept::default(), cmd)?;
         support_circle = Some(polygon.support_circle.clone());
@@ -207,7 +212,17 @@ fn create(s: &mut Session, p: &Value, cmd: &str, shape: Shape) -> Result<Value> 
             let circ = sk.curve_index(&polygon.support_circle).ok_or_else(|| bad(cmd, "missing polygon support circle"))?;
             constraints.push(size_dimension(sk, doc, paper, cmd, e, *diameter, circ, radius)?);
         }
-        let out = (polygon.curves.clone(), constraints);
+        // The concentric corner circle follows the placed support centre already; do not
+        // join its centre to a point where it starts.
+        let held: Vec<usize> = polygon
+            .corner_circle
+            .as_deref()
+            .filter(|_| centre_placed)
+            .and_then(|id| sk.curve_index(id))
+            .and_then(|i| curve_centre(sk, i))
+            .into_iter()
+            .collect();
+        let out = (polygon.curves.clone(), constraints, held);
         sk.polygons.push(polygon);
         Ok(out)
     })?;
@@ -240,7 +255,10 @@ fn sides(n: f64, cmd: &str) -> Result<usize> {
 }
 
 fn draw_sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides(num(p, "sides").unwrap_or(6.0), cmd)
+    match p.get("sides") {
+        None | Some(Value::Null) => sides(6.0, cmd),
+        Some(_) => sides(num(p, "sides").unwrap_or(f64::NAN), cmd),
+    }
 }
 
 /// `sides` typed as an expression over the design's parameters, or as a number. The count is read
@@ -257,20 +275,20 @@ fn sides_expr(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 
 pub(super) fn inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.polygon.inscribed";
-    let center = req_vec2(cmd, p, "center")?;
+    let (center, exprs) = placed_arg(s, p, "center", cmd)?;
     let radius = radius_arg(p, cmd)?;
     let sides = draw_sides(p, cmd)?;
-    let rotation = SketchPolygon::wrapped_rotation_degrees(num(p, "angle").unwrap_or(90.0));
-    create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Inscribed, rotation, size: None })
+    let rotation = SketchPolygon::wrapped_rotation_degrees(number_or(p, "angle", 90.0, cmd)?);
+    create(s, p, cmd, Shape { support: Support::New { center, radius, exprs }, sides, mode: PolygonMode::Inscribed, rotation, size: None })
 }
 
 pub(super) fn circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.polygon.circumscribed";
-    let center = req_vec2(cmd, p, "center")?;
+    let (center, exprs) = placed_arg(s, p, "center", cmd)?;
     let (radius, size) = circle_size(s, p, cmd)?;
     let sides = sides_expr(s, p, cmd)?;
-    let rotation = SketchPolygon::wrapped_rotation_degrees(num(p, "angle").unwrap_or(90.0));
-    create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Circumscribed, rotation, size })
+    let rotation = SketchPolygon::wrapped_rotation_degrees(number_or(p, "angle", 90.0, cmd)?);
+    create(s, p, cmd, Shape { support: Support::New { center, radius, exprs }, sides, mode: PolygonMode::Circumscribed, rotation, size })
 }
 
 pub(super) fn edge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -278,7 +296,12 @@ pub(super) fn edge(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
     let sides = draw_sides(p, cmd)?;
     let (center, radius, rotation) = SketchPolygon::from_edge(a, b, sides).ok_or_else(|| bad(cmd, "the points must differ"))?;
-    create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Edge, rotation, size: None })
+    create(
+        s,
+        p,
+        cmd,
+        Shape { support: Support::New { center, radius, exprs: PointExprs::default() }, sides, mode: PolygonMode::Edge, rotation, size: None },
+    )
 }
 
 pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {

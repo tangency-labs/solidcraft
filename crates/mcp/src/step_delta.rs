@@ -4,8 +4,11 @@
 //! N+1's "before", so a step costs one read of the design, not two. A server in step mode
 //! (`Options::step_mode`) adds it unless a call says `delta: false`.
 //!
-//! The design is read before and after the command through the same control methods the tools
-//! use, so it works headless and bridged to the app:
+//! In-process (`solidcraft-cli mcp --headless`) the session works the design out itself
+//! (`solidcraft_engine::step_delta`): a body whose geometry is the very same as at the step before
+//! keeps its figures, so a step measures only what it made or changed, and the failing features
+//! come from the evaluation's own per-feature results. Bridged to the app, the design is read
+//! through the same control methods the tools use:
 //!
 //! - every body's figures as `inspect.measure` gives them (volume, area, box, face and edge
 //!   counts, whether it encloses a volume). A body keeps its measure once worked out, so on a
@@ -25,34 +28,15 @@
 //! delta and costs nothing extra.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use solidcraft_engine::step_delta::{Failing, Figures, StepState};
 
 use crate::backend::Backend;
-use crate::batch_report::{ABS_TOL, Failures, REL_TOL};
 
-type Xyz = [f64; 3];
-
-/// One body as `inspect.measure` gave it.
-#[derive(Clone, Debug, PartialEq)]
-struct Figures {
-    closed: bool,
-    volume: Option<f64>,
-    area: Option<f64>,
-    faces: Option<u64>,
-    edges: Option<u64>,
-    bbox: Option<(Xyz, Xyz)>,
-    /// Why it could not be measured.
-    error: Option<String>,
-    notes: Vec<String>,
-}
-
-/// The design before (or after) the command. A part that could not be read is `None`: the delta
-/// then says what is missing (`unavailable`) instead of guessing.
-pub(crate) struct Snapshot {
-    bodies: Result<BTreeMap<String, Figures>, String>,
-    failures: Failures,
-}
+/// The design before (or after) the command.
+pub(crate) struct Snapshot(Arc<StepState>);
 
 /// Whether `delta` was asked for; `default` when the call does not say (true on a server in step
 /// mode). Anything but `true` or `false` is refused before the command runs, so a typo never
@@ -71,7 +55,7 @@ pub(crate) fn applies_to(command: &str) -> bool {
     solidcraft_engine::find_command(command).is_none_or(|spec| spec.undoable)
 }
 
-fn xyz(v: &Value) -> Option<Xyz> {
+fn xyz(v: &Value) -> Option<[f64; 3]> {
     let a = v.as_array()?;
     Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
 }
@@ -98,117 +82,31 @@ fn read_bodies(b: &mut dyn Backend) -> Result<BTreeMap<String, Figures>, String>
         .collect())
 }
 
+/// Every failing feature, from the timeline in summary; `None` when it could not be read.
+fn read_failing(b: &mut dyn Backend) -> Option<BTreeMap<u64, Failing>> {
+    let listed = b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false})).ok()?;
+    let timeline = listed["timeline"].as_array()?;
+    Some(
+        timeline
+            .iter()
+            .filter_map(|f| {
+                let error = f["error"].as_str()?.to_string();
+                Some((f["id"].as_u64()?, Failing { name: f["name"].as_str().unwrap_or("a feature").to_string(), error }))
+            })
+            .collect(),
+    )
+}
+
 impl Snapshot {
+    /// The design as it is now: worked out in the session when it runs in this process, else
+    /// read through the control channel.
     pub(crate) fn take(b: &mut dyn Backend) -> Snapshot {
-        Snapshot { bodies: read_bodies(b), failures: Failures::read(b) }
-    }
-}
-
-fn same(a: f64, b: f64) -> bool {
-    (a - b).abs() <= (REL_TOL * a.abs().max(b.abs())).max(ABS_TOL)
-}
-
-fn same_opt(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => same(x, y),
-        (x, y) => x.is_none() && y.is_none(),
-    }
-}
-
-fn same_box(a: Option<(Xyz, Xyz)>, b: Option<(Xyz, Xyz)>) -> bool {
-    match (a, b) {
-        (Some((a0, a1)), Some((b0, b1))) => a0.iter().chain(&a1).zip(b0.iter().chain(&b1)).all(|(x, y)| same(*x, *y)),
-        (x, y) => x.is_none() && y.is_none(),
-    }
-}
-
-/// A figure as the delta gives it: at most six decimals, no `-0`.
-fn round(x: f64) -> Value {
-    let r = (x * 1e6).round() / 1e6;
-    json!(if r == 0.0 { 0.0 } else { r })
-}
-
-fn bbox_json((min, max): (Xyz, Xyz)) -> Value {
-    json!({"min": min.map(round), "max": max.map(round)})
-}
-
-fn put(o: &mut Map<String, Value>, key: &str, v: Option<Value>) {
-    if let Some(v) = v {
-        o.insert(key.into(), v);
-    }
-}
-
-/// A new body: everything the step needs to check it.
-fn added(name: &str, f: &Figures) -> Value {
-    let mut o = Map::new();
-    o.insert("name".into(), json!(name));
-    if let Some(e) = &f.error {
-        o.insert("error".into(), json!(e));
-        return Value::Object(o);
-    }
-    o.insert("closed".into(), json!(f.closed));
-    put(&mut o, "volume_mm3", f.volume.map(round));
-    put(&mut o, "area_mm2", f.area.map(round));
-    put(&mut o, "faces", f.faces.map(Value::from));
-    put(&mut o, "edges", f.edges.map(Value::from));
-    put(&mut o, "bbox", f.bbox.map(bbox_json));
-    Value::Object(o)
-}
-
-/// The signed change of a count, when both sides have one.
-fn count_change(before: Option<u64>, after: Option<u64>) -> Option<Value> {
-    let (x, y) = (i64::try_from(before?).ok()?, i64::try_from(after?).ok()?);
-    (x != y).then(|| json!(y - x))
-}
-
-/// A body there before and after whose figures moved: each moved figure's new value and its
-/// change. `None` when nothing moved.
-fn changed(name: &str, old: &Figures, new: &Figures) -> Option<Value> {
-    if old == new {
-        return None;
-    }
-    let mut o = Map::new();
-    if let Some(e) = &new.error {
-        if old.error.as_ref() == Some(e) {
-            return None;
+        if let Some(state) = b.step_state() {
+            return Snapshot(state);
         }
-        o.insert("name".into(), json!(name));
-        o.insert("error".into(), json!(e));
-        return Some(Value::Object(o));
+        let bodies = read_bodies(b);
+        Snapshot(Arc::new(StepState::read(bodies, read_failing(b))))
     }
-    if old.closed != new.closed {
-        o.insert("closed".into(), json!(new.closed));
-    }
-    if !same_opt(old.volume, new.volume) {
-        put(&mut o, "volume_mm3", new.volume.map(round));
-        put(&mut o, "volume_change_mm3", old.volume.zip(new.volume).map(|(x, y)| round(y - x)));
-    }
-    if !same_opt(old.area, new.area) {
-        put(&mut o, "area_mm2", new.area.map(round));
-        put(&mut o, "area_change_mm2", old.area.zip(new.area).map(|(x, y)| round(y - x)));
-    }
-    if old.faces != new.faces {
-        put(&mut o, "faces", new.faces.map(Value::from));
-        put(&mut o, "faces_change", count_change(old.faces, new.faces));
-    }
-    if old.edges != new.edges {
-        put(&mut o, "edges", new.edges.map(Value::from));
-        put(&mut o, "edges_change", count_change(old.edges, new.edges));
-    }
-    if !same_box(old.bbox, new.bbox) {
-        put(&mut o, "bbox", new.bbox.map(bbox_json));
-    }
-    if o.is_empty() {
-        return None;
-    }
-    let mut out = Map::new();
-    out.insert("name".into(), json!(name));
-    out.extend(o);
-    Some(Value::Object(out))
-}
-
-fn total_volume(bodies: &BTreeMap<String, Figures>) -> f64 {
-    bodies.values().filter(|f| f.error.is_none()).filter_map(|f| f.volume).filter(|v| v.is_finite()).sum()
 }
 
 /// Whether `note` in `command`'s reply names or holds a note (`note.add`, `drawing.note.add`,
@@ -237,67 +135,18 @@ pub(crate) fn delta(b: &mut dyn Backend, command: &str, before: &Snapshot, reply
     between(command, before, &Snapshot::take(b), reply)
 }
 
-/// The delta from `before` to `after`, for `command` whose reply is `reply`.
+/// The delta from `before` to `after`, for `command` whose reply is `reply`: the command's own
+/// warnings first, then the measure's notes on the bodies it touched.
 pub(crate) fn between(command: &str, before: &Snapshot, after: &Snapshot, reply: &Value) -> Value {
-    let mut unavailable = Vec::new();
-    let mut problems: Vec<String> = Vec::new();
+    let mut d = before.0.delta(&after.0);
     let mut warnings = reply_warnings(command, reply);
-    let mut out = Map::new();
-    match (&before.bodies, &after.bodies) {
-        (Ok(old), Ok(new)) => {
-            let mut add = Vec::new();
-            let mut change = Vec::new();
-            for (name, f) in new {
-                match old.get(name) {
-                    None => {
-                        add.push(added(name, f));
-                        if let Some(e) = &f.error {
-                            problems.push(format!("{name} could not be measured: {e}"));
-                        }
-                    }
-                    Some(o) => {
-                        if let Some(c) = changed(name, o, f) {
-                            change.push(c);
-                        }
-                        if o.closed && !f.closed && f.error.is_none() {
-                            problems.push(format!("{name} no longer encloses a volume"));
-                        }
-                        if o.error.is_none()
-                            && let Some(e) = &f.error
-                        {
-                            problems.push(format!("{name} can no longer be measured: {e}"));
-                        }
-                    }
-                }
-                if old.get(name) != Some(f) {
-                    warnings.extend(f.notes.iter().filter(|n| old.get(name).is_none_or(|o| !o.notes.contains(n))).map(|n| format!("{name}: {n}")));
-                }
-            }
-            let removed: Vec<&String> = old.keys().filter(|n| !new.contains_key(*n)).collect();
-            out.insert("bodies".into(), json!({"added": add, "removed": removed, "changed": change}));
-            let (v0, v1) = (total_volume(old), total_volume(new));
-            out.insert(
-                "total".into(),
-                json!({"bodies": new.len(), "volume_mm3": round(v1), "volume_change_mm3": round(if same(v0, v1) { 0.0 } else { v1 - v0 })}),
-            );
-        }
-        (Err(e), _) | (_, Err(e)) => unavailable.push(format!("bodies: {e}")),
+    if !warnings.is_empty()
+        && let Some(list) = d.get_mut("warnings").and_then(Value::as_array_mut)
+    {
+        warnings.extend(list.drain(..).filter_map(|v| v.as_str().map(str::to_string)));
+        *list = warnings.into_iter().map(Value::from).collect();
     }
-    if !(before.failures.is_read() && after.failures.is_read()) {
-        unavailable.push("features: the timeline could not be read, so a feature this step broke would go unseen".to_string());
-    }
-    for f in before.failures.newly_failing(&after.failures) {
-        let name = f["name"].as_str().unwrap_or("a feature");
-        let error = f["error"].as_str().unwrap_or("it fails");
-        problems.push(format!("{name} fails: {error}"));
-    }
-    out.insert("valid".into(), json!(problems.is_empty() && unavailable.is_empty()));
-    out.insert("problems".into(), json!(problems));
-    out.insert("warnings".into(), json!(warnings));
-    if !unavailable.is_empty() {
-        out.insert("unavailable".into(), json!(unavailable));
-    }
-    Value::Object(out)
+    d
 }
 
 #[cfg(test)]
@@ -311,5 +160,43 @@ mod tests {
         assert_eq!(reply_warnings("drawing.note.add", &reply), ["w"]);
         assert_eq!(reply_warnings("markup.add", &json!({"note": "fix the hole"})), Vec::<String>::new());
         assert_eq!(reply_warnings("solid.hole", &json!({"note": "measured from the entry face"})), ["measured from the entry face"]);
+    }
+
+    /// In-process the session works the delta out itself, measuring only the bodies a step
+    /// touched; bridged, it is read through `inspect.measure` and the timeline. Both must say the
+    /// same of every step: a new body, a second one that the later steps leave alone, a hole in
+    /// the first, a parameter change that makes the hole fail, and an undo.
+    #[test]
+    fn the_session_s_delta_is_the_one_read_through_the_control_channel() {
+        let mut h = crate::backend::Headless::default();
+        let read = |h: &mut crate::backend::Headless| Snapshot(Arc::new(StepState::read(read_bodies(h), read_failing(h))));
+        let steps = [
+            ("parameters.change", json!({"name": "depth", "expression": "10 mm"})),
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]})),
+            ("solid.hole", json!({"position": [10, 10, 10], "diameter": 5, "depth": "depth"})),
+            ("parameters.change", json!({"name": "depth", "expression": "0 mm"})),
+            ("edit.undo", json!({})),
+        ];
+        let (mut session_before, mut read_before) = (Snapshot::take(&mut h), read(&mut h));
+        let mut deltas = Vec::new();
+        for (command, params) in steps {
+            let reply = h.call("engine.execute", json!({"command": command, "params": params})).unwrap_or_else(|e| panic!("{command}: {e}"));
+            let (session_after, read_after) = (Snapshot::take(&mut h), read(&mut h));
+            let d = between(command, &session_before, &session_after, &reply);
+            assert_eq!(d, between(command, &read_before, &read_after, &reply), "{command}");
+            assert!(d["bodies"].is_object() && d.get("unavailable").is_none(), "{command}: {d}");
+            (session_before, read_before) = (session_after, read_after);
+            deltas.push(d);
+        }
+        assert_eq!(
+            deltas[3]["bodies"]["changed"].as_array().map(|c| c.iter().map(|b| b["name"].clone()).collect()),
+            Some(vec![json!("Body1")]),
+            "{}",
+            deltas[3]
+        );
+        assert_eq!(deltas[4]["valid"], false, "{}", deltas[4]);
+        assert!(deltas[4]["problems"][0].as_str().is_some_and(|p| p.starts_with("Hole1 fails")), "{}", deltas[4]);
+        assert_eq!(deltas[5]["valid"], true, "{}", deltas[5]);
     }
 }
