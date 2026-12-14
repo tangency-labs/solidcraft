@@ -1656,6 +1656,34 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     assert_eq!(bend, end, "the shared corner moves with the end");
 }
 
+// Refs #5152: Extend must continue past its previous stop and from a joined L corner.
+#[test]
+fn extend_continues_past_a_previous_stop_and_from_a_joined_corner() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [30, 30]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [40, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+    // The intersections with the two vertical supports are (40,30) and (60,30).
+    for (at, expected) in [(30, 40), (40, 60)] {
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [at, 30]}));
+        let sk = sketch(&s);
+        let end = sk.resolve_point(&format!("{line}.end")).and_then(|i| sk.point(i)).unwrap();
+        assert!(end.dist(Vec2::new(f64::from(expected), 30.0)) < 1e-7, "{end:?}");
+    }
+
+    let mut s = new_sketch();
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[50, -10], [50, 10]]}));
+    run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [30, 0]}));
+    let sk = sketch(&s);
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).and_then(|i| sk.point(i)).unwrap();
+    let bend = sk.resolve_point(&format!("{}.start", lines[1])).expect("the joined line start");
+    let extended_end = sk.resolve_point(&format!("{}.end", lines[0])).expect("the extended end");
+    assert_eq!(bend, extended_end, "the corner stays shared after extending");
+    // The horizontal support y=0 meets the wall x=50 at (50,0).
+    assert!(end.dist(Vec2::new(50.0, 0.0)) < 1e-7, "{end:?}");
+}
+
 #[test]
 fn line_extend_joins_a_stop_that_is_another_curves_end() {
     // The end being extended is shared with a horizontal stub. The first stop on the way is
