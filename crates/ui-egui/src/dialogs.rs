@@ -1700,7 +1700,8 @@ impl Dialog {
             ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
-                vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | AXES | CURVES, false)],
+                // A whole surface body is a tool too, picked in the browser or with the body filter.
+                vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | BODIES | AXES | CURVES, false)],
             ),
             "solid.thread" => Dialog::new(
                 Kind::Thread {
@@ -3255,6 +3256,16 @@ impl Dialog {
         if let Kind::Frame(m) = &self.kind
             && self.active == 2
             && let Some(why) = crate::dialogs_frame::refused_corner(s, m, &self.inputs, &sel)
+        {
+            self.error = Some(why);
+            return;
+        }
+        // Split Body's tool takes a whole body only when it is a surface body, not the one it
+        // splits, and says why not.
+        if matches!(self.kind, Kind::Split { .. })
+            && self.active == 1
+            && let Sel::Body { name } = &sel
+            && let Some(why) = split_tool_body_refusal(s, &self.inputs, name)
         {
             self.error = Some(why);
             return;
@@ -11053,24 +11064,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                         }
                         p["tool_faces"] = json!(points);
                     }
-                    // More surface bodies, each whole (#13303): a body, or a face picked on one.
                     if *sheet == 2 {
-                        let others = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.as_slice()).unwrap_or_default();
-                        let mut names: Vec<&str> = Vec::new();
-                        for sel in others {
-                            let name = match sel {
-                                Sel::Body { name } => name.as_str(),
-                                Sel::Face { body: o, .. } => o.as_str(),
-                                _ => return Err("pick the other surface bodies".into()),
-                            };
-                            if name != b.as_str() && !names.contains(&name) {
-                                names.push(name);
-                            }
-                        }
-                        if !names.is_empty() {
-                            p["tool_bodies"] = json!(names);
-                        }
+                        put_split_tool_bodies(d, b, &mut p)?;
                     }
+                    p
+                }
+                // A whole surface body as the tool: what a face of it cutting with the whole
+                // surface body makes, found by a point on its first face.
+                Some(Sel::Body { name: b }) => {
+                    if let Some(why) = split_tool_body_refusal(s, &d.inputs, b) {
+                        return Err(why);
+                    }
+                    let world = crate::open_meshing::session_world(s);
+                    let tool = world.body(b).ok_or_else(|| format!("no body `{b}`"))?;
+                    let point = split_tool_body_point(tool).ok_or_else(|| tr!("ui.split_body.tool_body_no_face", body = b))?;
+                    let mut p = json!({"body": body, "tool": {"body": b, "point": pt(point)}, "tool_sheet": "body"});
+                    put_split_tool_bodies(d, b, &mut p)?;
                     p
                 }
                 Some(Sel::Face { body: b, index, point }) => {
@@ -16530,6 +16539,48 @@ mod refused_ok_tests {
 /// Whether two picks are the same face of the same body (wherever on it they were made).
 fn same_face(a: &Sel, b: &Sel) -> bool {
     matches!((a, b), (Sel::Face { body: ba, index: ia, .. }, Sel::Face { body: bb, index: ib, .. }) if ba == bb && ia == ib)
+}
+
+/// Split Body's other surface bodies, each whole (#13303), into `p`'s `tool_bodies`: a body, or a
+/// face picked on one. `tool` is the splitting tool's own body, which is left out.
+fn put_split_tool_bodies(d: &Dialog, tool: &str, p: &mut Value) -> Result<(), String> {
+    let others = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.as_slice()).unwrap_or_default();
+    let mut names: Vec<&str> = Vec::new();
+    for sel in others {
+        let name = match sel {
+            Sel::Body { name } => name.as_str(),
+            Sel::Face { body: o, .. } => o.as_str(),
+            _ => return Err("pick the other surface bodies".into()),
+        };
+        if name != tool && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        p["tool_bodies"] = json!(names);
+    }
+    Ok(())
+}
+
+/// Why Split Body's tool refuses body `name` picked whole: the body it splits, or a solid (a
+/// solid cuts only by a picked face of it). `None` for another surface body.
+fn split_tool_body_refusal(s: &Session, inputs: &[SelInput], name: &str) -> Option<String> {
+    let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
+    if splits {
+        return Some(tr!("ui.split_body.tool_body_itself").to_string());
+    }
+    let world = crate::open_meshing::session_world(s);
+    let solid = world.body(name).is_some_and(|b| !b.body.is_surface());
+    solid.then(|| tr!("ui.split_body.tool_body_solid", body = name))
+}
+
+/// A point on surface body `b`'s first face, by which `solid.split_body` finds a whole surface
+/// body picked as Split Body's tool: the face's centroid brought onto the face, else a corner of
+/// the body. Both are read exactly, not from the display mesh.
+fn split_tool_body_point(b: &solidcraft_engine::doc::ModelBody) -> Option<Vec3> {
+    let reach = b.body.size().max(1e-6);
+    let on_face = solidcraft_engine::doc::face_anchor::face_centroid(b, &[0]).and_then(|c| b.body.point_lies_on_face(0, c, reach).ok().flatten());
+    on_face.or_else(|| (0..b.body.vertex_count()).find_map(|v| b.body.vertex_point(v)))
 }
 
 /// Where a face was picked.
