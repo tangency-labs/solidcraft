@@ -1413,6 +1413,10 @@ pub(crate) struct Marks {
     /// frame. Only for marks with no pictures, which are painted from their textures in their place
     /// among the marks.
     ink: std::sync::Mutex<Option<KeptInk>>,
+    /// The sheet's ink kept before [`Marks::ink`]'s, at most [`LIT_INKS`] with it, as
+    /// [`Marks::lit_before`] keeps highlights: a drag's dimensions left out of the sheet keep the ink
+    /// with them aside, and it is shown again, not made again, once the drag ends with nothing moved.
+    ink_before: std::sync::Mutex<Vec<KeptInk>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1740,6 +1744,7 @@ impl Marks {
             source: None,
             error: None,
             ink: Default::default(),
+            ink_before: Default::default(),
             dragged: Default::default(),
             lit: Default::default(),
             lit_before: Default::default(),
@@ -1805,7 +1810,42 @@ impl Marks {
             }
             return;
         };
+        // The ink kept for these marks, or else made from ink kept with fewer left out: a drag's
+        // dimensions leave the sheet's ink without making it all again, and the ink with them comes back.
+        let key = InkKey::new(painter, at, colours, ppp, None, except, KeptAs::Meshes);
+        if let Ok(mut before) = self.ink_before.lock() {
+            reuse_kept(&mut kept, &mut before, &key);
+            if kept.is_none() {
+                *kept = before.iter().rev().find_map(|ink| self.ink_without(ink, &key, ppp));
+            }
+        }
         self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes);
+    }
+
+    /// `ink` made over for `key`, which leaves out the marks of more objects than `ink` does: a run
+    /// without their marks keeps its meshes, a run with some of them is made again without them when it
+    /// shows, and a run of only theirs goes. So a dimension a drag picks up makes one or two runs
+    /// again, not the whole sheet. None when `ink` is for other marks, another size or other colours.
+    fn ink_without(&self, ink: &KeptInk, key: &InkKey, ppp: f32) -> Option<KeptInk> {
+        let fewer = ink.key.only == key.only && ink.key.looks_like(key) && ink.key.except.iter().all(|owner| key.except.contains(owner));
+        if !fewer {
+            return None;
+        }
+        let gone = |&(g, _): &(usize, usize)| self.groups.get(g).is_some_and(|group| key.except.contains(&group.owner));
+        let runs = ink
+            .runs
+            .iter()
+            .filter_map(|run| {
+                if !run.marks.iter().any(gone) {
+                    return Some(InkRun { marks: run.marks.clone(), area: run.area, made: run.made.clone() });
+                }
+                let marks: Vec<(usize, usize)> = run.marks.iter().copied().filter(|mark| !gone(mark)).collect();
+                let mark_at = |&(g, index): &(usize, usize)| self.groups.get(g).and_then(|group| group.marks.get(index));
+                let area = marks.iter().filter_map(mark_at).filter_map(|mark| ink_area(mark, &ink.made_at, ppp)).reduce(Rect::union)?;
+                Some(InkRun { marks, area, made: None })
+            })
+            .collect();
+        Some(KeptInk { key: key.clone(), made_at: ink.made_at, runs, meshes: ink.meshes.clone(), picture: None })
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1956,17 +1996,10 @@ impl Marks {
     /// runs for [`KeptInk`]: marks next to each other in the sheet's order, a run ending at
     /// [`RUN_MARKS`] marks or before it would reach past [`RUN_POINTS`] across the screen at `at`.
     fn ink_runs(&self, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, except: &[u64], skip_callouts: bool) -> Vec<InkRun> {
-        // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
-        let edge = 2.0 / ppp.max(0.1);
         let mut runs: Vec<InkRun> = Vec::new();
         for (g, group) in self.picked(only, skip_callouts).filter(|(_, group)| !except.contains(&group.owner)) {
             for (index, mark) in group.marks.iter().enumerate() {
-                let reach = match mark {
-                    Mark::Line { width_mm, bounds, .. } | Mark::Dashed { width_mm, bounds, .. } => bounds.inflated(*width_mm),
-                    Mark::Fill { bounds, .. } => *bounds,
-                    Mark::Picture { .. } => continue,
-                };
-                let area = at.rect(&reach).expand(edge);
+                let Some(area) = ink_area(mark, at, ppp) else { continue };
                 let joins = runs.last().is_some_and(|run| {
                     let both = run.area.union(area);
                     run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS
@@ -2192,6 +2225,19 @@ impl Marks {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
         }
     }
+}
+
+/// Where `mark` reaches on screen at `at`, at `ppp` pixels a point, for a run of kept ink
+/// ([`InkRun::area`]); none for a picture, which isn't kept ink.
+fn ink_area(mark: &Mark, at: &OnScreen, ppp: f32) -> Option<Rect> {
+    // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
+    let edge = 2.0 / ppp.max(0.1);
+    let reach = match mark {
+        Mark::Line { width_mm, bounds, .. } | Mark::Dashed { width_mm, bounds, .. } => bounds.inflated(*width_mm),
+        Mark::Fill { bounds, .. } => *bounds,
+        Mark::Picture { .. } => return None,
+    };
+    Some(at.rect(&reach).expand(edge))
 }
 
 /// `shapes` tessellated once inside `clip`, at `ppp` with `options`, as meshes to paint again in

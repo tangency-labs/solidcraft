@@ -3802,6 +3802,115 @@ fn a_chains_line_drag_with_the_dimension_tool_in_hand_starts_on_a_members_text()
     assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool is still in hand");
 }
 
+/// The meshes of each run of the sheet's kept ink, in order (none for a run not made yet), and the
+/// objects it leaves out. Held, so a mesh made later can't take one's address.
+fn still_ink(h: &Harness) -> (Vec<Vec<std::sync::Arc<egui::Mesh>>>, Vec<u64>) {
+    let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+    let kept = marks.ink.lock().unwrap();
+    let ink = kept.as_ref().expect("the sheet's ink is kept");
+    let mesh = |shape: &egui::Shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None };
+    let runs = ink
+        .runs
+        .iter()
+        .map(|run| {
+            run.made
+                .as_ref()
+                .map_or_else(Vec::new, |made| ink.meshes[made.lines.clone()].iter().chain(&ink.meshes[made.fills.clone()]).filter_map(mesh).collect())
+        })
+        .collect();
+    (runs, ink.key.except.clone())
+}
+
+/// For each run of the sheet's kept ink, whether it holds marks of object `id`'s, and of others'.
+fn runs_holding(h: &Harness, id: u64) -> Vec<(bool, bool)> {
+    let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+    let kept = marks.ink.lock().unwrap();
+    let of_it = |&(g, _): &(usize, usize)| marks.groups[g].owner == id;
+    kept.as_ref().unwrap().runs.iter().map(|run| (run.marks.iter().any(of_it), !run.marks.iter().all(of_it))).collect()
+}
+
+/// From the first frame that leaves a dragged dimension out of the sheet's kept ink, every frame of
+/// the drag paints the same kept ink, and that ink keeps every mesh the sheet had before the drag
+/// but those of the runs that held the dimension. Before, the first frame made the whole sheet's ink
+/// again.
+#[test]
+fn a_dimension_drag_keeps_the_sheets_ink_from_its_first_frame() {
+    let (mut h, id, from) = plate_dimension_selected();
+    settle(&mut h);
+    let (before, _) = still_ink(&h);
+    let untouched: Vec<_> = before.iter().zip(runs_holding(&h, id)).filter(|(_, (it, _))| !it).flat_map(|(run, _)| run.clone()).collect();
+    assert!(!untouched.is_empty(), "the sheet has ink besides the dimension");
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    let by = egui::vec2(60.0, -40.0);
+    let mut first: Option<Vec<std::sync::Arc<egui::Mesh>>> = None;
+    for k in 1..=40 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / 40.0))]);
+        let (runs, except) = still_ink(&h);
+        if except != [id] {
+            assert!(first.is_none(), "frame {k}: the dimension stays out of the sheet's ink once left out: {except:?}");
+            continue;
+        }
+        let now: Vec<_> = runs.into_iter().flatten().collect();
+        match &first {
+            None => {
+                let kept = untouched.iter().all(|mesh| now.iter().any(|one| std::sync::Arc::ptr_eq(mesh, one)));
+                assert!(kept, "frame {k}: the first frame without the dimension keeps the sheet's other meshes");
+                first = Some(now);
+            }
+            Some(first) => assert!(same_meshes(first, &now), "frame {k}: the same kept ink as the first frame without the dimension"),
+        }
+    }
+    assert!(first.is_some(), "the drag left the dimension out of the sheet's ink");
+    release(&mut h, from + by);
+}
+
+/// The frame that leaves a dragged dimension out of the sheet's kept ink makes again only the runs
+/// that held its marks beside others': a run of only its marks goes, and every other run keeps its
+/// very meshes. Before, it made every run again: the whole sheet tessellated on the drag's pickup.
+#[test]
+fn a_dimension_drags_pickup_remakes_only_the_runs_that_hold_it() {
+    let (mut h, id, from) = plate_dimension_selected();
+    settle(&mut h);
+    let (before, _) = still_ink(&h);
+    let before: Vec<_> = before.into_iter().flatten().collect();
+    let holding = runs_holding(&h, id);
+    assert!(holding.iter().any(|&(it, _)| it), "the sheet's ink holds the dimension");
+    let shared = holding.iter().filter(|&&(it, others)| it && others).count();
+    let by = egui::vec2(30.0, -20.0);
+    drag_in_frames(&mut h, from, by, 10);
+    let (runs, except) = still_ink(&h);
+    assert_eq!(except, [id], "the drag left the dimension out of the sheet's ink");
+    let old = |mesh: &std::sync::Arc<egui::Mesh>| before.iter().any(|one| std::sync::Arc::ptr_eq(one, mesh));
+    let shown: Vec<_> = runs.iter().filter(|run| !run.is_empty()).collect();
+    let made = shown.iter().filter(|run| run.iter().all(|mesh| !old(mesh))).count();
+    let kept = shown.iter().filter(|run| run.iter().all(old)).count();
+    assert_eq!(made, shared, "the runs made again are those that held the dimension beside other marks");
+    assert_eq!(made + kept, shown.len(), "every other run keeps its very meshes");
+    assert!(made < holding.len(), "not every run is made again: {made} of {}", holding.len());
+    release(&mut h, from + by);
+}
+
+/// Esc during a dimension drag puts the sheet's kept ink back as it was before the drag: the very
+/// meshes of every run, none made again. The ink with the dimension in it was kept aside meanwhile.
+#[test]
+fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
+    let (mut h, id, from) = plate_dimension_selected();
+    settle(&mut h);
+    let (before, _) = still_ink(&h);
+    let by = egui::vec2(60.0, -40.0);
+    drag_in_frames(&mut h, from, by, 20);
+    assert_eq!(still_ink(&h).1, [id], "the drag left the dimension out of the sheet's ink");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    assert!(crate::dim_view::dragged().is_none(), "Esc ended the drag");
+    release(&mut h, from + by);
+    let (after, except) = still_ink(&h);
+    assert!(except.is_empty(), "the sheet's ink holds the dimension again: {except:?}");
+    assert_eq!(after.len(), before.len(), "the runs kept before the drag");
+    assert!(before.iter().zip(&after).all(|(a, b)| same_meshes(a, b)), "the very meshes kept before the drag, none made again");
+}
+
 /// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
 /// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
 /// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name
