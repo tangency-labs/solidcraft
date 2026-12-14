@@ -120,11 +120,18 @@ pub struct ViewShape<'a> {
 }
 
 /// Whether a dimension of `kind` is laid out from its view's lines ([`ViewShape::lines`]): an ordinate
-/// set's leaders keep clear of them, and a linear or length dimension's extension lines start past a
-/// visible edge in line with them ([`Edges`]). What a dimension laid out alone reads its view for, so it
-/// is laid out as its sheet lays it out.
+/// set's leaders keep clear of them, and a linear, length, chain or baseline dimension's extension
+/// lines start past a visible edge in line with them ([`Edges`]). What a dimension laid out alone reads
+/// its view for, so it is laid out as its sheet lays it out.
 pub(crate) fn reads_view_lines(kind: &DimensionKind) -> bool {
-    matches!(kind, DimensionKind::Ordinate { .. } | DimensionKind::Linear { .. } | DimensionKind::Length { .. })
+    matches!(
+        kind,
+        DimensionKind::Ordinate { .. }
+            | DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Chain { .. }
+            | DimensionKind::Baseline { .. }
+    )
 }
 
 /// The visible edges a view draws (its [`ViewShape::lines`]: the solid strokes as wide as a visible
@@ -313,8 +320,8 @@ pub struct OnPaper {
 /// its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
 /// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
 /// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
-/// An ordinate set keeps clear of what the view draws, `shape`, and a linear or length dimension's
-/// extension lines start past the visible edges of it they are in line with ([`Edges`]).
+/// An ordinate set keeps clear of what the view draws, `shape`, and a linear, length, chain or baseline
+/// dimension's extension lines start past the visible edges of it they are in line with ([`Edges`]).
 pub fn paper_group(
     dimension: &Dimension,
     resolved: &Resolved,
@@ -499,7 +506,7 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
 /// them), each text set by `set`, at `cap_mm` where a stacked tolerance's lines step down from it. A
 /// linear dimension's extension lines reach along a rim seen edge-on (`reach`), else along a visible
-/// edge of its view in line with them (`edges`), as a length dimension's do.
+/// edge of its view in line with them (`edges`), as a length, chain or baseline dimension's do.
 fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
@@ -534,8 +541,8 @@ fn pieces(
         (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
-        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, set),
-        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, set, stack_mm_for(cap_mm)),
+        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, edges, set),
+        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, edges, set, stack_mm_for(cap_mm)),
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
             let diameter = resolved.label == Some(LabelKind::SphericalDiameter);
@@ -834,26 +841,39 @@ fn centred(a: Vec2, b: Vec2, coords: LineCoords, across: f64, text: Text) -> Pie
 }
 
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
-/// middle of the chain's two ends, each member's text set by `set`.
-fn chain(points: &[Vec2], direction: LinearDirection, offset: f64, resolved: &Resolved, set: &impl Fn(Option<&str>) -> Text) -> Option<Vec<Piece>> {
+/// middle of the chain's two ends, each member's text set by `set`. Each point's extension line
+/// starts past a visible edge in line with it (`edges`), as a linear dimension's does.
+fn chain(
+    points: &[Vec2],
+    direction: LinearDirection,
+    offset: f64,
+    resolved: &Resolved,
+    edges: Edges<'_>,
+    set: &impl Fn(Option<&str>) -> Text,
+) -> Option<Vec<Piece>> {
     let (first, last) = (*points.first()?, *points.last()?);
     let coords = LineCoords::forward(direction, last - first)?;
     let line = coords.across((first + last) * 0.5) + offset;
+    // Each point's once: neighbouring members share the point between them.
+    let reach: Vec<Option<(Vec2, Vec2)>> = points.iter().map(|p| square_reach(&coords, edges.reach(*p, coords.normal))).collect();
     let member = |(i, (a, b)): (usize, (&Vec2, &Vec2))| {
         let text = resolved.members.get(i).map(|m| m.text.as_str());
-        centred(*a, *b, coords, line - coords.across((*a + *b) * 0.5), set(text))
+        let ends = [reach.get(i).copied().flatten(), reach.get(i + 1).copied().flatten()];
+        Piece { reach: ends, ..centred(*a, *b, coords, line - coords.across((*a + *b) * 0.5), set(text)) }
     };
     Some(points.iter().zip(points.iter().skip(1)).enumerate().map(member).collect())
 }
 
 /// A baseline set's members, each a line from the origin (`points`' first) to one target, stacked
 /// `stack_mm` apart, nearest target first, from `offset` past the outermost point on its side, so
-/// every line clears what it measures. Targets that read the same keep their order.
+/// every line clears what it measures. Targets that read the same keep their order. Each point's
+/// extension line starts past a visible edge in line with it (`edges`), as a linear dimension's does.
 fn baseline(
     points: &[Vec2],
     direction: LinearDirection,
     offset: f64,
     resolved: &Resolved,
+    edges: Edges<'_>,
     set: &impl Fn(Option<&str>) -> Text,
     stack_mm: f64,
 ) -> Option<Vec<Piece>> {
@@ -864,11 +884,15 @@ fn baseline(
     let value = |i: usize| resolved.members.get(i).map_or(0.0, |m| m.measured.value);
     let mut nearest_first: Vec<usize> = (0..targets.len()).collect();
     nearest_first.sort_by(|a, b| value(*a).total_cmp(&value(*b)));
+    let reach = |p: Vec2| square_reach(&coords, edges.reach(p, coords.normal));
+    // The origin's once: every member starts from it.
+    let from_origin = reach(*origin);
     let member = |(k, i): (usize, usize)| {
         let target = *targets.get(i)?;
         let line = outer + offset + side * stack_mm * k as f64;
         let text = resolved.members.get(i).map(|m| m.text.as_str());
-        Some(centred(*origin, target, coords, line - coords.across((*origin + target) * 0.5), set(text)))
+        let piece = centred(*origin, target, coords, line - coords.across((*origin + target) * 0.5), set(text));
+        Some(Piece { reach: [from_origin, reach(target)], ..piece })
     };
     nearest_first.into_iter().enumerate().map(member).collect()
 }

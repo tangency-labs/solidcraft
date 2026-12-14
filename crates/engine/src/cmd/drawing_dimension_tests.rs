@@ -6065,3 +6065,25 @@ fn a_section_and_a_detail_view_reach_past_their_visible_edges() {
         assert!((lower.x - upper.x - reach).abs() < 1e-6 && (upper.y - lower.y - 30.0).abs() < 1e-6, "{view}: {lower:?} {upper:?}");
     }
 }
+
+/// A chain and a baseline set start each point's extension line past the visible edge in line with
+/// it, as a length does: up the step from its bottom left corner (160, 120) to the base edge's right
+/// end (240, 150) and the riser's top (200, 180), vertical, their lines right of the part (through
+/// x 260). The bottom corner's starts a gap past the bottom edge's right end (241, 120), not off the
+/// corner (161, 120); the base edge's end has nothing in line on its right (241, 150); the riser's top
+/// starts past its own corner (201, 180), the top edge running away from the line. The baseline's
+/// origin is the bottom corner, its targets the other two.
+#[test]
+fn a_chain_and_a_baseline_on_a_step_start_each_extension_past_its_in_line_edge() {
+    let (mut s, view) = drawn_from_the_front(step());
+    let v = ids::encode(view);
+    let chain = json!({"chain": {"points": [[0, 0, 0], [80, 0, 30], [40, 0, 60]], "direction": "vertical"}});
+    let baseline = json!({"baseline": {"origin": [0, 0, 0], "targets": [[80, 0, 30], [40, 0, 60]], "direction": "vertical"}});
+    let want = [Vec2::new(241.0, 120.0), Vec2::new(241.0, 150.0), Vec2::new(201.0, 180.0)];
+    for kind in [chain, baseline] {
+        let added = run(&mut s, ADD, json!({"view": v, "kind": kind, "line_through_mm": [260.0, 150.0]}));
+        assert_eq!(added["status"].as_str(), Some("ok"), "{added}");
+        let starts: Vec<Vec2> = extensions_by_height(&added).iter().map(|line| line[0]).collect();
+        assert!(same_points(&starts, &want, 1e-9), "{kind}: {starts:?}");
+    }
+}
