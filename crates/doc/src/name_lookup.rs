@@ -942,10 +942,9 @@ fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> O
     // Only a face whose piece number was removed must be whole. An unchanged qualified
     // cap can share its stem with another cap: its neighbour context still names it exactly
     // (#11196). Counting that cap by stem discards the very context that distinguishes it.
-    let saved = split_top_level_bars(name);
-    let whole_numbered = saved.iter().zip(&whole).all(|(saved, face)| saved == face || faces_with_stem(b, face).len() == 1);
-    let on_curve = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
-    (whole_numbered && on_curve).then_some(hit)
+    let whole_numbered = wanted.iter().zip(&whole).all(|(saved, face)| saved.as_str() == *face || faces_with_stem(b, face).len() == 1);
+    // `on_point` above checks the exact vertex position against the saved pick.
+    whole_numbered.then_some(hit)
 }
 
 fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {

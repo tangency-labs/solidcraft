@@ -4458,6 +4458,37 @@ impl Body {
         }
     }
 
+    /// The points of face `face`'s exact surface nearest each of `points`, in order: on the
+    /// surface as it runs over the face's parameter box, not held to its trims, each searched from
+    /// the middle of that box ([`solidcore_ops::face_surface::FaceSurface::closest_point`]); `None`
+    /// for a point with no nearest (no convergence within the kernel's steps). A body another
+    /// kernel holds asks its kernel ([`solidcraft_kernel_api::HeldBody::face_surface_points`]) and
+    /// reads its record (counted here) only when its kernel gives no topology or no answer (an
+    /// error, a panic or an answer of the wrong length is logged).
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a face past the body's faces; [`KernelError::Failed`] for
+    /// the kernel's refusal of the face's surface (a mesh body, a record it cannot convert).
+    #[track_caller]
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "face surface points";
+        match self.held_item_answer(WHAT, face, crate::topology::Numbering::face_id, |b, id| b.face_surface_points(id, points)) {
+            Err(()) => return Err(KernelError::Invalid(format!("{WHAT}: face {face} is past the body's faces"))),
+            Ok(Some(given)) if given.len() == points.len() => return Ok(given),
+            Ok(Some(given)) => log::warn!(
+                "the body {} holds gives {} {WHAT} for {} points; its record answers",
+                self.held_body().map_or("?", |b| b.backend().0),
+                given.len(),
+                points.len()
+            ),
+            Ok(None) => {}
+        }
+        let surface = solidcore_ops::face_surface::FaceSurface::of(self.record(), face).map_err(|e| KernelError::Failed(format!("{WHAT}: {e}")))?;
+        let [[u0, u1], [v0, v1]] = surface.domain();
+        let mid = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+        Ok(points.iter().map(|&p| surface.closest_point(p, mid).ok().map(|c| c.point)).collect())
+    }
+
     /// Whether `point` still lies on face `face` (canonical index), a stored face pick still
     /// naming that face, as the kernel holding the body answers: its point on the face
     /// ([`solidcraft_kernel_api::HeldBody::point_on_face`]) within the allowance solidcore gives a
