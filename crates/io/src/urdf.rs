@@ -566,13 +566,13 @@ pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 /// visual and collision geometry.
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
     let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
-    weigh_body(state, b, &IDENTITY, at, doc.density(&b.name))
+    weigh_body(state, b, at, doc.density(&b.name))
 }
 
 /// The mass, centre of mass and inertia of `b` moved by `at`, at `density` (g/cm³): exact where
-/// the body has exact geometry. `sheet_at` places a perforated sheet's holes, which its body does
-/// not have, where `b` is. `None` for a body that is not a closed solid.
-pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, sheet_at: &Mat, at: &Mat, density: f64) -> Result<Option<BodyMass>> {
+/// the body has exact geometry, less the perforation holes `state`'s sheet has and its body does
+/// not. `None` for a body that is not a closed solid.
+pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, at: &Mat, density: f64) -> Result<Option<BodyMass>> {
     if !b.is_closed() {
         return Ok(None);
     }
@@ -582,8 +582,8 @@ pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, shee
     let (volume, centroid) =
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty()) {
             let mut measured = b.measure()?;
-            sheet.correct_perforation_properties(&mut measured, sheet_at)?;
-            sheet.correct_perforation_mass_properties(&mut moments, sheet_at)?;
+            sheet.correct_perforation_properties(&mut measured, &IDENTITY)?;
+            sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY)?;
             (measured.volume, measured.centroid)
         } else {
             let measured = solidcraft_kernel::measure_mass(&b.body)?;

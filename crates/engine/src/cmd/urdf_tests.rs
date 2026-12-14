@@ -2488,3 +2488,23 @@ fn the_one_link_sdf_model_weighs_the_exact_bodies() {
     near(com[1], local[0] * 1e-3, "sheet com y");
     near(com[2], 0.0104, "sheet com z");
 }
+
+/// A closed body that can't be weighed (a perforation hole on a roll) keeps its collision in the
+/// one-link SDF model, and the export says why it adds no mass.
+#[test]
+fn the_one_link_sdf_model_collides_a_body_it_cannot_weigh() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.5, "k_factor": 0.5, "bend_radius": 1.5, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trough"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [56, 0], "end": [-56, 0], "through": [0, -56], "id": "a1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Trough", "curves": ["a1"], "distance": 100, "rule": "R", "flip": true}));
+    run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 20, "margin": 5, "pattern": "square"}));
+    let dir = temp("sdf-roll");
+    let model = dir.join("Model");
+    let r = run(&mut s, "file.export_sdf", json!({"path": model, "static": false}));
+    let xml = std::fs::read_to_string(model.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(xml.contains("<collision name="), "{xml}");
+    assert!(r.to_string().contains("on a roll"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

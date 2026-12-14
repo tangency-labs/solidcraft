@@ -206,18 +206,21 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
             "      <visual name=\"{}\">\n        {geometry}\n        <material>\n          <ambient>{colour}</ambient>\n          <diffuse>{colour}</diffuse>\n          <specular>0 0 0 1</specular>\n        </material>{transparency}\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", b.name))),
         );
-        // Materials are assigned to the body's definition, which every occurrence of its
-        // component shares, not to the occurrence's display name.
-        let density = doc.density(b.definition_name());
-        match crate::urdf::weigh_body(definitions, b, &placed_by(definitions, b), &IDENTITY, density) {
+        // What it collides with is a matter of its mesh, whether or not it can be weighed.
+        let collides = welded.mass_properties().is_some() && stl_closed;
+        if collides {
+            visuals += &format!(
+                "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
+                attr(&names.take(&format!("{}_collision", b.name)))
+            );
+        }
+        // The exact definition is weighed and moved where it is placed, as for URDF. Materials are
+        // assigned to the definition, which every occurrence of its component shares.
+        let (definition, at) = placed_from(definitions, b);
+        match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name())) {
             Ok(Some(mass)) => {
                 masses.push(mass);
-                if welded.mass_properties().is_some() && stl_closed {
-                    visuals += &format!(
-                        "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
-                        attr(&names.take(&format!("{}_collision", b.name)))
-                    );
-                } else {
+                if !collides {
                     warnings.push(format!("body `{}` has no closed STL mesh at 32-bit float precision: it is drawn, with no collision", b.name));
                 }
             }
@@ -287,12 +290,12 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
     Ok(out)
 }
 
-/// The placement that took `b`'s definition body to where `b` is.
-fn placed_by(definitions: &ModelState, b: &ModelBody) -> solidcraft_doc::Mat {
+/// `b`'s definition body and the placement that took it to where `b` is.
+fn placed_from<'a>(definitions: &'a ModelState, b: &'a ModelBody) -> (&'a ModelBody, solidcraft_doc::Mat) {
     definitions
         .body(b.definition_name())
-        .and_then(|d| solidcraft_doc::mat_inverse(&d.source_transform))
-        .map_or(IDENTITY, |from| solidcraft_doc::mat_mul(&b.source_transform, &from))
+        .and_then(|d| Some((d, solidcraft_doc::mat_mul(&b.source_transform, &solidcraft_doc::mat_inverse(&d.source_transform)?))))
+        .unwrap_or((b, IDENTITY))
 }
 
 /// What an SDF model says of one joint's motion link: SDFormat 1.9 has no element for it.
