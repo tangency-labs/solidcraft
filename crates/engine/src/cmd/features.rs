@@ -2834,13 +2834,12 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
         Some(a @ ("x" | "y")) => Ok(AxisRef::SketchAxis { axis: a.into() }),
-        // A component origin axis: saved as its datum, so the revolve follows the placement.
-        Some(name) if !is_sketch_line(s, sketch, name) => {
-            match crate::origins::datum(name).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
-                Some(datum) => Ok(AxisRef::Model { geo: solidcraft_doc::construct::GeoRef::Datum { datum } }),
-                None => Ok(AxisRef::SketchLine { curve: name.into(), sketch: None }),
-            }
-        }
+        // A component origin axis or a coordinate system's: saved as its datum, so the revolve
+        // follows the placement or the coordinate system.
+        Some(name) if !is_sketch_line(s, sketch, name) => match super::construct::axis_datum(s, name, cmd)? {
+            Some(datum) => Ok(AxisRef::Model { geo: solidcraft_doc::construct::GeoRef::Datum { datum } }),
+            None => Ok(AxisRef::SketchLine { curve: name.into(), sketch: None }),
+        },
         Some(id) => Ok(AxisRef::SketchLine { curve: id.into(), sketch: None }),
         None => {
             Err(bad(cmd, "`axis` must be a sketch line id, x, y (sketch axes), X, Y, Z, a construction axis, {origin, dir} or {edge|face: [x,y,z]}"))
@@ -4628,14 +4627,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
                 _ => None,
             };
             match f {
-                Some(f)
-                    if matches!(
-                        f.kind,
-                        FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. } | FeatureKind::ConstructionPlane { .. }
-                    ) =>
-                {
-                    Ok(solidcraft_doc::FeatureId(f.id))
-                }
+                Some(f) if f.kind.is_construction() => Ok(solidcraft_doc::FeatureId(f.id)),
                 _ => Err(bad(cmd, format!("`{key}`: {v} is not a construction feature"))),
             }
         })
@@ -4802,8 +4794,9 @@ fn named_axis_line(
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
         return Ok((origin, dir, None, Some(axis.id.into())));
     }
-    if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
-        let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
+    if let Some(datum) = super::construct::axis_datum(s, a, cmd)? {
+        let placed = solidcraft_doc::construct::resolve_datum(&s.placed_document(), Some(&s.model.state()), &datum);
+        let Ok(solidcraft_doc::construct::ConstructGeom::Axis { origin, dir }) = placed else { return Err(bad(cmd, format!("no axis `{a}`"))) };
         return Ok((origin, dir, Some(solidcraft_doc::construct::GeoRef::Datum { datum }), None));
     }
     Err(bad(cmd, "axis must be X, Y, Z, a construction axis, {origin, dir} or {edge|face: [x,y,z]}"))
@@ -6432,6 +6425,14 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
             Ok(PlaneRef::Origin { name: n.trim().to_ascii_uppercase() })
         }
         Some(Value::String(n)) => {
+            // A coordinate system's plane by name or key (#14644: `CS1` is its XY, `CS1/XZ`),
+            // saved as its datum by id.
+            if let Some(datum) = super::construct::frame_datum_param(s, n, DatumItem::XY, cmd)? {
+                return match super::construct::is_plane(datum.item) {
+                    true => Ok(PlaneRef::Datum { datum }),
+                    false => Err(bad(cmd, format!("`{}` is not a plane: give a coordinate system's XY, XZ or YZ", n.trim()))),
+                };
+            }
             // A construction plane feature by name first, so a name that looks like a datum key
             // still reaches it; a component origin plane is saved as its datum, so it follows
             // the placement instead of staying where it was picked.

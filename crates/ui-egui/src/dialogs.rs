@@ -8296,8 +8296,8 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     if input.multi {
         return true;
     }
-    let Kind::Construct { keys, .. } = &d.kind else { return true };
-    !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
+    let Kind::Construct { command, keys, .. } = &d.kind else { return true };
+    !keys.get(index).is_some_and(|key| d.extra.contains_key(*key) || construct_optional(command, key))
 }
 
 /// The hint a right-click shows while `input` is empty and needed.
@@ -10838,6 +10838,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
+                if sels(d, i).is_empty() && d.extra.get(*key).is_none() && construct_optional(command, key) {
+                    continue;
+                }
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
                     // A list parameter takes everything picked: two points or twenty, in any order.
                     let picked = sels(d, i);
@@ -12690,6 +12693,16 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         }
         "construct.axis.edge" => ("construct.axis.edge", "AXIS THROUGH EDGE", &[("Edge", LINE, "edge", false)]),
         "construct.point.vertex" => ("construct.point.vertex", "POINT AT VERTEX", &[("Point", POINT, "point", false)]),
+        // Z and X are optional (`construct_optional`): the component's own axes otherwise.
+        "construct.coordinate_system" => (
+            "construct.coordinate_system",
+            "cmd.construct.coordinate_system",
+            &[
+                ("Origin", POINT | FACES | EDGES | selection::ORIGIN, "origin", false),
+                ("Z direction", LINE | PLANE | FACES, "z", false),
+                ("X direction", LINE | PLANE | FACES, "x", false),
+            ],
+        ),
         "construct.point.two_edges" => (
             "construct.point.two_edges",
             "POINT THROUGH TWO EDGES",
@@ -12729,6 +12742,12 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         ),
         _ => return None,
     })
+}
+
+/// Whether a construction dialog's input may be left empty: a coordinate system's Z and X
+/// (#14644), which then follow its component's axes.
+fn construct_optional(command: &str, key: &str) -> bool {
+    command == "construct.coordinate_system" && matches!(key, "z" | "x")
 }
 
 /// Is `body` an imported mesh body (no B-rep, so no vertices of its own)?
@@ -16676,6 +16695,27 @@ mod right_click_tests {
             assert!(std::time::Instant::now() < deadline, "OK did not finish");
             h.frames(1);
         }
+    }
+
+    /// A coordinate system needs only its origin (#14644): with nothing picked a right-click asks
+    /// for that, and with it picked runs OK instead of going round the optional Z and X.
+    #[test]
+    fn a_right_click_confirms_a_coordinate_system_without_its_directions() {
+        let mut h = mirror();
+        h.step(&json!({"start": "construct.coordinate_system"})).unwrap();
+        h.frames(2);
+        right_click(&mut h, json!({"world": [25, 15, 20]}));
+        assert_eq!((active(&h), hint(&h).as_deref()), (Some(0), Some("Select Origin first")));
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items.push(Sel::Vertex { body: "Body1".into(), point: Vec3::new(50.0, 30.0, 20.0) });
+        d.active = 1;
+        right_click(&mut h, json!({"world": [25, 15, 20]}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while let Some(dialog) = &h.app.dialog {
+            assert!(std::time::Instant::now() < deadline, "right click did not run OK: {:?}", dialog.error);
+            h.frames(1);
+        }
+        assert!(h.app.session.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CoordinateSystem { z: None, x: None, .. })));
     }
 
     #[test]

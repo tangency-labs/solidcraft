@@ -55,6 +55,14 @@ impl Affine for Solidcore {
         ops::orthonormal_axes(x, y).map_err(refused)
     }
 
+    fn coordinate_axes(&self, z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], AffineRefused> {
+        ops::coordinate_axes(z, x).map_err(refused)
+    }
+
+    fn nearest_piece(&self, line: &[[f64; 3]], at: [f64; 3]) -> Option<(f64, [f64; 3])> {
+        ops::nearest_piece(line, at)
+    }
+
     fn axis_squared_axes(&self, x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]> {
         ops::axis_squared_axes(x, y, noise)
     }

@@ -2712,6 +2712,514 @@ fn snapped_centres_and_middles_follow_the_model() {
     assert!(bad.is_err() || construction_points(&s).len() == 2, "{bad:?}");
 }
 
+// ---- Coordinate systems (#14644) ----------------------------------------------------------------
+
+/// A coordinate system's frame in the world: (origin, x, y, z).
+fn frame(s: &Session, name: &str) -> (Vec3, Vec3, Vec3, Vec3) {
+    let f = crate::view::construction_frames(s).into_iter().find(|f| f.1 == name).unwrap_or_else(|| panic!("no frame {name}"));
+    (f.2, f.3, f.4, f.5)
+}
+
+/// Every body's world box, rounded to 0.001 mm, by name.
+fn boxes(s: &Session) -> Vec<(String, [i64; 6])> {
+    let mut out: Vec<(String, [i64; 6])> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let bb = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+            (b.name.clone(), [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| (v * 1e3).round() as i64))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// On a vertex, with Z along an edge and X along another, it is the frame those make, and it
+/// follows them when the part changes size: nothing before it was rewritten.
+#[test]
+fn a_coordinate_system_on_a_vertex_follows_the_part() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 30, "height": 20}));
+    let before: Vec<String> = s.doc.features.iter().map(|f| serde_json::to_string(&f.kind).unwrap()).collect();
+    let r = run(
+        &mut s,
+        "construct.coordinate_system",
+        json!({"origin": {"vertex": [40, 30, 20]}, "z": {"edge": [40, 30, 10]}, "x": {"edge": [20, 30, 20]}, "name": "Corner"}),
+    );
+    assert_eq!(r["name"], "Corner", "{r}");
+    // Earlier features are as they were.
+    let after: Vec<String> = s.doc.features.iter().take(before.len()).map(|f| serde_json::to_string(&f.kind).unwrap()).collect();
+    assert_eq!(after, before);
+    let (o, x, y, z) = frame(&s, "Corner");
+    assert!(near(o, Vec3::new(40.0, 30.0, 20.0)), "{o:?}");
+    assert!(parallel(z, Vec3::Z) && parallel(x, Vec3::X), "{x:?} {z:?}");
+    assert!((x.cross(y) - z).len() < 1e-9 && x.dot(z).abs() < 1e-9, "right-handed and square");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
+    assert!(near(frame(&s, "Corner").0, Vec3::new(70.0, 30.0, 20.0)), "{:?}", frame(&s, "Corner").0);
+    // Hidden until shown, as an Origin folder's items are.
+    assert!(!s.construction_visible("Corner"));
+    // Shown and hidden again from the Browser as other construction items are.
+    run(&mut s, "browser.visibility", json!({"items": ["Corner"], "visible": true}));
+    assert!(s.construction_visible("Corner"));
+    run(&mut s, "browser.visibility", json!({"items": ["Corner"], "visible": false}));
+    assert!(!s.construction_visible("Corner"));
+    // Made in a computation the app adopts (as its dialogs run), it starts hidden there too.
+    let mut computed = s.scratch();
+    run(&mut computed, "construct.coordinate_system", json!({"origin": [0, 0, 0], "name": "Later"}));
+    s.accept_computed(computed).unwrap();
+    assert!(s.doc.find_feature("Later").is_some() && !s.construction_visible("Later"));
+}
+
+/// Typed: the origin at a point and the axes along directions given as numbers; X is laid square
+/// to Z, and a flip reverses an axis.
+#[test]
+fn a_typed_coordinate_system_is_square_and_flips() {
+    let mut s = part();
+    run(&mut s, "construct.coordinate_system", json!({"origin": [5, 6, 7], "z": [0, 0, 2], "x": [1, 1, 0], "name": "A"}));
+    let (o, x, _, z) = frame(&s, "A");
+    assert!(near(o, Vec3::new(5.0, 6.0, 7.0)) && near(z, Vec3::Z));
+    assert!(near(x, Vec3::new(1.0, 1.0, 0.0).normalized().unwrap()));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 1], "z_flip": true, "name": "B"}));
+    let (_, x, _, z) = frame(&s, "B");
+    assert!(near(z, Vec3::new(0.0, 0.0, -1.0)) && near(x, Vec3::X), "{x:?} {z:?}");
+    // A box's bottom centre (40 × 30 × 20 at the origin).
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut one, "construct.coordinate_system", json!({"origin": "bottom", "name": "Foot"}));
+    assert!(near(frame(&one, "Foot").0, Vec3::new(20.0, 15.0, 0.0)), "{:?}", frame(&one, "Foot").0);
+}
+
+/// A sketch on a coordinate system's plane, extruded: it stays on that plane when the coordinate
+/// system is renamed (saved by id), and after saving and opening again.
+#[test]
+fn a_sketch_on_a_coordinate_system_plane_survives_rename_and_reopen() {
+    let mut s = part();
+    run(&mut s, "construct.coordinate_system", json!({"origin": [100, 0, 0], "z": [1, 0, 0], "x": [0, 1, 0], "name": "Side"}));
+    // Its YZ: through (100, 0, 0), square to its Y (world Z): the world XY plane at x 100…
+    // its XY is square to world X at x = 100.
+    run(&mut s, "sketch.create", json!({"plane": "Side"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 3, "body_name": "Tab"}));
+    let tab = |s: &Session| boxes(s).into_iter().find(|b| b.0 == "Tab").unwrap().1;
+    let at = tab(&s);
+    // On the frame's XY (world x = 100), 10 along its X (world Y), 5 along its Y (world Z), 3 out
+    // along its Z (world X).
+    assert_eq!(at, [100000, 0, 0, 103000, 10000, 5000]);
+    run(&mut s, "timeline.rename", json!({"feature": "Side", "name": "Wall"}));
+    assert_eq!(tab(&s), at);
+    let dir = std::env::temp_dir().join(format!("solidcraft-cs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cs.solidcraft").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(tab(&opened), at);
+    let _ = std::fs::remove_dir_all(&dir);
+    // A plane of it by name, and refusals that change nothing.
+    run(&mut s, "sketch.create", json!({"plane": "Wall/XZ"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let doc = s.doc.clone();
+    for bad in [json!({"plane": "Wall/Z"}), json!({"plane": "Wall/QQ"})] {
+        assert!(s.execute("sketch.create", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc, doc);
+    }
+}
+
+/// Two parts joined rigidly by their coordinate systems: the second part's frame lands on the
+/// first's, origin, X and Z alike, whichever way each was built.
+#[test]
+fn a_joint_between_coordinate_systems_mates_whole_frames() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [40, 30, 10], "z": [0, 0, 1], "x": [0, 1, 0], "name": "Seat"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Peg", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 8, "corner": [100, 100, 0]}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [100, 100, 0], "z": [0, 0, -1], "x": [1, 0, 0], "name": "Plug"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.create", json!({"type": "rigid", "a": "Seat", "b": "Plug"}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    let (oa, xa, _, za) = frame(&s, "Seat");
+    // `construction_frames` shows each where its component's first placement is: the Peg's.
+    let peg = s.doc.occurrences.iter().find(|o| s.doc.components.iter().any(|c| c.id == o.component && c.name == "Peg")).unwrap().id;
+    let pegw = s.occurrence_placement(&[peg]).unwrap().world;
+    let st = s.model.state();
+    let plug = st.construct.iter().find(|c| c.name == "Plug").unwrap().geom.placed(&pegw);
+    let solidcraft_doc::construct::ConstructGeom::Frame { origin, x, y, z } = plug else { panic!() };
+    assert!(near(origin, oa), "{origin:?} {oa:?}");
+    assert!(near(x, xa) && near(z, za) && near(x.cross(y), z), "{x:?} {xa:?} {y:?} {z:?} {za:?}");
+    // The peg, built hanging down from its corner (Z down), now stands on the seat turned over.
+    let peg_box = boxes(&s).into_iter().find(|b| b.0 == "Body2").map(|b| b.1).unwrap();
+    assert_eq!(peg_box[2], 10000 - 8000, "{peg_box:?}");
+}
+
+/// A coordinate system of a part placed twice is a datum of each placement: the same item seen
+/// through each path is where that placement puts it.
+#[test]
+fn a_coordinate_system_of_a_part_placed_twice_resolves_per_placement() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Leg", "grounded": false}));
+    let (comp, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 30}));
+    let id = run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [4, 4, 30]}, "name": "Top"}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let st = s.model.state();
+    for (path, x) in [(vec![first], 4.0), (vec![second], 54.0)] {
+        let d = solidcraft_doc::construct::DatumRef::frame(path, id, solidcraft_doc::construct::DatumItem::O);
+        let key = d.key();
+        assert_eq!(solidcraft_doc::construct::DatumRef::parse_key(&key), Some(d.clone()), "{key}");
+        let g = solidcraft_doc::construct::resolve_datum(&s.doc, Some(&st), &d).unwrap();
+        assert_eq!(g, solidcraft_doc::construct::ConstructGeom::Point(Vec3::new(x, 4.0, 30.0)), "{key}");
+    }
+    // Seen through a placement of another component, it is refused.
+    let other = run(&mut s, "component.create", json!({"name": "Other"}))["occurrence"].as_u64().unwrap();
+    let d = solidcraft_doc::construct::DatumRef::frame(vec![other], id, solidcraft_doc::construct::DatumItem::O);
+    assert!(solidcraft_doc::construct::resolve_datum(&s.doc, Some(&s.model.state()), &d).is_err());
+}
+
+/// Bad calls are refused, changing nothing.
+#[test]
+fn coordinate_system_refusals_change_nothing() {
+    let mut s = part();
+    let doc = s.doc.clone();
+    for p in [
+        json!({}),
+        json!({"origin": [1, 2]}),
+        json!({"origin": [1, "x", 3]}),
+        json!({"origin": [1e300, 0, 0]}),
+        json!({"origin": "middle"}),
+        json!({"origin": [0, 0, 0], "z": [0, 0, 0]}),
+        json!({"origin": [0, 0, 0], "z": [0, 0, 1], "x": [0, 0, 5]}),
+        json!({"origin": [0, 0, 0], "z_flip": "yes"}),
+        json!({"origin": {"vertex": [999, 999, 999]}, "z": {"edge": [999, 0, 0]}}),
+        json!({"origin": {"construct_point": "Nope"}}),
+    ] {
+        assert!(s.execute("construct.coordinate_system", &p).is_err(), "{p} was accepted");
+        assert_eq!(s.doc, doc, "{p}");
+    }
+}
+
+/// Exported in a coordinate system's frame, the bodies' coordinates are the frame's: a box whose
+/// corner the frame sits on, turned, comes out from that corner along the frame's axes. STL and
+/// STEP alike, the STEP of a design with components as an assembly.
+#[test]
+fn an_export_in_a_coordinate_system_is_in_its_frame() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cs-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str| dir.join(n).to_string_lossy().to_string();
+    // A 40 × 30 × 20 box from (10, 20, 0); the frame on its corner (10, 20, 0) turned a quarter
+    // about Z: its X is the world's Y. In the frame the box runs 0…30 along X, -40…0 along Y.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [10, 20, 0]}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [10, 20, 0], "x": [0, 1, 0], "name": "Here"}));
+    let want = [0.0, -40.0, 0.0, 30.0, 0.0, 20.0];
+    let bounds = |path: &str| {
+        let mut t = Session::default();
+        t.execute("file.insert_mesh", &json!({"path": path})).or_else(|_| t.execute("file.insert_step", &json!({"path": path}))).unwrap();
+        let st = t.world_state().unwrap();
+        let mut bb = solidcraft_geom::Aabb3::EMPTY;
+        for b in &st.bodies {
+            bb = bb.union(&b.body.outline_bounds());
+        }
+        [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]
+    };
+    let close = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+    run(&mut s, "file.export", json!({"path": file("here.stl"), "frame": "Here"}));
+    assert!(close(bounds(&file("here.stl")), want), "{:?}", bounds(&file("here.stl")));
+    run(&mut s, "file.export", json!({"path": file("here.step"), "frame": "Here"}));
+    assert!(close(bounds(&file("here.step")), want), "{:?}", bounds(&file("here.step")));
+    // Without it, the world.
+    run(&mut s, "file.export", json!({"path": file("world.stl")}));
+    assert!(close(bounds(&file("world.stl")), [10.0, 20.0, 0.0, 50.0, 50.0, 20.0]));
+
+    // With components, the STEP is an assembly: the part placed by its occurrence, all in the frame.
+    let mut a = Session::default();
+    run(&mut a, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut a, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut a, "component.activate", json!({"component": "root"}));
+    let occ = a.doc.occurrences[0].id;
+    run(&mut a, "occurrence.move", json!({"occurrence": occ, "translate": [10, 20, 0]}));
+    run(&mut a, "construct.coordinate_system", json!({"origin": [10, 20, 0], "x": [0, 1, 0], "name": "Here"}));
+    run(&mut a, "file.export", json!({"path": file("assembly.step"), "frame": "Here"}));
+    assert!(close(bounds(&file("assembly.step")), want), "{:?}", bounds(&file("assembly.step")));
+    // Refused: no such frame, a format or writer that can't write one, and a slicer.
+    for (cmd, p) in [
+        ("file.export", json!({"path": file("x.stl"), "frame": "Nowhere"})),
+        ("file.export", json!({"path": file("x.urdf"), "frame": "Here"})),
+        ("file.export", json!({"path": file("x.xml"), "format": "mjcf", "frame": "Here"})),
+        ("file.export", json!({"path": file("x.step"), "writer": "cadmpeg", "frame": "Here"})),
+        ("file.save_mesh", json!({"path": file("x.3mf"), "frame": "Here", "slicer": "bambu"})),
+    ] {
+        let why = a.execute(cmd, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(why.contains("frame") || why.contains("Nowhere"), "{p}: {why}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An imported mesh (the case that most needs a frame of its own): a coordinate system on its
+/// corner and edges, and a joint by it standing the part on the ground.
+#[test]
+fn a_coordinate_system_on_an_imported_meshs_corner() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cs-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cabinet.stl").to_string_lossy().to_string();
+    let mut maker = Session::default();
+    run(&mut maker, "solid.box", json!({"length": 30, "width": 20, "height": 45, "corner": [40, 60, 100]}));
+    run(&mut maker, "file.export", json!({"path": stl}));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let occ = r["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": r["component"]}));
+    // The bottom corner (40, 60, 100), Z up its vertical edge, X along its long bottom edge.
+    run(
+        &mut s,
+        "construct.coordinate_system",
+        json!({"origin": {"vertex": [40, 60, 100]}, "z": {"edge": [40, 60, 120]}, "x": {"edge": [55, 60, 100]}, "name": "Foot"}),
+    );
+    let (o, x, _, z) = frame(&s, "Foot");
+    assert!(near(o, Vec3::new(40.0, 60.0, 100.0)), "{o:?}");
+    // An edge is taken the way its largest component is positive: up, and along +X.
+    assert!(near(z, Vec3::Z) && near(x, Vec3::X), "{x:?} {z:?}");
+    // Joined by it to the design's XY (the frames made one), it stands on the ground from its
+    // corner at the origin.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": {"plane": "XY"}, "b": "Foot"}));
+    assert_eq!(boxes(&s)[0].1, [0, 0, 0, 30000, 20000, 45000]);
+}
+
+/// A coordinate system on an imported mesh's corner is on that corner whatever else the design
+/// holds: a B-rep body elsewhere has the nearest B-rep vertex, however far away it is. It goes with
+/// the mesh when that is moved, and so does one built on it.
+#[test]
+fn a_coordinate_system_on_a_mesh_beside_a_solid_is_the_meshs_and_moves_with_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cs-mesh-move-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cabinet.stl").to_string_lossy().to_string();
+    let mut maker = Session::default();
+    run(&mut maker, "solid.box", json!({"length": 30, "width": 20, "height": 45, "corner": [40, 60, 100]}));
+    run(&mut maker, "file.export", json!({"path": stl}));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "component.activate", json!({"component": r["component"]}));
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Solid"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [40, 60, 100]}, "name": "Foot"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"construct_point": "Foot/O"}, "name": "Twin"}));
+    // A pick on the solid's own corner is still the solid's.
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [10, 10, 10]}, "name": "Cube"}));
+    for (name, at) in [("Foot", Vec3::new(40.0, 60.0, 100.0)), ("Twin", Vec3::new(40.0, 60.0, 100.0)), ("Cube", Vec3::new(10.0, 10.0, 10.0))] {
+        assert!(near(frame(&s, name).0, at), "{name}: {:?}", frame(&s, name).0);
+    }
+    run(&mut s, "solid.move", json!({"bodies": [mesh], "translate": [5, 0, 0]}));
+    for (name, at) in [("Foot", Vec3::new(45.0, 60.0, 100.0)), ("Twin", Vec3::new(45.0, 60.0, 100.0)), ("Cube", Vec3::new(10.0, 10.0, 10.0))] {
+        assert!(near(frame(&s, name).0, at), "{name} after the move: {:?}", frame(&s, name).0);
+    }
+}
+
+/// A coordinate system built on another goes with the body that one is on, and Move takes
+/// coordinate systems in its `carry` and `leave` lists as it takes the other constructions.
+#[test]
+fn a_move_carries_coordinate_systems_as_other_constructions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [40, 30, 20]}, "name": "A"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"construct_point": "A/O"}, "name": "B"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [40, 30, 20]}, "z": [0, 0, 1], "name": "Typed"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [0, 0, 0]}, "name": "Stays"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [1, 2, 3], "name": "Fixed"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [1, 2, 3], "name": "Taken"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Box"], "translate": [100, 0, 0], "carry": ["Taken"], "leave": ["Stays"]}));
+    for (name, at) in [
+        ("A", [140.0, 30.0, 20.0]),
+        ("B", [140.0, 30.0, 20.0]),
+        ("Typed", [140.0, 30.0, 20.0]),
+        ("Stays", [0.0, 0.0, 0.0]),
+        ("Fixed", [1.0, 2.0, 3.0]),
+        ("Taken", [101.0, 2.0, 3.0]),
+    ] {
+        assert!(near(frame(&s, name).0, Vec3::from(at)), "{name}: {:?}", frame(&s, name).0);
+    }
+}
+
+/// Two components may each have a `CS1`: a name is the active component's own first, as any
+/// other feature's is, and a joint side's is its placement's. With neither, it is ambiguous.
+#[test]
+fn a_coordinate_systems_name_is_its_components_own_first() {
+    let mut s = Session::default();
+    let mut occurrences = Vec::new();
+    for (name, x) in [("First", 10), ("Second", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut s, "component.create", json!({"name": name, "grounded": false}))["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+        run(&mut s, "construct.coordinate_system", json!({"origin": [x, 0, 0], "z": [1, 0, 0], "name": "CS1"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "CS1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [2, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 1, "body_name": "Tab"}));
+    let tab = boxes(&s).into_iter().find(|b| b.0 == "Tab").unwrap().1;
+    assert_eq!((tab[0], tab[3]), (20000, 21000), "on the active component's own: {tab:?}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let why = s.execute("sketch.create", &json!({"plane": "CS1"})).unwrap_err().to_string();
+    assert!(why.contains("several") && why.contains("CS1"), "{why}");
+    let side = |occurrence| json!({"plane": "CS1", "occurrence": occurrence});
+    let r = run(&mut s, "joint.create", json!({"type": "rigid", "a": side(occurrences[0]), "b": side(occurrences[1])}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+}
+
+/// Directions and origins are taken as `{x, y, z}` as well as `[x, y, z]`, as the schema says.
+#[test]
+fn a_coordinate_system_takes_points_and_directions_as_objects() {
+    let mut s = part();
+    let at = json!({"x": 1, "y": 2, "z": 3});
+    run(&mut s, "construct.coordinate_system", json!({"origin": at, "z": {"x": 1, "y": 0, "z": 0}, "x": {"x": 0, "y": 1, "z": 0}, "name": "O"}));
+    let (o, x, _, z) = frame(&s, "O");
+    assert!(near(o, Vec3::new(1.0, 2.0, 3.0)) && near(z, Vec3::X) && near(x, Vec3::Y), "{o:?} {x:?} {z:?}");
+    let doc = s.doc.clone();
+    for p in [json!({"origin": {"x": 1, "y": 2, "z": "a"}}), json!({"origin": [0, 0, 0], "z": {"x": 0, "y": 0, "z": 0}})] {
+        assert!(s.execute("construct.coordinate_system", &p).is_err(), "{p}");
+        assert_eq!(s.doc, doc);
+    }
+}
+
+/// A part moved and not captured stands where it is shown: its own coordinate system is found
+/// there too, so its body comes out of a flat export at the frame's zero. A STEP assembly writes
+/// the part where the design has it, and takes the frame from there.
+#[test]
+fn an_export_frame_goes_with_a_move_not_captured() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cs-uncaptured-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    let occ = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [0, 0, 0]}, "name": "Here"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [50, 0, 0], "capture": false}));
+    for (name, p) in [("flat.stl", json!({"bodies": ["Box"]})), ("flat.step", json!({"bodies": ["Box"]})), ("assembly.step", json!({}))] {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let mut p = p;
+        p["path"] = json!(path);
+        p["frame"] = json!("Here");
+        run(&mut s, "file.export", p);
+        let mut t = Session::default();
+        t.execute("file.insert_mesh", &json!({"path": path})).or_else(|_| t.execute("file.insert_step", &json!({"path": path}))).unwrap();
+        let min = t.world_state().unwrap().bodies.iter().fold(solidcraft_geom::Aabb3::EMPTY, |bb, b| bb.union(&b.body.outline_bounds())).min;
+        assert!(near(min, Vec3::ZERO), "{name}: {min:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A joint side on a whole coordinate system is that frame however it is edited: moved within its
+/// own XY plane and turned about its own Z, the joint goes with it.
+#[test]
+fn a_joint_on_a_coordinate_system_follows_its_origin_and_turn() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "40 mm"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 30, "height": 10}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [40, 0, 10]}, "name": "Seat"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Peg", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 8, "body_name": "Peg"}));
+    run(&mut s, "construct.coordinate_system", json!({"origin": [0, 0, 0], "name": "Plug"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": "Seat", "b": "Plug"}));
+    let peg = |s: &Session| boxes(s).into_iter().find(|b| b.0 == "Peg").unwrap().1;
+    assert_eq!(peg(&s), [40000, 0, 10000, 44000, 2000, 18000]);
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
+    assert_eq!(peg(&s), [70000, 0, 10000, 74000, 2000, 18000], "it goes with the frame's origin");
+    // Solved again, it stays.
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "71 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
+    assert_eq!(peg(&s), [70000, 0, 10000, 74000, 2000, 18000]);
+}
+
+/// A placed part split by a coordinate system's plane, by name or by key, stays split there when
+/// the coordinate system moves: the plane is saved as that datum, not as where it was.
+#[test]
+fn a_split_by_a_coordinate_systems_plane_follows_it() {
+    for by_key in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "L", "expression": "40 mm"}));
+        let occ = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": "L", "width": 10, "height": 10, "body_name": "Gauge"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 50, 0], "body_name": "Bar"}));
+        let id = run(&mut s, "construct.coordinate_system", json!({"origin": {"vertex": [40, 0, 0]}, "name": "Cut"}))["feature"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [0, 0, 300]}));
+        let plane = if by_key { format!("o:{occ}/cs:{id}/YZ") } else { "Cut/YZ".to_string() };
+        run(&mut s, "solid.split_body", json!({"body": "Bar", "plane": plane}));
+        // The cuts of the bar (the bodies at y 50…60), where they meet.
+        let cut = |s: &Session| {
+            let mut ends: Vec<i64> = boxes(s).into_iter().filter(|b| b.1[1] == 50000).flat_map(|b| [b.1[0], b.1[3]]).collect();
+            ends.sort_unstable();
+            ends
+        };
+        assert_eq!(cut(&s), [0, 40000, 40000, 100000], "{plane}");
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
+        assert_eq!(cut(&s), [0, 70000, 70000, 100000], "{plane} after the coordinate system moved");
+    }
+}
+
+/// A revolve and a circular pattern turn about a coordinate system's axis, by name or by key.
+#[test]
+fn a_coordinate_systems_axis_turns_a_revolve_and_a_pattern() {
+    for by_key in [false, true] {
+        let mut s = Session::default();
+        let id =
+            run(&mut s, "construct.coordinate_system", json!({"origin": [10, 0, 0], "z": [0, 1, 0], "name": "Spin"}))["feature"].as_u64().unwrap();
+        let axis = if by_key { format!("cs:{id}/Z") } else { "Spin/Z".to_string() };
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [12, 0], "p1": [14, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": axis, "angle": 360, "body_name": "Ring"}));
+        // A ring of radius 4 about the line x = 10, z = 0 along Y.
+        assert_eq!(boxes(&s)[0].1, [6000, 0, -4000, 14000, 5000, 4000], "{axis}");
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [20, 0, 0], "body_name": "Tooth"}));
+        run(&mut s, "solid.pattern.circular", json!({"bodies": ["Tooth"], "axis": axis, "count": 2}));
+        assert!(boxes(&s).iter().any(|b| b.1 == [-1000, 0, -1000, 0, 1000, 0]), "half a turn about {axis}: {:?}", boxes(&s));
+    }
+}
+
+/// A coordinate system moved into a component turned another way stays as it is in the world,
+/// the axes it took from its own component included.
+#[test]
+fn a_coordinate_system_keeps_its_axes_in_a_turned_component() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": 90}));
+    for (name, flip) in [("Plain", false), ("Turned", true)] {
+        run(&mut s, "construct.coordinate_system", json!({"origin": [5, 6, 7], "x_flip": flip, "name": name}));
+        let before = frame(&s, name);
+        run(&mut s, "component.move_features", json!({"features": [name], "component": part["component"]}));
+        let after = frame(&s, name);
+        assert!(near(before.0, after.0) && near(before.1, after.1) && near(before.2, after.2) && near(before.3, after.3), "{before:?} {after:?}");
+    }
+}
+
+/// A hidden coordinate system stays hidden when it is renamed, and when that is undone.
+#[test]
+fn a_hidden_coordinate_system_stays_hidden_when_renamed() {
+    let mut s = part();
+    run(&mut s, "construct.coordinate_system", json!({"origin": [0, 0, 0], "name": "CS1"}));
+    assert!(!s.construction_visible("CS1"));
+    run(&mut s, "timeline.rename", json!({"feature": "CS1", "name": "Datum"}));
+    assert!(!s.construction_visible("Datum"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.construction_visible("CS1"));
+}
+
 /// #6959: a turn about a given `origin` carries the constructions built on the body about that
 /// origin too, not about the world origin, so they stay on the body.
 #[test]

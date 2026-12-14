@@ -980,6 +980,16 @@ impl Mapper<'_> {
                     }
                     (self.f.active, p)
                 }
+                // A coordinate system's plane, by key or as `CS1/XZ`, passes through as the name alone
+                // does: the command saves its datum, which follows the coordinate system (and
+                // refuses a name several share).
+                None if !matches!(
+                    crate::cmd::construct::frame_datum_param(self.s, &name, solidcraft_doc::construct::DatumItem::XY, ""),
+                    Ok(None)
+                ) =>
+                {
+                    return None;
+                }
                 None => {
                     // A component origin plane key (`o:N/origin/XY`) names a plane of that
                     // occurrence's component, placed by its occurrence: read from the root it is
@@ -987,7 +997,7 @@ impl Mapper<'_> {
                     // (for the part's own body that is the part's plane, at its local position).
                     let doc = self.s.placed_document();
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
-                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, &d).ok()) {
+                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, Some(&self.s.model.state()), &d).ok()) {
                         Some(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
                         _ => {
                             refuse(format!(

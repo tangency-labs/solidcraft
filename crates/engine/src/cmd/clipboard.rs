@@ -227,6 +227,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut made = Vec::new();
     for f in feats {
         let mut kind = f.kind.clone();
+        let x_axis = super::construct::frame_x_axis(s, f.id);
         kind.remap_refs(&sketches, &names);
         let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
@@ -381,6 +382,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
             }
+            super::construct::explicit_frame(&mut kind, x_axis);
             kind.transform_geometry(&m);
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made

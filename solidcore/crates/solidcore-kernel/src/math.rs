@@ -623,6 +623,35 @@ impl Transform {
         Some([Vec3::from_array(x), Vec3::from_array(y)])
     }
 
+    /// Not upstream: the unit axes X, Y and Z of a coordinate system: Z along `z`, X along the part
+    /// of `x` square to Z, and `Y = Z × X`, through [`Transform::frame_axes`]. Without `x`, X follows
+    /// the model's X, or its Y when Z runs along X. `None` when a coordinate is not finite, a
+    /// direction has no length, or `x` runs along Z: the sine of the angle between them is at most
+    /// [`AXIS_LEAN`].
+    #[must_use]
+    pub fn coordinate_axes(z: Vec3, x: Option<Vec3>) -> Option<[Vec3; 3]> {
+        if !finite3(z) {
+            return None;
+        }
+        let (_, z) = z.length_and_unit()?;
+        let squared = |v: Vec3| {
+            if !finite3(v) {
+                return None;
+            }
+            let (_, v) = v.length_and_unit()?;
+            if v.cross(z).length() <= AXIS_LEAN {
+                return None;
+            }
+            // About -Z, `y` is `v` square to Z and `x = y × -Z`, which is Z × `y`.
+            let [y, x] = Self::frame_axes(-z, v)?;
+            Some([x, y, z])
+        };
+        match x {
+            Some(x) => squared(x),
+            None => squared(Vec3::new(1.0, 0.0, 0.0)).or_else(|| squared(Vec3::new(0.0, 1.0, 0.0))),
+        }
+    }
+
     /// Carry a plane's axes by a rigid motion, preserving its UV scales and orthogonality.
     /// Source axes square to the same dot-product rounding as the plane constructor are
     /// reconstructed as an orthogonal pair after the move. Genuinely skew axes keep their
@@ -746,6 +775,10 @@ const OP_MAPS: &str = "math::Transform";
 /// the difference and the length (an ulp each). So a remainder no longer than 16 ulps is
 /// rounding, not `v`, and gives no direction (brett19 on #22066).
 pub const FRAME_LEAN: f64 = cad_geom::affine::FRAME_LEAN;
+
+/// The sine of the angle from Z at or below which [`Transform::coordinate_axes`] takes a direction
+/// as running along Z. A picked direction within it would turn the axes by its own error.
+pub const AXIS_LEAN: f64 = 1e-9;
 
 /// Whether every coordinate of `v` is finite.
 fn finite3(v: Vec3) -> bool {
@@ -1807,6 +1840,27 @@ pub fn shorter_piece_middle_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coordinate system's axes are a right-handed unit frame whatever way Z points, X square to
+    /// Z. On either side of [`AXIS_LEAN`] an X is refused or taken, and Z along the model's X
+    /// takes its Y.
+    #[test]
+    fn coordinate_axes_are_right_handed_and_refuse_an_x_along_z() {
+        let (ex, ey) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let ez = Vec3::new(0.0, 0.0, 1.0);
+        for z in [ez, -ez, ex, -ex, Vec3::new(1.0, -2.0, 3.0)] {
+            let [x, y, unit_z] = Transform::coordinate_axes(z, None).unwrap();
+            assert!((x.cross(y) - unit_z).length() < 1e-15, "{z:?}");
+            for (a, b) in [(x, y), (y, unit_z), (unit_z, x)] {
+                assert!(a.dot(b).abs() < 1e-15, "{z:?}: {a:?} {b:?}");
+            }
+        }
+        let [x, ..] = Transform::coordinate_axes(ex, None).unwrap();
+        assert!((x - ey).length() < 1e-15);
+        let lean = |sine: f64| Transform::coordinate_axes(ez, Some(Vec3::new(sine, 0.0, 1.0)));
+        assert!(lean(AXIS_LEAN / 2.0).is_none() && lean(AXIS_LEAN * 2.0).is_some());
+        assert!(Transform::coordinate_axes(Vec3::new(f64::NAN, 0.0, 1.0), None).is_none());
+    }
 
     #[test]
     fn translation_between_brings_the_first_point_to_the_second() {

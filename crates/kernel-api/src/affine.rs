@@ -111,6 +111,13 @@ pub trait Affine: Backend {
     /// The orthonormal axes along `x` and in the plane of `x` and `y`, on `y`'s side (a direction
     /// the kernel chooses when `y` runs along `x` or has no length).
     fn orthonormal_axes(&self, x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused>;
+    /// A coordinate system's unit axes X, Y and Z: X along the part of `x` square to `z` (without
+    /// one, the model's X, or its Y when Z runs along X), and Y = Z × X. Refused for numbers not
+    /// finite, a direction of no length, or an `x` along `z`.
+    fn coordinate_axes(&self, z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], AffineRefused>;
+    /// How far `at` is from the nearest piece of the polyline `line`, and that piece's unit
+    /// direction; none when no piece has a length.
+    fn nearest_piece(&self, line: &[[f64; 3]], at: [f64; 3]) -> Option<(f64, [f64; 3])>;
     /// A plane's axes with the coordinates smaller than `noise` dropped, each unit again. `None`
     /// when nothing sound is left; the caller keeps its own axes.
     fn axis_squared_axes(&self, x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]>;

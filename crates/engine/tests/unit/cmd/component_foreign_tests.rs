@@ -26,6 +26,30 @@ fn copied(s: &Session, path: Vec<u64>) -> Option<Arc<ForeignCopy>> {
     ForeignCopy::of(s, Vec::new(), vec![path]).ok().map(Arc::new)
 }
 
+/// A component that uses a coordinate system of the design it is copied from is not pasted into
+/// another (#14644), whose feature of that id is something else; in its own design it keeps it.
+#[test]
+fn a_component_on_a_coordinate_system_outside_it_is_not_pasted_elsewhere() {
+    let frame = |s: &mut Session, x: f64| run(s, "construct.coordinate_system", json!({"origin": [x, 0, 0], "name": "Datum"}))["feature"].clone();
+    let mut source = design("Bracket");
+    let id = frame(&mut source, 5.0);
+    let (part, at) = created(&mut source, "Part");
+    run(&mut source, "sketch.create", json!({"plane": "Datum"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [2, 2]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "solid.extrude", json!({"distance": 3}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "component.paste_new", json!({"component": part}));
+
+    let mut s = design("Frame");
+    assert_eq!(frame(&mut s, 900.0), id, "an unrelated coordinate system of that id");
+    s.foreign_copy = copied(&source, vec![at]);
+    let doc = s.doc.clone();
+    let why = s.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(why.contains("coordinate system outside"), "{why}");
+    assert_eq!(s.doc, doc);
+}
+
 /// A component copied in another design pastes as an independent copy of it and what it holds:
 /// its history, its appearances, a part placed twice in it still one component placed twice,
 /// where it is in the world, named "(2)" where the name is taken, as one step to undo.
