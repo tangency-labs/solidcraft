@@ -168,9 +168,10 @@ const AWS_FILLET_GAP_MAX: f64 = 5.0;
 const ISO_5817_CONVEXITY: &str = "ISO 5817:2023 Table 1 row 1.10 (503)";
 const ISO_10042_CONVEXITY: &str = "ISO 10042:2018 Table 1 row 1.12 (503)";
 const AWS_CONVEXITY: &str = "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3)";
-const CONCAVITY: &str = "ISO 5817:2023 Table 1 row 1.20 (5213) and AWS D1.1:2025 Table 8.1 (6): a throat short along the \
-     whole weld is a long imperfection, not permitted";
-const CONCAVITY_10042: &str = "ISO 10042:2018 Table 1 row 1.13 (5213): a throat short along the whole weld is a long imperfection, not permitted";
+// the standards only: the notice's own words say why (a throat short along the whole weld is a
+// long imperfection), so they can be translated
+const CONCAVITY: &str = "ISO 5817:2023 Table 1 row 1.20 (5213) and AWS D1.1:2025 Table 8.1 (6)";
+const CONCAVITY_10042: &str = "ISO 10042:2018 Table 1 row 1.13 (5213)";
 const ISO_13920: &str = "ISO 13920:1996 4.2 Table 2, class B";
 const ISO_13919: &str = "ISO 13919-1:2019 Table 1 row 3.2 (508)";
 

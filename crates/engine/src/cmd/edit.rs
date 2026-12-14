@@ -13,13 +13,13 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
-    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
-    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
-    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
-    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
+    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
+    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
+    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
+    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
+    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
+    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -252,7 +252,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
-        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values), \
+        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
+         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
@@ -731,7 +733,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // A folder goes with its features and nested folders, its features in timeline order.
     let (folders, contents) = group_tree(&s.doc, &groups);
     let joints = group_joint_ids(&s.doc, &groups);
-    if let Some(why) = joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint)) {
+    if let Some(why) =
+        joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint, super::component_link::LinkedJointAsk::Delete))
+    {
         return Err(bad(cmd, why));
     }
     ids.extend(s.doc.features.iter().filter(|f| contents.contains(&f.id)).map(|f| f.id));
@@ -1901,7 +1905,14 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
+    let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
+        // The names the feature follows its picks by leave the definition for `pick_names`, as
+        // serialised: what the design file stores and the exported script writes. An empty list
+        // is not serialised, so it gives no key.
+        pick_names.edge_names = o.remove("edge_names");
+        pick_names.edge_refs = o.remove("edge_refs");
+        pick_names.face_names = o.remove("face_names");
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
@@ -1910,7 +1921,12 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
+        // The design file leaves out `tangent_chain` at its default; the read gives it always.
+        if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
+            o.insert("tangent_chain".into(), json!(*tangent_chain));
+        }
     }
+    let has_pick_names = pick_names.edge_names.is_some() || pick_names.edge_refs.is_some() || pick_names.face_names.is_some();
     let inputs: Vec<FeatureInput> = f
         .kind
         .inputs()
@@ -1934,6 +1950,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
         error: r.and_then(|r| r.error.clone()),
@@ -3980,6 +3997,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
+/// Whether `old` is a revolve whose To reference no longer finds what it names, such as a
+/// construction plane deleted after the revolve was made.
+fn revolve_reference_gone(s: &Session, old: &Feature) -> bool {
+    let FeatureKind::Revolve { to_ref: Some(r), .. } = &old.kind else { return false };
+    let (vals, _) = s.doc.param_values();
+    solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), old.component, r).is_err()
+}
+
 /// An extrude's To, From and second side's To references, and a revolve's or a hole's To
 /// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
 /// the point stored with it and send that point back unchanged: the same point keeps the
@@ -4368,6 +4393,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
         parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
+    let mut swapped_revolve_to = false;
     // The Revolve dialog reopens a To reference as the point stored with it and sends that point
     // back (#8527; the frames step has already put a component's point back as stored). The
     // trial turns to the reference itself, as the revolve will. As a plain point the stored point
@@ -4376,10 +4402,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
         && cid == "solid.revolve"
         && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
-        && let Ok(reference) = serde_json::to_value(&r.0)
+        && !revolve_reference_gone(s, &old)
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.insert("to".into(), reference);
+        // A redefine in a component runs with its frame already applied to the picks (`frames`), so
+        // the stored reference, which is in that frame, goes in as it is. The trial only checks
+        // that the revolve builds; the stored reference itself is put back after it, so it keeps
+        // exactly what it was (a plane of a moved component is never mapped again).
+        if let Ok(reference) = serde_json::to_value(&r.0) {
+            parameters.insert("to".into(), reference);
+            swapped_revolve_to = true;
+        }
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
@@ -4877,6 +4910,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // The trial turned to the reference to see that the revolve builds. The feature keeps the
+    // reference as it is stored, and its point.
+    if swapped_revolve_to
+        && let (FeatureKind::Revolve { to: was, to_ref: was_ref, .. }, FeatureKind::Revolve { to, to_ref, .. }) = (&old.kind, &mut new.kind)
+    {
+        *to = *was;
+        *to_ref = was_ref.clone();
+    }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {
@@ -5004,7 +5045,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
-        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
+        // A revolve's reference that is gone (its construction plane was deleted) is not brought
+        // back: the stored point it was shown as stays what the revolve turns to.
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some() || revolve_reference_gone(s, &old), false, false],
         FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
         _ => [false; 3],
     };
