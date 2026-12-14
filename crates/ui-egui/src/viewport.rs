@@ -10617,6 +10617,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Keep a picked profile visible through a body, including when Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
+    let mut selected_curve_segments = Vec::new();
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -10794,27 +10795,25 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 if let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
                     && let Some(ci) = ss.sketch.curve_index(id)
                 {
-                    // Draw the whole rim first so segment joins cannot cover the selection line.
-                    let mut highlight = |segments: &[(Vec3, Vec3)]| {
-                        for (colour, width) in selected_edge.strokes(3.5) {
-                            for (a, b) in segments {
-                                feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
-                            }
-                        }
-                    };
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                         let pts = [ss.plane.to_world(a), ss.plane.to_world(b)];
                         let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &pts);
-                        highlight(&sketch_segments(&pts, mode, grid_step(app.cam.half_height()).0, phase));
+                        selected_curve_segments.extend(sketch_segments(&pts, mode, grid_step(app.cam.half_height()).0, phase));
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                             let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
-                            highlight(&sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase));
+                            selected_curve_segments.extend(sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase));
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+    // Draw every rim before any core so adjacent selected curves meet without a gap.
+    for (colour, width) in selected_edge.strokes(3.5) {
+        for (a, b) in &selected_curve_segments {
+            feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
         }
     }
     let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
@@ -19260,7 +19259,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_active_sketch_curve_has_a_rim_under_its_core() {
+    fn selected_active_sketch_curves_draw_all_rims_before_cores() {
         let mut h = crate::scenario::Harness::new();
         h.app.set_origin_shown(false);
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -19268,8 +19267,8 @@ mod tests {
         h.frames(2);
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let id = sketch.sketch.curves[0].id.clone();
-        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id, sketch: None }];
+        h.app.session.selection =
+            sketch.sketch.curves[..2].iter().map(|curve| solidcraft_engine::Sel::SketchCurve { id: curve.id.clone(), sketch: None }).collect();
         let scene = build_highlight(&h.app).merged();
         let t = Tokens::get();
         let rim = c4(t.sel_edge_rim);
@@ -19285,7 +19284,7 @@ mod tests {
             })
             .filter(|&colour| colour == rim || colour == core)
             .collect();
-        assert_eq!(strokes, [rim, core]);
+        assert_eq!(strokes, [rim, rim, core, core]);
     }
 
     /// A sketch picked in the timeline or the Browser lights all its curves in the selection
