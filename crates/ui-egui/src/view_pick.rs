@@ -598,6 +598,9 @@ fn near_edges(
         let moved = !is_identity(&place);
         let at = |p: Vec3| if moved { apply_point(&place, p) } else { p };
         let near = crate::pick_index::segments_near(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld, reach);
+        // The body's running-on table, asked for once per pick: a table the body does not keep
+        // (a held body's face sense unknown) is not worked out again for each end (#30729 review).
+        let running_on = std::cell::OnceCell::new();
         let mut last_edge = None;
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
@@ -616,7 +619,7 @@ fn near_edges(
                         if dd <= edge_px + 1.0
                             && visible(v, body_slack)
                             && best_v.as_ref().is_none_or(|x| dd < x.dist_px)
-                            && !b.running_on().at(ei, end)
+                            && !running_on.get_or_init(|| b.running_on()).at(ei, end)
                         {
                             best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
                         }
