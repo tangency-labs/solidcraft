@@ -6779,7 +6779,7 @@ impl Iterator for BodyIndices {
 /// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
 fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let tool = options.tool.or(app.tool.as_ref());
-    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, crate::tools::circles_whole(app, tool, hits)))
 }
 
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
@@ -18962,6 +18962,66 @@ mod tests {
         assert!(drawn(&h), "the other sketch's curve is lit under the pointer");
         h.app.viewport.hover = Some(Hit::SketchCurve { sketch: open, id: own, straight: true, point: Vec3::ZERO, ink_frame: None });
         assert!(!drawn(&h), "the open sketch's design curve is not");
+        crate::dim_view::cancel();
+    }
+
+    /// While a dimension's value is typed, the picked line's highlight is drawn on the line as
+    /// that value leaves it, not where the line was (#31937).
+    #[test]
+    fn a_typed_value_moves_the_picked_lines_highlight_with_it() {
+        fn points(shape: &Shape, out: &mut Vec<Pos2>) {
+            match shape {
+                Shape::LineSegment { points, stroke } if (stroke.width - 3.5).abs() < 1e-3 => out.extend(points),
+                Shape::Path(path) if (path.stroke.width - 3.5).abs() < 1e-3 => out.extend(&path.points),
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| points(s, out)),
+                _ => {}
+            }
+        }
+        crate::dim_view::cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[0,0],[40,0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 120.0;
+        h.app.cam.target = Vec3::new(20.0, 0.0, 0.0);
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"world":[20,0,0]}})).unwrap();
+        h.step(&json!({"text":"60"})).unwrap();
+        h.settle();
+        let typed = crate::dim_view::preview_world(&h.app).expect("the value is typed");
+        let ends = |st: &solidcraft_engine::doc::ModelState| {
+            let ss = st.sketch(sid).unwrap();
+            let ci = ss.sketch.curve_index(&line).unwrap();
+            match ss.sketch.curves[ci].kind {
+                solidcraft_engine::sketch::CurveKind::Line { a, b } => (ss.sketch.point(a).unwrap(), ss.sketch.point(b).unwrap()),
+                _ => panic!("a line"),
+            }
+        };
+        let (a, b) = ends(&typed);
+        assert!((a.distance(b) - 60.0).abs() < 1e-6, "the preview has the line at 60 mm");
+        let (da, db) = ends(&crate::open_meshing::session_world(&h.app.session));
+        assert!((da.distance(db) - 40.0).abs() < 1e-6, "the design still has it at 40 mm");
+        let proj = display_proj(&h.app);
+        let tool = h.app.tool.clone().expect("the Dimension tool is open");
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::tools::preview(&h.app, &tool, &ui.ctx().layer_painter(egui::LayerId::background()), &proj);
+        });
+        output.textures_delta.clear();
+        let mut lit = Vec::new();
+        output.shapes.iter().for_each(|s| points(&s.shape, &mut lit));
+        assert!(!lit.is_empty(), "the picked line is lit");
+        let on = |p: Pos2, (a, b): (Vec2, Vec2)| {
+            let (a, b) = (proj.to_screen(Vec3::new(a.x, a.y, 0.0)).unwrap(), proj.to_screen(Vec3::new(b.x, b.y, 0.0)).unwrap());
+            let t = ((p - a).dot(b - a) / (b - a).length_sq()).clamp(0.0, 1.0);
+            p.distance(a + (b - a) * t) < 1.0
+        };
+        let far: Vec<Pos2> = lit.iter().copied().filter(|p| !on(*p, (a, b))).collect();
+        assert!(far.is_empty(), "the highlight is on the line at the typed value: {far:?} off it");
+        let reach = |e: Vec2| lit.iter().any(|p| proj.to_screen(Vec3::new(e.x, e.y, 0.0)).is_some_and(|q| p.distance(q) < 1.0));
+        assert!(reach(a) && reach(b), "the highlight runs end to end of the line at the typed value");
         crate::dim_view::cancel();
     }
 
