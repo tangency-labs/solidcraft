@@ -18,6 +18,9 @@ impl Folder {
     pub(crate) fn new(name: &str) -> Folder {
         let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The folder's real path: macOS's temporary folder is a link (`/var` for `/private/var`), and
+        // the app names a file by its real path, so a test compares against that one.
+        let dir = dir.canonicalize().unwrap_or(dir);
         Folder(dir)
     }
     pub(crate) fn path(&self, file: &str) -> String {

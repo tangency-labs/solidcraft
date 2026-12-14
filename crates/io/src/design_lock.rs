@@ -98,10 +98,10 @@ pub fn changed_since(path: &str, known: &FileStamp) -> bool {
     now.with_file_digest(&mut file).sha256 != Some(expected) || stamp(path) != Some(now)
 }
 
-/// The lock file of the design at `path`: `.~<file name>.lock` in the same folder.
+/// The lock file of the design at `path`: `.~<file name>.lock` in the same folder, with the name
+/// cut short where that would be too long a name.
 pub fn lock_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "design".into());
-    path.with_file_name(format!(".~{name}.lock"))
+    crate::safe_write::name_beside(path, ".~", ".lock")
 }
 
 /// Seconds since the Unix epoch (0 in the browser, which keeps no lock files).
