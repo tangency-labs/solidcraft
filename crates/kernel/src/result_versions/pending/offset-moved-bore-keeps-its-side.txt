@@ -1,0 +1,1 @@
+offset: Move Face turns a moved cylinder by whether its normals point away from its axis, so a bore moved sideways by more than its radius keeps its seam and builds where it was refused (#32076)
