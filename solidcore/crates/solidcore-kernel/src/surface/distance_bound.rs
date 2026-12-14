@@ -397,6 +397,26 @@ pub fn surface_solve_distance_lower_bound(
 /// `None` when the axes are not proved independent or the bound is not finite.
 #[must_use]
 pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point3) -> Option<f64> {
+    plane_projection_lower_bound(plane, p, f64::abs)
+}
+
+/// A certified lower bound on positive depth along the plane's normal, or against it
+/// when `reverse` is set. Zero when no positive depth on that side is proved.
+#[must_use]
+pub fn plane_side_distance_lower_bound(
+    plane: &crate::surface::plane::Plane,
+    p: Point3,
+    reverse: bool,
+) -> Option<f64> {
+    plane_projection_lower_bound(plane, p, |dot| if reverse { -dot } else { dot })
+}
+
+/// Use the same error bound for the signed projection and its absolute value.
+fn plane_projection_lower_bound(
+    plane: &crate::surface::plane::Plane,
+    p: Point3,
+    projection: impl FnOnce(f64) -> f64,
+) -> Option<f64> {
     let at = plane.position();
     let (o, x, y) = (at.origin(), at.x_axis(), at.y_axis());
     let (xs, ys) = (x.max_dimension(), y.max_dimension());
@@ -411,7 +431,7 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
         return None;
     }
     let n_hi = round_up(n.length() * (1.0 + gamma(4)) + n_err);
-    let dot = offset.dot(n).abs();
+    let dot = projection(offset.dot(n));
     let err = gamma(10) * 6.0 * size * xs * ys;
     let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
     lo.is_finite().then_some(lo.max(0.0))
