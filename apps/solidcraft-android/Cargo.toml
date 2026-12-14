@@ -1,0 +1,55 @@
+[package]
+name = "solidcraft-android"
+description = "SolidCraft native Android tablet app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Android's exported entry point and the JNI handle conversion are the only
+# native boundaries. Each explicitly allows unsafe; the rest of the app denies it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"
+
+[features]
+default = ["cadir", "mesh-convert", "solidcore"]
+cadir = ["solidcraft-engine/cadir"]
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
+
+[dependencies]
+eframe = { workspace = true, features = ["default_fonts", "links", "wgpu_no_default_features"] }
+egui = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+solidcraft-control = { workspace = true }
+solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
+solidcraft-look = { workspace = true }
+solidcraft-ui-egui = { workspace = true }
+solidcraft-ui-text = { workspace = true }
+solidcraft-viewport-gpu = { workspace = true }
+wgpu = { workspace = true }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+eframe = { workspace = true, features = ["android-native-activity"] }
+jni = "0.22.4"
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
+
+[dev-dependencies]
+# Standalone boundary tests construct Sessions before opening any SolveApp.
+# As in the desktop host, install every command family at test-binary load.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
