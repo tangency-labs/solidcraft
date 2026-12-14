@@ -208,6 +208,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        // An extend reads its edges, its target plane and its target face point in the sheet's
+        // frame: a placed component's Edit Feature sends them where they are shown.
+        "surface.extend" => &[("edges", Picks), ("up_to", Plane)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -984,6 +987,10 @@ impl Mapper<'_> {
 
     /// A limit point or plane (see [`K::Plane`]).
     fn limit(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        // Extend's non-plane targets are words, not plane names.
+        if matches!(v, Value::String(s) if matches!(s.trim(), "bounds" | "each_other")) {
+            return None;
+        }
         if self.here {
             return self.plane(v);
         }

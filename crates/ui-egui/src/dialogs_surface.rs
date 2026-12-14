@@ -2006,12 +2006,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(t.point.0)}));
+                    let at = solidcraft_engine::doc::apply_point(frame, t.point.0);
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Custom { plane })) => {
-                    // `surface.extend` has no frame mapping: its `up_to` is the stored local plane,
-                    // as the Face case above keeps its stored local point.
-                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(&solidcraft_engine::doc::IDENTITY, plane));
+                    // `surface.extend` maps its target plane from the world into its component's
+                    // frame, as it does the edges and a target face's point.
+                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(frame, plane));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));
