@@ -14231,6 +14231,20 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
     if !default_targets {
         return DocError::Invalid(plain.into());
     }
+    // `body_names` names the bodies a feature makes; a body that is there already, named in it,
+    // was meant as the body to work on (#32655). `targets` reaches it in any component.
+    let meant = f
+        .requested_body_names
+        .iter()
+        .chain(&f.body_names)
+        .take(256)
+        .map(|n| n.trim())
+        .find(|n| !n.is_empty() && state.bodies.iter().any(|b| b.name == *n));
+    if let Some(name) = meant {
+        return DocError::Invalid(format!(
+            "{plain}: `body_names` names the bodies a feature makes, and '{name}' is a body already; to cut or intersect it, name it in `targets`"
+        ));
+    }
     let component_name = |id| {
         if id == 0 {
             doc.name.clone()

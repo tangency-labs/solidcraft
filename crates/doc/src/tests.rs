@@ -4324,6 +4324,31 @@ fn empty_boolean_targets_name_overlapping_component() {
     }
 }
 
+/// #32655: a cut with the body to cut named in `body_names` (the names of the bodies a feature
+/// makes), from a component the body isn't in, found nothing to cut and said only that there was
+/// no body. It says which field names the body to work on, and names the body. The plate stays whole.
+#[test]
+fn empty_boolean_targets_say_a_body_named_in_body_names_goes_in_targets() {
+    let (mut doc, sketch) = plate_doc();
+    let imported = doc.add_component(Some("Imported STEP"), 0).unwrap();
+    let part = doc.add_component(Some("Part1"), 0).unwrap();
+    doc.features.last_mut().unwrap().component = imported;
+    doc.feature_mut(sketch).unwrap().component = imported;
+    let mut kind = doc.features.last().unwrap().kind.clone();
+    if let FeatureKind::Extrude { operation, .. } = &mut kind {
+        *operation = Operation::Cut;
+    }
+    let cut = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(cut).unwrap().component = part;
+    doc.feature_mut(cut).unwrap().requested_body_names = vec!["Body1".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = model.result(cut).unwrap().error.as_deref().unwrap();
+    assert!(error.contains("'Body1' is a body already; to cut or intersect it, name it in `targets`"), "{error}");
+    assert_eq!(model.state().bodies.len(), 1);
+    assert!(rel(measure(&model.state().bodies[0].body).unwrap().volume, 24000.0) < 1e-9);
+}
+
 #[test]
 fn empty_boolean_targets_without_overlap_keep_plain_message() {
     for operation in [Operation::Cut, Operation::Intersect] {
