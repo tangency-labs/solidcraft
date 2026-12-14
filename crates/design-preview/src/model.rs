@@ -4,7 +4,8 @@
 //! A save with the display cache keeps each body's evaluated display mesh
 //! (docs/design-container.md, "Provisional saved display"). This reads it without the kernel:
 //! the manifest's body slices, each an `SCMESH01` (positions and triangles) or `SCMESH02` (also a
-//! normal per triangle corner) blob, bounded as the writer bounds them. The result is one flat
+//! normal per triangle corner) blob, or an `SCCOPY01` one (an earlier slice's mesh placed again, as
+//! a part placed many times is kept), bounded as the writer bounds them. The result is one flat
 //! list of triangle corners centred on the model, which a GPU draws in a single call. The mesh is
 //! for looking at only: nothing here measures, picks or edits.
 
@@ -14,8 +15,10 @@ use serde::Deserialize;
 
 use crate::{open, part};
 
-/// The display cache's format tag (`PREVIEW_VERSION` in crates/io/src/design.rs).
-const FORMAT: &str = "solidcraft-preview/1";
+/// The display cache's format tag (`PREVIEW_VERSION` in crates/io/src/design.rs), and the one
+/// before it, which had no placed copies: an older design's meshes still show.
+const FORMAT: &str = "solidcraft-preview/2";
+const FORMAT_WITHOUT_COPIES: &str = "solidcraft-preview/1";
 const MAX_MANIFEST: u64 = 64 << 10;
 /// The writer's bounds: bytes, bodies and triangles of the whole cache.
 const MAX_DATA: u64 = 8 << 20;
@@ -58,20 +61,40 @@ pub fn model(path: &Path) -> Option<Model> {
 pub fn decode(manifest: &[u8], data: &[u8]) -> Option<Model> {
     let manifest: Manifest = serde_json::from_slice(manifest).ok()?;
     // The build that wrote it doesn't matter here: an older mesh still shows the design's shape.
-    if manifest.format != FORMAT || manifest.meshes.is_empty() || manifest.meshes.len() > MAX_BODIES {
+    let copies = manifest.format == FORMAT;
+    if !(copies || manifest.format == FORMAT_WITHOUT_COPIES) || manifest.meshes.is_empty() || manifest.meshes.len() > MAX_BODIES {
         return None;
     }
-    let mut bodies = Vec::with_capacity(manifest.meshes.len());
+    let mut bodies: Vec<(Mesh, [f32; 3])> = Vec::with_capacity(manifest.meshes.len());
     let mut end = 0_usize;
     let mut triangles = 0_usize;
+    // As the writer counts them: a placed copy is the whole mesh it shows, so a small file cannot
+    // unfold into more than a cache may hold. `full[i]` is slice i's length when it is a mesh
+    // stored in full, `None` for a copy.
+    let mut expanded = 0_usize;
+    let mut full: Vec<Option<usize>> = Vec::with_capacity(manifest.meshes.len());
     for entry in &manifest.meshes {
         if entry.offset != end {
             return None;
         }
         end = end.checked_add(entry.length)?;
-        let mesh = Mesh::decode(data.get(entry.offset..end)?)?;
+        let slice = data.get(entry.offset..end)?;
+        let (mesh, shown_len) = match PlacedCopy::decode(slice).filter(|_| copies) {
+            // Only an earlier mesh stored in full can be shown again.
+            Some(copy) => {
+                let copy = copy?;
+                let shown_len = full.get(copy.of).copied().flatten()?;
+                full.push(None);
+                (bodies.get(copy.of)?.0.placed(&copy.placement)?, shown_len)
+            }
+            None => {
+                full.push(Some(entry.length));
+                (Mesh::decode(slice)?, entry.length)
+            }
+        };
+        expanded = expanded.checked_add(shown_len)?;
         triangles = triangles.checked_add(mesh.triangles.len() / 3)?;
-        if triangles > MAX_TRIANGLES {
+        if triangles > MAX_TRIANGLES || expanded as u64 > MAX_DATA {
             return None;
         }
         let color = entry.color.filter(|c| c.iter().all(|v| (0.0..=1.0).contains(v))).unwrap_or(DEFAULT_COLOR);
@@ -98,7 +121,33 @@ pub fn decode(manifest: &[u8], data: &[u8]) -> Option<Model> {
     Some(Model { vertices, radius: radius as f32 })
 }
 
+/// A slice that is an earlier slice's mesh placed again (`encode_placed_copy` in
+/// crates/io/src/design.rs): `SCCOPY01`, the slice's index and its placement's sixteen numbers.
+struct PlacedCopy {
+    of: usize,
+    /// A point `p` of the mesh shows at `[p.x p.y p.z 1] · placement`.
+    placement: [[f64; 4]; 4],
+}
+
+impl PlacedCopy {
+    /// `None` for a slice that is no placed copy, `Some(None)` for one that is damaged.
+    fn decode(bytes: &[u8]) -> Option<Option<PlacedCopy>> {
+        let rest = bytes.strip_prefix(b"SCCOPY01")?;
+        Some((|| {
+            let (numbers, []) = rest.as_chunks::<8>() else { return None };
+            let [of, cells @ ..] = numbers else { return None };
+            let cells: &[[u8; 8]; 16] = cells.try_into().ok()?;
+            let mut placement = [[0.0; 4]; 4];
+            for (cell, bytes) in placement.as_flattened_mut().iter_mut().zip(cells) {
+                *cell = Some(f64::from_le_bytes(*bytes)).filter(|v| v.is_finite() && v.abs() <= MAX_COORDINATE)?;
+            }
+            Some(PlacedCopy { of: usize::try_from(u64::from_le_bytes(*of)).ok()?, placement })
+        })())
+    }
+}
+
 /// One body's mesh blob, checked as the app's reader checks it.
+#[derive(Clone)]
 struct Mesh {
     positions: Vec<f64>,
     triangles: Vec<u32>,
@@ -142,6 +191,17 @@ impl Mesh {
         fine.then_some(mesh)
     }
 
+    /// This mesh under `placement`, checked as a decoded one is: its points moved, its normals
+    /// turned (the placement's translation left out; [`Mesh::corners`] gives them their length).
+    fn placed(&self, placement: &[[f64; 4]; 4]) -> Option<Mesh> {
+        let under = |values: &[f64], moved: f64| -> Vec<f64> { values.as_chunks::<3>().0.iter().flat_map(|p| apply(placement, *p, moved)).collect() };
+        let mut mesh = self.clone();
+        mesh.positions = under(&self.positions, 1.0);
+        mesh.normals = under(&self.normals, 0.0);
+        let fine = mesh.positions.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORDINATE) && mesh.normals.iter().all(|v| v.is_finite());
+        fine.then_some(mesh)
+    }
+
     /// Push this mesh's triangle corners, moved by `-center`, onto `out`.
     fn corners(&self, center: [f64; 3], color: [f32; 3], out: &mut Vec<Vertex>) {
         let at = |i: u32| -> [f64; 3] {
@@ -158,6 +218,13 @@ impl Mesh {
             }
         }
     }
+}
+
+/// `[p.x p.y p.z w] · m`: a point under the placement `m` with `w` 1, a direction with `w` 0.
+/// This crate reads a file with no other crate of the workspace, so the few sums a picture needs
+/// are here, as [`cross`] is.
+fn apply(m: &[[f64; 4]; 4], p: [f64; 3], w: f64) -> [f64; 3] {
+    std::array::from_fn(|axis| p[0] * m[0][axis] + p[1] * m[1][axis] + p[2] * m[2][axis] + w * m[3][axis])
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

@@ -3378,3 +3378,59 @@ fn scale_about_a_pick_on_a_moved_and_turned_part_is_about_that_pick() {
         }
     }
 }
+
+/// A pipe and a sweep along an edge of a block in a part moved and turned in the assembly, with
+/// the part, the root or another component active, the moves captured or left pending: the edge
+/// is picked where the part is shown. With the root or another component active and the moves
+/// pending, it was looked for where the design has the part, and both were refused ("no edge
+/// near a picked point"). A 4 mm tube along the block's 40 mm edge holds pi * 2^2 * 40 mm3. The
+/// point is given as `[x, y, z]` and as `{x, y, z}`.
+///
+/// The tube is a body of the active component, built where the design has the block's edge. It
+/// lies on the edge as shown, except with the root or another component active and the moves
+/// pending: then it lies on the edge once the move is reverted, as a construction picked there does.
+#[test]
+fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let want = std::f64::consts::PI * 4.0 * 40.0;
+    for placing in PLACINGS {
+        for object in [false, true] {
+            let (mut s, frame) = turned_part(build, true, placing);
+            let at = shown(&frame, 20.0, 0.0, 0.0);
+            let at = if object { json!({"x": at[0], "y": at[1], "z": at[2]}) } else { at };
+            let edge = json!({"path_body": "Block", "path_edges": [at], "operation": "new"});
+            let mut pipe = edge.clone();
+            pipe["diameter"] = json!(4);
+            pipe["body_name"] = json!("Tube");
+            run(&mut s, "solid.pipe", pipe);
+            let mut sweep = edge;
+            sweep["sketch"] = json!("Prof");
+            sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep);
+            for body in ["Tube", "Rail"] {
+                let got = body_volume(&s, body);
+                assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
+            }
+            let (active, captured) = placing;
+            let designed = Vec3::new(20.0, 0.0, 0.0);
+            let shown_middle = solidcraft_doc::apply_point(&frame, designed);
+            let lies_about = |s: &Session, about: Vec3| {
+                for body in ["Tube", "Rail"] {
+                    let (lo, hi) = world_bbox(s, body);
+                    let middle = (lo + hi) * 0.5;
+                    assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
+                }
+            };
+            lies_about(&s, if captured || matches!(active, Active::Part) { shown_middle } else { designed });
+            if !captured {
+                run(&mut s, "component.revert_position", json!({}));
+                lies_about(&s, designed);
+            }
+        }
+    }
+}
