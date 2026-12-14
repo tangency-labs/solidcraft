@@ -3982,7 +3982,10 @@ fn separate_placements(
     let mut done: Vec<(String, String, Vec3)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut target_component = None;
-    for (name, is_target, key) in keys {
+    for i in 0..keys.len() {
+        let Some((name, is_target, key)) = keys.get(i).cloned() else {
+            break;
+        };
         let Some((comp, path, source)) = key else {
             names.push(name);
             continue;
@@ -4026,8 +4029,9 @@ fn separate_placements(
                 format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
             ));
         }
-        // Which body of the part it is, to find its copy in the independent one.
-        let index = frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
+        // The bodies of the placement, to find each one's copy in the independent one.
+        let bodies: Vec<String> = frames.iter().filter(|f| f.2 == comp && f.3 == path).map(|f| f.1.clone()).collect();
+        let index = bodies.iter().position(|b| *b == source);
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
@@ -4035,12 +4039,20 @@ fn separate_placements(
         s.refresh();
         frames = combine_frames(s);
         placements = None;
-        let copy = {
-            let first = copy_occurrence.map(|o| vec![o]);
-            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
-            found.map(|f| f.0.clone())
+        let first = copy_occurrence.map(|o| vec![o]);
+        let copies: Vec<_> = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).collect();
+        let copy = copies.get(index.unwrap_or(0)).map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+        // The placement is gone: a later body named at it is the same body of the copy. Looked up
+        // where it was, its name would mean another placement's body, or none.
+        for (_, _, later) in keys.iter_mut().skip(i.saturating_add(1)) {
+            if let Some((c, p, b)) = later
+                && *c == comp
+                && *p == path
+                && let Some(theirs) = bodies.iter().position(|x| x == b).and_then(|k| copies.get(k))
+            {
+                (*c, *p, *b) = (theirs.2, theirs.3.clone(), theirs.1.clone());
+            }
         }
-        .ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
         if is_target {
             target_component = Some(copy_comp);
         }
