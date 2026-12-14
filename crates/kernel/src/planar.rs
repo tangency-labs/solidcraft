@@ -12,7 +12,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::Planar;
 use solidcraft_kernel_api::record::{Loop2, Plane, Vec2, Vec3};
 
-pub use solidcraft_kernel_api::planar::PlanarRefused;
+pub use solidcraft_kernel_api::planar::{CurveContact, PlanarCurve, PlanarRefused};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -177,6 +177,18 @@ pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f6
         Which::Solidcore => Solidcore.left_side_inside_circle(centre, radius, sweep, c, r, tol),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => None,
+    }
+}
+
+/// How `first` and `second`, each over its whole drawn extent (the whole segment, the whole sweep,
+/// the whole circle), touch within `tol`: [`CurveContact::Unknown`] where the kernel has no answer.
+#[must_use]
+pub fn curves_contact(first: &PlanarCurve, second: &PlanarCurve, tol: f64) -> CurveContact {
+    match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curves_contact(first, second, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => CurveContact::Unknown,
     }
 }
 

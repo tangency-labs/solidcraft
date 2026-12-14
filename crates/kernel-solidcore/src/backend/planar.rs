@@ -3,7 +3,7 @@
 
 use solidcore_ops::{constraint, footprint, joint_turn, section_corners, sketch_arc};
 use solidcore_record::{Loop2, Plane, Vec2, Vec3};
-use solidcraft_kernel_api::planar::{Planar, PlanarRefused};
+use solidcraft_kernel_api::planar::{CurveContact, Planar, PlanarCurve, PlanarRefused};
 
 use super::Solidcore;
 
@@ -58,6 +58,18 @@ impl Planar for Solidcore {
 
     fn left_side_inside_circle(&self, centre: [f64; 2], radius: f64, sweep: f64, c: [f64; 2], r: f64, tol: f64) -> Option<bool> {
         sketch_arc::left_side_inside_circle(centre, radius, sweep, c, r, tol)
+    }
+
+    fn curves_contact(&self, first: &PlanarCurve, second: &PlanarCurve, tol: f64) -> CurveContact {
+        let read = |curve: &PlanarCurve| match *curve {
+            PlanarCurve::Line { a, b } => sketch_arc::PlanarCurve2d::Line { a, b },
+            PlanarCurve::Round { centre, radius, start, sweep } => sketch_arc::PlanarCurve2d::Round { centre, radius, start, sweep },
+        };
+        match sketch_arc::curves_contact(&read(first), &read(second), tol) {
+            sketch_arc::PlanarContact::OnlyEnds => CurveContact::OnlyEnds,
+            sketch_arc::PlanarContact::Forbidden => CurveContact::Forbidden,
+            sketch_arc::PlanarContact::Unknown => CurveContact::Unknown,
+        }
     }
 
     fn shorter_piece_middle(&self, c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {

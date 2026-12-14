@@ -1040,3 +1040,41 @@ fn a_turned_over_outline_keeps_the_hole_of_its_region() {
     assert_eq!(error, None);
     assert!((volume(&s) - (1000.0 - hole)).abs() < 0.5, "{}", volume(&s));
 }
+
+/// A wall drawn again through two bends and a short diagonal across a corner: the region with the
+/// three saved sides and the new wall is still the pick (3 saved, 4 new curves), not the corner
+/// piece the diagonal cut off (2 saved, 1 new). The wall's bends cancel, so the area is the
+/// rectangle's 200 mm² less the corner's 0.5 mm².
+#[test]
+fn a_wall_drawn_again_and_a_corner_cut_keeps_the_main_region() {
+    let steps = [
+        delete(&["l2"]),
+        new_line([[20., 0.], [21., 3.]]),
+        new_line([[21., 3.], [19., 7.]]),
+        new_line([[19., 7.], [20., 10.]]),
+        new_line([[0., 1.], [1., 0.]]),
+    ];
+    let s = loose_outline(&OUTLINE, &steps);
+    let (error, _) = result(&s, "E1");
+    assert_eq!(error, None, "{:?}", result(&s, "E1"));
+    assert!((volume(&s) - 199.5 * 5.0).abs() < 0.5, "{}", volume(&s));
+}
+
+/// A saved arc moved so that it crosses the saved line it used to meet only at its end: the shared
+/// curves run through each other, so the cap beside them is not the picked region and the extrude
+/// is refused instead of building it.
+#[test]
+fn a_saved_arc_moved_across_a_saved_line_is_refused_not_capped() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    for line in [[[0., 0.], [20., 0.]], [[20., 0.], [20., 10.]], [[0., 10.], [0., 0.]]] {
+        run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
+    }
+    run(&mut s, "sketch.arc.center_point", json!({"center": [10, 0], "start": [20, 10], "end": [0, 10], "clockwise": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [10, 3]}], "name": "E1"}));
+    assert!(volume(&s) > 100.0, "{}", volume(&s));
+    edit(&mut s, &[delete(&["l2", "l3"]), ("sketch.move_point", json!({"point": "a1.center", "to": [10., 5.]}))]);
+    let (error, _) = result(&s, "E1");
+    assert!(error.is_some(), "built {} {:?}", volume(&s), result(&s, "E1"));
+}

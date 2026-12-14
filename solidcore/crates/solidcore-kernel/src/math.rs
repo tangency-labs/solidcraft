@@ -1804,6 +1804,348 @@ pub fn shorter_piece_middle_2d(
     Some(along_2d(c, u, k))
 }
 
+/// Not upstream: a planar curve over its whole drawn extent, as [`planar_curves_contact_2d`]
+/// reads it: a finite line segment, or a circle about `centre` of `radius` swept counter-clockwise
+/// (or clockwise, for a negative sweep) from the angle `start` by `sweep` radians; a sweep of a
+/// whole turn or more is the full circle, which has no ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlanarCurve2d {
+    /// The segment from `a` to `b`.
+    Line {
+        /// Its start.
+        a: [f64; 2],
+        /// Its end.
+        b: [f64; 2],
+    },
+    /// An arc or a full circle.
+    Round {
+        /// Its centre.
+        centre: [f64; 2],
+        /// Its radius.
+        radius: f64,
+        /// The angle of its start, in radians.
+        start: f64,
+        /// Its sweep, in radians.
+        sweep: f64,
+    },
+}
+
+/// Not upstream: how two planar curves touch, over the whole of each ([`planar_curves_contact_2d`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanarContact {
+    /// They are apart, or they meet only where an end of one is an end of the other.
+    OnlyEnds,
+    /// They cross, touch inside one of them (a tangent included), end in the middle of the other
+    /// or run along each other.
+    Forbidden,
+    /// A value is not finite or a curve has no length: it cannot be told.
+    Unknown,
+}
+
+/// One planar curve as the contact test reads it: a line (unit direction, length) or a round
+/// (swept counter-clockwise from `start` by `sweep`, `closed` for the full circle).
+enum ContactShape {
+    Line {
+        a: [f64; 2],
+        u: [f64; 2],
+        len: f64,
+    },
+    Round {
+        c: [f64; 2],
+        r: f64,
+        start: f64,
+        sweep: f64,
+        closed: bool,
+    },
+}
+
+fn contact_shape(curve: &PlanarCurve2d, tol: f64) -> Option<ContactShape> {
+    match *curve {
+        PlanarCurve2d::Line { a, b } => {
+            let d = sub_2d(b, a);
+            let len = length_2d(d);
+            (len.is_finite() && len > tol).then(|| ContactShape::Line {
+                a,
+                u: [d[0] / len, d[1] / len],
+                len,
+            })
+        }
+        PlanarCurve2d::Round {
+            centre,
+            radius,
+            start,
+            sweep,
+        } => {
+            if !(radius.is_finite()
+                && radius > tol
+                && start.is_finite()
+                && sweep.is_finite()
+                && sweep != 0.0
+                && centre[0].is_finite()
+                && centre[1].is_finite())
+            {
+                return None;
+            }
+            let (start, sweep) = if sweep < 0.0 {
+                (start + sweep, -sweep)
+            } else {
+                (start, sweep)
+            };
+            let tau = 2.0 * PI;
+            let closed = sweep >= tau - 1e-12;
+            Some(ContactShape::Round {
+                c: centre,
+                r: radius,
+                start: start.rem_euclid(tau),
+                sweep: sweep.min(tau),
+                closed,
+            })
+        }
+    }
+}
+
+/// The point of an arc at `angle`.
+fn round_point(c: [f64; 2], r: f64, angle: f64) -> [f64; 2] {
+    let (sin, cos) = det::sin_cos(angle);
+    [c[0] + r * cos, c[1] + r * sin]
+}
+
+/// Whether `p`, on the carrier of the curve, lies on the curve itself, within `tol`.
+fn on_contact_shape(shape: &ContactShape, p: [f64; 2], tol: f64) -> bool {
+    match *shape {
+        ContactShape::Line { a, u, len } => {
+            let s = dot_2d(sub_2d(p, a), u);
+            s >= -tol && s <= len + tol
+        }
+        ContactShape::Round {
+            c,
+            r,
+            start,
+            sweep,
+            closed,
+        } => {
+            if closed {
+                return true;
+            }
+            let tau = 2.0 * PI;
+            let [dx, dy] = sub_2d(p, c);
+            let offset = (det::atan2(dy, dx) - start).rem_euclid(tau);
+            let slack = tol / r;
+            offset <= sweep + slack || offset >= tau - slack
+        }
+    }
+}
+
+/// Whether `p` is within `tol` of an end of the curve (a circle has none).
+fn is_contact_end(shape: &ContactShape, p: [f64; 2], tol: f64) -> bool {
+    match *shape {
+        ContactShape::Line { a, u, len } => {
+            distance_2d(p, a) <= tol || distance_2d(p, along_2d(a, u, len)) <= tol
+        }
+        ContactShape::Round {
+            c,
+            r,
+            start,
+            sweep,
+            closed,
+        } => {
+            !closed
+                && (distance_2d(p, round_point(c, r, start)) <= tol
+                    || distance_2d(p, round_point(c, r, start + sweep)) <= tol)
+        }
+    }
+}
+
+/// How far two arcs on one circle (the angular spans `[start, start + sweep]`, `r` the radius)
+/// run along each other, as arc length.
+fn shared_arc_length(r: f64, first: (f64, f64), second: (f64, f64)) -> f64 {
+    let tau = 2.0 * PI;
+    let (s1, w1) = first;
+    let (s2, w2) = second;
+    let o = (s2 - s1).rem_euclid(tau);
+    let piece = |from: f64| (w1.min(from + w2) - 0.0_f64.max(from)).max(0.0);
+    (piece(o) + piece(o - tau)) * r
+}
+
+/// Where the carriers of two curves meet, each point once (two within `tol` count as one).
+/// `None` for two arcs of one circle, whose carriers meet along their length.
+fn carrier_roots(first: &ContactShape, second: &ContactShape, tol: f64) -> Option<Vec<[f64; 2]>> {
+    let mut roots: Vec<[f64; 2]> = Vec::new();
+    let mut push = |p: [f64; 2]| {
+        if !roots.iter().any(|q| distance_2d(*q, p) <= tol) {
+            roots.push(p);
+        }
+    };
+    match (first, second) {
+        (ContactShape::Line { .. }, ContactShape::Line { .. }) => return Some(roots),
+        (ContactShape::Line { a, u, .. }, ContactShape::Round { c, r, .. })
+        | (ContactShape::Round { c, r, .. }, ContactShape::Line { a, u, .. }) => {
+            let foot = dot_2d(sub_2d(*c, *a), *u);
+            let h = (u[0] * (c[1] - a[1]) - u[1] * (c[0] - a[0])).abs();
+            if h <= r + tol {
+                if (h - r).abs() <= tol {
+                    push(along_2d(*a, *u, foot));
+                } else {
+                    let half = (r * r - h * h).max(0.0).sqrt();
+                    push(along_2d(*a, *u, foot - half));
+                    push(along_2d(*a, *u, foot + half));
+                }
+            }
+        }
+        (ContactShape::Round { c: c1, r: r1, .. }, ContactShape::Round { c: c2, r: r2, .. }) => {
+            let d = distance_2d(*c1, *c2);
+            if d <= tol {
+                return ((r1 - r2).abs() > tol).then_some(roots);
+            }
+            if d > r1 + r2 + tol || d < (r1 - r2).abs() - tol {
+                return Some(roots);
+            }
+            let dir = [(c2[0] - c1[0]) / d, (c2[1] - c1[1]) / d];
+            let a = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+            let tangent = (d - (r1 + r2)).abs() <= tol || (d - (r1 - r2).abs()).abs() <= tol;
+            let h = if tangent {
+                0.0
+            } else {
+                (r1 * r1 - a * a).max(0.0).sqrt()
+            };
+            let base = along_2d(*c1, dir, a);
+            push(along_2d(base, [-dir[1], dir[0]], h));
+            push(along_2d(base, [-dir[1], dir[0]], -h));
+        }
+    }
+    Some(roots)
+}
+
+/// Not upstream: how two planar curves, each over its whole drawn extent (the whole segment, the
+/// whole sweep of the arc, the whole circle), touch within `tol`. [`PlanarContact::OnlyEnds`] when
+/// they are apart or their only contacts are isolated points that are an end of both; any
+/// crossing, tangent touch inside either curve, end in the middle of the other, stretch where
+/// they run together, or touch of a circle (which has no ends, its seam is none) is
+/// [`PlanarContact::Forbidden`]. A carrier that crosses where a curve does not reach is no
+/// contact. [`PlanarContact::Unknown`] for a value that is not finite or a curve of no length.
+#[must_use]
+pub fn planar_curves_contact_2d(
+    first: &PlanarCurve2d,
+    second: &PlanarCurve2d,
+    tol: f64,
+) -> PlanarContact {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return PlanarContact::Unknown;
+    }
+    let (Some(one), Some(two)) = (contact_shape(first, tol), contact_shape(second, tol)) else {
+        return PlanarContact::Unknown;
+    };
+    if let (
+        ContactShape::Line {
+            a: a1,
+            u: u1,
+            len: l1,
+        },
+        ContactShape::Line {
+            a: a2,
+            u: u2,
+            len: l2,
+        },
+    ) = (&one, &two)
+    {
+        let ends = |a: [f64; 2], u: [f64; 2], len: f64| (a, along_2d(a, u, len));
+        return if segments_meet_end_to_end(ends(*a1, *u1, *l1), ends(*a2, *u2, *l2), tol) {
+            PlanarContact::OnlyEnds
+        } else {
+            PlanarContact::Forbidden
+        };
+    }
+    // Two arcs on one circle: their angular spans.
+    if let (
+        ContactShape::Round {
+            c: c1,
+            r: r1,
+            start: s1,
+            sweep: w1,
+            closed: k1,
+        },
+        ContactShape::Round {
+            c: c2,
+            r: r2,
+            start: s2,
+            sweep: w2,
+            closed: k2,
+        },
+    ) = (&one, &two)
+    {
+        if distance_2d(*c1, *c2) <= tol && (r1 - r2).abs() <= tol {
+            if *k1 || *k2 {
+                return PlanarContact::Forbidden;
+            }
+            let shared = shared_arc_length(r1.max(*r2), (*s1, *w1), (*s2, *w2));
+            return if shared > 1e-9 * (1.0 + r1.max(*r2)) {
+                PlanarContact::Forbidden
+            } else {
+                PlanarContact::OnlyEnds
+            };
+        }
+    }
+    let Some(roots) = carrier_roots(&one, &two, tol) else {
+        return PlanarContact::OnlyEnds;
+    };
+    for p in roots {
+        if on_contact_shape(&one, p, tol)
+            && on_contact_shape(&two, p, tol)
+            && !(is_contact_end(&one, p, tol) && is_contact_end(&two, p, tol))
+        {
+            return PlanarContact::Forbidden;
+        }
+    }
+    PlanarContact::OnlyEnds
+}
+
+/// Whether two line segments, each over its full length, meet only end to end: they may share an
+/// end of both, but neither crosses the other, ends in the middle of it or lies along it.
+fn segments_meet_end_to_end(
+    first: ([f64; 2], [f64; 2]),
+    second: ([f64; 2], [f64; 2]),
+    tol: f64,
+) -> bool {
+    let near = |p: [f64; 2], (a, b): ([f64; 2], [f64; 2])| {
+        let d = sub_2d(b, a);
+        let l2 = dot_2d(d, d);
+        let t = if l2 > 1e-24 {
+            (dot_2d(sub_2d(p, a), d) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        distance_2d(along_2d(a, d, t), p) <= tol
+    };
+    let is_end = |p: [f64; 2], (a, b): ([f64; 2], [f64; 2])| {
+        distance_2d(p, a) <= tol || distance_2d(p, b) <= tol
+    };
+    let ends = [first.0, first.1];
+    let others = [second.0, second.1];
+    // One end of a line on the other, away from that line's own ends: a T meeting or a line along.
+    if ends.iter().any(|p| near(*p, second) && !is_end(*p, second))
+        || others.iter().any(|p| near(*p, first) && !is_end(*p, first))
+    {
+        return false;
+    }
+    // Both ends on the other line: the two lie on each other.
+    if ends.iter().all(|p| near(*p, second)) || others.iter().all(|p| near(*p, first)) {
+        return false;
+    }
+    // A crossing inside both.
+    let (r, s) = (sub_2d(first.1, first.0), sub_2d(second.1, second.0));
+    let cross = |p: [f64; 2], q: [f64; 2]| p[0] * q[1] - p[1] * q[0];
+    let den = cross(r, s);
+    let (lr, ls) = (length_2d(r), length_2d(s));
+    if den.abs() < 1e-12 * lr * ls {
+        return true;
+    }
+    let offset = sub_2d(second.0, first.0);
+    let t = cross(offset, s) / den;
+    let u = cross(offset, r) / den;
+    let inside = |value: f64, length: f64| value * length > tol && (1.0 - value) * length > tol;
+    !(inside(t, lr) && inside(u, ls))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4230,5 +4572,212 @@ mod cad_geom_pins {
     #[test]
     fn a_refusal_reads_invalid_argument() {
         assert_eq!(cad_geom::Refused.to_string(), "invalid argument");
+    }
+}
+
+#[cfg(test)]
+mod planar_contact_tests {
+    use super::*;
+
+    const TOL: f64 = 1e-4;
+    fn line(a: [f64; 2], b: [f64; 2]) -> PlanarCurve2d {
+        PlanarCurve2d::Line { a, b }
+    }
+    fn arc(centre: [f64; 2], radius: f64, from_deg: f64, to_deg: f64) -> PlanarCurve2d {
+        PlanarCurve2d::Round {
+            centre,
+            radius,
+            start: from_deg.to_radians(),
+            sweep: (to_deg - from_deg).to_radians(),
+        }
+    }
+    fn circle(centre: [f64; 2], radius: f64) -> PlanarCurve2d {
+        PlanarCurve2d::Round {
+            centre,
+            radius,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }
+    }
+    fn contact(a: &PlanarCurve2d, b: &PlanarCurve2d) -> PlanarContact {
+        let (forward, back) = (
+            planar_curves_contact_2d(a, b, TOL),
+            planar_curves_contact_2d(b, a, TOL),
+        );
+        assert_eq!(
+            forward, back,
+            "the order of the two curves changes the answer"
+        );
+        forward
+    }
+
+    #[test]
+    fn lines_meet_only_at_shared_ends() {
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([4., 0.], [4., 3.])),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([2., -1.], [2., 1.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([2., 0.], [2., 3.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([2., 0.], [6., 0.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([4., 0.], [8., 0.])),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&line([0., 0.], [4., 0.]), &line([0., 1.], [4., 1.])),
+            PlanarContact::OnlyEnds
+        );
+    }
+
+    /// A common end is allowed, but not when a second contact lies inside both.
+    #[test]
+    fn a_shared_end_does_not_hide_a_second_crossing() {
+        let long_arc = arc([0., 0.], 5., 0., 270.);
+        assert_eq!(
+            contact(&long_arc, &line([5., 0.], [-6., 0.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&long_arc, &line([5., 0.], [5., 4.])),
+            PlanarContact::OnlyEnds
+        );
+    }
+
+    #[test]
+    fn two_arcs_that_cross_are_forbidden_with_no_line_in_sight() {
+        assert_eq!(
+            contact(&arc([0., 0.], 5., -90., 90.), &arc([6., 0.], 5., 90., 270.)),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(
+                &arc([0., 0.], 5., -90., 90.),
+                &arc([20., 0.], 5., 90., 270.)
+            ),
+            PlanarContact::OnlyEnds
+        );
+    }
+
+    #[test]
+    fn arcs_on_one_circle_overlap_across_the_seam_or_stay_apart() {
+        assert_eq!(
+            contact(
+                &arc([0., 0.], 5., 300., 420.),
+                &arc([0., 0.], 5., 350., 370.)
+            ),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&arc([0., 0.], 5., 0., 60.), &arc([0., 0.], 5., 120., 180.)),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&arc([0., 0.], 5., 0., 90.), &arc([0., 0.], 5., 90., 180.)),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&arc([0., 0.], 5., 0., 90.), &circle([0., 0.], 5.)),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &circle([0., 0.], 6.)),
+            PlanarContact::OnlyEnds
+        );
+    }
+
+    #[test]
+    fn a_carrier_that_crosses_where_a_curve_does_not_reach_is_no_contact() {
+        assert_eq!(
+            contact(&line([-4., 0.], [4., 0.]), &arc([0., 0.], 5., 30., 150.)),
+            PlanarContact::OnlyEnds
+        );
+    }
+
+    #[test]
+    fn a_circle_has_no_ends_its_seam_is_none() {
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &line([5., 0.], [8., 0.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &line([-6., 5.], [6., 5.])),
+            PlanarContact::Forbidden
+        );
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &line([6., 0.], [9., 0.])),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &circle([20., 0.], 5.)),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&circle([0., 0.], 5.), &circle([8., 0.], 5.)),
+            PlanarContact::Forbidden
+        );
+    }
+
+    #[test]
+    fn a_tangent_common_end_is_a_round_corner_not_a_touch() {
+        assert_eq!(
+            contact(&arc([0., 0.], 5., 0., 90.), &line([0., 5.], [-5., 5.])),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&arc([0., 0.], 5., 0., 90.), &line([-2., 5.], [2., 5.])),
+            PlanarContact::Forbidden
+        );
+    }
+
+    #[test]
+    fn a_clockwise_sweep_is_the_same_arc() {
+        let clockwise = PlanarCurve2d::Round {
+            centre: [0., 0.],
+            radius: 5.,
+            start: 90f64.to_radians(),
+            sweep: -(90f64.to_radians()),
+        };
+        assert_eq!(
+            contact(&clockwise, &line([5., 0.], [5., 4.])),
+            PlanarContact::OnlyEnds
+        );
+        assert_eq!(
+            contact(&clockwise, &line([0., 0.], [8., 8.])),
+            PlanarContact::Forbidden
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_unknown() {
+        assert_eq!(
+            planar_curves_contact_2d(&line([0., 0.], [0., 0.]), &line([0., 0.], [1., 0.]), TOL),
+            PlanarContact::Unknown
+        );
+        assert_eq!(
+            planar_curves_contact_2d(
+                &line([f64::NAN, 0.], [1., 0.]),
+                &line([0., 0.], [1., 0.]),
+                TOL
+            ),
+            PlanarContact::Unknown
+        );
+        assert_eq!(
+            planar_curves_contact_2d(&arc([0., 0.], 0., 0., 90.), &line([0., 0.], [1., 0.]), TOL),
+            PlanarContact::Unknown
+        );
+        assert_eq!(
+            planar_curves_contact_2d(&circle([0., 0.], 5.), &line([0., 0.], [1., 0.]), f64::NAN),
+            PlanarContact::Unknown
+        );
     }
 }

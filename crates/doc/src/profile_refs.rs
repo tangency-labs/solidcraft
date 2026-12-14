@@ -1,5 +1,4 @@
 //! Exact profile references through analytic offset topology transitions.
-use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -224,36 +223,25 @@ fn quoted(ids: &[String]) -> String {
     ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
 }
 
-/// Whether two line segments, each over its full drawn length, meet only end to end: they may
-/// share an end of both, but neither crosses the other, ends in the middle of it or lies along it.
-fn lines_meet_end_to_end(first: &(Vec2, Vec2), second: &(Vec2, Vec2)) -> bool {
-    let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
-    let near = |p: Vec2, (a, b): &(Vec2, Vec2)| {
-        let d = *b - *a;
-        let t = if d.len2() > 1e-24 { ((p - *a).dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
-        (*a + d * t).dist(p) <= tol
-    };
-    let is_end = |p: Vec2, (a, b): &(Vec2, Vec2)| p.dist(*a) <= tol || p.dist(*b) <= tol;
-    let ends = [first.0, first.1];
-    let others = [second.0, second.1];
-    // One end of a line on the other, away from that line's own ends: a T meeting or a line along.
-    if ends.iter().any(|p| near(*p, second) && !is_end(*p, second)) || others.iter().any(|p| near(*p, first) && !is_end(*p, first)) {
-        return false;
+/// A saved curve as the kernel reads it for a contact test: its whole drawn extent. `None` for a
+/// curve that is not a line, an arc or a circle, or that the sketch cannot place.
+fn contact_curve(sketch: &solidcraft_sketch::Sketch, id: &str) -> Option<solidcraft_kernel::planar::PlanarCurve> {
+    use solidcraft_kernel::planar::PlanarCurve;
+    let ci = sketch.curves.iter().position(|curve| curve.id == id)?;
+    match sketch.shape(ci)? {
+        solidcraft_sketch::Shape::Line { a, b } => Some(PlanarCurve::Line { a: a.into(), b: b.into() }),
+        solidcraft_sketch::Shape::Round { c, r, start, sweep } => Some(PlanarCurve::Round { centre: c.into(), radius: r, start, sweep }),
     }
-    // Both ends on the other line: the two lie on each other.
-    if ends.iter().all(|p| near(*p, second)) || others.iter().all(|p| near(*p, first)) {
-        return false;
-    }
-    // A crossing inside both.
-    let (r, s) = (first.1 - first.0, second.1 - second.0);
-    let den = r.cross(s);
-    if den.abs() < 1e-12 * r.len() * s.len() {
-        return true;
-    }
-    let t = (second.0 - first.0).cross(s) / den;
-    let u = (second.0 - first.0).cross(r) / den;
-    let inside = |value: f64, length: f64| value * length > tol && (1.0 - value) * length > tol;
-    !(inside(t, r.len()) && inside(u, s.len()))
+}
+
+/// Whether the curves `ids`, each over its whole drawn extent, only ever meet end to end in pairs.
+/// A curve that cannot be read, or a pair the kernel cannot tell, is not.
+fn curves_meet_only_at_ends(sketch: &solidcraft_sketch::Sketch, ids: &[&str]) -> bool {
+    use solidcraft_kernel::planar::{self, CurveContact};
+    let Some(curves) = ids.iter().map(|id| contact_curve(sketch, id)).collect::<Option<Vec<_>>>() else { return false };
+    curves.iter().enumerate().all(|(i, first)| {
+        curves.iter().skip(i + 1).all(|second| planar::curves_contact(first, second, solidcraft_sketch::ENDPOINT_JOIN_TOL) == CurveContact::OnlyEnds)
+    })
 }
 
 /// The profiles that best stand for an ordinary curve loop `curves` (the outer loop of a profile
@@ -389,33 +377,14 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
                 .all(|((saved, side), id)| differs(saved, side) == is_line(id));
             let lacking_deleted = stored.iter().filter(|id| !shared.contains(**id)).all(|id| !sketch.curves.iter().any(|curve| curve.id == **id));
             let rival = faithful.iter().enumerate().any(|(other, kept)| other != index && *kept);
-            // Turning a sketch over never makes two of its lines cross, so shared lines that run
-            // past each other, end in the middle of one another or lie along each other are not
+            // Turning a sketch over never makes two of its curves cross, so shared curves that run
+            // through each other, end in the middle of one another or lie along each other are not
             // a turn: the crossing already explains why they changed side.
-            let lines: Vec<(Vec2, Vec2)> = shared
-                .iter()
-                .filter_map(|id| {
-                    let ci = sketch.curves.iter().position(|curve| curve.id == **id)?;
-                    match sketch.shape(ci)? {
-                        solidcraft_sketch::Shape::Line { a, b } => Some((a, b)),
-                        _ => None,
-                    }
-                })
-                .collect();
-            let end_to_end = lines.iter().enumerate().all(|(i, first)| lines.iter().skip(i + 1).all(|second| lines_meet_end_to_end(first, second)));
+            let ids: Vec<&str> = shared.iter().copied().collect();
+            let end_to_end = curves_meet_only_at_ends(sketch, &ids);
             mirrored && lacking_deleted && !rival && end_to_end
         })
         .collect();
-    // A region with more new curves than saved ones is another region altogether (the whole disc
-    // once a line has moved across its neighbour, however many saved curves it also holds). It is
-    // set aside when a region with fewer new curves than saved ones stands beside it.
-    let mostly_saved = |profile: &solidcraft_sketch::Profile| count(profile, false) < count(profile, true);
-    let eligible: Vec<bool> =
-        if ss.profiles.iter().zip(&eligible).any(|(profile, ok)| *ok && mostly_saved(profile) && count(profile, true) * 2 >= stored.len()) {
-            ss.profiles.iter().zip(&eligible).map(|(profile, ok)| *ok && mostly_saved(profile)).collect()
-        } else {
-            eligible
-        };
     let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
     let best = live().map(|profile| count(profile, true)).max()?;
     if best == 0 || best.saturating_mul(2) < stored.len() {

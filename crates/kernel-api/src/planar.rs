@@ -13,6 +13,42 @@ use crate::Backend;
 #[error("{0}")]
 pub struct PlanarRefused(pub String);
 
+/// A planar curve over its whole drawn extent, as [`Planar::curves_contact`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlanarCurve {
+    /// The segment from `a` to `b`.
+    Line {
+        /// Its start.
+        a: [f64; 2],
+        /// Its end.
+        b: [f64; 2],
+    },
+    /// An arc about `centre`, from the angle `start` (radians) by `sweep` radians
+    /// counter-clockwise; a sweep of a whole turn is the full circle, which has no ends.
+    Round {
+        /// Its centre.
+        centre: [f64; 2],
+        /// Its radius.
+        radius: f64,
+        /// The angle it starts at.
+        start: f64,
+        /// How far it sweeps.
+        sweep: f64,
+    },
+}
+
+/// How two planar curves touch over the whole of each ([`Planar::curves_contact`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveContact {
+    /// Apart, or meeting only where an end of one is an end of the other.
+    OnlyEnds,
+    /// A crossing, a touch inside either curve, an end in the middle of the other, a stretch run
+    /// together, or any touch of a circle.
+    Forbidden,
+    /// Not told: a value not finite, a curve of no length, or a kernel with no answer.
+    Unknown,
+}
+
 /// The planar helpers of one kernel ([`crate::OpKind::Planar`]).
 pub trait Planar: Backend {
     /// The unit direction from `from` to `to`; `None` where they coincide or are not finite.
@@ -64,6 +100,9 @@ pub trait Planar: Backend {
     /// cross, the piece of one inside the other faces the other's centre. `None` where `toward` is on
     /// `c`.
     fn shorter_piece_middle(&self, c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]>;
+    /// How `first` and `second`, each over its whole drawn extent (the whole segment, the whole
+    /// sweep, the whole circle), touch within `tol`.
+    fn curves_contact(&self, first: &PlanarCurve, second: &PlanarCurve, tol: f64) -> CurveContact;
     /// The angle in radians, in `[0, PI]`, between the planar directions `before` (the first
     /// curve's end tangent) and `after` (the next curve's start tangent): 0 where the path runs
     /// straight on, `PI` where it doubles back. The directions need not be unit.
