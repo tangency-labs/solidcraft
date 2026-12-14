@@ -955,14 +955,13 @@ impl SurfaceSheet {
                 };
                 let height = self.sheet.panels.get(f).map_or(0.0, |x| reach_from(&x.region, (on_f.origin, -on_f.dir.perp())));
                 let mid_f = pf.point((on_f.origin + on_f.dir * (nb.length / 2.0) - on_f.dir.perp() * (height / 2.0)).extend(0.0));
-                let q_box = self.sheet.panels.get(q).map(|x| crate::sheet_surface_cuts::loop_box(&x.region.outer));
-                let Some(mid_q) = q_box.map(|b| pq.point(((b.min + b.max) * 0.5).extend(0.0))) else { continue };
-                // Only a flange on the other panel's side of its own runs into it.
+                // The flange keeps clear of the panel beside whichever way it turns (#31196): turned
+                // away from that panel it still ends with the wall it stands on, the gap off it.
                 let (sp, sq) = (
                     side(&pp, mid_f),
                     side(&pq, pp.point(on_p.origin.extend(0.0)).lerp(pp.point((on_p.origin + on_p.dir * nb.length).extend(0.0)), 0.5)),
                 );
-                if sp == 0.0 || sq == 0.0 || side(&pp, mid_q) != sp {
+                if sp == 0.0 || sq == 0.0 {
                     continue;
                 }
                 let (n_p, n_q) = (pp.z * sp, pq.z * sq);
@@ -1688,6 +1687,7 @@ impl SurfaceSheet {
                 ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
+                k_factor: None,
             };
             // Its sides carry on the edges beside it on the part's surfaces: the plate's and the
             // flange's surfaces unfolded about the sharp, each side runs straight on from the
@@ -2013,6 +2013,7 @@ impl SurfaceSheet {
             ends: ZoneEnds { near: (0.0, 0.0), far: (0.0, 0.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let flat_area = dev.panels.iter().map(|p| p.as_ref().map_or(0.0, |p| p.region.area())).collect();
         // The sheet's cuts across joints, each drawn in the chart of a panel it reaches, in this
@@ -3297,7 +3298,17 @@ impl SurfaceSheet {
     /// panel's material, each bend's zone, each loose piece), the panel's index for a panel's.
     #[allow(clippy::type_complexity)]
     pub(crate) fn pieces_in_space(&self) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<usize>, solidcraft_geom::Aabb3)>)> {
-        let (panels, boxes) = self.piece_boxes_in_space()?;
+        self.pieces_in_space_of(&self.develop().ok()?)
+    }
+
+    /// [`Self::pieces_in_space`] of the sheet laid out as `dev`, the sheet's own [`Self::develop`], for a
+    /// caller that reads the development too and need not work it out twice.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pieces_in_space_of(
+        &self,
+        dev: &Development,
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<usize>, solidcraft_geom::Aabb3)>)> {
+        let (panels, boxes) = self.piece_boxes_in_space_of(dev)?;
         let own = |piece: Option<crate::sheet_surface::Piece>| match piece {
             Some(crate::sheet_surface::Piece::Panel(i)) => Some(i),
             _ => None,
@@ -3311,10 +3322,18 @@ impl SurfaceSheet {
     pub(crate) fn piece_boxes_in_space(
         &self,
     ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, PieceMetal)>)> {
-        let dev = self.develop().ok()?;
-        let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
-        let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?) };
-        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).ok()?.geometry;
+        self.piece_boxes_in_space_of(&self.develop().ok()?)
+    }
+
+    /// [`Self::piece_boxes_in_space`] of the sheet laid out as `dev` (see [`Self::pieces_in_space_of`]).
+    #[allow(clippy::type_complexity)]
+    fn piece_boxes_in_space_of(
+        &self,
+        dev: &Development,
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, PieceMetal)>)> {
+        let frames = crate::sheet_surface_cuts::frames(self, dev).ok()?;
+        let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, dev, &self.places).ok()?) };
+        let pieces = crate::sheet_surface::pieces(dev, &[], &[], &mut crate::sheet::FlatWork::new()).ok()?.geometry;
         let t = self.thickness;
         let mut panels = Vec::new();
         let mut boxes = Vec::new();
@@ -3872,6 +3891,7 @@ impl SurfaceSheet {
             ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let panel = self.add_panel("hem", &edge, a + d * inset.0, d, len, leg, bend);
         // Where it meets another hem at a corner of the panel, the two are each the sheet carried
@@ -5602,6 +5622,7 @@ mod tests {
                 ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
+                k_factor: None,
             })
         };
         let first_edge = Seg2::Line { a: Vec2::new(120.0, -40.0), b: Vec2::new(120.0, 0.0) };
@@ -6233,6 +6254,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let sheet = Sheet {
             thickness: 2.0,
@@ -6920,6 +6942,8 @@ mod tests {
             end_setback: None,
             start_extension: None,
             end_extension: None,
+            k_factor: None,
+            bend_allowance: None,
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;

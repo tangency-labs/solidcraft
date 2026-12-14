@@ -262,26 +262,32 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
+/// The saved reference types (`solidcraft_doc::construct::GeoRef`) an `object_target!`
+/// takes, as its reader does.
+const OBJECT_TARGET_SAVED_REFS: &[&str] = &["plane", "construct_point", "sketch_point", "origin"];
+
 /// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
-/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
-/// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
+/// point (#8527) or a sketch point (#29553) the feature follows, as `object_param` reads them.
+/// Kept as given, for the handler. The schema says what a plane, a construction point and a
+/// sketch point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         object_target!(
             $(#[$doc])* $name,
             $message,
             "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused.",
-            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."
+            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+            "A point of another sketch, by the sketch's id or name and the point's id: the extrude ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
         );
     };
-    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal) => {
+    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal, $sketch:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Value);
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                use crate::cmd::GeoForm;
+                use crate::cmd::{GeoForm, SketchPart};
                 use solidcraft_doc::construct::GeoRef;
                 let v = Value::deserialize(d)?;
                 let fits = params::vec3(&v).is_some()
@@ -289,7 +295,11 @@ macro_rules! object_target {
                         && match crate::cmd::geo_form(&v) {
                             Ok(GeoForm::Plane(plane)) => plane_problem(plane).is_none(),
                             Ok(GeoForm::ConstructPoint(_)) => true,
-                            Ok(GeoForm::Saved(g)) => matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin),
+                            // A sketch by its id or name, as the handler reads it.
+                            Ok(GeoForm::Sketch { part: Some(SketchPart::Point(_)), .. }) => crate::cmd::sketch_key(v.get("sketch")).is_some(),
+                            Ok(GeoForm::Saved(g)) => {
+                                matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin)
+                            }
                             _ => false,
                         };
                 if fits { Ok($name(v)) } else { Err(D::Error::custom($message)) }
@@ -311,7 +321,9 @@ macro_rules! object_target {
                         point,
                         {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
                         {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
-                        {"type": "string", "description": "A plane's name, as {plane: name}."}
+                        {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": $sketch},
+                        {"type": "string", "description": "A plane's name, as {plane: name}."},
+                        {"type": "object", "properties": {"type": {"enum": OBJECT_TARGET_SAVED_REFS}}, "required": ["type"], "description": "A target as saved ({\"type\": …}, as timeline.inspect gives it back in `to_ref`): a plane, a construction point, a sketch point or the origin."}
                     ]
                 })
             }
@@ -320,30 +332,83 @@ macro_rules! object_target {
 }
 
 object_target!(
-    /// Extrude's `to`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject,
-    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 object_target!(
-    /// Extrude's `from`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `from`: a point, a plane, a construction point or a sketch point, with the handler's message.
     FromObject,
-    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 object_target!(
-    /// Extrude's `to2`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `to2`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject2,
-    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
     "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
-    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
 );
 
 object_target!(
-    /// Revolve's `to`: a point, a plane or a construction point, with the handler's message.
-    RevolveToPoint,
-    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
-    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
-    "A construction point by name: the revolve turns to it, and follows it when it moves."
+    /// Revolve's `to` other than a planar face: a point, a plane, a construction point or a sketch
+    /// point, with the handler's message.
+    RevolveToObject,
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}), a construction point ({construct_point: name}), a sketch point ({sketch, point}) or a planar face ({face: [x, y, z]})",
+    "A plane, followed when it moves: XY, XZ, YZ or a construction plane's name. A plane through the revolve's axis stops it at the first half of the plane it meets, turning its own way; a plane that does not hold the axis ends the solid in that plane, each point of the profile turning until it meets it.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the revolve turns to it, and follows it (and its part) when it moves."
 );
+
+/// Revolve's `to`: a [`RevolveToObject`], or a planar face of a body (`{face: [x, y, z]}`, as
+/// `sketch::face::capture` reads it) whose plane the solid ends in. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevolveToPoint(pub Value);
+
+impl<'de> Deserialize<'de> for RevolveToPoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if v.get("face").is_some() && params::vec3(&v).is_none() {
+            return match crate::cmd::face_pick_form(&v) {
+                Ok(_) => Ok(RevolveToPoint(v)),
+                Err(why) => Err(D::Error::custom(whole(why))),
+            };
+        }
+        RevolveToObject::deserialize(v).map(|RevolveToObject(v)| RevolveToPoint(v)).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for RevolveToPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "RevolveToPoint".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let object = generator.subschema_for::<RevolveToObject>();
+        let point = generator.subschema_for::<Point3>();
+        let index_max = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        json_schema!({
+            "anyOf": [
+                object,
+                {
+                    "type": "object",
+                    "description": "A planar face of a body {\"face\": [x, y, z] in world coordinates, \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}: the solid ends in the face's plane, each point of the profile turning until it meets it, and follows the face as the model changes (\"fixed\": true keeps the plane where the face is now). \"body\" and \"index\" pick the face exactly and go together; \"path\" is the occurrence path of the body's placement, at most 64 ids.",
+                    "properties": {
+                        "face": point,
+                        "fixed": {"type": "boolean"},
+                        "body": {"type": "string", "minLength": 1},
+                        "index": {"type": "integer", "minimum": 0, "maximum": index_max},
+                        "path": {"type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 1, "maximum": u64::MAX}}
+                    },
+                    "required": ["face"],
+                    "anyOf": [{"required": ["body", "index"]}, {"not": {"anyOf": [{"required": ["body"]}, {"required": ["index"]}]}}]
+                }
+            ]
+        })
+    }
+}
 
 target_point!(
     /// Emboss's `face`: a [`Point3`], with the handler's message.
@@ -1241,7 +1306,8 @@ impl<'de> Deserialize<'de> for ExtentKeyword {
         match Value::deserialize(d)? {
             Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
             Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
-            _ => Err(D::Error::custom("must be through_all or to_next")),
+            // The same hint as `extent_param`, so every route answers alike (#31759).
+            _ => Err(D::Error::custom("must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)")),
         }
     }
 }

@@ -27,6 +27,10 @@ pub struct FaceAnchor {
     /// Origin and x direction in the exact canonical face plane's coordinates.
     pub coordinates: [f64; 2],
     pub x_axis: [f64; 2],
+    /// Saved in format 48 or before: on a reversed plane face of an imported body, `coordinates`
+    /// and `x_axis` are in 0.30.1's frame, the surface's axes swapped (#15891).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_kernel_frame: bool,
     /// The frame of a face named by its history ([`crate::config::FaceCertificate::Lineage`])
     /// takes the in-place Moves of its body too, as 0.52 and 0.53 measured it (formats 75 and 76,
     /// T-2073). Such an anchor of those designs gets it as they open, so it stays where it was
@@ -54,7 +58,18 @@ impl FaceAnchor {
         features: &std::collections::BTreeMap<u64, u64>,
         bodies: &std::collections::BTreeMap<String, String>,
     ) -> Result<()> {
-        if bodies.contains_key(&self.target.body) && !features.contains_key(&self.target.origin_feature) {
+        self.remap_target_with_frozen(features, bodies, &std::collections::BTreeMap::new())
+    }
+
+    pub fn remap_target_with_frozen(
+        &mut self,
+        features: &std::collections::BTreeMap<u64, u64>,
+        bodies: &std::collections::BTreeMap<String, String>,
+        frozen_body_imports: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<()> {
+        let frozen_import =
+            (!features.contains_key(&self.target.origin_feature)).then(|| frozen_body_imports.get(&self.target.body).copied()).flatten();
+        if bodies.contains_key(&self.target.body) && !features.contains_key(&self.target.origin_feature) && frozen_import.is_none() {
             return Err(DocError::Invalid("cannot clone an attached face without its certified producer".into()));
         }
         self.target.name = crate::remap_topology(&self.target.name, features, bodies);
@@ -63,6 +78,8 @@ impl FaceAnchor {
         }
         if let Some(feature) = features.get(&self.target.origin_feature) {
             self.target.origin_feature = *feature;
+        } else if let Some(import_id) = frozen_import {
+            self.target.origin_feature = import_id;
         }
         if let Some(certificate) = &mut self.target.certificate {
             certificate.remap_features(features);
@@ -383,7 +400,8 @@ impl Document {
                 if renew(&mut anchor.target, &format!("feature {}", f.name))
                     && let Some(old) = old
                 {
-                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(anchor, f.component, after)) else {
+                    let today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
+                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, f.component, after)) else {
                         flat_lost.push(format!(
                             "feature {}: {} `{}` on `{}` no longer exists as a flat face",
                             f.name,
@@ -402,6 +420,7 @@ impl Document {
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
+                        anchor.old_kernel_frame = false;
                     }
                 }
             }
@@ -441,6 +460,175 @@ impl Document {
         }
         warnings.extend(flat_lost);
         warnings
+    }
+
+    /// Compute the canonical face name and unique `FaceCertificate::Imported` for `old_face_name`
+    /// on the frozen `Import` feature `import_feature` (`new_body`) in `after_import`.
+    fn frozen_import_face_certificate(
+        &self,
+        old_face_name: &str,
+        new_body: &str,
+        import_feature: u64,
+        face_map: &std::collections::BTreeMap<String, Option<String>>,
+        after_import: &ModelState,
+    ) -> Result<(String, crate::config::FaceCertificate)> {
+        let new_face_name = face_map
+            .get(old_face_name)
+            .or_else(|| face_map.get(crate::naming::strip_piece(old_face_name)))
+            .and_then(|mapped| mapped.as_ref())
+            .ok_or_else(|| DocError::Invalid(format!("copied face `{old_face_name}` has no unique exact correspondence")))?
+            .clone();
+        let new_body_state =
+            after_import.body(new_body).ok_or_else(|| DocError::Unknown(format!("frozen body `{new_body}` missing after import")))?;
+        let indices = crate::naming::faces_with_stem(new_body_state, &new_face_name);
+        let mut certificate: Option<crate::config::FaceCertificate> = None;
+        for index in indices {
+            if !matches!(
+                new_body_state.body.face_sources().and_then(|sources| sources.get(index)),
+                Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == import_feature
+            ) {
+                return Err(DocError::Unknown(format!("frozen face `{new_face_name}` on `{new_body}` has no imported source")));
+            }
+            let current = self
+                .configuration_face_certificate(new_body_state, index)?
+                .ok_or_else(|| DocError::Unknown(format!("frozen face `{new_face_name}` on `{new_body}` has no certificate")))?;
+            if certificate.as_ref().is_some_and(|previous| previous != &current) {
+                return Err(DocError::Invalid(format!("copied face `{new_face_name}` is ambiguous after freeze")));
+            }
+            certificate = Some(current);
+        }
+        let certificate = certificate.ok_or_else(|| DocError::Unknown(format!("frozen face `{new_face_name}` on `{new_body}` not found")))?;
+        Ok((new_face_name, certificate))
+    }
+
+    /// Rebind exact face attachments on `cloned_feature_id` whose source face belonged to `old_body`
+    /// at or before `source_cut_idx` onto the frozen `Import` feature `import_feature` (`new_body`),
+    /// preserving the exact attached plane and local `(coordinates, x_axis)`.
+    /// Returns `true` if at least one attachment on `cloned_feature_id` was rebound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebind_cloned_face_anchors(
+        &mut self,
+        cloned_feature_id: u64,
+        source_doc: &Document,
+        source_feature: &crate::Feature,
+        old_body: &str,
+        new_body: &str,
+        import_feature: u64,
+        source_cut_idx: usize,
+        face_map: &std::collections::BTreeMap<String, Option<String>>,
+        before_source: &ModelState,
+        after_import: &ModelState,
+        before_cloned: &ModelState,
+    ) -> Result<bool> {
+        use crate::walk::{GeoItem, GeoItemMut, Walk};
+
+        let mut source_targets = Vec::new();
+        source_feature.kind.walk_geometry(&mut |g| match g {
+            GeoItem::Plane(p) => collect_plane_anchors(p, 0, &mut source_targets),
+            GeoItem::Construct(g) => collect_geo_anchors(g, 0, &mut source_targets),
+            _ => {}
+        });
+        if source_targets.is_empty() {
+            return Ok(false);
+        }
+
+        let snapshot = self.clone();
+        let Some(cloned_feature) = self.feature_mut(cloned_feature_id) else {
+            return Err(DocError::Invalid("missing cloned feature for face anchor rebind".into()));
+        };
+        let cloned_component = cloned_feature.component;
+        let mut cloned_targets = Vec::new();
+        cloned_feature.kind.walk_geometry_mut(&mut |g| match g {
+            GeoItemMut::Plane(p) => collect_plane_anchors_mut(p, 0, &mut cloned_targets),
+            GeoItemMut::Construct(g) => collect_geo_anchors_mut(g, 0, &mut cloned_targets),
+            _ => {}
+        });
+        if cloned_targets.len() != source_targets.len() {
+            return Err(DocError::Invalid("cloned feature geometry layout differs from source".into()));
+        }
+
+        let mut rebound = false;
+        let mut rebound_face_name: Option<String> = None;
+        for ((cloned_plane_name, anchor), old_anchor) in cloned_targets.into_iter().zip(source_targets) {
+            if old_anchor.target.body != old_body {
+                continue;
+            }
+            if source_doc.feature_index(old_anchor.target.origin_feature).is_some_and(|idx| idx > source_cut_idx) {
+                continue;
+            }
+            let old_body_state = before_source
+                .body(old_body)
+                .ok_or_else(|| DocError::Unknown(format!("face `{}` on `{old_body}` no longer exists", old_anchor.target.name)))?;
+            source_doc.configuration_face_indices(old_body_state, &old_anchor.target)?;
+            let old_plane = source_doc
+                .anchor_canonical_plane(old_anchor, source_feature.component, before_source)
+                .ok_or_else(|| DocError::Invalid(format!("cannot compute source plane for `{}`", old_anchor.target.name)))?;
+
+            let (new_face_name, certificate) =
+                snapshot.frozen_import_face_certificate(&old_anchor.target.name, new_body, import_feature, face_map, after_import)?;
+
+            anchor.target.body = new_body.to_string();
+            anchor.target.name = new_face_name.clone();
+            anchor.target.origin_feature = import_feature;
+            anchor.target.certificate = Some(certificate);
+            if let Some(plane_name) = cloned_plane_name {
+                *plane_name = new_face_name.clone();
+            }
+            anchor.moved_frame = false;
+
+            let new_plane = snapshot
+                .anchor_canonical_plane(anchor, cloned_component, before_cloned)
+                .ok_or_else(|| DocError::Invalid(format!("cannot compute rebound plane for `{new_face_name}`")))?;
+            let scale = old_plane.origin.len().max(new_plane.origin.len());
+            if !crate::config::same_oriented_plane(&new_plane, &old_plane, scale) {
+                return Err(DocError::Invalid(format!("rebound face `{new_face_name}` changed plane")));
+            }
+            let origin = old_plane.to_world(cad_values::Vec2::new(old_anchor.coordinates[0], old_anchor.coordinates[1]));
+            let x = old_plane.dir_to_world(cad_values::Vec2::new(old_anchor.x_axis[0], old_anchor.x_axis[1]));
+            let at = new_plane.to_local(origin);
+            let along = new_plane.to_local(new_plane.origin + x);
+            anchor.coordinates = [at.x, at.y];
+            anchor.x_axis = [along.x, along.y];
+            anchor.validate()?;
+            rebound_face_name = Some(new_face_name);
+            rebound = true;
+        }
+        if let (Some(new_face_name), FeatureKind::Sketch { sketch, .. }) = (rebound_face_name, &mut cloned_feature.kind) {
+            for link in &mut sketch.links {
+                if link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if body == new_body) {
+                    link.face_name = Some(new_face_name.clone());
+                }
+            }
+        }
+        Ok(rebound)
+    }
+
+    /// Rebind a cloned configuration `FaceAppearance` target onto the frozen `Import` feature
+    /// `import_feature` (`new_body`) when its source face was created at or before `source_cut_idx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebind_cloned_config_face_column(
+        &self,
+        column_index: usize,
+        source_doc: &Document,
+        old_target: &ConfigFaceTarget,
+        import_feature: u64,
+        source_cut_idx: usize,
+        face_map: &std::collections::BTreeMap<String, Option<String>>,
+        after_import: &ModelState,
+    ) -> Result<Option<ConfigFaceTarget>> {
+        if source_doc.feature_index(old_target.origin_feature).is_some_and(|idx| idx > source_cut_idx) {
+            return Ok(None);
+        }
+        let Some(crate::config::Column::FaceAppearance(target)) = self.configs.columns.get(column_index) else {
+            return Ok(None);
+        };
+        let (new_face_name, certificate) =
+            self.frozen_import_face_certificate(&old_target.name, &target.body, import_feature, face_map, after_import)?;
+        let mut updated = target.clone();
+        updated.name = new_face_name;
+        updated.origin_feature = import_feature;
+        updated.certificate = Some(certificate);
+        Ok(Some(updated))
     }
 
     pub fn resolve_attached_plane(
@@ -648,6 +836,7 @@ impl Document {
             placement: None,
             coordinates: [0., 0.],
             x_axis: [1., 0.],
+            old_kernel_frame: false,
             moved_frame: false,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
@@ -819,8 +1008,24 @@ impl Document {
     fn anchor_canonical_plane(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Plane> {
         let body = self.anchored_body(state, &anchor.target)?;
         let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
-        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
-        map_plane(&anchor.source_to_author(self, author, body).ok()?, &plane).ok()
+        let first = *indices.first()?;
+        let plane = self.anchor_face_plane(body, first, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
+        self.anchor_frame(anchor, author, body, first, &plane).ok()
+    }
+
+    /// The face plane `plane` of the anchor's face `first` in the author's frame, in the frame its
+    /// coordinates were saved in ([`FaceAnchor::old_kernel_frame`]).
+    fn anchor_frame(&self, anchor: &FaceAnchor, author: u64, body: &ModelBody, first: usize, plane: &Plane) -> Result<Plane> {
+        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, plane)?;
+        if anchor.old_kernel_frame
+            && matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. }))
+            && !body.body.face_forward(first)
+        {
+            // 0.30.1 read the reversed plane (u, v) as (v, u); today's reads it as (u, -v).
+            return Plane::new(canonical.origin, -canonical.y, canonical.x)
+                .ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()));
+        }
+        Ok(canonical)
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
@@ -914,7 +1119,7 @@ impl Document {
                 return Err(DocError::Invalid("attached face pieces no longer share one oriented plane".into()));
             }
         }
-        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &plane)?;
+        let canonical = self.anchor_frame(anchor, author, body, first, &plane)?;
         let origin = canonical.origin + canonical.x * anchor.coordinates[0] + canonical.y * anchor.coordinates[1];
         let x = canonical.x * anchor.x_axis[0] + canonical.y * anchor.x_axis[1];
         let plane =
@@ -1022,10 +1227,8 @@ impl Document {
                     .is_some_and(|selected| self.occurrences.iter().filter(|o| o.component == selected.component).count() == 1)
             });
             let world = unique.then(|| EmbossFace::component_frame(self, feature.component, &path).ok()).flatten();
-            let current = model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| {
-                let (vals, _) = self.param_values();
-                self.resolve_plane(&vals, plane, 0).ok()
-            });
+            let current =
+                model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| self.resolve_plane(&self.evaluation_values(), plane, 0).ok());
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
             if crate::sheet::plane_sheet_face(plane).is_some() {
@@ -1037,7 +1240,7 @@ impl Document {
                 FaceAttachmentStatus::Fixed { plane: current }
             };
         };
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let picked = self.resolve_plane(&vals, plane, 0).ok();
         let world = anchor.author_frame(self, feature.component);
         let repair_plane = world.as_ref().ok().and_then(|matrix| picked.as_ref().and_then(|picked| map_plane(matrix, picked).ok()));
@@ -1054,10 +1257,12 @@ impl Document {
 
 pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(|| DocError::Invalid("face anchor must be an object".into()))?;
-    if !(6..=8).contains(&fields.len())
-        || fields
-            .keys()
-            .any(|key| !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "moved_frame"].contains(&key.as_str()))
+    if !(6..=9).contains(&fields.len())
+        || fields.keys().any(|key| {
+            !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "old_kernel_frame", "moved_frame"]
+                .contains(&key.as_str())
+        })
+        || fields.get("old_kernel_frame").is_some_and(|flag| !flag.is_boolean())
         || fields.get("moved_frame").is_some_and(|moved| !moved.is_boolean())
     {
         return Err(DocError::Invalid("unknown or missing face anchor fields".into()));
@@ -1102,6 +1307,142 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a FaceAnchor>) {
+    if depth > 64 {
+        return;
+    }
+    match p {
+        PlaneRef::Face { anchor: Some(anchor), .. } => out.push(anchor),
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors(base, depth + 1, out),
+        PlaneRef::ThroughPoint { base, point } => {
+            collect_plane_anchors(base, depth + 1, out);
+            collect_geo_anchors(point, depth + 1, out);
+        }
+        PlaneRef::AtAngle { base, line, pivot, .. } => {
+            collect_plane_anchors(base, depth + 1, out);
+            if let Some(line) = line {
+                collect_geo_anchors(line, depth + 1, out);
+            }
+            if let Some(pivot) = pivot {
+                collect_geo_anchors(pivot, depth + 1, out);
+            }
+        }
+        PlaneRef::Midplane { a, b, .. }
+        | PlaneRef::TwoEdges { a, b }
+        | PlaneRef::AxisPoint { axis: a, point: b }
+        | PlaneRef::SquareToLine { line: a, point: b } => {
+            collect_geo_anchors(a, depth + 1, out);
+            collect_geo_anchors(b, depth + 1, out);
+        }
+        PlaneRef::Perpendicular { plane, line } => {
+            collect_geo_anchors(plane, depth + 1, out);
+            collect_geo_anchors(line, depth + 1, out);
+        }
+        PlaneRef::ThreePoints { a, b, c } => {
+            collect_geo_anchors(a, depth + 1, out);
+            collect_geo_anchors(b, depth + 1, out);
+            collect_geo_anchors(c, depth + 1, out);
+        }
+        PlaneRef::Tangent { face, reference, .. } => {
+            collect_geo_anchors(face, depth + 1, out);
+            if let Some(reference) = reference {
+                collect_geo_anchors(reference, depth + 1, out);
+            }
+        }
+        PlaneRef::AlongPath { path, .. } => collect_geo_anchors(path, depth + 1, out),
+        _ => {}
+    }
+}
+
+fn collect_geo_anchors<'a>(g: &'a crate::construct::GeoRef, depth: usize, out: &mut Vec<&'a FaceAnchor>) {
+    if depth > 64 {
+        return;
+    }
+    match g {
+        crate::construct::GeoRef::Plane { plane } => collect_plane_anchors(plane, depth + 1, out),
+        crate::construct::GeoRef::Snap { of, .. } => collect_geo_anchors(of, depth + 1, out),
+        _ => {}
+    }
+}
+
+fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Vec<(&'a mut Option<String>, &'a mut FaceAnchor)>) {
+    if depth > 64 {
+        return;
+    }
+    match p {
+        PlaneRef::Face { name, anchor: Some(anchor), .. } => out.push((name, anchor)),
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors_mut(base, depth + 1, out),
+        PlaneRef::ThroughPoint { base, point } => {
+            collect_plane_anchors_mut(base, depth + 1, out);
+            collect_geo_anchors_mut(point, depth + 1, out);
+        }
+        PlaneRef::AtAngle { base, line, pivot, .. } => {
+            collect_plane_anchors_mut(base, depth + 1, out);
+            if let Some(line) = line {
+                collect_geo_anchors_mut(line, depth + 1, out);
+            }
+            if let Some(pivot) = pivot {
+                collect_geo_anchors_mut(pivot, depth + 1, out);
+            }
+        }
+        PlaneRef::Midplane { a, b, .. }
+        | PlaneRef::TwoEdges { a, b }
+        | PlaneRef::AxisPoint { axis: a, point: b }
+        | PlaneRef::SquareToLine { line: a, point: b } => {
+            collect_geo_anchors_mut(a, depth + 1, out);
+            collect_geo_anchors_mut(b, depth + 1, out);
+        }
+        PlaneRef::Perpendicular { plane, line } => {
+            collect_geo_anchors_mut(plane, depth + 1, out);
+            collect_geo_anchors_mut(line, depth + 1, out);
+        }
+        PlaneRef::ThreePoints { a, b, c } => {
+            collect_geo_anchors_mut(a, depth + 1, out);
+            collect_geo_anchors_mut(b, depth + 1, out);
+            collect_geo_anchors_mut(c, depth + 1, out);
+        }
+        PlaneRef::Tangent { face, reference, .. } => {
+            collect_geo_anchors_mut(face, depth + 1, out);
+            if let Some(reference) = reference {
+                collect_geo_anchors_mut(reference, depth + 1, out);
+            }
+        }
+        PlaneRef::AlongPath { path, .. } => collect_geo_anchors_mut(path, depth + 1, out),
+        _ => {}
+    }
+}
+
+fn collect_geo_anchors_mut<'a>(g: &'a mut crate::construct::GeoRef, depth: usize, out: &mut Vec<(&'a mut Option<String>, &'a mut FaceAnchor)>) {
+    if depth > 64 {
+        return;
+    }
+    match g {
+        crate::construct::GeoRef::Plane { plane } => collect_plane_anchors_mut(plane, depth + 1, out),
+        crate::construct::GeoRef::Snap { of, .. } => collect_geo_anchors_mut(of, depth + 1, out),
+        _ => {}
+    }
+}
+
+/// All `(body, origin_feature)` pairs referenced by exact face attachments
+/// (`PlaneRef::Face { anchor: Some(..), .. }`) on `feature`.
+pub fn feature_face_anchor_targets(feature: &crate::Feature) -> Vec<(String, u64)> {
+    use crate::walk::{GeoItem, Walk};
+
+    let mut anchors = Vec::new();
+    feature.kind.walk_geometry(&mut |g| match g {
+        GeoItem::Plane(p) => collect_plane_anchors(p, 0, &mut anchors),
+        GeoItem::Construct(g) => collect_geo_anchors(g, 0, &mut anchors),
+        _ => {}
+    });
+    anchors.into_iter().map(|anchor| (anchor.target.body.clone(), anchor.target.origin_feature)).collect()
+}
+
+/// All body names referenced by exact face attachments (`PlaneRef::Face { anchor: Some(..), .. }`)
+/// on `feature`.
+pub fn feature_face_anchor_bodies(feature: &crate::Feature) -> Vec<String> {
+    feature_face_anchor_targets(feature).into_iter().map(|(body, _)| body).collect()
 }
 
 #[cfg(test)]

@@ -787,4 +787,21 @@ plugin, 512 widgets per layout) are in [Docked panels](https://github.com/tangen
 | `plugin check`: "built against craft:plugin@..." | The WIT came from another SolidCraft version. Copy this version's `plugin.wit` and rebuild. |
 | A run fails with `permission_denied: command ... is not granted` | The command is not in `runtime.commands`. |
 | A run fails with `exhausted`: "it used all ... fuel" or "ran longer than its time limit" | The run did more work than its `limits` allow: raise them, or do less per run. |
-| A run fails with `trap` | The plugin panicked or reached `unreachable`; the message says where. Nothing the run did is kept. |
+| A run fails with `trap` | The plugin panicked or reached `unreachable`; the message says where, and ends with the last lines the plugin logged. Nothing the run did is kept. To see the panic's own message, log it (below). |
+
+### Show a panic's message
+
+A panic stops the plugin before it can return an error, so the failure says only that it trapped.
+When a run fails, SolidCraft shows the last three lines the plugin logged (the first 200 characters
+of each), so log the panic from a panic hook:
+
+```rust
+use craft::plugin::log::{self, Level};
+
+fn log_panics() {
+    std::panic::set_hook(Box::new(|panic| log::log(Level::Error, &panic.to_string())));
+}
+```
+
+Call `log_panics()` first in `execute` (in an importer or exporter, first in the function SolidCraft
+calls). The failure then ends with the file, the line and the message of the panic.
