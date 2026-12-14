@@ -2213,12 +2213,17 @@ mod tests {
                 let read = solidcraft_doc::sketch::font_data(Some(&font.to_string_lossy()));
                 assert!(read.is_ok(), "{font:?}: {:?}", read.err());
                 assert!(super::check(&font.to_string_lossy()).is_err());
+                // By family name, as a sketch text asks for it: a family only that folder has.
+                let named = solidcraft_doc::sketch::font_data(Some("SolidCraft Drawing Symbols"));
+                let symbols = std::path::Path::new(&folder).join("Symbols.ttf");
+                assert_eq!(named.ok().and_then(|data| data.path().map(std::path::Path::to_path_buf)), Some(symbols));
             });
             return;
         }
         let root = super::temp_dir().join(format!("solidcraft-agent-font-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Copy.ttf"), include_bytes!("../../sketch/assets/fonts/liberation-sans/LiberationSans-Regular.ttf")).unwrap();
+        std::fs::write(root.join("Symbols.ttf"), include_bytes!("../../sketch/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf")).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("an_agent_reads_a_font_from_a_font_folder")
             .env("SOLIDCRAFT_FONT_DIRS", &root)
