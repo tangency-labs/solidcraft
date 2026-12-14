@@ -1078,3 +1078,22 @@ fn a_saved_arc_moved_across_a_saved_line_is_refused_not_capped() {
     let (error, _) = result(&s, "E1");
     assert!(error.is_some(), "built {} {:?}", volume(&s), result(&s, "E1"));
 }
+
+/// Nothing deleted: five lines drawn as a notch over the right wall and a short diagonal across a
+/// corner cut the outline into pieces. The pick takes the pieces together (the whole outline,
+/// 200 mm²) and never just the corner piece, which has two saved curves and one new.
+#[test]
+fn a_notch_over_a_wall_and_a_cut_corner_do_not_leave_the_corner() {
+    let steps = [
+        new_line([[20., 1.], [18., 1.]]),
+        new_line([[18., 1.], [18., 4.]]),
+        new_line([[18., 4.], [16., 4.]]),
+        new_line([[16., 4.], [16., 7.]]),
+        new_line([[16., 7.], [20., 7.]]),
+        new_line([[0., 1.], [1., 0.]]),
+    ];
+    let s = loose_outline(&OUTLINE, &steps);
+    let (error, _) = result(&s, "E1");
+    assert_eq!(error, None, "{:?}", result(&s, "E1"));
+    assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+}

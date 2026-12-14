@@ -385,6 +385,19 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
             mirrored && lacking_deleted && !rival && end_to_end
         })
         .collect();
+    // A region with more new curves than saved ones is another region altogether (the whole disc
+    // once a line has moved across its neighbour, however many saved curves it also holds). It is
+    // set aside when a region with fewer new curves than saved ones stands beside it, but only
+    // while every saved curve is still in the sketch: a deleted one explains the new curves.
+    let nothing_deleted = stored.iter().all(|id| sketch.curves.iter().any(|curve| curve.id == **id));
+    let mostly_saved = |profile: &solidcraft_sketch::Profile| count(profile, false) < count(profile, true);
+    let eligible: Vec<bool> = if nothing_deleted
+        && ss.profiles.iter().zip(&eligible).any(|(profile, ok)| *ok && mostly_saved(profile) && count(profile, true) * 2 >= stored.len())
+    {
+        ss.profiles.iter().zip(&eligible).map(|(profile, ok)| *ok && mostly_saved(profile)).collect()
+    } else {
+        eligible
+    };
     let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
     let best = live().map(|profile| count(profile, true)).max()?;
     if best == 0 || best.saturating_mul(2) < stored.len() {
