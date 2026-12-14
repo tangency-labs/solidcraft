@@ -3155,6 +3155,46 @@ fn an_edge_flange_made_after_a_cut_runs_along_the_edge_the_cut_left() {
     }
 }
 
+/// #32315: a base flange with rule A (K 0.3) and an edge flange given rule B (K 0.9). The edge
+/// flange took its sheet's rule and built without a word, its bend unfolding at K 0.3 (allowance
+/// π/2 × (2 + 0.3 × 2) = 4.084 mm), not B's 5.969. A rule other than the sheet's is now refused,
+/// saying whose rule the flange takes and which that is, and nothing is added. The sheet's own
+/// rule asks for what the flange does anyway: it builds the part no rule builds.
+#[test]
+fn an_edge_flange_given_another_rule_than_its_sheets_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "A", "thickness": 2, "bend_radius": 2, "k_factor": 0.3, "active": true}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "thickness": 2, "bend_radius": 2, "k_factor": 0.9}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Outline", "rule": "A", "name": "Base"}));
+    let features = s.doc.features.len();
+    // B is the active rule now, so the sheet's rule is the one it was made with, not the active one.
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "active": true}));
+    let edge = |rule: Value| json!({"type": "edge", "edges": [[50, 50, 2]], "height": 30, "angle": 90, "name": "Edge", "rule": rule});
+    for rule in [json!("B"), json!("Unknown"), json!(7)] {
+        let e = s.execute("sheet.flange", &edge(rule.clone())).expect_err(&rule.to_string()).to_string();
+        assert!(e.contains("`rule` is only for base and contour flanges") && e.contains("the sheet it stands on uses `A`"), "{e}");
+        assert_eq!(s.doc.features.len(), features);
+    }
+    // The bend table of the part with no rule given (null is no rule, as for the other keys).
+    let allowance = FRAC_PI_2 * (2.0 + 0.3 * 2.0);
+    let built = |s: &mut Session, rule: Value| {
+        run(s, "sheet.flange", edge(rule));
+        let table = run(s, "sheet.export_bend_table", json!({"format": "json"})).to_string();
+        assert!(table.contains("\"A\"") || table.contains("\\\"A\\\""), "{table}");
+        assert!(table.contains(&format!("{allowance:.3}")), "{allowance:.3} in {table}");
+        let volume = volume(s);
+        run(s, "edit.undo", json!({}));
+        (table, volume)
+    };
+    let plain = built(&mut s, Value::Null);
+    assert_eq!(s.doc.features.len(), features);
+    // The sheet's own rule builds the same part.
+    assert_eq!(built(&mut s, json!("A")), plain);
+}
+
 /// A 200 x 100 plate (2 mm, K 0.5) with `cut`, a rectangle between two corners, cut through it.
 fn plate_with_a_cut(s: &mut Session, cut: [[f64; 2]; 2]) {
     run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));

@@ -9,7 +9,7 @@
 
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::HeldQueries;
-use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused};
+use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused};
 
 use crate::topology::Numbering;
 
@@ -208,6 +208,21 @@ impl<'a> HeldQuery<'a> {
         (hits, unknown.or_else(|| untested.map(|id| self.face_index(id).unwrap_or(self.faces))))
     }
 
+    /// Whether cylinder face `f`'s parameters put the angle round its axis in `v`.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        let id = self.face_id(f)?;
+        self.ask("cylinder parameters", None, |q| q.cylinder_angle_in_v(id))
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis, to within
+    /// `tolerance` mm, with whether every edge met it.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        let id = self.face_id(f)?;
+        self.ask("cylinder axial extent", None, |q| q.cylinder_axial_extent(id, tolerance))
+    }
+
     /// The meetings in the body's faces, nearest first, up to the first with a face its topology
     /// does not have; that one as past the body's faces.
     fn hits(&self, hits: Vec<(f64, u64, [f64; 3])>) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
@@ -271,6 +286,12 @@ mod tests {
         }
         fn ray_known(&self, _: [f64; 3], _: [f64; 3], _: f64, _: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
             (vec![(1.0, 0, [0.0; 3]), (2.0, 9999, [0.0; 3]), (3.0, 1, [0.0; 3])], None)
+        }
+        fn cylinder_angle_in_v(&self, _: u64) -> Option<bool> {
+            None
+        }
+        fn cylinder_axial_extent(&self, _: u64, _: f64) -> Option<AxialExtent> {
+            None
         }
     }
 
