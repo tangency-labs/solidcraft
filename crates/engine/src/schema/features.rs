@@ -68,8 +68,10 @@ pub struct BoxParams {
     /// `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -235,9 +237,10 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub to_body_apart: Option<bool>,
-    /// True with no `targets`: a Join or Cut takes every body it touches each time the model
-    /// rebuilds, hidden or not, without the default a Join from a body's face stores or the
-    /// shown bodies kept as its participants.
+    /// True with no `targets`: a Join or Cut takes every body it touches of one component each
+    /// time the model rebuilds, hidden or not, without the default a Join from a body's face
+    /// stores or the shown bodies kept as its participants: the component the profile is on for
+    /// a Cut, the one the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -399,8 +402,10 @@ pub struct RevolveParams {
     /// from a sketch on one: that body. Explicit `targets` or `participants` replace it.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -489,8 +494,10 @@ pub struct CylinderParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -531,8 +538,10 @@ pub struct SphereParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -589,8 +598,10 @@ pub struct WedgeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -629,8 +640,10 @@ pub struct TorusParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -697,8 +710,10 @@ pub struct ConeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -750,8 +765,10 @@ pub struct PipeParams {
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -826,8 +843,10 @@ pub struct SweepParams {
     /// or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,

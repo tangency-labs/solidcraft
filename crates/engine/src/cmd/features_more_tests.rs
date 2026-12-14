@@ -334,6 +334,33 @@ fn a_cut_at_all_from_a_parts_face_cuts_that_part_and_no_other() {
     }
 }
 
+/// All stays inside one component (#32332, with T-6296): a cut sketched in the top level of an
+/// assembly cuts the top level's own bodies, not a part held in a component inside it, and the
+/// result says it removed no material. The top level owns Base (100 x 100 x 20), the component Sub
+/// holds Part (60 x 60 x 20, x 200..260); a Ø10 circle on the XY plane at z 40 above Part, cut
+/// 40 mm down, meets Part and nothing else. Naming Part cuts it: 72000 - pi x 10^2 x 20 =
+/// 65716.8 mm3.
+#[test]
+fn a_cut_at_all_stays_in_the_component_the_profile_is_on() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":20,"body_name":"Base"}));
+    run(&mut s, "component.create", json!({"name":"Sub","activate":true}));
+    run(&mut s, "solid.box", json!({"length":60,"width":60,"height":20,"corner":[200,0,0],"body_name":"Part"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":40,"name":"S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[230,30],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let all = run(&mut s, "solid.extrude", json!({"sketch":"S1","distance":-40,"operation":"cut","all_bodies_touched":true}));
+    assert_eq!(all["changed_bodies"].as_array().map(Vec::len), Some(0), "All leaves Part alone: {all}");
+    let warning = all["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("the cut removes no material"), "{all}");
+    assert!((body_volume(&s, "Part") - 72000.0).abs() < 1e-6, "Part {:.1}", body_volume(&s, "Part"));
+    // The same cut with Part named in Target Bodies cuts it.
+    let named = run(&mut s, "solid.extrude", json!({"sketch":"S1","distance":-40,"operation":"cut","targets":["Part"]}));
+    assert!(named["warning"].is_null(), "{named}");
+    assert!((body_volume(&s, "Part") - 65716.81).abs() < 0.01, "Part {:.2}", body_volume(&s, "Part"));
+}
+
 /// A pattern's or mirror's copies of a cut stored as a part scope (T-6296) cut that part's bodies,
 /// as the cut does, and no other part's. Part A holds A1 (x 0..10), A2 (x -10..0) and A3
 /// (x 40..50); part B holds B1 (x 20..30); all 10 mm cubes. From the top level a 4 x 4 square on

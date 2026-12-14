@@ -133,7 +133,10 @@ the other features, leave it empty. Until you pick or remove a body there, the b
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
 intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
-bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+bodies. All stays inside one component: the component the profile is on for a Cut or Intersect, and
+the component the feature is made in for a Join. A cut made in a component that holds no solid body
+of its own is the exception, and reaches every body it meets, so a cut sketched at the top level of
+an assembly through its parts still cuts them. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
 or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
 shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
 nothing.
