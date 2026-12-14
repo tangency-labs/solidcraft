@@ -14161,3 +14161,147 @@ fn issue_32155_linked_tori_touching_along_two_circles_intersect_empty() {
         failures.join("\n")
     );
 }
+
+/// solidcraft#32310: uniting a trimmed `SurfOfExtrusion` (`anal_uv_domain.v = [0, 20]`,
+/// trimmed to `uv_domain.v = [5, 20]`) with a perpendicular plane at `z = 5 - 1e-6`
+/// (within `zone_tol = 1e-5` outside `uv_domain.v`) must not fail with
+/// `Unported("SmFace handle of a surface's face")` when `face_intersect_breps_cached`
+/// drops cap/band samples onto the face-owned evaluation surfaces.
+#[test]
+fn issue_32310_trimmed_surf_of_extrusion_union_within_boundary_tol() {
+    all_fixes();
+
+    let arch = |[x, y, z]: [f64; 3], width: f64, height: f64, depth: f64| -> Body {
+        extrude(
+            &[
+                Curve::Nurbs {
+                    degree: 3,
+                    points: vec![
+                        [x, y, z, 1.0],
+                        [x + width / 3.0, y + height, z, 1.0],
+                        [x + 2.0 * width / 3.0, y + 0.75 * height, z, 1.0],
+                        [x + width, y, z, 1.0],
+                    ],
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                },
+                Curve::Line {
+                    start: [x + width, y, z],
+                    end: [x, y, z],
+                },
+            ],
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    let trimmed_arch = || -> Body {
+        let a = arch([0.0; 3], 30.0, 8.0, 20.0);
+        let cutter = make_box([-5.0, -5.0, -1.0], [40.0, 20.0, 6.0]).unwrap();
+        boolean(a, cutter, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    let box_at = |z0: f64| -> Body {
+        extrude(
+            &[
+                Curve::Line {
+                    start: [5.0, -2.0, z0],
+                    end: [25.0, -2.0, z0],
+                },
+                Curve::Line {
+                    start: [25.0, -2.0, z0],
+                    end: [25.0, 10.0, z0],
+                },
+                Curve::Line {
+                    start: [25.0, 10.0, z0],
+                    end: [5.0, 10.0, z0],
+                },
+                Curve::Line {
+                    start: [5.0, 10.0, z0],
+                    end: [5.0, -2.0, z0],
+                },
+            ],
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    // Exact closed-form volume:
+    // arch x(t) = 30 t, y(t) = 24 t (1-t)^2 + 18 t^2 (1-t) => area = 105, trimmed z in [5, 20] => V_a = 1575.
+    // box x in [5, 25], y in [-2, 10], z in [z0, z0+10] => V_b = 2400.
+    // Overlap area for t in [1/6, 5/6] is 805 / 9; overlap depth is min(20, z0+10) - max(5, z0).
+    let exact_box_union_vol = |z0: f64| -> f64 {
+        let overlap_z = (z0 + 10.0).min(20.0) - z0.max(5.0);
+        1575.0 + 2400.0 - overlap_z * (805.0 / 9.0)
+    };
+
+    // Control 1: strictly interior bottom plane z = 8.0.
+    let interior = boolean(trimmed_arch(), box_at(8.0), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert!(interior.check(CheckLevel::All).unwrap().is_valid());
+    let v_int = interior.volume(1e-8).unwrap();
+    assert!(
+        (v_int - exact_box_union_vol(8.0)).abs() < 1e-4,
+        "interior vol={v_int} vs {}",
+        exact_box_union_vol(8.0)
+    );
+
+    // Control 2: record round-trip at z = 5 - 1e-6.
+    let (ra, _) = trimmed_arch().to_record().unwrap();
+    let (rb, _) = box_at(5.0 - 1e-6).to_record().unwrap();
+    let (ba, _) = Body::from_record(&ra, true).unwrap();
+    let (bb, _) = Body::from_record(&rb, true).unwrap();
+    let rec = boolean(ba, bb, BooleanOp::Union).unwrap().unwrap();
+    assert!(rec.check(CheckLevel::All).unwrap().is_valid());
+    let v_rec = rec.volume(1e-8).unwrap();
+    assert!(
+        (v_rec - exact_box_union_vol(5.0 - 1e-6)).abs() < 1e-4,
+        "record vol={v_rec} vs {}",
+        exact_box_union_vol(5.0 - 1e-6)
+    );
+
+    // Direct unions near the trimmed boundary (just outside, at, and just inside uv_domain.v = [5, 20]).
+    for z0 in [5.0 - 1e-6, 5.0, 5.0 + 1e-6] {
+        let res = boolean(trimmed_arch(), box_at(z0), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("direct arch+box union at z0={z0} failed: {e:?}"))
+            .unwrap();
+        let rep = res.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "direct arch+box z0={z0}: {}", rep.text);
+        let got = res.volume(1e-8).unwrap();
+        let want = exact_box_union_vol(z0);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "direct arch+box z0={z0}: vol={got} vs want={want}"
+        );
+    }
+
+    // Two spline arches meeting at z = 5 - 1e-6.
+    let second_arch = arch([5.0, 0.0, 5.0 - 1e-6], 20.0, 10.0, 10.0);
+    let two_arches = boolean(trimmed_arch(), second_arch, BooleanOp::Union)
+        .unwrap_or_else(|e| panic!("direct arch+arch union failed: {e:?}"))
+        .unwrap();
+    let rep = two_arches.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "direct arch+arch: {}", rep.text);
+    // Compare directly against record-round-tripped control for the two-arch union.
+    let (ra2, _) = trimmed_arch().to_record().unwrap();
+    let (rb2, _) = arch([5.0, 0.0, 5.0 - 1e-6], 20.0, 10.0, 10.0)
+        .to_record()
+        .unwrap();
+    let (ba2, _) = Body::from_record(&ra2, true).unwrap();
+    let (bb2, _) = Body::from_record(&rb2, true).unwrap();
+    let rec2 = boolean(ba2, bb2, BooleanOp::Union).unwrap().unwrap();
+    let v_direct2 = two_arches.volume(1e-8).unwrap();
+    let v_rec2 = rec2.volume(1e-8).unwrap();
+    assert!(
+        (v_direct2 - v_rec2).abs() < 1e-4,
+        "arch+arch vol={v_direct2} vs record={v_rec2}"
+    );
+}

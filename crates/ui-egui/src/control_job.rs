@@ -298,7 +298,9 @@ fn names_a_file(params: &Value) -> bool {
 /// Can `command` be evaluated ahead on a copy of the session with no effect outside it?
 pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
-    if matches!(id, "edit.undo" | "edit.redo") {
+    // A checkpoint restored is evaluated ahead too (the copy takes it, `Session::ahead_for`); one
+    // only forgotten evaluates nothing.
+    if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
     let area = id.split('.').next().unwrap_or_default();
@@ -778,7 +780,7 @@ fn evaluate_ahead_for(
     reads: Vec<(String, Value)>,
 ) -> Option<Evaluation> {
     let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
-    let ahead = session.ahead();
+    let ahead = session.ahead_for(&commands);
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();

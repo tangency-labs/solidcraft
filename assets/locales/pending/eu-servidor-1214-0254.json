@@ -7,7 +7,7 @@
     "scan_align.flip_direction_tip": "Irauli norabidea, eskaneatua X-ren luzeran atzera begira geratuko balitz.",
     "scan_align.flip_normal_tip": "Irauli plano nagusiaren normala, eskaneatua behera begira geratuko balitz.",
     "scan_align.mesh_occurrences_tip": "Mugituko diren pieza eskaneatuak: egin klik sare-pieza batean edo gehiagotan ikuspegian edo nabigatzailean. Batera mugitzen dira, pieza zurrun bakar gisa.",
-    "scan_align.origin_tip": "Eskaneatuaren puntua, helburu-erreferentziaren jatorrian geratuko dena. Hautatu puntu bat; lehenik plano nagusian proiektatzen da.",
+    "scan_align.origin_tip": "Eskaneatuaren puntua, helburu-erreferentziaren jatorrian geratuko dena. Hautatu puntu bat, edo hainbat, haien batez besteko posizioa erabiltzeko; zulo edo eraztun baten inguruan uniformeki banatutako puntuek haren erdigunea ematen dute. Lehenik plano nagusian proiektatzen da.",
     "scan_align.primary_plane_tip": "Eskaneatuaren erreferentzia laua, helburu-erreferentziaren XY planoan geratuko dena; bere normala Z izango da. Hautatu plano bat edo aurpegi lau bat, edo lerro berean ez dauden gutxienez 3 puntu (puntu gehiagorekin, haietatik igarotzen den plano bat doitzen da).",
     "scan_align.target_frame_tip": "Eskaneatua nora doan: plano nagusia, norabidea eta jatorria mugitzen diren erreferentzia. Munduaren jatorria diseinuaren XY planoa da jatorrian; XZ, YZ edo eraikuntza-plano batek plano nagusia plano horretan jartzen du.",
     "scan_align.target_tip": "Zer lerrokatu: diseinuaren puntu-hodei bat edo hautatzen dituzun sare-piezak.",
