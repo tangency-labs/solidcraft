@@ -397,7 +397,7 @@ fn step_params(step: &Value) -> Value {
 }
 
 /// Most steps in one `engine.batch` (as in the MCP `batch` tool).
-const MAX_BATCH: usize = 10_000;
+pub(crate) const MAX_BATCH: usize = 10_000;
 
 /// Commands that load a file: through `engine.execute` they go to the app's file loader
 /// (`file_load::control`: off the window thread, with progress and Cancel), which a batch would
@@ -2894,9 +2894,20 @@ fn batch_background(
             }
         }
     }
+    ok(batch_on(session, &q, |session, id, params| execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)))
+}
+
+/// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
+/// tab's batch, and a dry run's batch on a copy of the window's design. The batch's result.
+pub(crate) fn batch_on(
+    session: &mut solidcraft_engine::Session,
+    q: &params::Batch,
+    mut run: impl FnMut(&mut solidcraft_engine::Session, &str, Value) -> Result<Value, String>,
+) -> Value {
+    let steps = &q.commands;
     let rollback = q.rollback;
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, session.param_check, &["view.pick"]) {
-        return ok(refusal.reply(steps.len(), rollback));
+        return refusal.reply(steps.len(), rollback);
     }
     let profile = q.profile;
     let timed = profile || q.timings;
@@ -2906,21 +2917,11 @@ fn batch_background(
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
-    for run in batch_params::plan(steps, coalesce) {
-        let singles = match run {
+    for run_of in batch_params::plan(steps, coalesce) {
+        let singles = match run_of {
             batch_params::BatchRun::Step(i) => vec![i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || {
-                    execute_background(
-                        session,
-                        cam,
-                        big_operation,
-                        sketch_last_views,
-                        bg,
-                        "parameters.change",
-                        batch_params::combined_params(&changes),
-                    )
-                });
+                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
                 match r {
                     Ok(v) => {
                         if timed {
@@ -2936,7 +2937,7 @@ fn batch_background(
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => execute_background(session, cam, big_operation, sketch_last_views, bg, id, step_params(step)),
+                Some(id) => run(session, id, step_params(step)),
                 None => Err("missing `command`".to_string()),
             });
             if timed {
@@ -2948,7 +2949,7 @@ fn batch_background(
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms()));
+                    return with_timings(reply, timed, rows, clock.ms());
                 }
             }
         }
@@ -2956,7 +2957,7 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
+    with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms())
 }
 
 fn script_background(
