@@ -2681,7 +2681,7 @@ impl KeptBudget {
     fn charge(&self, bytes: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.held
-            .fetch_update(Relaxed, Relaxed, |held| {
+            .try_update(Relaxed, Relaxed, |held| {
                 let after = held.saturating_add(bytes);
                 (held == 0 || after <= self.limit).then_some(after)
             })
@@ -2690,7 +2690,7 @@ impl KeptBudget {
 
     fn release(&self, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let _ = self.held.fetch_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(bytes)));
+        let _ = self.held.try_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(bytes)));
     }
 }
 
