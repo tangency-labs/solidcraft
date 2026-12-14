@@ -1,1 +1,0 @@
-boolean: bound 3D B-spline trim knot-snap tolerance by 3D zone tolerance so large-scale edge splits near seam vertices do not collapse back onto end knots
