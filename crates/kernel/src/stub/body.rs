@@ -57,8 +57,16 @@ pub struct Body {
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology =
-    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
+static NO_TOPOLOGY: Topology = Topology {
+    faces: Vec::new(),
+    edges: Vec::new(),
+    vertices: 0,
+    material_regions: 0,
+    shells: 0,
+    face_shells: 0,
+    shell_members: Vec::new(),
+    regions: Vec::new(),
+};
 
 /// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
 /// keeps none.
@@ -435,6 +443,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it numbers no body's record.
     pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
+    }
+
+    /// The body's record, shared with a query that outlives the body handle.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<solidcraft_kernel_api::record::brep::Brep>> {
         refused("the body's record")
     }
 
