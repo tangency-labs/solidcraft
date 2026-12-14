@@ -10598,10 +10598,11 @@ mod combine_placement_reads {
     ) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
         let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
         let frames = combine_frames(s);
-        let keys: Vec<_> =
+        let mut keys: Vec<_> =
             wanted.iter().map(|(n, t)| (n.clone(), *t, frames.iter().find(|f| f.0 == *n).map(|f| (f.2, f.3.clone(), f.1.clone())))).collect();
         let (mut done, mut names, mut target_component) = (Vec::new(), Vec::new(), None);
-        for (name, is_target, key) in keys {
+        for i in 0..keys.len() {
+            let (name, is_target, key) = keys[i].clone();
             let Some((comp, path, source)) = key else {
                 names.push(name);
                 continue;
@@ -10634,7 +10635,8 @@ mod combine_placement_reads {
                     format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
                 ));
             }
-            let index = combine_frames(s).iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
+            let bodies: Vec<String> = combine_frames(s).into_iter().filter(|f| f.2 == comp && f.3 == path).map(|f| f.1).collect();
+            let index = bodies.iter().position(|b| *b == source);
             let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
             let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
             let first = made["occurrence"].as_u64().map(|o| vec![o]);
@@ -10643,6 +10645,17 @@ mod combine_placement_reads {
             let frames = combine_frames(s);
             let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
             let copy = found.map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+            // A later body of the placement that is gone is the copy's.
+            let copies: Vec<_> = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).collect();
+            for later in keys.iter_mut().skip(i + 1) {
+                let Some((c, p, b)) = &later.2 else { continue };
+                if *c == comp
+                    && *p == path
+                    && let Some(theirs) = bodies.iter().position(|x| x == b).and_then(|k| copies.get(k))
+                {
+                    later.2 = Some((theirs.2, theirs.3.clone(), theirs.1.clone()));
+                }
+            }
             if is_target {
                 target_component = Some(copy_comp);
             }
@@ -10746,6 +10759,45 @@ mod combine_placement_reads {
             eprintln!("join {join}: design reads {} before, {} now", old.3, new.3);
             assert!(new.3 == 2 && old.3 >= 80, "{} {}", old.3, new.3);
         }
+    }
+}
+
+/// Two bodies of one placement of a part placed twice, combined from the root: the first body
+/// made that placement independent, and the second was then looked up on the placement that was
+/// gone. At the first placement its name now meant the other placement's body; at the second the
+/// combine was refused with "unknown body".
+#[test]
+fn combine_takes_both_bodies_from_the_placement_named() {
+    for (second, own, operation, keep_tools) in
+        [(false, "PB", "join", false), (true, "PB", "join", false), (false, "PB", "join", true), (true, "PB", "cut", false)]
+    {
+        let case = format!("second placement: {second}, {operation}, keep tools: {keep_tools}");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": own}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [10, 10, 0], "body_name": "B2", "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
+        let named = |name: &str| if second { format!("{name} (Part:2)") } else { name.to_string() };
+        run(&mut s, "solid.combine", json!({"target": named(own), "tools": [named("B2")], "operation": operation, "keep_tools": keep_tools}));
+        // Where each body starts in x, and its volume: the other placement, at `left`, keeps both.
+        let (at, left) = if second { (100.0, 0.0) } else { (0.0, 100.0) };
+        let mut bodies: Vec<(i64, i64)> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| (b.mesh().bounds().min.x.round() as i64, solidcraft_doc::kernel::measure(&b.body).unwrap().volume.round() as i64))
+            .collect();
+        bodies.sort_unstable();
+        // The boxes overlap in 10 x 10 x 20 mm.
+        let combined = if operation == "join" { 8000 + 12000 - 2000 } else { 8000 - 2000 };
+        let mut expected = vec![(at as i64, combined), (left as i64, 8000), (left as i64 + 10, 12000)];
+        if keep_tools {
+            expected.push((at as i64 + 10, 12000));
+        }
+        expected.sort_unstable();
+        assert_eq!(bodies, expected, "{case}");
     }
 }
 
