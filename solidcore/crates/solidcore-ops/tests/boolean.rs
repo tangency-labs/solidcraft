@@ -14305,3 +14305,110 @@ fn issue_32310_trimmed_surf_of_extrusion_union_within_boundary_tol() {
         "arch+arch vol={v_direct2} vs record={v_rec2}"
     );
 }
+
+/// SolidCraft #32272: cutting a scale-1000 torus (`R = 30000, r = 8000`) with a plane a
+/// small distance `g` (`-0.00002` to `+0.001`) off its seam meridian plane `y = 0` must
+/// succeed and pass `CheckLevel::All` without tying the cut curve onto the seam circle.
+#[test]
+fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
+    use solidcore_ops::{make_box, make_torus};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    // Exact volume of the torus `(R, r)` on the half-space `y <= g` for `|g| << R - r`:
+    // half-torus `pi^2 R r^2` plus the two near-meridian slices `2 pi r^2 g` (quadratic
+    // correction is `O(g^2 / (R - r)^2) < 1e-13`).
+    let exact_vol = |big_r: f64, small_r: f64, g: f64| -> f64 {
+        PI * PI * big_r * small_r * small_r + 2.0 * PI * small_r * small_r * g
+    };
+
+    let mut failures = Vec::new();
+    let big_r = 30_000.0_f64;
+    let small_r = 8_000.0_f64;
+    let half = 46_000.0_f64;
+
+    // Origin pose: all failing offsets from #32272 plus neighbouring controls.
+    for &g in &[
+        -0.0001_f64,
+        -0.00002,
+        0.0,
+        0.00002,
+        0.0001,
+        0.0002,
+        0.0005,
+        0.001,
+        0.003,
+    ] {
+        let torus = make_torus([0.0, 0.0, 0.0], big_r, small_r).unwrap();
+        let cutter = make_box([-half, g, -half], [2.0 * half, half - g, 2.0 * half]).unwrap();
+        match boolean(torus, cutter, BooleanOp::Subtract) {
+            Ok(Some(res)) => {
+                let res = rt(&res);
+                let report = res.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("origin g={g}: invalid: {}", report.text));
+                } else {
+                    let got = res.volume(1e-7).unwrap();
+                    let want = exact_vol(big_r, small_r, g);
+                    if !got.is_finite() || (got - want).abs() > 1e-7 * want {
+                        failures.push(format!("origin g={g}: vol={got:.6} vs want={want:.6}"));
+                    }
+                }
+            }
+            Ok(None) => failures.push(format!("origin g={g}: empty result")),
+            Err(e) => failures.push(format!("origin g={g}: boolean failed: {e:?}")),
+        }
+    }
+
+    // Far pose matching the corpus items (`-0.00002`, `+0.00002`, `+0.0001`).
+    let far = [100_000.0_f64, -200_000.0, 50_000.0];
+    for &g in &[-0.00002_f64, 0.00002, 0.0001] {
+        let torus = make_torus(far, big_r, small_r).unwrap();
+        let cutter = make_box(
+            [far[0] - half, far[1] + g, far[2] - half],
+            [2.0 * half, half - g, 2.0 * half],
+        )
+        .unwrap();
+        match boolean(torus, cutter, BooleanOp::Subtract) {
+            Ok(Some(res)) => {
+                let res = rt(&res);
+                let report = res.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("far g={g}: invalid: {}", report.text));
+                } else {
+                    let got = res.volume(1e-7).unwrap();
+                    let want = exact_vol(big_r, small_r, g);
+                    if !got.is_finite() || (got - want).abs() > 1e-7 * want {
+                        failures.push(format!("far g={g}: vol={got:.6} vs want={want:.6}"));
+                    }
+                }
+            }
+            Ok(None) => failures.push(format!("far g={g}: empty result")),
+            Err(e) => failures.push(format!("far g={g}: boolean failed: {e:?}")),
+        }
+    }
+
+    // Scale 1 control.
+    {
+        let torus = make_torus([0.0, 0.0, 0.0], 30.0, 8.0).unwrap();
+        let cutter = make_box([-46.0, 0.0001, -46.0], [92.0, 45.9999, 92.0]).unwrap();
+        let res = boolean(torus, cutter, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let res = rt(&res);
+        assert!(res.check(CheckLevel::All).unwrap().is_valid());
+        let got = res.volume(1e-7).unwrap();
+        let want = exact_vol(30.0, 8.0, 0.0001);
+        assert!((got - want).abs() <= 1e-7 * want);
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32272 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
