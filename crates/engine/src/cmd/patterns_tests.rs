@@ -10987,6 +10987,80 @@ fn combining_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == screw_first).map(|o| o.transform), Some(first_at));
 }
 
+/// A pattern's copies are not other placements of the part they copy: with a pattern from the
+/// part's second placement and the first placement deleted, deleting the second deletes the part,
+/// as deleting the last placement of a part does, with the pattern and its copies. Before, the
+/// copies counted as other placements, so the second went alone and left the part placed nowhere.
+#[test]
+fn deleting_the_last_placement_of_a_patterned_part_deletes_the_part() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    let screw = s.doc.components.iter().find(|c| c.name == "Screw").map(|c| c.id).expect("Screw");
+    let first = s.doc.occurrence_of(screw).unwrap().id;
+    let second = run(&mut s, "occurrence.copy", json!({"component": screw, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    let row =
+        run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Row"}));
+    let row = row["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {row}"));
+    let copies = pattern_copies(&s.doc, row);
+    assert_eq!(copies.len(), 2);
+
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    assert!(s.doc.components.iter().any(|c| c.id == screw), "the second placement still places the part");
+    assert_eq!(pattern_seeds_of(&s.doc, row), [second]);
+
+    let r = run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert!(s.doc.components.iter().all(|c| c.id != screw), "the part goes with its last placement: {r}");
+    assert!(s.doc.feature(row).is_none(), "{r}");
+    assert!(s.doc.occurrences.iter().all(|o| o.component != screw && !copies.contains(&o.id)), "{r}");
+    let went: Vec<u64> = r["deleted_occurrences"].as_array().into_iter().flatten().filter_map(|o| o["occurrence"].as_u64()).collect();
+    assert!(went.contains(&second) && copies.iter().all(|c| went.contains(c)), "{r}");
+}
+
+/// Deleting a pattern's seed placement with one of its copies picked too deletes both: the copy
+/// that went with its pattern is not refused as unknown. The joints on the copies that go (of a
+/// pattern that goes, and of a pattern that keeps placing another part) are reported with the
+/// others. Before, the copy picked after its seed was `no occurrence` and nothing was deleted.
+#[test]
+fn deleting_a_seed_with_its_copy_picked_too_deletes_both_and_reports_the_copies_joints() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let id_of = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).map(|c| c.id).expect("component");
+    let (screw, washer) = (id_of(&s, "Screw"), id_of(&s, "Washer"));
+    let (screw_first, washer_first) = (s.doc.occurrence_of(screw).unwrap().id, s.doc.occurrence_of(washer).unwrap().id);
+    let second = run(&mut s, "occurrence.copy", json!({"component": screw, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    let row =
+        run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Row"}));
+    let row = row["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {row}"));
+    let p = json!({"occurrences": [[second], [washer_first]], "dir1": [0, 0, 1], "count1": 2, "spacing1": 30, "name": "Pair"});
+    let pair = run(&mut s, "solid.pattern.rectangular", p);
+    let pair = pair["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {pair}"));
+    let (row_copies, pair_copies) = (pattern_copies(&s.doc, row), pattern_copies(&s.doc, pair));
+    assert_eq!((row_copies.len(), pair_copies.len()), (2, 2));
+    // A part held by a joint on a copy of each pattern.
+    let mut held = Vec::new();
+    for (name, copy) in [("Cap", row_copies[0]), ("Nut", pair_copies[0])] {
+        let part = run(&mut s, "component.create", json!({"name": name, "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 10]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let joint = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": copy, "b": part, "name": format!("{name} mount")}));
+        held.push(joint["joint"].as_u64().unwrap_or_else(|| panic!("a joint on the copy: {joint}")));
+    }
+    // The delete takes the picks in the order of their ids as text: the seed first.
+    let copy = *row_copies.iter().find(|c| c.to_string() > second.to_string()).expect("a copy taken after its seed");
+
+    let r = run(&mut s, "selection.delete", json!({"occurrences": [second, copy]}));
+    assert!(s.doc.feature(row).is_none(), "{r}");
+    assert_eq!(pattern_copies(&s.doc, pair), [pair_copies[1]], "the pattern keeps placing the washer: {r}");
+    let screws: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    assert_eq!(screws, [screw_first], "{r}");
+    let went: Vec<u64> = r["deleted_occurrences"].as_array().into_iter().flatten().filter_map(|o| o["occurrence"].as_u64()).collect();
+    assert!(went.contains(&second) && went.contains(&copy), "{r}");
+    let joints: Vec<u64> = r["deleted_joints"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    assert!(held.iter().all(|j| joints.contains(j)), "the joints on the copies that went: {held:?} in {r}");
+    assert!(s.doc.assembly.joints.iter().all(|j| !held.contains(&j.id)));
+}
+
 /// Editing a component pattern to change its component list keeps every old seed whose component
 /// remains in the pattern: dropping another part leaves the surviving part's copies on its later
 /// placement and following it when a joint moves it, while dropping the seeded part clears its
