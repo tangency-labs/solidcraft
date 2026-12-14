@@ -6788,7 +6788,12 @@ fn a_thread_follows_an_edited_sketch_diameter_with_a_numbered_whole_side() {
                 let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
                 run(&mut reopened, "parameters.change", json!({"name": "D", "expression": "12 mm"}));
                 assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
-                assert_eq!(reopened.model.state().threads[0].major_diameter, 12.0);
+                let state = reopened.model.state();
+                // Modelled threads record their selected exact face separately from cosmetic threads.
+                let records: Vec<_> = if modeled { state.modelled_threads.values().flatten().collect() } else { state.threads.iter().collect() };
+                assert_eq!(records.len(), 1, "one thread must follow Body1 after the diameter edit");
+                assert_eq!(records[0].body, "Body1");
+                assert_eq!(records[0].major_diameter, 12.0);
                 let want = PI * 36.0 * 40.0 - if modeled { 40.0 / 1.75 * ext_turn(12.0, 1.75, 6.0) } else { 0.0 };
                 let got = exact_volume(&reopened, "Body1");
                 assert!((got - want).abs() < want * 2e-4, "{got} vs {want}");
