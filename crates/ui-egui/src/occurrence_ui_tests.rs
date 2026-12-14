@@ -1439,7 +1439,8 @@ fn create_copy_on_component_with_expression_uses_solid_move() {
 
 /// #22710: a sub-assembly whose part is defined in another component owns no bodies, but its
 /// placement shows that part. Its menu offers this placement's Isolate, and Zoom to Selection and
-/// Export are on, all aimed at the placement; a placement that shows nothing keeps them off.
+/// Export are on, all aimed at the placement. A placement that shows nothing can be isolated too
+/// (#31979), so a new part is built with the rest out of the way; its Zoom to Selection stays off.
 #[test]
 fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     let mut h = Harness::new();
@@ -1480,13 +1481,46 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
     assert!(h.app.session.visibility.before_isolate.is_some(), "isolated");
 
-    // An empty sub-assembly still offers neither.
+    // An empty part has nothing to zoom to, but is isolated as its placement (#31979).
     h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
-    let empty = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    let created = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap();
+    let (empty, empty_component) = (created["occurrence"].as_u64().unwrap(), created["component"].as_u64().unwrap());
     h.app.run("component.activate", json!({"component": 0})).unwrap();
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![empty] });
-    assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
     assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
+    let isolate = items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("an empty placement's Isolate");
+    assert!(isolate.enabled);
+    assert_eq!(isolate.params.as_ref().unwrap()["path"], json!([empty]));
+    // The component's own menu isolates the same placement.
+    let of_component = context_menu::items(&h.app, &Target::Component { id: empty_component });
+    let same = of_component.iter().find(|i| i.id == "ui.isolateOccurrence").expect("an empty component's Isolate");
+    assert_eq!(same.params.as_ref().unwrap()["path"], json!([empty]));
+
+    // It hides every other placement and keeps the empty one; Exit Isolation brings them back.
+    let others = [vec![b_occurrence], vec![a["occurrence"].as_u64().unwrap()]];
+    context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "isolated");
+    assert!(!h.app.session.occurrence_hidden(&[empty]), "the empty part stays");
+    assert!(others.iter().all(|path| h.app.session.occurrence_hidden(path)), "the others are hidden");
+    h.app.run("browser.unisolate", json!({})).unwrap();
+    assert!(others.iter().all(|path| !h.app.session.occurrence_hidden(path)), "and back");
+
+    // A second placement of the empty part isolates itself, not the first; with both selected,
+    // either row's Isolate keeps both.
+    let second = h.app.run("occurrence.copy", json!({"occurrence": empty, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let isolate_of = |h: &Harness, path: &[u64]| {
+        let items = context_menu::items(&h.app, &Target::Occurrence { path: path.to_vec() });
+        items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("Isolate").params.clone().unwrap()
+    };
+    assert_eq!(isolate_of(&h, &[second])["path"], json!([second]));
+    assert_eq!(isolate_of(&h, &[empty])["path"], json!([empty]));
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }, Sel::Occurrence { path: vec![second] }];
+    assert_eq!(isolate_of(&h, &[second])["paths"], json!([[empty], [second]]));
+
+    // The key does the same on the selected placement.
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }];
+    h.app.run("browser.isolate", json!({})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[empty]) && others.iter().all(|path| h.app.session.occurrence_hidden(path)));
 }
 
 /// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off

@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 78;
+const COUNTERS: usize = 79;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -321,6 +321,7 @@ pub struct WorkCounters {
     line_boxes_dropped_across: Cell<u64>,
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
+    moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
@@ -754,6 +755,15 @@ impl WorkCounters {
         self.uv_trim_builds.get()
     }
 
+    /// Moved edges a curved trim extension took on its measured gaps alone
+    /// (`topology::brep::trim_extend::curved`): their distance from the surface could not be
+    /// enclosed (a procedural blend's net only approximates the surface; a surface with no
+    /// net), so nothing bounds it between the points measured. Not the fork's.
+    #[must_use]
+    pub fn moved_edges_unproved(&self) -> u64 {
+        self.moved_edges_unproved.get()
+    }
+
     /// Certified bounds on a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_deviation_bound`, and its same-parameter form
     /// `trim_same_parameter_deviation_bound` that gates a boolean's carried trims): each
@@ -1046,6 +1056,7 @@ impl WorkCounters {
         self.seam_tests.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
+        self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.fillet_split_face_classifications.set(0);
@@ -1175,6 +1186,12 @@ impl WorkCounters {
     pub(crate) fn add_uv_trim_build(&self) {
         self.uv_trim_builds
             .set(self.uv_trim_builds.get().saturating_add(1));
+    }
+
+    /// Counts one moved edge taken on its measured gaps alone.
+    pub(crate) fn add_moved_edge_unproved(&self) {
+        self.moved_edges_unproved
+            .set(self.moved_edges_unproved.get().saturating_add(1));
     }
 
     /// Counts one certified bound on a trim's distance from its edge.
@@ -1429,6 +1446,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
@@ -1509,6 +1527,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
