@@ -902,3 +902,58 @@ fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
     assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
     assert!(gap_told(&model), "after the rename");
 }
+
+/// CodeRabbit on #29090: a spot picked on its lower sheet alone finds the tilted upper sheet
+/// itself, and tells its tilt by that sheet's name. Renamed, the sheet is no part the weld picks,
+/// so its beads are kept; its notices name the sheet by its new name, not the old.
+#[test]
+fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
+    use crate::weld_build::WeldNotice;
+    use cad_values::Vec3;
+    use std::sync::Arc;
+    let sheet = |z: f64, t: f64| solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, z), Vec3::new(20.0, 20.0, z + t)).unwrap();
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let pick = WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0; 3]),
+        body: Some("lower".into()),
+        index: Some(under),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let s = saved(WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".into(), 5.0)].into_iter().collect(),
+        picks: [("point".into(), vec![pick])].into_iter().collect(),
+        spot_look: "marks_pin".into(),
+        ..WeldSettings::default()
+    });
+    let doc = crate::Document {
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        ..crate::Document::default()
+    };
+    let state = |upper: &str| {
+        let mut st = ModelState::default();
+        st.bodies = vec![ModelBody::new("lower".into(), lower.clone(), 1), ModelBody::new(upper.into(), tilted.clone(), 2)];
+        Arc::new(st)
+    };
+    let named = |beads: &crate::weld_beads::Beads, base: &Arc<ModelState>| -> Vec<String> {
+        let notices = beads.notices_on(base, 7).unwrap_or_default();
+        notices.iter().filter_map(|n| if let WeldNotice::FitUp { part, .. } = n { Some(part.clone()) } else { None }).collect()
+    };
+    let mut beads = crate::weld_beads::Beads::default();
+    let first = state("upper");
+    beads.lay(&doc, &first);
+    assert_eq!(named(&beads, &first), ["upper", "upper"]);
+    let renamed = state("top");
+    beads.lay(&doc, &renamed);
+    assert_eq!(named(&beads, &renamed), ["top", "top"]);
+}
