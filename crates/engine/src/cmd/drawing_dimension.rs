@@ -611,6 +611,13 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return Err(bad(REPAIR, "both silhouettes would be on one cylinder: its diameter is a dimension of its own (add one)"));
         }
+        // As add has it: the pair's own rule before the read, so one end or line twice says so.
+        match &record.kind {
+            DimensionKind::Centres { a, b, direction, reading } => check_centres(a, b, *direction, *reading),
+            DimensionKind::CentreAngle { a, b, .. } => check_centre_angle(a, b),
+            _ => Ok(()),
+        }
+        .map_err(|why| bad(REPAIR, why.to_string()))?;
         // Read before it is kept, as add does: a reference its view can't measure would show nothing.
         let read = crate::drawing_view::ViewSessions::new(s)
             .read_on(copy, &[(id, view)], solidcraft_doc::Document::resolve_dimensions)
