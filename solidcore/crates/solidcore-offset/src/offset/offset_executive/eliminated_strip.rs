@@ -343,9 +343,50 @@ pub(super) enum Eliminated {
 /// surviving rail faces that could bound it.
 struct StripEnd {
     points: [Point3; 2],
-    trim: [Interval; 3],
+    trim: EndTrim,
     normal: Vec3,
     rails: Vec<FaceId>,
+}
+
+enum EndTrim {
+    Segment([[Interval; 3]; 2]),
+    CurveBox([Interval; 3]),
+}
+
+impl EndTrim {
+    fn boxes(&self) -> &[[Interval; 3]] {
+        match self {
+            Self::Segment(ends) => ends,
+            Self::CurveBox(bounds) => std::slice::from_ref(bounds),
+        }
+    }
+}
+
+fn end_trim(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EndTrim>> {
+    if let Some(curve) = edge::curve(b, e)? {
+        let straight = match curve.kind() {
+            CurveKind::Line(_) => true,
+            // The offset can store a straight trim as a single linear spline span.
+            CurveKind::BSpline(spline) => {
+                spline.degree()? == 1 && spline.number_control_points()? == 2
+            }
+            _ => false,
+        };
+        if straight {
+            let Some(hull) = curve.piece_hull_points(&edge::interval(b, e)?) else {
+                return Ok(None);
+            };
+            let [from, to] = hull.as_slice() else {
+                return Ok(None);
+            };
+            return Ok(Some(EndTrim::Segment(
+                [*from, *to].map(|(point, error)| point_box(point, error)),
+            )));
+        }
+    }
+    Ok(Some(EndTrim::CurveBox(position_box(edge_bounding_box(
+        k, b, e, false,
+    )?))))
 }
 
 impl OffsetExecutive {
@@ -452,11 +493,12 @@ impl OffsetExecutive {
         }) {
             return Ok(None);
         }
-        // The provisional trim can still run along the old, displaced strip instead of
-        // through its new topological ends. Its whole curve must be outside the rail plane
-        // where the merge cuts the end face, not just its end vertices.
-        let trim = position_box(edge_bounding_box(k, offset, off_edge, false)?);
-        if !trim.iter().all(|i| i.is_finite()) {
+        // The provisional trim and its new topological ends can lie apart. Bound the
+        // curve itself: a plane value on a segment takes its extrema at the trim ends.
+        let Some(trim) = end_trim(k, offset, off_edge)? else {
+            return Ok(None);
+        };
+        if !trim.boxes().iter().flatten().all(|i| i.is_finite()) {
             return Ok(None);
         }
         let mut neighbours = Vec::new();
@@ -531,7 +573,7 @@ fn retains_end_run(
         let mut outside = true;
         for (_, end) in run {
             k.check_cancelled(OP)?;
-            if signed(end.trim).lo < -tol
+            if !end.trim.boxes().iter().all(|&p| signed(p).lo >= -tol)
                 || !end
                     .points
                     .iter()
