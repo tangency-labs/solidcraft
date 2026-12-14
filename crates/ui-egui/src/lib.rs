@@ -129,6 +129,7 @@ pub mod documents;
 #[cfg(test)]
 mod documents_close_tests;
 pub mod drag_extrude;
+pub(crate) mod drag_scope;
 pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
@@ -296,6 +297,8 @@ mod file_picker;
 pub(crate) mod frame_watch;
 #[cfg(test)]
 mod history_off_thread_tests;
+#[cfg(test)]
+mod insert_design_ahead_tests;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
@@ -642,6 +645,9 @@ pub struct UiState {
     pub pick_mode: solidcraft_engine::PickMode,
     /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
     pub visual_style: u8,
+    /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
+    /// for the session.
+    pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -714,6 +720,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            drag_scope: Default::default(),
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
@@ -751,6 +758,10 @@ pub struct Services {
     pub easyprint_upload: Option<easyprint_ui::Upload>,
     /// Adapter names and descriptive labels from the desktop renderer's chosen backends.
     pub graphics_adapters: Vec<(String, String)>,
+    /// The graphics card saved in Preferences when the window's adapter was chosen (empty:
+    /// Automatic); a card chosen since applies at the next start. None: the host did not say
+    /// (tests, the browser), and the saved choice is taken as the window's.
+    pub graphics_adapter_at_start: Option<String>,
     /// Graphics API that opened the current window; the saved preference applies next start.
     pub graphics_backend: Option<&'static str>,
     /// An explicit process override is controlling the API instead of the saved preference.
@@ -2722,6 +2733,7 @@ impl SolveApp {
                     self.cancel_view_animation();
                     self.viewport.spin = v.get("on").and_then(Value::as_bool).unwrap_or(!self.viewport.spin);
                 }
+                crate::drag_scope::COMMAND => crate::drag_scope::applied(self, v),
                 "view.visual_style" => {
                     if let Some(index) = v.get("index").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()) {
                         self.ui.visual_style = index;
@@ -3724,6 +3736,7 @@ impl SolveApp {
         // place, so the ribbon keeps its tab however the menu was opened (#10540).
         let choice = match id {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
+            crate::drag_scope::COMMAND => Some(context_menu::Target::DragScope),
             "view.apply" => Some(context_menu::Target::RestoreView),
             "view.frame" => Some(context_menu::Target::SetViewOrientation),
             "view.tool" => Some(context_menu::Target::ViewTool),
@@ -4947,16 +4960,19 @@ impl SolveApp {
     /// model (a plane inside a body stays visible), even when the browser hides it — except the
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
     /// hidden Origin hidden. While a dialog picks an axis ([`SolveApp::picking_axis`]) the origin
-    /// axes are shown the same way (#28555); the planes stay as they are. Measure never brings a hidden
-    /// Origin back (#31093).
+    /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093) and
+    /// Joint (#32218) never bring a hidden Origin back.
     pub fn origin_visible(&self) -> bool {
-        self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.measuring())
+        self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.keeps_hidden_origin())
     }
 
-    /// Is Measure open? It never brings a hidden Origin back: its axes and point stay out of the
-    /// view and the pick lists, as its planes do (#31093).
-    fn measuring(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. }))
+    /// Does the open dialog leave a hidden Origin completely hidden (planes, axes and origin
+    /// point)? Measure (#31093) and Joint (#32218) both accept planes and axes among their picks,
+    /// so without this they would force a hidden Origin back into the view whenever opened.
+    fn keeps_hidden_origin(&self) -> bool {
+        self.dialog
+            .as_ref()
+            .is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. } | dialogs::Kind::Assembly(dialogs_assembly::Asm::Joint(_))))
     }
 
     /// Is a dialog waiting for an axis: one whose active input takes origin axes (Circular
@@ -4991,10 +5007,10 @@ impl SolveApp {
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
-    /// (#10778), and Measure, which can measure to a plane picked in the browser but is often
-    /// started mid-sketch, where the planes only get in the way (#25368).
+    /// (#10778), Measure (#25368), and Joint (#32218), whose picks accept origin planes and axes
+    /// without forcing a hidden Origin visible.
     pub fn keeps_hidden_origin_planes(&self) -> bool {
-        self.picking_project_geometry() || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. }))
+        self.picking_project_geometry() || self.keeps_hidden_origin()
     }
 
     /// The field of view the view is drawn with: the `perspective_fov` preference while the view is

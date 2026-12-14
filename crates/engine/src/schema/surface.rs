@@ -238,7 +238,8 @@ fn faces_required(schema: &mut Schema) {
 }
 
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
-/// close). Planes and cylinders move exactly; other faces are fitted. One undo step.
+/// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
+/// over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
@@ -256,7 +257,8 @@ pub struct OffsetParams {
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
-    /// How far a fitted face may stray from the true offset. Default: 0.01 mm.
+    /// How far apart the offsets of two neighbouring faces may lie along their shared edge and
+    /// still be joined into one edge. It does not change any face's shape. Default: 0.01 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

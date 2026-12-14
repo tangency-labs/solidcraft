@@ -1698,7 +1698,8 @@ impl Dialog {
             ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
-                vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | AXES | CURVES, false)],
+                // A whole surface body is a tool too, picked in the browser or with the body filter.
+                vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | BODIES | AXES | CURVES, false)],
             ),
             "solid.thread" => Dialog::new(
                 Kind::Thread {
@@ -2893,6 +2894,17 @@ impl Dialog {
         {
             return Some(Sel::Plane { name: name.clone(), feature: *feature });
         }
+        // Finished sketches do not draw their origin. Do not let that invisible
+        // hit steal a loft section pick from the face or profile behind it.
+        // Explicit sketch points (including circle centres) remain apex picks.
+        if self.active == 0
+            && matches!(self.kind, Kind::Loft { .. })
+            && let Hit::SketchPoint { sketch, id, .. } = h
+            && id == "origin"
+            && s.active_sketch != Some(*sketch)
+        {
+            return None;
+        }
         let inp = self.active_input()?;
         if self.takes_components() {
             return match h {
@@ -3053,7 +3065,7 @@ impl Dialog {
 
     /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
     /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
-    /// hole runs along, or one that does not hold the revolve's axis.
+    /// hole runs along; a revolve ends its solid in a plane that does not hold its axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
         if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
@@ -3253,6 +3265,16 @@ impl Dialog {
         if let Kind::Frame(m) = &self.kind
             && self.active == 2
             && let Some(why) = crate::dialogs_frame::refused_corner(s, m, &self.inputs, &sel)
+        {
+            self.error = Some(why);
+            return;
+        }
+        // Split Body's tool takes a whole body only when it is a surface body, not the one it
+        // splits, and says why not.
+        if matches!(self.kind, Kind::Split { .. })
+            && self.active == 1
+            && let Sel::Body { name } = &sel
+            && let Some(why) = split_tool_body_refusal(s, &self.inputs, name)
         {
             self.error = Some(why);
             return;
@@ -5239,8 +5261,10 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let mut paths = occurrence_paths(s, sels(d, 0));
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
+        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
-            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
         } else {
             crate::occurrence_drag::placement_of(app, &body)
         };
@@ -8350,6 +8374,8 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 
 /// The pick input an extent of To Object adds (a face, vertex or point to go to).
 pub(crate) const TO_OBJECT: &str = "To Object";
+/// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
+const REVOLVE_TO_FACE: &str = "revolve_to_face";
 const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
 pub(crate) const TO_OBJECT2: &str = "ui.extrude_to_object_2";
@@ -8653,6 +8679,14 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
     }
 }
 
+/// The `to` that sends a Revolve's stored To Object reference `r` back unchanged (it is shown as
+/// the point `shown`): a planar face's plane as `face`. Any other reference is sent as its point,
+/// and the redefine puts the stored reference back for that same point (`timeline.redefine`).
+fn kept_revolve_to(r: &solidcraft_engine::doc::ObjectRef, shown: Vec3) -> Option<Value> {
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }).then(|| json!({"face": pt(shown)}))
+}
+
 /// A To Object input filled from a stored place (editing).
 fn with_to_object(d: &mut Dialog, s: &Session, to: Option<Vec3>) {
     with_object(d, s, TO_OBJECT, to);
@@ -8752,26 +8786,33 @@ pub(crate) fn length_default(s: &Session, number: &str) -> String {
 
 /// The distance a new Extrude dialog opens with (`extrude_start`): 10 mm, shown in the design's
 /// unit snapped to a round number of it (#7407), unless the preference asks for the last new
-/// extrude's distance or a typed one. A value that isn't a usable length (none remembered yet, a
+/// extrude's distance or a typed one. A custom value may be zero so the dialog starts ready to
+/// drag or type from zero (#32393); a value that isn't a usable length (none remembered yet, a
 /// custom entry that doesn't read) gives the 10 mm.
 pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     use crate::prefs::ExtrudeStart;
     let p = &app.preferences;
-    let wanted = match p.extrude_start {
+    let chosen = match p.extrude_start {
         ExtrudeStart::Fixed => None,
-        ExtrudeStart::LastUsed => Some(p.extrude_last_distance.trim()),
-        ExtrudeStart::Custom => Some(p.extrude_custom_distance.trim()),
+        ExtrudeStart::LastUsed => Some(p.extrude_last_distance.trim()).filter(|text| usable_extrude_distance(app, text).is_some()),
+        ExtrudeStart::Custom => Some(p.extrude_custom_distance.trim()).filter(|text| usable_custom_extrude_distance(app, text).is_some()),
     };
-    match wanted {
-        Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
-        _ => crate::length_input::default(&app.session.doc, "10"),
+    match chosen {
+        Some(text) => text.to_string(),
+        None => crate::length_input::default(&app.session.doc, "10"),
     }
 }
 
-/// `text` as a length in mm, when it is one an extrude can start at (finite, not zero).
-fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
+/// `text` as a length in mm, when it is a finite length a Custom extrude start can open at
+/// (zero allowed, so users can drag or type from zero while confirm still refuses zero thickness).
+fn usable_custom_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
     let v = app.session.doc.eval(text, ValueKind::Length).ok()?;
-    (v.is_finite() && v.abs() > 1e-9).then_some(v)
+    v.is_finite().then_some(v)
+}
+
+/// `text` as a length in mm, when it is one a remembered extrude can start at (finite, not zero).
+fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
+    usable_custom_extrude_distance(app, text).filter(|v| v.abs() > 1e-9)
 }
 
 /// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
@@ -10372,6 +10413,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if to_object_on(&d.inputs) {
                 p["to"] = to_object_point(&d.inputs).ok_or("select the object to turn to")?;
+                // The To Object an edit opened with, a plane or face the pick only shows as a point,
+                // keeps its reference when the pick is unchanged.
+                if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
+                    p["to"] = kept.clone();
+                }
             }
             ("solid.revolve", p)
         }
@@ -11030,24 +11076,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                         }
                         p["tool_faces"] = json!(points);
                     }
-                    // More surface bodies, each whole (#13303): a body, or a face picked on one.
                     if *sheet == 2 {
-                        let others = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.as_slice()).unwrap_or_default();
-                        let mut names: Vec<&str> = Vec::new();
-                        for sel in others {
-                            let name = match sel {
-                                Sel::Body { name } => name.as_str(),
-                                Sel::Face { body: o, .. } => o.as_str(),
-                                _ => return Err("pick the other surface bodies".into()),
-                            };
-                            if name != b.as_str() && !names.contains(&name) {
-                                names.push(name);
-                            }
-                        }
-                        if !names.is_empty() {
-                            p["tool_bodies"] = json!(names);
-                        }
+                        put_split_tool_bodies(d, b, &mut p)?;
                     }
+                    p
+                }
+                // A whole surface body as the tool: what a face of it cutting with the whole
+                // surface body makes, found by a point on its first face.
+                Some(Sel::Body { name: b }) => {
+                    if let Some(why) = split_tool_body_refusal(s, &d.inputs, b) {
+                        return Err(why);
+                    }
+                    let world = crate::open_meshing::session_world(s);
+                    let tool = world.body(b).ok_or_else(|| format!("no body `{b}`"))?;
+                    let point = split_tool_body_point(tool).ok_or_else(|| tr!("ui.split_body.tool_body_no_face", body = b))?;
+                    let mut p = json!({"body": body, "tool": {"body": b, "point": pt(point)}, "tool_sheet": "body"});
+                    put_split_tool_bodies(d, b, &mut p)?;
                     p
                 }
                 Some(Sel::Face { body: b, index, point }) => {
@@ -11696,6 +11740,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            // Edit state of a Revolve's face To Object, sent as `to` above.
+            if k == REVOLVE_TO_FACE {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -13401,8 +13449,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
                     // A plane or construction point To Object shows as itself (#8527).
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
-                    input.items =
-                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
+                    let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
+                    // A reference the dialog cannot show (a planar face's plane, a fixed or script
+                    // plane) shows at its point; OK unchanged sends a face as `face` and
+                    // any other as its point, which the redefine matches to the stored reference.
+                    if pick.is_none() {
+                        let send = to_ref.as_ref().and_then(|r| kept_revolve_to(r, shown));
+                        if let Some(send) = send {
+                            d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(shown), "send": send}));
+                        }
+                    }
+                    input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
@@ -16488,6 +16545,48 @@ mod refused_ok_tests {
 /// Whether two picks are the same face of the same body (wherever on it they were made).
 fn same_face(a: &Sel, b: &Sel) -> bool {
     matches!((a, b), (Sel::Face { body: ba, index: ia, .. }, Sel::Face { body: bb, index: ib, .. }) if ba == bb && ia == ib)
+}
+
+/// Split Body's other surface bodies, each whole (#13303), into `p`'s `tool_bodies`: a body, or a
+/// face picked on one. `tool` is the splitting tool's own body, which is left out.
+fn put_split_tool_bodies(d: &Dialog, tool: &str, p: &mut Value) -> Result<(), String> {
+    let others = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.as_slice()).unwrap_or_default();
+    let mut names: Vec<&str> = Vec::new();
+    for sel in others {
+        let name = match sel {
+            Sel::Body { name } => name.as_str(),
+            Sel::Face { body: o, .. } => o.as_str(),
+            _ => return Err("pick the other surface bodies".into()),
+        };
+        if name != tool && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        p["tool_bodies"] = json!(names);
+    }
+    Ok(())
+}
+
+/// Why Split Body's tool refuses body `name` picked whole: the body it splits, or a solid (a
+/// solid cuts only by a picked face of it). `None` for another surface body.
+fn split_tool_body_refusal(s: &Session, inputs: &[SelInput], name: &str) -> Option<String> {
+    let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
+    if splits {
+        return Some(tr!("ui.split_body.tool_body_itself").to_string());
+    }
+    let world = crate::open_meshing::session_world(s);
+    let solid = world.body(name).is_some_and(|b| !b.body.is_surface());
+    solid.then(|| tr!("ui.split_body.tool_body_solid", body = name))
+}
+
+/// A point on surface body `b`'s first face, by which `solid.split_body` finds a whole surface
+/// body picked as Split Body's tool: the face's centroid brought onto the face, else a corner of
+/// the body. Both are read exactly, not from the display mesh.
+fn split_tool_body_point(b: &solidcraft_engine::doc::ModelBody) -> Option<Vec3> {
+    let reach = b.body.size().max(1e-6);
+    let on_face = solidcraft_engine::doc::face_anchor::face_centroid(b, &[0]).and_then(|c| b.body.point_lies_on_face(0, c, reach).ok().flatten());
+    on_face.or_else(|| (0..b.body.vertex_count()).find_map(|v| b.body.vertex_point(v)))
 }
 
 /// Where a face was picked.

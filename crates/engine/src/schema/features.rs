@@ -349,9 +349,10 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
-    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
-    /// `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane or a construction point,
+    /// followed when it moves. A plane that does not hold the axis, or a planar face
+    /// (`{face: [x, y, z]}`), ends the solid in its plane. Takes the place of `angle`, `angle2`
+    /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -2756,6 +2757,26 @@ pub struct FeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// A new fillet's or chamfer's edge picks, in the order given: the edge each one took and
+    /// how far the pick was from it. A pick farther off than a five-hundredth of its body's size
+    /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickedEdge>,
+}
+
+/// Where one edge pick of a fillet or chamfer landed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PickedEdge {
+    /// The point picked.
+    pub pick: [f64; 3],
+    /// The body the edge is on.
+    pub body: String,
+    /// The edge's name (as `model.faces` names its faces); empty when it has none.
+    pub edge: String,
+    /// The edge's index in its body's edge order (as `body_topology` lists them).
+    pub index: usize,
+    /// The distance from the pick to the edge, in mm; `null` where none is measured (a seam).
+    pub distance: Option<f64>,
 }
 
 #[cfg(test)]
