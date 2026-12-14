@@ -20,11 +20,11 @@ fn board() -> Session {
     let mut s = Session::default();
     let join = |corner: [f64; 3], size: [f64; 3]| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join", "targets": ["Board"]});
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 1.6, "body_name": "Board"}));
+    run(&mut s, "solid.box", join([20.0, 15.0, 1.6], [12.0, 6.0, 6.0]));
     for i in 0..3 {
         run(&mut s, "solid.box", join([4.0 + 4.0 * f64::from(i), 4.0, 1.6], [2.5, 1.5, 0.1]));
         run(&mut s, "solid.box", join([22.68 + 2.54 * f64::from(i), 17.68, 7.6], [0.64, 0.64, 4.0]));
     }
-    run(&mut s, "solid.box", join([20.0, 15.0, 1.6], [12.0, 6.0, 6.0]));
     for i in 0..2 {
         run(&mut s, "solid.cylinder", json!({"base": [8 + 6 * i, 22, 1.6], "radius": 0.5, "height": 5, "operation": "join", "targets": ["Board"]}));
     }
