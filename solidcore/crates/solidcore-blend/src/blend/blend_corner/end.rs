@@ -655,9 +655,10 @@ pub fn end_at_knife_overhang(
 /// The edges of `all_eus` (edge uses of the edges round `vertex`) that the edge of `fil_eu`
 /// runs on into at `vertex`, tangentially, each of its convexity (the fork's
 /// `EndAtSmoothVertex`'s test, 41a39ec; `first`: only the first found). Such an edge runs
-/// on along one of the edge's faces and leaves the vertex opposite to it, within
-/// `tan_tol_deg` (two edges leaving it the same way meet in a cusp, a knife edge's tip,
-/// which nothing continues).
+/// on along one of the edge's faces and leaves the vertex in the opposite tangent
+/// direction (two edges leaving it the same way meet in a cusp, a knife edge's tip,
+/// which nothing continues). `tan_tol_deg` classifies the faces' tangency, not the
+/// edges' directions: a chain's approximation angle does not erase a real corner.
 ///
 /// An edge whose faces meet tangentially (a flat side running onto a round end) has no
 /// convexity and is no such edge: the End on the end face takes the vertex (the fork's
@@ -688,10 +689,6 @@ pub fn continuing_edges(
     first: bool,
     run_out: bool,
 ) -> Result<Vec<EdgeId>> {
-    // A chain's approximation angle is not geometric tangency. A real turn has
-    // a transverse end face, even when the executive groups it into a smooth band.
-    // Use the kernel's parallel-vector tolerance for End classification (#9451).
-    let tan_tol_deg = tan_tol_deg.min(k.tolerances.ang_tol_deg);
     let mut found = Vec::new();
     let fil_edge = edge_of(target, fil_eu)?;
     let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
@@ -748,7 +745,11 @@ pub fn continuing_edges(
         let [leave0, leave1] = leave;
         if along_its_face
             && leaves
-            && leave0.dot(leave1) < -det::cos(tan_tol_deg * (PI / 180.0))
+            // Endpoint derivatives of the curves must be collinear, with opposite
+            // senses. Use numeric zero only for floating-point residue, not the
+            // chain's approximation angle or the kernel's angular tolerance.
+            && leave0.dot(leave1) < 0.0
+            && leave0.cross(leave1).length_squared() <= EFF_ZERO * EFF_ZERO
             && same_convexity_edges_round_vertex(k, target, fil_eu, other)?
             && !(run_out && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0)?)
         {
