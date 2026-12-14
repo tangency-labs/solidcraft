@@ -832,17 +832,15 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             row("pointcloud.insert", tr!(app, "file_menu.point_cloud"), &key("pointcloud.insert"), "import", shown),
         ],
     ));
+    let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
+    // Keep STEP and its shortcut going straight to Save, even when the design has face groups.
+    if app.session.named_face_selections().next().is_some() {
+        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown));
+    }
+    cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
+    cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
-        sub(
-            "file.menu.cad_2d",
-            tr!(app, "file_menu.cad_2d"),
-            "export",
-            vec![
-                row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
-                row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown),
-                row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
-            ],
-        ),
+        sub("file.menu.cad_2d", tr!(app, "file_menu.cad_2d"), "export", cad),
         sub(
             "file.menu.mesh",
             tr!(app, "file_menu.mesh"),
@@ -1021,6 +1019,12 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             if let Some(show) = &app.services.browser_files {
                 show();
             }
+        }
+        "export_step_options" => {
+            if app.dialog.is_some() {
+                crate::dialogs::cancel(app);
+            }
+            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
         }
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
@@ -1220,13 +1224,6 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
-        // Only ask when the design has a face group to name. Otherwise go straight to Save.
-        "step" if app.session.named_face_selections().next().is_some() => {
-            if app.dialog.is_some() {
-                crate::dialogs::cancel(app);
-            }
-            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
-        }
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
         // SDF asks whether gravity pulls on the links first, then for the model's folder
@@ -4309,24 +4306,29 @@ mod header_report_tests {
 
     #[test]
     fn step_export_offers_saved_face_names_only_when_available() {
+        fn offers_options(rows: &[crate::ui_kit::Item]) -> bool {
+            rows.iter().any(|row| row.id == "export_step_options" || offers_options(&row.children))
+        }
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
         h.app.session.doc_mut().name = "Airbox".into();
         h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
+        assert!(!offers_options(&file_rows(&h.app)));
+        let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
+        h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
+        assert!(offers_options(&file_rows(&h.app)));
         let path = h.dir.join("Airbox.step");
         run_file_row(&mut h.app, "file.export_step");
         h.frames(3);
         h.settle();
         assert!(h.app.dialog.is_none());
-        assert!(path.is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("ADVANCED_FACE('',").count(), 6);
 
-        let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
-        h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
         for (width, height, lang, checked) in [(1280, 720, "en", true), (640, 480, "de", false)] {
             h.app.preferences.language = lang.into();
             h.call("ui.resize", json!({"width":width,"height":height}));
-            run_file_row(&mut h.app, "file.export_step");
+            run_file_row(&mut h.app, "export_step_options");
             h.frames(3);
             assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false })));
             assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
