@@ -334,6 +334,22 @@ pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
 }
 
+/// Why a weld of `settings` has no other side on the model `world`, for the Weld panel to grey
+/// Other side and Both with ([`solidcraft_doc::weld_build::no_other_side`]); `None` where it has
+/// one. For a thread of its own, like the preview.
+pub fn weld_no_other_side(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::no_other_side(settings, &parts)
+}
+
+/// Whether a butt weld of `settings` joins a T whose stem is cut from one face only on the model
+/// `world` ([`solidcraft_doc::weld_build::t_cut_one_face`]): its side is offered, Both greyed.
+/// For a thread of its own, like the preview.
+pub fn weld_t_cut_one_face(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::t_cut_one_face(settings, &parts)
+}
+
 /// Whether a seam weld of `settings` is a stake weld on the model `world`: its pick on a skin
 /// with a web standing under it ([`solidcraft_doc::weld_build::seam_is_stake`]). False for
 /// another weld type. For a thread of its own, like the preview.

@@ -1213,6 +1213,20 @@ pub fn edge_weld_found_as(parts: [&Body; 2], joint: &FoundJoint, asked: &EdgeAsk
     Ok(welds)
 }
 
+/// Whether `joint`'s plates have far ends behind it, as [`edge_weld_found_as`] needs for its
+/// other side, without building anything (the Weld panel greys Other side where they have none).
+///
+/// # Errors
+/// [`EdgeRefusal::NoOtherSide`] where a plate has no flat far end; [`EdgeRefusal::Invalid`] for
+/// a joint naming a part other than the two given.
+pub fn edge_far_ends(parts: [&Body; 2], joint: &FoundJoint) -> Result<()> {
+    let [a, b] = joint.faces;
+    let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
+        return Err(EdgeRefusal::Invalid("a found joint names a part other than the two given"));
+    };
+    far_ends(&[EdgePlate { body: pa, end: a.face }, EdgePlate { body: pb, end: b.face }], joint).map(|_| ())
+}
+
 /// Each of `plates`' far end behind `joint` (its ends' faces, `air` out of them), and how far
 /// behind the joint's run the first plate's lies along `air`: a ray from beyond the plate's end, at
 /// the middle of the run and of the plate's width there, back along `air` through the plate; the

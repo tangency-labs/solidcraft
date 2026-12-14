@@ -284,11 +284,13 @@ pub(super) fn segment_widths(ui: &Ui, shown: &[&str], icons: &[&str], counts: &[
 }
 /// One segment of [`segmented_icons`]: a stable key (also the accessible fallback text), the icon
 /// master to draw and the hover text. The icon's colours come from the palette (its roles and the
-/// accent assigned to its id in `palette.toml`), not from the caller.
+/// accent assigned to its id in `palette.toml`), not from the caller. A segment that is not
+/// `enabled` is drawn dimmed and takes no click; its hover text says why.
 pub struct IconSegment {
     pub key: &'static str,
     pub icon: &'static str,
     pub tip: String,
+    pub enabled: bool,
 }
 
 /// A row of equal icon segments in the segmented control's frame. `states` says which segments are on
@@ -309,7 +311,8 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
     for (index, option) in options.iter().enumerate() {
         let column = if rtl { options.len() - 1 - index } else { index };
         let segment = egui::Rect::from_min_size(rect.min + vec2(column as f32 * width, 0.0), vec2(width, rect.height()));
-        let response = ui.interact(segment, ui.make_persistent_id(("icon_segment", index)), egui::Sense::click());
+        let sense = if option.enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let response = ui.interact(segment, ui.make_persistent_id(("icon_segment", index)), sense);
         let on = states.get(index).copied().unwrap_or(*selected == index);
         let rounding = egui::CornerRadius {
             nw: if column == 0 { t.control_radius } else { 0 },
@@ -340,10 +343,11 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
             let icon_rect = egui::Rect::from_center_size(segment.center(), vec2(t.space_14, t.space_14));
             crate::icons::paint_ink(ui.painter(), icon_rect, option.icon, if on { accent.ink } else { t.form_dim });
         } else {
-            crate::icons::paint_icon(ui.painter(), icon_rect, option.icon, f32::from(t.icon.a()) / 255.0);
+            let dim = if option.enabled { 1.0 } else { 0.35 };
+            crate::icons::paint_icon(ui.painter(), icon_rect, option.icon, dim * f32::from(t.icon.a()) / 255.0);
         }
         t.button_bevel_with_radius(ui, &response, on, rounding);
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, option.key));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && option.enabled, on, option.key));
         solidcraft_ui_registry::publish_handle(&format!("dialog:{}:{}", label(ui), option.key), segment.center());
         solidcraft_ui_registry::publish_target(option.key, segment);
         let response = response.backing_on_hover_text(&option.tip);

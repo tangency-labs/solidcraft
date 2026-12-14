@@ -1172,6 +1172,59 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     }
 }
 
+/// pg2 W2: where the parts give the weld no other side (as read with the preview), the side
+/// choice is greyed with the reason as its hover text and as its hint; elsewhere it is offered
+/// with the usual hint. A butt weld on a T cut from one face (14 Dec, the side follows the model)
+/// offers its side with Both alone greyed, its hover text saying why.
+#[test]
+fn weld_side_is_greyed_with_why_where_the_parts_have_no_other_side() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Control, Element, Field};
+
+    type Side = (bool, Option<String>, Option<(usize, String)>);
+    #[derive(Default)]
+    struct Host(Option<Side>, Option<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match (field.id, &field.element) {
+                    ("side", Element::Control(Control::Icons { off, .. })) => {
+                        self.0 = Some((field.enabled, field.help.map(str::to_owned), off.map(|(at, why)| (at, why.to_owned()))));
+                    }
+                    ("side_hint", Element::Hint(text)) => self.1 = Some((*text).to_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        (host.0, host.1)
+    };
+    let mut state = WeldPanelState::default();
+    let (side, hint) = shown(&mut state);
+    assert_eq!(side, Some((true, None, None)));
+    assert!(hint.as_deref().is_some_and(|h| h.starts_with("Other side")), "{hint:?}");
+    let why = "No other side here: there is no corner behind the standing part.";
+    state.no_other_side = Some(why);
+    let (side, hint) = shown(&mut state);
+    assert_eq!(side, Some((false, Some(why.to_owned()), None)));
+    assert_eq!(hint.as_deref(), Some(why));
+    // a single-bevel T: no side offered until read as one; then Both greyed, set off if it was on
+    state.no_other_side = None;
+    state.pick_type(WeldType::Butt);
+    assert_eq!(shown(&mut state).0, None, "a single groove: no side");
+    state.t_one_face = true;
+    state.both_sides = true;
+    let (side, _) = shown(&mut state);
+    assert_eq!(side, Some((true, None, Some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T.to_owned())))));
+    assert!(!state.both_sides, "Both is off on a T cut from one face");
+}
+
 /// pg2 task 8: a point of a sketch picked for spots offers all the sketch's points; a fillet, or
 /// no sketch point picked, does not.
 #[test]

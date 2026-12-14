@@ -774,6 +774,8 @@ pub enum Control<'a> {
         selected: &'a mut usize,
         labels: &'a [&'static str],
         icons: &'a [&'static str],
+        /// One option greyed, and why (its hover text): it takes no click.
+        off: Option<(usize, &'a str)>,
     },
     Toggles {
         label: &'a str,

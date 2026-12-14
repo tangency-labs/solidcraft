@@ -303,6 +303,13 @@ pub struct WeldPanelState {
     /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
+    /// Why the parts give this weld no other side, as read from them (a fillet with no corner
+    /// behind its standing part, an edge weld all around): Other side and Both are greyed with it.
+    pub no_other_side: Option<&'static str>,
+    /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
+    /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
+    /// Both is greyed (that is a K).
+    pub t_one_face: bool,
     /// A point of a sketch is among the picks: "All points of this sketch" is offered.
     pub sketch_points: bool,
     pub process: String,
@@ -353,6 +360,11 @@ pub struct WeldPanelState {
     pub made: Vec<(u64, String, bool)>,
     /// A saved weld is edited (its 3D symbol can be reset, W17). The dialog fills it.
     pub editing: bool,
+    /// Picks of several types (#24180 W7): the welds one OK makes, each row's text ("W5 Fillet ·
+    /// …") and whether it is the one shown; empty for picks of one type. The dialog fills it.
+    pub will_create: Vec<(String, bool)>,
+    /// The picks of those that no weld takes, each with why.
+    pub left_out: Vec<String>,
 }
 
 impl Default for WeldPanelState {
@@ -413,6 +425,8 @@ impl Default for WeldPanelState {
             closed_run: false,
             stake: false,
             stake_size: None,
+            no_other_side: None,
+            t_one_face: false,
             sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
@@ -443,6 +457,8 @@ impl Default for WeldPanelState {
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),
             editing: false,
+            will_create: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -807,6 +823,8 @@ pub enum WeldPanelEvent {
     SymbolLookDefault,
     /// The weld's 3D symbol back to its default place, as dragging left it (W17).
     SymbolPlaceReset,
+    /// A row of the "Will create" list (its place) shown in the panel to be edited (#24180 W7).
+    EditRow(usize),
 }
 
 pub(super) fn tr(id: &str) -> &str {
