@@ -409,6 +409,40 @@ pub fn whole_revolution(
     }
 }
 
+/// A line of a cone's section ([`k::ConeLine`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConeLine {
+    /// The end nearer the axis, then the farther one.
+    pub ends: [[f64; 3]; 2],
+    /// The unit direction from the axis out to the line: which half of the plane it is on.
+    pub outward: [f64; 3],
+    /// Which of the cuts lie at each end.
+    pub cuts: [Vec<usize>; 2],
+}
+
+/// The kernel's [`k::cone_lines`] on records' numbers.
+#[must_use]
+pub fn cone_lines(
+    on: &Revolved,
+    pieces: &[AxialPiece],
+    cuts: &[[f64; 3]],
+    gap: f64,
+) -> Option<Vec<ConeLine>> {
+    let pieces: Vec<KPiece> = pieces.iter().map(|p| kpiece(*p)).collect();
+    let cuts: Vec<Vec3> = cuts.iter().map(|p| vec(*p)).collect();
+    let lines = k::cone_lines(&surface(on), &pieces, &cuts, gap)?;
+    Some(
+        lines
+            .into_iter()
+            .map(|line| ConeLine {
+                ends: line.ends.map(Vec3::to_array),
+                outward: line.outward.to_array(),
+                cuts: line.cuts,
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{whole_revolution, Revolved};

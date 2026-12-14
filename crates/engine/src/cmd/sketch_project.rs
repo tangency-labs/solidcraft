@@ -1134,7 +1134,34 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
     }
+    // What a section line runs between is read now, from the model the link was picked on.
+    let lines = solidcraft_doc::section_lines::section_lines(&st, &plane, sk, &link);
+    if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+        l.section_lines = lines;
+    }
     Ok(Some(link))
+}
+
+/// Saves what the lines of `link` run between, after it was picked again (see
+/// [`solidcraft_sketch::Link::section_lines`]).
+pub(super) fn save_section_lines(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, link: &str) -> Result<()> {
+    let Some(source) = sk.link(link).filter(|l| l.kind == LinkKind::Intersect && l.placement.is_none()).map(|l| l.source.clone()) else {
+        return Ok(());
+    };
+    let doc = placed_candidate(s, doc);
+    let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&source) {
+        doc.evaluation_values()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let st = s.model.state_before(id);
+    let st = state_for_sketch_scoped(s, &doc, id, &st, &source.bodies(), link_source_bodies_only(&source))?;
+    let plane = sketch_plane_with(&doc, &vals, id, &st)?;
+    let lines = solidcraft_doc::section_lines::section_lines(&st, &plane, sk, link);
+    if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+        l.section_lines = lines;
+    }
+    Ok(())
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of

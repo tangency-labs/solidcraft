@@ -7549,3 +7549,184 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
     );
 }
+
+/// A turned cup (a cone from radius 2 out to radius 14, a second cone above it) with a ring joined
+/// across its wall, and a sketch holding the section of the lower cone by YZ: two lines, one each
+/// side of the axis. The ring's inner diameter is `inner_d`, its outer one `ring_d`. `split` adds
+/// more to the cup before the sketch is made: each feature it names is suppressed while the sketch
+/// is made, then restored.
+fn intersect_cup(inner_d: &str, ring_d: &str, split: &[&str]) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "ring_d", "expression": ring_d}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 2], [14, 14], [22, 30], [22, 34], [12.8, 16], [2, 5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Wall", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Cup", "name": "Cup"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 13}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": inner_d}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "ring_d"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "profiles": [["c2"]], "operation": "join", "distance": "-15 mm", "name": "RingJoin"}));
+    for feature in split {
+        match *feature {
+            "Shelf" => {
+                run(&mut s, "solid.split_face", json!({"body": "Cup", "faces": [[0, 6, -6]], "plane": {"origin": [0, 0, -8], "normal": [0, 0, 1]}}));
+                let name = s.doc.features.last().unwrap().name.clone();
+                run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+            }
+            _ => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 7], "radius": 0.5}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Bore", "operation": "cut", "distance": "-36 mm", "name": "Hole"}));
+                run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
+            }
+        }
+    }
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 6, -6], "body": "Cup"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = s.doc.features.last().unwrap().id;
+    (s, cut)
+}
+
+fn ring_d(s: &mut Session, value: &str) {
+    run(s, "parameters.change", json!({"name": "ring_d", "expression": value}));
+}
+
+fn saved_sketch(s: &Session, cut: u64) -> solidcraft_sketch::Sketch {
+    s.doc.sketch(cut).unwrap().clone()
+}
+
+/// The lengths of the sketch's lines as the model reads them.
+fn line_lengths(s: &Session, cut: u64) -> Vec<f64> {
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    (0..sketch.curves.len())
+        .map(|i| match sketch.curve_link_geom(i) {
+            Some(solidcraft_sketch::LinkGeom::Line(a, b)) => a.dist(b),
+            other => panic!("not a line: {other:?}"),
+        })
+        .collect()
+}
+
+fn assert_lines(s: &Session, cut: u64, ids: &[String], point_ids: &[String], length: f64) {
+    let (curves, points) = linked_ids_and_places(s, cut);
+    assert_eq!(curves, ids);
+    assert_eq!(points.into_iter().map(|p| p.0).collect::<Vec<_>>(), point_ids);
+    let lengths = line_lengths(s, cut);
+    assert!(lengths.iter().all(|l| (l - length).abs() < 1e-6), "{lengths:?} != {length}");
+}
+
+fn linked_names(s: &Session, cut: u64) -> (Vec<String>, Vec<String>) {
+    let (curves, points) = linked_ids_and_places(s, cut);
+    (curves, points.into_iter().map(|p| p.0).collect())
+}
+
+fn refused(s: &Session, cut: u64) -> bool {
+    s.model.result(cut).unwrap().error.is_some()
+}
+
+#[test]
+fn an_intersect_line_is_found_again_on_the_pieces_of_its_split_face() {
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    // Two lines, their four ends and the origin.
+    assert_eq!((curves.len(), points.len()), (2, 5));
+    let saved = saved_sketch(&s, cut);
+    assert_eq!(saved.links[0].section_lines.len(), 2);
+    let root2 = std::f64::consts::SQRT_2;
+    ring_d(&mut s, "27 mm");
+    assert_lines(&s, cut, &curves, &points, 10.5 * root2);
+    let direct = linked_ids_and_places(&s, cut);
+    ring_d(&mut s, "27.99 mm");
+    assert_lines(&s, cut, &curves, &points, 10.995 * root2);
+    ring_d(&mut s, "31 mm");
+    ring_d(&mut s, "27 mm");
+    let through = linked_ids_and_places(&s, cut);
+    assert_eq!(through.0, direct.0);
+    assert!(through.1.iter().zip(&direct.1).all(|(a, b)| a.0 == b.0 && a.1.dist(b.1) < 1e-8), "{through:?} {direct:?}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_lines(&s, cut, &curves, &points, 10.5 * root2);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_lines(&reopened, cut, &curves, &points, 10.5 * root2);
+}
+
+#[test]
+fn a_strip_left_above_the_ring_does_not_join_an_intersect_line() {
+    let (mut s, cut) = intersect_cup("26 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    ring_d(&mut s, "27.99 mm");
+    assert_lines(&s, cut, &curves, &points, 11.0 * std::f64::consts::SQRT_2);
+}
+
+#[test]
+fn two_pieces_meeting_at_their_shared_edge_are_one_intersect_line() {
+    let (mut s, cut) = intersect_cup("26 mm", "28 mm", &["Shelf"]);
+    let (curves, points) = linked_names(&s, cut);
+    let shelf = s.doc.features.iter().find(|f| f.suppressed).unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    assert_lines(&s, cut, &curves, &points, 11.0 * std::f64::consts::SQRT_2);
+}
+
+#[test]
+fn an_intersect_link_is_refused_whole_when_its_lines_are_not_proven() {
+    // Made while the ring clears the lower cone: each line runs on to the second cone, and with
+    // the ring across it no piece does.
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "31 mm", &[]);
+    let saved = saved_sketch(&s, cut);
+    ring_d(&mut s, "27 mm");
+    assert!(refused(&s, cut), "{:?}", line_lengths(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+
+    // A hole through one line of the two, with the face split as well.
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &["Hole"]);
+    ring_d(&mut s, "27 mm");
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": false}));
+    assert!(refused(&s, cut), "{:?}", line_lengths(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn an_intersect_link_saved_without_its_neighbours_stays_lost_until_picked_again() {
+    let (s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    let mut doc = (*s.doc).clone();
+    let mut old = saved_sketch(&s, cut);
+    old.links[0].section_lines.clear();
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            *sketch = old.clone();
+        }
+    }
+    assert!(!doc.to_json().contains("section_lines"));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert!(saved_sketch(&s, cut).links[0].section_lines.is_empty());
+    ring_d(&mut s, "27 mm");
+    assert!(refused(&s, cut));
+    assert!(saved_sketch(&s, cut).links[0].section_lines.is_empty());
+
+    ring_d(&mut s, "28 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    let link = old.links[0].id.clone();
+    run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"face": [0, 6, -6], "body": "Cup"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    ring_d(&mut s, "27 mm");
+    assert_lines(&s, cut, &curves, &points, 10.5 * std::f64::consts::SQRT_2);
+}
+
+/// The curves and points of sketch `cut` as the model reads them, by id.
+fn linked_ids_and_places(s: &Session, cut: u64) -> (Vec<String>, Vec<(String, cad_values::Vec2)>) {
+    assert!(s.model.result(cut).unwrap().error.is_none(), "{:?}", s.model.result(cut));
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    assert!(sketch.links.iter().all(|l| !l.lost));
+    (sketch.curves.iter().map(|c| c.id.clone()).collect(), sketch.points.iter().map(|p| (p.id.clone(), p.pos)).collect())
+}

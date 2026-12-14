@@ -627,6 +627,63 @@ pub fn points_round_axis(
     )
 }
 
+/// A line of a cone's section, its ends ordered from the axis outwards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConeLine {
+    /// The end nearer the axis, then the farther one.
+    pub ends: [Point3; 2],
+    /// The unit direction from the axis out to the line: which half of the plane it is on.
+    pub outward: Vec3,
+    /// Which of the cuts lie at each end.
+    pub cuts: [Vec<usize>; 2],
+}
+
+/// Each of `pieces`, a section of the cone `on` by a plane through its axis, as a [`ConeLine`]
+/// with the `cuts` within `gap` of each end. `None` for any other surface, a piece that is no
+/// line, or a line whose ends are as far from the axis as each other.
+#[must_use]
+pub fn cone_lines(
+    on: &Revolved,
+    pieces: &[AxialPiece],
+    cuts: &[Point3],
+    gap: f64,
+) -> Option<Vec<ConeLine>> {
+    let Revolved::Cone { apex, axis, .. } = on else {
+        return None;
+    };
+    let along = axis.unitize().ok()?;
+    let from_axis = |p: Point3| {
+        let d = p - *apex;
+        d - along * d.dot(along)
+    };
+    let at = |end: Point3| {
+        cuts.iter()
+            .enumerate()
+            .filter(|(_, cut)| (**cut - end).length() <= gap)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    pieces
+        .iter()
+        .map(|piece| {
+            let AxialPiece::Line { start, end } = *piece else {
+                return None;
+            };
+            let (a, b) = (from_axis(start).length(), from_axis(end).length());
+            if (a - b).abs().partial_cmp(&gap) != Some(std::cmp::Ordering::Greater) {
+                return None;
+            }
+            let ends = if a < b { [start, end] } else { [end, start] };
+            let outward = from_axis(ends[1]).unitize().ok()?;
+            Some(ConeLine {
+                ends,
+                outward,
+                cuts: [at(ends[0]), at(ends[1])],
+            })
+        })
+        .collect()
+}
+
 /// Whether the plane through `plane_point` square to `plane_normal` (any length) holds the axis
 /// of `surface` within `tol` (the model's tolerance) wherever the axis passes the points
 /// `extent` (the corners of a box around the face), or for a sphere its centre: whether

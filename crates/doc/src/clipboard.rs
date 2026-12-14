@@ -751,6 +751,11 @@ impl crate::Feature {
                     for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
                         *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
                     }
+                    for line in &mut link.section_lines {
+                        for n in [&mut line.inner, &mut line.outer] {
+                            *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
+                        }
+                    }
                     for n in &mut link.curve_edges {
                         if !n.is_empty() {
                             *n = remap_topology_faces(n, ids, bodies, frozen_faces).unwrap_or_default();

@@ -1768,3 +1768,32 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.record()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
 }
+
+/// [`crate::section_lines::match_lines`]: each saved line takes its own line of today, in whatever
+/// order today's come, and a second line that could be it refuses them all.
+#[test]
+fn a_saved_section_line_takes_one_line_of_today_or_none_at_all() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::SectionLine;
+
+    let (right, left) = (Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0));
+    let saved = |side| SectionLine { curve: String::new(), inner: "F1:side:a".into(), outer: "F2:side:b".into(), side };
+    let (one, two) = (saved(right), saved(left));
+    let line = |inner: &str, outer: &str, side| ([Some(inner.to_string()), Some(outer.to_string())], side);
+    let (a, b, c) = ("F1:side:a", "F2:side:b", "F3:side:c");
+    let found = |saved: &[&SectionLine], today: &[_]| crate::section_lines::match_lines(saved, today);
+
+    assert_eq!(found(&[&one, &two], &[line(a, b, right), line(a, b, left)]), Some(vec![0, 1]));
+    assert_eq!(found(&[&one, &two], &[line(b, c, left), line(a, b, left), line(a, b, right)]), Some(vec![2, 1]));
+    // Another neighbour, the two ends the other way round, the other side.
+    assert_eq!(found(&[&one], &[line(a, c, right)]), None);
+    assert_eq!(found(&[&one], &[line(b, a, right)]), None);
+    assert_eq!(found(&[&one], &[line(a, b, left)]), None);
+    // Two candidates, and an end that could be any face beside a proven match.
+    assert_eq!(found(&[&one], &[line(a, b, right), line(a, b, right)]), None);
+    assert_eq!(found(&[&one], &[line(a, b, right), ([None, Some(b.to_string())], right)]), None);
+    assert_eq!(found(&[&one], &[([Some(a.to_string()), None], right)]), None);
+    // A face crossing the same two neighbours twice gives two saved lines one key: with one band
+    // left, both would take it.
+    assert_eq!(found(&[&one, &one], &[line(a, b, right)]), None);
+}

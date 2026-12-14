@@ -396,6 +396,25 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For each line of an `Intersect` link on a cone face, what it runs between, saved when the
+    /// link is made or picked again and never when the model changes. Once the face is in several
+    /// pieces, the lines are found on the pieces by it. Empty for every other link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_lines: Vec<SectionLine>,
+}
+
+/// What one section line of a link runs between: see [`Link::section_lines`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionLine {
+    /// The id of the link's curve.
+    pub curve: String,
+    /// The persistent name of the face beyond the end nearer the axis.
+    pub inner: String,
+    /// The persistent name of the face beyond the end farther from the axis.
+    pub outer: String,
+    /// The unit direction in the sketch from the axis to the line: which half of the plane it
+    /// is on.
+    pub side: Vec2,
 }
 
 /// Most members one link may leave out.
@@ -462,6 +481,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            section_lines: Vec::new(),
         }
     }
 }

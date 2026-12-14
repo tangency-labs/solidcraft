@@ -3378,6 +3378,7 @@ pub(crate) fn refresh_sketch_links_with(
         let st = framed.as_ref();
         let plane = &plane;
         let mut named_face = None;
+        let mut on_pieces = None;
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)
         {
@@ -3396,12 +3397,20 @@ pub(crate) fn refresh_sketch_links_with(
                 warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
                 Some(hit)
             });
-            let Some((index, p)) = found else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                continue;
-            };
-            *at = p;
-            named_face = Some((body.clone(), index, p));
+            match found {
+                Some((index, p)) => {
+                    *at = p;
+                    named_face = Some((body.clone(), index, p));
+                }
+                // A cone face in several pieces: the lines the link saved, where each is proven.
+                None => match relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
+                    Some(geom) => on_pieces = Some(geom),
+                    None => {
+                        lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                        continue;
+                    }
+                },
+            }
         }
         // An edge the link keeps by name is that edge of its body, wherever it went. When no
         // edge has the name any more no other edge is taken for it: the sketch fails.
@@ -3524,6 +3533,18 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     found => found,
                 })
+        } else if let Some(geom) = on_pieces {
+            Ok(Resolved {
+                geom,
+                wires: Vec::new(),
+                exact: Vec::new(),
+                source: source.clone(),
+                moved: false,
+                face_index: None,
+                edge_index: None,
+                vertex_index: None,
+                edge_names: l.curve_edges.clone(),
+            })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space)
         } else if let Some(edge) = recovered_edge {
