@@ -26,3 +26,22 @@
 //! each aligned mark as one it doesn't understand and keeps it as it was saved, through a save,
 //! without drawing it. Until it is updated it won't delete the view such a mark is on
 //! (`crates/doc/src/newer_file.rs`, `drawing/newer.rs`).
+//!
+//! A drawing can save `auto_centres`: whether new views start with automatic centre marks
+//! (`new_views`: a base view on, a view made from another as its parent has them) and `kinds`,
+//! which automatic marks and lines its views draw (`holes`, other round edges `rounds`, centre
+//! lines seen from the side `axes`, `bolt_circles`; a radius from `min_radius_mm` up to
+//! `max_radius_mm`; arcs that cover at least `min_arc_deg` of their circle). A view's automatic
+//! marks can save `kinds` of their own in the same shape; a view with none follows its nearest
+//! parent that has some, then the drawing's. Each is saved only when set; the default is what every
+//! drawing drew before (every kind, any radius, whole circles only, new views off), so a drawing at
+//! the default saves none, and an older drawing has none, so nothing in it is rewritten. A view a
+//! rule started saves only `centre_marks`, as before. The last release (v0.64.0) warns about the
+//! newer drawing format and opens the drawing. It draws each view's automatic marks as it always
+//! did, every kind at any radius on whole circles, and its own new views start without them; it
+//! keeps `auto_centres` as it was saved, through a save, as a field it doesn't understand. It reads
+//! a view with unknown fields in its automatic marks refused, so it lists a view with `kinds` of
+//! its own as one it doesn't understand, with what is on that view or made from it (its
+//! dimensions, notes, marks and the views projected from it), and keeps them as they were saved,
+//! through a save, without drawing them. Until it is updated it won't delete the sheet such a view
+//! is on, or the view it is made from (`crates/doc/src/newer_file.rs`, `drawing/newer.rs`).
