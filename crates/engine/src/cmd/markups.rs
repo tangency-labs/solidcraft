@@ -227,8 +227,9 @@ fn find_edge<'a>(st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec
 /// The body a marked face or edge is on now, and which of its faces or edges carry the saved name
 /// (`of`; `off` is how far one lies from the point marked). The body called `name` comes first,
 /// unless the point is no longer on it and is on another body of `maker` (the bodies of one feature
-/// share face names, and renames can swap theirs). Without it, the nearest of `maker`'s bodies, else
-/// any body that has it where it was marked (its body joined into another).
+/// share face names, and renames can swap theirs). Without it, a body that has it where it was
+/// marked, `maker`'s first (renamed, or joined into another), else `maker`'s one body (renamed and
+/// moved). Each body's reach goes by its size, so it is tested before distances are compared.
 fn find_marked<'a>(
     st: &'a ModelState,
     name: &str,
@@ -238,30 +239,29 @@ fn find_marked<'a>(
 ) -> Option<(&'a ModelBody, Vec<usize>)> {
     let away = |b: &ModelBody, found: &[usize]| found.iter().filter_map(|i| off(b, *i)).min_by(f64::total_cmp);
     let named = find_body(st, name, maker).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
+    let by_name = named.as_ref().is_some_and(|(b, _)| b.name == name);
     if let Some((b, found)) = &named
+        && by_name
         && away(b, found).is_some_and(|d| d <= reach(b))
     {
         return named;
     }
-    let mut siblings: Option<(f64, &ModelBody, Vec<usize>)> = None;
-    let mut others: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    let mut sibling: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    let mut other: Option<(f64, &ModelBody, Vec<usize>)> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let found = of(b);
-        let Some(d) = away(b, &found) else { continue };
-        let best = if maker != 0 && b.feature == maker {
-            &mut siblings
-        } else if d <= reach(b) {
-            &mut others
-        } else {
-            continue;
-        };
+        let Some(d) = away(b, &found).filter(|d| *d <= reach(b)) else { continue };
+        let best = if maker != 0 && b.feature == maker { &mut sibling } else { &mut other };
         if best.as_ref().is_none_or(|(bd, ..)| d < *bd) {
             *best = Some((d, b, found));
         }
     }
-    let there = siblings.as_ref().is_some_and(|(d, b, _)| *d <= reach(b));
-    let named = named.filter(|_| !there);
-    named.or_else(|| siblings.or(others).map(|(_, b, found)| (b, found)))
+    let held = |c: Option<(f64, &'a ModelBody, Vec<usize>)>| c.map(|(_, b, found)| (b, found));
+    match held(sibling) {
+        Some(there) => Some(there),
+        None if by_name => named,
+        None => held(other).or(named),
+    }
 }
 
 /// The faces of `b` with the lasting name `name`, by B-rep face index.
