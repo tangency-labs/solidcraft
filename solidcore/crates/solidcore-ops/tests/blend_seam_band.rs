@@ -845,6 +845,95 @@ fn a_bore_rim_round_that_builds_beside_the_seam_keeps_the_bore() {
     assert!((after - 38_417.104_504).abs() < 1e-5, "{after}");
 }
 
+/// What a blend takes off a round opening's rim on a plate's top, the opening running out through
+/// the plate's side `side` from its axis: at each depth to `deep`, the disc the blend opens to
+/// (radius `cut`) less the opening's own (radius `wall`), each cut off at the side.
+fn off_open_rim(side: f64, deep: f64, wall: impl Fn(f64) -> f64, cut: impl Fn(f64) -> f64) -> f64 {
+    let inside = |r: f64| {
+        r * r * (std::f64::consts::PI - (side / r).min(1.0).acos())
+            + side * (r * r - side * side).max(0.0).sqrt()
+    };
+    // Simpson in t, the depth deep t^2 (a ball's section starts level with the top)
+    let n = 4000;
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(n);
+            let z = deep * t * t;
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * (inside(cut(z)) - inside(wall(z))) * 2.0 * deep * t
+        })
+        .sum();
+    sum / (3.0 * f64::from(n))
+}
+
+/// A countersink (radius 4 at the plate's top, 2 at its flat bottom 4 deep) whose bottom circle
+/// just touches the plate's side, its mouth open there: the same chamfer and round of its rim on
+/// each of the plate's sides. Facing Y the cone's seam splits its wall into two faces, which
+/// meet again where the bottom touches the side: they go all the way round and leave no gap, and
+/// joined across the seam they were refused as too small for the blend (solidcraft#32170).
+#[test]
+fn an_open_countersink_that_touches_the_side_takes_its_rim_s_blend_on_every_side() {
+    all_fixes();
+    let (top, bottom, deep) = (4.0, 2.0, 4.0);
+    let slant = f64::hypot(deep, top - bottom);
+    let (sin, cos) = ((top - bottom) / slant, deep / slant);
+    let wall = |z: f64| top - z * sin / cos;
+    let mut failed = Vec::new();
+    for (kind, size, off) in [
+        (
+            Blend::Chamfer,
+            3.0,
+            off_open_rim(bottom, 3.0 * cos, wall, |z| {
+                top + 3.0 - z * (1.0 + sin) / cos
+            }),
+        ),
+        (
+            Blend::Round,
+            2.0,
+            off_open_rim(bottom, 2.0 * (1.0 - sin), wall, |z| {
+                top + 2.0 * (1.0 - sin) / cos - (z * (4.0 - z)).sqrt()
+            }),
+        ),
+    ] {
+        for facing in [0.0, 90.0, 180.0, 270.0_f64] {
+            // the side the mouth is open to, `facing` degrees from +X, and the rim's two ends 60
+            // degrees either side of it
+            let at = |r: f64, deg: f64| {
+                let (sin, cos) = deg.to_radians().sin_cos();
+                [r * cos, r * sin]
+            };
+            let [x, y] = at(30.0 - bottom, facing);
+            let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+            let sink = make_cone([x, y, 20.0 - deep], bottom, top, deep).unwrap();
+            let b = boolean(plate, sink, BooleanOp::Subtract).unwrap().unwrap();
+            let given = volume(&b);
+            let mut edges: Vec<usize> = [61.0, 180.0, 299.0]
+                .map(|deg| {
+                    let [u, v] = at(top, facing + deg);
+                    edge_near(&b, [x + u, y + v, 20.0])
+                })
+                .to_vec();
+            edges.dedup();
+            match blended_counts(&b, kind, size, &edges) {
+                Ok((got, _)) if (given - got - off).abs() < 1e-3 => {}
+                Ok((got, _)) => {
+                    failed.push(format!(
+                        "{kind:?} facing {facing}: {} for {off}",
+                        given - got
+                    ));
+                }
+                Err(e) => failed.push(format!("{kind:?} facing {facing}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
 /// +Z, joined with a cylinder r 10 along Z (z -30 to 30), its seam at `zseam` degrees about Z
 /// from +X. The two intersection curves are mirror images under z -> -z. The X seam at 90
