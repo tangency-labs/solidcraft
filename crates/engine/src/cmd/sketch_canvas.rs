@@ -327,6 +327,12 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
         c.locked = l;
     }
     if let Some(a) = anchor {
+        // An anchored image takes its shape from its sketch's points: a stretch set before
+        // goes, so it neither shapes the image where the frame does not (an inserted part's
+        // image) nor comes back when the anchor is cleared.
+        if a.is_some() {
+            c.height = None;
+        }
         c.anchor = a;
     }
     if let Some(v) = p.get("center").and_then(vec2) {
