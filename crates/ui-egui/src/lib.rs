@@ -6935,6 +6935,10 @@ impl SolveApp {
                     req.refuse_cancelled_chat();
                 }
             }
+            // A request cancelled while it waited is answered now: it does not wait for an
+            // answering place.
+            control_job::answer_cancelled_fronts(&mut self.control_held);
+            control_job::answer_cancelled_fronts(&mut self.chat_jobs.held);
             let waits = self.control_waits();
             let shot_waits = self.control_shot_waits();
             let control_ready = self

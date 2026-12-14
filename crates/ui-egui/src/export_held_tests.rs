@@ -79,6 +79,39 @@ fn an_export_waits_held_while_every_answering_place_is_taken() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An export cancelled while it waits held for an answering place is answered at once: a design
+/// change sent after it runs without waiting for a place to free.
+#[test]
+fn a_cancelled_held_export_does_not_keep_a_design_change_waiting() {
+    let (mut h, dir, path) = box_exported_here("export-held-cancelled");
+    let places = answering_places_taken(&mut h);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let (export, export_reply) = crate::ControlRequest::new("engine.execute", json!({"command": "file.export_stl", "params": {"path": path}}));
+    let ticket = std::sync::Arc::clone(&export.ticket);
+    tx.send(export).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.control_held.len(), 1, "the export waits held");
+    ticket.cancel();
+    let (change, change_reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}}),
+    );
+    tx.send(change).unwrap();
+    let got = frames_until(&mut h, &change_reply);
+    assert_eq!(got["ok"], true, "{got}");
+    let cancelled = export_reply.try_recv().expect("the cancelled export was answered");
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    assert_eq!(h.app.control_answering.len(), MAX_ANSWERING, "no answering place freed meanwhile");
+    assert!(h.app.control_held.is_empty());
+    assert!(!std::path::Path::new(&path).exists(), "the cancelled export wrote nothing");
+    for (done, _) in places {
+        let _ = done.send(Some(json!({"ok": true})));
+    }
+    h.frames(1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same for a design in a background tab: its export waits in the tab's queue while the
 /// tab's answering places are taken, then runs on a copy.
 #[test]

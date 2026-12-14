@@ -387,6 +387,19 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
     copy
 }
 
+/// Answer the requests at the front of `held` that their client cancelled while they waited, so
+/// none of them keeps the requests behind it waiting. Whether it answered any.
+pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<ControlRequest>) -> bool {
+    let mut answered = false;
+    while held.front().is_some_and(|r| r.ticket.is_cancelled()) {
+        if let Some(req) = held.pop_front() {
+            let _ = req.reply.send(cancelled_reply(&req.method));
+            answered = true;
+        }
+    }
+    answered
+}
+
 fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
     req.ticket.computing(false);
     if req.ticket.wait_again() {
@@ -2339,6 +2352,9 @@ impl SolveApp {
                     if slot.jobs.chat_jobs.job.is_some() {
                         break;
                     }
+                    // A request cancelled while it waited is answered now: it does not wait for an
+                    // answering place or for the checks.
+                    check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
@@ -2351,14 +2367,6 @@ impl SolveApp {
                     {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
-                            check_idle_release = true;
-                        }
-                        continue;
-                    }
-                    // A request cancelled while it waited is answered now, not after the checks.
-                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| r.ticket.is_cancelled()) {
-                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
-                            let _ = req.reply.send(cancelled_reply(&req.method));
                             check_idle_release = true;
                         }
                         continue;
