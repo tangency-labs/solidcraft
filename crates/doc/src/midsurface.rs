@@ -30,6 +30,7 @@
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, CylinderFace, DraftedPlanes, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder, SheetOnPlane, Wall,
@@ -88,13 +89,34 @@ pub struct Options {
     pub min_aspect: f64,
     /// Slack on distances (mm); 0 picks one from the body's size.
     pub tolerance: f64,
+    /// How far a freeform wall's sheet may lie from the wall's true mid-surface (mm); 0 takes each
+    /// wall's default ([`free_tolerance`]). Flat and round walls' sheets are exact and do not read
+    /// it.
+    pub mid_tolerance: f64,
 }
 
 impl Default for Options {
-    /// The recommended limits: any thickness up to 10 mm, aspect 5, tolerance from the body.
+    /// The recommended limits: any thickness up to 10 mm, aspect 5, tolerance from the body, each
+    /// freeform wall's own mid-surface tolerance.
     fn default() -> Options {
-        Options { min_thickness: 0.0, max_thickness: 10.0, min_aspect: 5.0, tolerance: 0.0 }
+        Options { min_thickness: 0.0, max_thickness: 10.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
     }
+}
+
+/// The share of a freeform wall's thickness its sheet may lie off the true mid-surface by default.
+pub const FREE_TOLERANCE_SHARE: f64 = 0.01;
+
+/// The most a freeform wall's sheet may lie off the true mid-surface by default (mm).
+pub const FREE_TOLERANCE_CAP: f64 = 0.05;
+
+/// The mid-surface tolerance of a freeform wall `thickness` thick (mm): `asked` when it is given
+/// (more than 0), else 1% of the thickness, at most 0.05 mm. A shell element carries the wall's
+/// stiffness at its mid-surface: a sheet off it by `d` moves the wall's bending axis by `d`, which
+/// changes its bending stiffness by about `12 (d / t)^2`, 0.12% at 1% of the thickness, well within
+/// what a shell model of a real part is trusted to. The cap keeps a thick wall's sheet within what
+/// an exchanged model's own tolerance (0.01 to 0.1 mm in STEP files) can tell.
+pub fn free_tolerance(asked: f64, thickness: f64) -> f64 {
+    if asked > 0.0 { asked } else { (FREE_TOLERANCE_SHARE * thickness).min(FREE_TOLERANCE_CAP) }
 }
 
 /// How far a pair can be trusted.
@@ -191,8 +213,13 @@ pub struct Pair {
     shared: Vec<Region2>,
     /// The material between the two faces.
     wall: Wall,
-    /// For a round wall (two coaxial cylinders): what the sheet is built from. `None` for flat.
+    /// For a round wall (two coaxial cylinders) or a freeform one: what the sheet is built from, one
+    /// face offset halfway into the material. `None` for flat.
     round: Option<Round>,
+    /// For a freeform wall (`round` then says which face's offset is its sheet): what the kernel
+    /// proved of it. `None` for a flat or round wall. Its `wall` is not read: whether a point lies
+    /// in it is the kernel's reading of its two faces ([`Body::offset_wall_holds`]).
+    free: Option<Free>,
     /// Whether a face's curved edges were read as chords into `shared` (a drafted wall's are:
     /// its regions are polygons), so a comparison of it is on chords even where `shared` has no
     /// curve of its own.
@@ -202,8 +229,39 @@ pub struct Pair {
 impl Pair {
     /// Whether the wall is round (two coaxial cylinders).
     pub fn is_round(&self) -> bool {
-        self.round.is_some()
+        self.round.is_some() && self.free.is_none()
     }
+
+    /// Whether the wall is flat or drafted (two planes).
+    pub fn is_flat(&self) -> bool {
+        self.round.is_none()
+    }
+
+    /// A freeform wall's proof: `None` for a flat or round wall.
+    pub fn free(&self) -> Option<&Free> {
+        self.free.as_ref()
+    }
+}
+
+/// What the kernel proved of a freeform wall: two faces, not two planes or two coaxial cylinders,
+/// one the other's offset ([`analyze`]'s freeform pass).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Free {
+    /// Whether one face is the other's offset exactly: by closed form (concentric spheres, coaxial
+    /// cones of one angle, tori of one ring) or by definition (a thickened or shelled sheet).
+    /// Otherwise it is proved within `deviation` (a fitted or exchanged face).
+    pub exact: bool,
+    /// The proved bound on how far the sheet lies from the wall's true mid-surface (mm): half the
+    /// proved bound on the wall's thickness, plus the sheet's own fit. `None` when nothing was
+    /// proved (the wall varies more than the tolerance takes, or a step was refused): then it is
+    /// not built.
+    pub deviation: Option<f64>,
+    /// The tolerance the wall was proved against (mm): asked for, or the wall's default
+    /// ([`free_tolerance`]).
+    pub tolerance: f64,
+    /// The wall's thickness at points of its mid-surface, as the balls touching both faces read it:
+    /// a point and the thickness there. At most 256, spread over both faces.
+    pub field: Vec<([f64; 3], f64)>,
 }
 
 /// What made a flat pair's `stepped` or `blocked` note.
@@ -452,8 +510,8 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         if fa == fb {
             continue;
         }
-        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fa)) {
-            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fb)) {
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.is_round() && p.faces.contains(&fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.is_round() && p.faces.contains(&fb)) {
                 if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
                     continue;
                 }
@@ -461,6 +519,21 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
                     JointKind::Tangent
                 } else {
                     JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
+                };
+                record(&mut joints, [ia.min(ib), ia.max(ib)], kind);
+            }
+        }
+        // A freeform wall meeting any other wall on this edge: its sheet is one face's offset,
+        // whose edges are not moved onto another sheet yet.
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&fb)) {
+                if ia == ib || (pa.free.is_none() && pb.free.is_none()) || pa.faces.iter().any(|f| pb.faces.contains(f)) {
+                    continue;
+                }
+                let kind = if is_tangent() {
+                    JointKind::Tangent
+                } else {
+                    JointKind::Open("a freeform wall meets another wall (the joint is a curve on its sheet): not joined yet".to_string())
                 };
                 record(&mut joints, [ia.min(ib), ia.max(ib)], kind);
             }
@@ -526,18 +599,19 @@ fn edges_between(body: &Body, q: &Query, pairs: &[Pair]) -> Vec<Between> {
 fn asks_tangent(pairs: &[Pair], [fa, fb]: [usize; 2]) -> bool {
     let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.faces.contains(&f));
     let round = |f: usize| pairs.iter().any(|p| p.round.is_some() && matches!(p.wall, Wall::Round { .. }) && p.faces.contains(&f));
-    let rounds = || {
+    // Two round walls, or a freeform wall and any other, sharing no face.
+    let meeting = |first: &dyn Fn(&Pair) -> bool, second: &dyn Fn(&Pair) -> bool| {
         fa != fb
             && pairs.iter().enumerate().any(|(ia, pa)| {
-                pa.round.is_some()
-                    && pa.faces.contains(&fa)
-                    && pairs
-                        .iter()
-                        .enumerate()
-                        .any(|(ib, pb)| ia != ib && pb.round.is_some() && pb.faces.contains(&fb) && !pa.faces.iter().any(|f| pb.faces.contains(f)))
+                pa.faces.contains(&fa)
+                    && pairs.iter().enumerate().any(|(ib, pb)| {
+                        ia != ib && pb.faces.contains(&fb) && first(pa) && second(pb) && !pa.faces.iter().any(|f| pb.faces.contains(f))
+                    })
             })
     };
-    (flat(fa) && round(fb)) || (flat(fb) && round(fa)) || rounds()
+    let rounds = || meeting(&|p| p.is_round(), &|p| p.is_round());
+    let free = || meeting(&|p| p.free.is_some(), &|_| true) || meeting(&|_| true, &|p| p.free.is_some());
+    (flat(fa) && round(fb)) || (flat(fb) && round(fa)) || rounds() || free()
 }
 
 /// [`smooth_picks`] for `picks`, `None` where the kernel refuses them.
@@ -574,7 +648,7 @@ struct Look<'a> {
 
 /// The nearest face looking back at a face, by how it failed: nearer than the thinnest wall
 /// asked for, farther than the thickest, or within the limits with no area shared.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Nearest {
     too_thin: Option<f64>,
     too_far: Option<f64>,
@@ -1119,8 +1193,159 @@ fn round_pair(
         shared: Vec::new(),
         wall: Wall::Round { axis_point: a.cylinder.axis_point, axis: a.cylinder.axis, inner, outer },
         round: Some(Round { sheet_face, whole, full, holes }),
+        free: None,
         chords: false,
     }))
+}
+
+/// What the freeform pass made of the kernel's reading of two faces ([`free_pair`]).
+enum FreeRead {
+    /// A wall.
+    Pair(Box<Pair>),
+    /// A face across, `gap` away, that makes no wall with it: tilted `steep` degrees apart past
+    /// the largest draft, when that is why.
+    Missed { gap: f64, steep: Option<f64> },
+    /// Nothing across within reach.
+    NoWall,
+    /// The kernel refused to read them, in its words.
+    Refused(String),
+}
+
+/// The limits the freeform pass reads walls with: the analysis's thicknesses, the largest draft
+/// and slack, and the mid-surface tolerance asked for or each wall's default ([`free_tolerance`]).
+fn free_limits(opts: &Options, tol: f64) -> WallLimits {
+    let (tolerance, tolerance_share) = if opts.mid_tolerance > 0.0 { (opts.mid_tolerance, 0.0) } else { (FREE_TOLERANCE_CAP, FREE_TOLERANCE_SHARE) };
+    WallLimits {
+        min_thickness: opts.min_thickness,
+        max_thickness: opts.max_thickness,
+        max_draft_degrees: MAX_DRAFT_DEGREES,
+        slack: tol,
+        tolerance,
+        tolerance_share,
+    }
+}
+
+/// The share of the points read that met, over the two faces' interiors (0 with none read).
+fn met_share(w: &OffsetWall) -> f64 {
+    let [a, b] = &w.sides;
+    let share = |met: usize, of: usize| if of == 0 { 0.0 } else { met as f64 / of as f64 };
+    share(a.met, a.interior).min(share(b.met, b.interior))
+}
+
+/// The pair the kernel's reading `w` of two faces gives (module docs of
+/// `solidcore::query::offset_wall`): a wall where points of both faces met the other, built
+/// when every point read met, their holes match, nothing lies between them, and one face is
+/// proved the other's offset within twice the wall's tolerance. Its sheet is then one face offset
+/// halfway into the material, as a round wall's is, within the tolerance of the true mid-surface.
+fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
+    let Look { body, opts, .. } = *look;
+    if let Some(why) = &w.refused {
+        return FreeRead::Refused(why.clone());
+    }
+    let faces = w.faces;
+    let [sa, sb] = &w.sides;
+    let draft = sa.draft_degrees.max(sb.draft_degrees);
+    let (Some([mean, least, most]), [Some(pa), Some(pb)]) = (w.thickness, w.inside) else {
+        // No point met: what the first face's balls found across, if anything.
+        return match w.nearest {
+            Some(gap) if sa.steep > 0 && sa.steep >= sa.off => FreeRead::Missed { gap, steep: Some(draft) },
+            Some(gap) => FreeRead::Missed { gap, steep: None },
+            None => FreeRead::NoWall,
+        };
+    };
+    let whole = w.whole();
+    let (relation, exact) = match w.relation {
+        WallRelation::Exact { thickness, bound } => (Some((thickness, bound)), true),
+        WallRelation::Certified { thickness, bound } => (Some((thickness, bound)), false),
+        WallRelation::Unproved => (None, false),
+    };
+    let thickness = relation.map_or(mean, |(t, _)| t);
+    // The sheet is one face offset by half the wall, fitted within a quarter of the tolerance.
+    let fit = free_fit(w.tolerance);
+    let deviation = relation.map(|(_, bound)| 0.5 * bound + fit).filter(|d| *d <= w.tolerance + fit);
+    let mut notes = Vec::new();
+    let [ha, hb] = w.holes;
+    if ha != hb {
+        notes.push(format!(
+            "opening: faces {faces:?} have {ha} and {hb} holes, openings that do not match across the wall (a blind pocket or a boss in one face); a freeform wall with one is not built yet"
+        ));
+    }
+    if let Some((g, at)) = w.blocked {
+        notes.push(format!(
+            "blocked: face {g} lies between faces {faces:?} at ({:.3}, {:.3}, {:.3}): a void or another face lies between them",
+            at[0], at[1], at[2]
+        ));
+    }
+    if !(sa.whole() && sb.whole()) {
+        notes.push(format!(
+            "partial: of the points read, {} of {} inside face {} and {} of {} inside face {} face the other across the wall ({} of {} and {} of {} of their edges); a sheet for part of a freeform wall is not built yet",
+            sa.met, sa.interior, faces[0], sb.met, sb.interior, faces[1], sa.edges_met, sa.edges, sb.edges_met, sb.edges
+        ));
+    }
+    if whole && deviation.is_none() {
+        notes.push(format!(
+            "varying: the wall runs from {least:.4} to {most:.4} mm thick where it was read, and one face is not proved the other's offset within {:.4} mm (twice the tolerance, {:.4} mm); a sheet of one thickness is not built (see its thickness field)",
+            2.0 * w.tolerance,
+            w.tolerance
+        ));
+    }
+    if w.unproved_balls > 0 {
+        notes.push(format!(
+            "unchecked: {} of the balls read across the wall were not proved clear of the other face, so the thickness read there may be short",
+            w.unproved_balls
+        ));
+    }
+    // The sheet's area as the mean of the two faces' (the mid-surface lies between them).
+    let area = match (body.face_area(faces[0]), body.face_area(faces[1])) {
+        (Ok(Some(x)), Ok(Some(y))) => 0.5 * (x + y),
+        _ => 0.0,
+    };
+    let coverage = met_share(w);
+    let overlap_area = area * coverage;
+    let aspect = overlap_area.sqrt() / thickness;
+    if aspect < opts.min_aspect {
+        notes.push(format!(
+            "chunky: spans about {aspect:.1} times its thickness ({thickness:.3} mm), below {:.1}; a shell may not represent it",
+            opts.min_aspect
+        ));
+    }
+    let confidence = if notes.is_empty() { Confidence::High } else { Confidence::Review };
+    let origin = w.field.first().map_or(pa, |(p, _)| *p);
+    FreeRead::Pair(Box::new(Pair {
+        faces,
+        points: [pa, pb],
+        thickness,
+        thinnest: least,
+        thickest: most,
+        draft,
+        thickness_origin: origin,
+        thickness_gradient: [0.0; 3],
+        overlap_area,
+        coverage,
+        aspect,
+        confidence,
+        notes,
+        filled_over: 0.0,
+        filled: Vec::new(),
+        marks: Vec::new(),
+        explained: Vec::new(),
+        bore_points: Vec::new(),
+        // Not read for a freeform wall: its points are held by the kernel's reading of its faces.
+        mid: OutwardPlane { point: origin, outward: [0.0, 0.0, 1.0] },
+        frame: Plane::XY,
+        out: Vec3::new(0.0, 0.0, 0.0),
+        shared: Vec::new(),
+        wall: Wall::Flat { face: OutwardPlane { point: origin, outward: [0.0, 0.0, 1.0] }, thickness },
+        round: Some(Round { sheet_face: faces[0], whole: whole && deviation.is_some(), full: false, holes: ha }),
+        free: Some(Free { exact, deviation, tolerance: w.tolerance, field: w.field.clone() }),
+        chords: false,
+    }))
+}
+
+/// The tolerance a freeform wall's sheet is fitted within (mm): a quarter of the wall's, within
+/// what the offset construction takes (1e-6 to 1e-3 mm, as a round wall's sheet).
+fn free_fit(tolerance: f64) -> f64 {
+    (0.25 * tolerance).clamp(1e-6, 1e-3)
 }
 
 /// The face's plane as the kernel's pairing takes it.
@@ -1130,10 +1355,20 @@ fn outward(f: &Flat) -> OutwardPlane {
 
 fn check(opts: &Options) -> Result<()> {
     let bad = |m: &str| DocError::Invalid(format!("midsurface: {m}"));
-    if !(opts.min_thickness.is_finite() && opts.max_thickness.is_finite() && opts.min_aspect.is_finite() && opts.tolerance.is_finite()) {
+    if !(opts.min_thickness.is_finite()
+        && opts.max_thickness.is_finite()
+        && opts.min_aspect.is_finite()
+        && opts.tolerance.is_finite()
+        && opts.mid_tolerance.is_finite())
+    {
         return Err(bad("every limit must be a finite number"));
     }
-    if opts.min_thickness < 0.0 || opts.max_thickness <= opts.min_thickness || opts.min_aspect < 0.0 || opts.tolerance < 0.0 {
+    if opts.min_thickness < 0.0
+        || opts.max_thickness <= opts.min_thickness
+        || opts.min_aspect < 0.0
+        || opts.tolerance < 0.0
+        || opts.mid_tolerance < 0.0
+    {
         return Err(bad("thickness must run from 0 or more up to a larger value, and the other limits cannot be negative"));
     }
     Ok(())
@@ -1284,16 +1519,57 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
         }
     }
+    // Freeform walls: two faces, one of them neither a plane nor a cylinder, read by the kernel
+    // (the ball that touches both at a grid of points of each) and proved one the other's offset
+    // within the wall's tolerance. Faces already in a pair are left to it, except freeform ones.
+    let freeform: Vec<usize> =
+        (0..n).filter(|f| flats.get(*f).is_none_or(Option::is_none) && rounds.faces.get(*f).is_none_or(Option::is_none)).collect();
+    if !freeform.is_empty() {
+        let offered: Vec<usize> = (0..n).filter(|f| freeform.contains(f) || !pairs.iter().any(|p| p.faces.contains(f))).collect();
+        match body.offset_walls(&offered, &freeform, &free_limits(opts, tol)) {
+            Ok(walls) => {
+                for w in &walls {
+                    let [f, g] = w.faces;
+                    match free_pair(&look, w) {
+                        FreeRead::Pair(p) => pairs.push(*p),
+                        FreeRead::Missed { gap, steep } => missed(f, g, gap, steep, steep.is_none()),
+                        FreeRead::NoWall => {}
+                        FreeRead::Refused(why) => {
+                            for slot in [f, g] {
+                                if let Some(near) = unchecked.get_mut(slot)
+                                    && near.is_none()
+                                {
+                                    *near = Some(format!("the freeform wall of faces {:?}: {why}", w.faces));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The rest of the body is still analysed: the freeform faces say why they are not.
+            Err(e) => {
+                for f in &freeform {
+                    if let Some(near) = unchecked.get_mut(*f)
+                        && near.is_none()
+                    {
+                        *near = Some(format!("the freeform walls: {e}"));
+                    }
+                }
+            }
+        }
+    }
     rivalries(&mut pairs, tol)?;
     let in_pair = |f: usize| pairs.iter().any(|p| p.faces.contains(&f));
     let mut leftovers = Vec::new();
     for face in (0..n).filter(|f| !in_pair(*f)) {
         let flat = flats.get(face).and_then(Option::as_ref);
         let round = rounds.faces.get(face).and_then(Option::as_ref);
-        let (rim, held_by) = if flat.is_some() || round.is_some() { rim_of(&q, face, &pairs, tol)? } else { (Vec::new(), Vec::new()) };
+        let (rim, held_by) = rim_of(body, &q, face, &pairs, tol)?;
+        let near = nearest.get(face).copied().unwrap_or_default();
+        let read = near != Nearest::default() || unchecked.get(face).is_some_and(Option::is_some);
         let reason = if !rim.is_empty() {
             Reason::Rim { pairs: rim }
-        } else if flat.is_none() && round.is_none() {
+        } else if flat.is_none() && round.is_none() && !read {
             Reason::NotPlanar
         } else {
             // A wall left out for its draft says most (its draft is why), then one that could not be
@@ -1498,7 +1774,7 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
 /// The pairs (indices) whose walls hold face `face`, when it borders them and every point of its
 /// edges lies in one of them: the face is no wider than those walls, their rim. With them, the
 /// distinct sets of those pairs that hold each point (see [`Leftover`]). Empty otherwise.
-fn rim_of(q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
+fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let none = || (Vec::new(), Vec::new());
     let edges = face_edges(q, face);
     let mut near: Vec<usize> = Vec::new();
@@ -1525,7 +1801,14 @@ fn rim_of(q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize
         let mut holders = Vec::new();
         for i in &near {
             let Some(pair) = pairs.get(*i) else { continue };
-            if ms::wall_holds(&pair.wall, std::slice::from_ref(p), slack).map_err(ops_err(&format!("the rim test of face {face}")))? {
+            // A freeform wall's material is read on its two faces by the kernel; a point it cannot
+            // read is not held.
+            let holds = if pair.free.is_some() {
+                body.offset_wall_holds(pair.faces, pair.thickness, std::slice::from_ref(p), slack).unwrap_or(false)
+            } else {
+                ms::wall_holds(&pair.wall, std::slice::from_ref(p), slack).map_err(ops_err(&format!("the rim test of face {face}")))?
+            };
+            if holds {
                 holders.push(*i);
             }
         }
@@ -2082,6 +2365,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         shared,
         wall,
         round: None,
+        free: None,
         chords: false,
     }))
 }
@@ -2569,6 +2853,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         shared,
         wall: Wall::Drafted { first: pa, second: pb },
         round: None,
+        free: None,
         // Read as polygons through the faces' edge points: curved edges are chords here.
         chords: !(straight_edged(q, faces[0]) && straight_edged(q, faces[1])),
     })))
@@ -2960,19 +3245,29 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             }
             // The offset carries every hole of the outer face: holes cannot be filled over yet. A
             // size to fill below that every hole is wider than fills none of them.
+            let what = if p.free.is_some() { "freeform" } else { "round" };
             if round.holes > 0 && (!build.carry_holes || (build.suppress_holes_below > 0.0 && round_hole_filled(body, round.sheet_face, build))) {
                 return Err(bad(format!(
-                    "the round wall of faces {:?} has {} holes, and holes in a round wall cannot be filled over yet: build it with holes carried and none suppressed, or leave the pair out",
+                    "the {what} wall of faces {:?} has {} holes, and holes in a {what} wall cannot be filled over yet: build it with holes carried and none suppressed, or leave the pair out",
                     p.faces, round.holes
                 )));
             }
             // The sheet face of the round wall, taken halfway into the material: a cylinder stays
-            // a cylinder.
-            let made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), 1e-3)
-                .map_err(|e| bad(format!("the round wall of faces {:?}: {e}", p.faces)))?;
+            // a cylinder. A freeform wall's is fitted within a quarter of its tolerance: with half
+            // the proved bound on its thickness, its deviation from the true mid-surface.
+            let fit = p.free.as_ref().map_or(1e-3, |f| free_fit(f.tolerance));
+            let made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), fit)
+                .map_err(|e| bad(format!("the {what} wall of faces {:?}: {e}", p.faces)))?;
             // Its ends at flat walls square to its axis, carried along the axis (the cylinder
             // continued, exactly) to their halfway planes ([`carry_ends`]).
-            let (made, notes, not_reached) = carry(made, &ends, pairs, i, &joined_to, tol);
+            let (made, mut notes, not_reached) = carry(made, &ends, pairs, i, &joined_to, tol);
+            if let Some(Free { exact, deviation: Some(d), .. }) = &p.free {
+                let how = if *exact { "one face is the other's offset exactly" } else { "one face is proved within the bound of the other's offset" };
+                let note = format!("a freeform wall ({how}): the sheet lies within {d:.6} mm of its true mid-surface");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             fresh.extend(
                 not_reached.into_iter().filter(|(flat, _)| !missed.iter().any(|(f, r, _)| f == flat && *r == i)).map(|(flat, why)| (flat, i, why)),
             );
@@ -3741,7 +4036,14 @@ pub fn report(analysis: &Analysis, sheets: &[Sheet]) -> Vec<String> {
 pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> Vec<String> {
     let mut out = Vec::new();
     for p in chosen.iter().filter(|p| !sheets.iter().any(|s| s.faces == p.faces)) {
-        let why: Vec<&str> = p.notes.iter().filter(|n| n.starts_with("partial") || n.starts_with("opening")).map(String::as_str).collect();
+        let why: Vec<&str> = p
+            .notes
+            .iter()
+            .filter(|n| {
+                n.starts_with("partial") || n.starts_with("opening") || n.starts_with("varying") || (p.free.is_some() && n.starts_with("blocked"))
+            })
+            .map(String::as_str)
+            .collect();
         let why = if why.is_empty() { "its faces do not cover the same part of the wall".to_string() } else { why.join("; ") };
         out.push(format!("the pair of faces {:?} was chosen but not built: {why}", p.faces));
     }
@@ -3827,7 +4129,8 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
             out.push(format!("the sheet of faces {:?}: {note}", s.faces));
         }
         // A tapered wall's shell carries one thickness: the analyst decides whether that will do.
-        for note in s.notes.iter().filter(|n| n.starts_with("a drafted wall")) {
+        // A freeform wall's sheet is within a proved bound of its mid-surface: said with it.
+        for note in s.notes.iter().filter(|n| n.starts_with("a drafted wall") || n.starts_with("a freeform wall")) {
             out.push(format!("the sheet of faces {:?} is {note}", s.faces));
         }
     }

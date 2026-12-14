@@ -117,13 +117,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
+        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); tolerance?: expr (how far a freeform wall's sheet may lie from its true mid-surface; default 1% of the wall's thickness, at most 0.05 mm); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, round walls, and freeform walls: two faces of any kind, one the other's offset, proved within the tolerance), joined where flat and round walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
-        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
+        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5); tolerance?: expr (freeform walls: as surface.midsurface). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, wall flat|drafted|round|freeform, for a freeform wall exact, deviation, tolerance and its thickness field, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
     CommandSpec::new("surface.ruled", "Ruled Surface", crate::checked!("surface.ruled", ruled)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_ruled")
@@ -694,6 +694,9 @@ struct MidsurfaceInput {
     min: f64,
     min_expr: Option<Expr>,
     min_aspect: f64,
+    /// The freeform walls' mid-surface tolerance asked for (0: each wall's default), and as stored.
+    tolerance: f64,
+    tolerance_expr: Option<Expr>,
 }
 
 fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput> {
@@ -715,6 +718,12 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     };
     let min_given = length("min_thickness")?;
     let max_given = length("max_thickness")?;
+    let tolerance_given = length("tolerance")?;
+    if let Some((_, t)) = &tolerance_given
+        && !(t.is_finite() && *t > 0.0)
+    {
+        return Err(bad(cmd, "`tolerance` must be more than 0: how far a freeform wall's sheet may lie from its true mid-surface"));
+    }
     let min = min_given.as_ref().map_or(0.0, |(_, v)| *v);
     let min_aspect = match p.get("min_aspect") {
         None | Some(Value::Null) => 5.0,
@@ -732,7 +741,17 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     if !(min.is_finite() && max.is_finite() && min >= 0.0 && max > min) {
         return Err(bad(cmd, "the thickness limits must run from 0 or more up to a larger `max_thickness`"));
     }
-    Ok(MidsurfaceInput { body, name, max, max_expr: max_given.map(|(e, _)| e), min, min_expr: min_given.map(|(e, _)| e), min_aspect })
+    Ok(MidsurfaceInput {
+        body,
+        name,
+        max,
+        max_expr: max_given.map(|(e, _)| e),
+        min,
+        min_expr: min_given.map(|(e, _)| e),
+        min_aspect,
+        tolerance: tolerance_given.as_ref().map_or(0.0, |(_, v)| *v),
+        tolerance_expr: tolerance_given.map(|(e, _)| e),
+    })
 }
 
 /// A list of points under `key`, or an error naming the form.
@@ -781,7 +800,13 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
     }
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
@@ -823,6 +848,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         suppress_holes_below: suppress,
         stitch,
         remove_original: !keep_original,
+        tolerance: input.tolerance_expr,
     };
     add_feature(s, p, kind)
 }
@@ -831,7 +857,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::midsurface as mid;
     let cmd = "surface.midsurface_analyze";
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     let c = mid::completeness(&a, &mid::confident(&a));
     let reply = MidsurfaceAnalysis {
@@ -855,6 +887,20 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 aspect: x.aspect,
                 confidence: if x.confidence == mid::Confidence::High { "high" } else { "review" }.into(),
                 round: x.is_round(),
+                wall: if x.free().is_some() {
+                    "freeform"
+                } else if x.is_round() {
+                    "round"
+                } else if x.draft > 0.0 {
+                    "drafted"
+                } else {
+                    "flat"
+                }
+                .into(),
+                exact: x.free().map(|f| f.exact),
+                deviation: x.free().and_then(|f| f.deviation),
+                tolerance: x.free().map(|f| f.tolerance),
+                thickness_field: x.free().map(|f| f.field.clone()).unwrap_or_default(),
                 filled_over: x.filled_over,
                 notes: x.notes.clone(),
             })

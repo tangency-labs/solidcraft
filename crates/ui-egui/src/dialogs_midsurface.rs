@@ -66,6 +66,9 @@ pub struct MidOpts {
     /// an edited feature (no box); `None` is the engine's default. Sent to the analysis too, so
     /// Find Pairs ticks what the feature was made with.
     pub min_aspect: Option<f64>,
+    /// How far the sheets may lie from the true mid-surface, kept from an edited feature (no box);
+    /// empty is the engine's default for each wall. Sent with the command so a rebuild keeps it.
+    pub tolerance: String,
     pub carry_holes: bool,
     /// Holes no wider than this are filled; empty keeps all.
     pub suppress_holes_below: String,
@@ -93,6 +96,7 @@ impl Default for MidOpts {
             max_thickness: String::new(),
             min_thickness: String::new(),
             min_aspect: None,
+            tolerance: String::new(),
             carry_holes: true,
             suppress_holes_below: String::new(),
             keep_original: true,
@@ -333,6 +337,9 @@ pub fn command(o: &MidOpts, inputs: &[SelInput]) -> Result<(&'static str, Value)
     if !o.suppress_holes_below.trim().is_empty() {
         p["suppress_holes_below"] = json!(o.suppress_holes_below);
     }
+    if !o.tolerance.trim().is_empty() {
+        p["tolerance"] = json!(o.tolerance);
+    }
     Ok(("surface.midsurface", p))
 }
 
@@ -350,6 +357,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         suppress_holes_below,
         stitch,
         remove_original,
+        tolerance,
     } = kind
     else {
         return None;
@@ -365,6 +373,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         proposed_with: max_thickness.to_string().trim().to_string(),
         min_thickness: min_thickness.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         min_aspect: *min_aspect,
+        tolerance: tolerance.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         carry_holes: *carry_holes,
         suppress_holes_below: suppress_holes_below.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         keep_original: !*remove_original,
@@ -468,6 +477,10 @@ mod tests {
         // None stored: the key is left out (the engine's default of 0).
         let (_, p) = command(&MidOpts { min_thickness: String::new(), ..o.clone() }, &ins).unwrap();
         assert!(p.get("min_thickness").is_none());
+        // A stored tolerance (no box either) goes back the same way, and none stored is left out.
+        assert!(p.get("tolerance").is_none());
+        let (_, p) = command(&MidOpts { tolerance: "0.01 mm".into(), ..o.clone() }, &ins).unwrap();
+        assert_eq!(p["tolerance"], json!("0.01 mm"));
         // A stored min_aspect (no box either) is sent back unchanged; none stored leaves it out.
         assert!(p.get("min_aspect").is_none());
         let (_, p) = command(&MidOpts { min_aspect: Some(8.0), ..o }, &ins).unwrap();
@@ -565,6 +578,7 @@ mod tests {
             max_thickness,
             min_thickness,
             min_aspect,
+            tolerance,
             carry_holes,
             suppress_holes_below,
             keep_original,
@@ -580,6 +594,7 @@ mod tests {
             format!("max_thickness {max_thickness:?}"),
             format!("min_thickness {min_thickness:?}"),
             format!("min_aspect {min_aspect:?}"),
+            format!("tolerance {tolerance:?}"),
             format!("carry_holes {carry_holes}"),
             format!("suppress_holes_below {suppress_holes_below:?}"),
             format!("keep_original {keep_original}"),

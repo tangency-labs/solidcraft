@@ -29,9 +29,10 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "stitch",
             "suppress_holes_below",
+            "tolerance",
         ],
     );
-    assert_keys(input_schema_for::<MidsurfaceAnalyzeParams>(), &["body", "max_thickness", "min_aspect", "min_thickness"]);
+    assert_keys(input_schema_for::<MidsurfaceAnalyzeParams>(), &["body", "max_thickness", "min_aspect", "min_thickness", "tolerance"]);
 }
 
 /// A plate 40 x 30 x 2 named `Plate`, at `level`.
@@ -664,4 +665,149 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     let area = m.pointer("/bodies/0/area_mm2").and_then(Value::as_f64).unwrap_or_else(|| panic!("{m}"));
     let slivers = 4.0 * 22.0 * (1.5 + k);
     assert!((area - (14400.0 - slivers)).abs() < 1e-3, "{area} against {}", 14400.0 - slivers);
+}
+
+/// The analysis's pairs of `body` with walls up to 5 mm (and `extra` parameters), and the reply.
+fn analysed(s: &mut Session, body: &str, extra: Value) -> (Vec<Value>, Value) {
+    let mut p = json!({"body": body, "max_thickness": "5 mm"});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    let a = s.execute("surface.midsurface_analyze", &p).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &a), "{a}");
+    (a.get("pairs").and_then(Value::as_array).cloned().unwrap_or_default(), a)
+}
+
+/// A number of a reply.
+fn num(v: &Value, k: &str) -> f64 {
+    v.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {v}"))
+}
+
+/// The leftovers of an analysis with `reason`.
+fn leftovers_with(a: &Value, reason: &str) -> usize {
+    a.get("leftovers").and_then(Value::as_array).map_or(0, |l| l.iter().filter(|x| x.get("reason").and_then(Value::as_str) == Some(reason)).count())
+}
+
+/// The one freeform pair of `pairs`, checked exact, confident and `t` thick within `within`.
+fn one_exact_wall(pairs: &[Value], t: f64, within: f64) -> Value {
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    let p = pairs[0].clone();
+    assert_eq!(p.get("wall").and_then(Value::as_str), Some("freeform"), "{p}");
+    assert_eq!(p.get("exact").and_then(Value::as_bool), Some(true), "{p}");
+    assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
+    assert!((num(&p, "thickness") - t).abs() <= within, "{p}");
+    assert!(num(&p, "deviation") <= num(&p, "tolerance"), "{p}");
+    assert!(p.get("thickness_field").and_then(Value::as_array).is_some_and(|f| !f.is_empty()), "{p}");
+    p
+}
+
+/// #24341: a hollow sphere (radius 20, wall 2) is a wall between concentric spheres, one the
+/// other's offset exactly: its mid-surface is the sphere of radius 19, area 4 pi 19^2. A hollow
+/// torus (major 30, minor 8, wall 2) gives the torus of minor radius 7, area 4 pi^2 30 7.
+#[test]
+fn a_hollow_sphere_and_torus_give_their_exact_mid_surfaces() {
+    use std::f64::consts::PI;
+    for (make, want) in [
+        (("solid.sphere", json!({"radius": 20, "body_name": "P"})), 4.0 * PI * 19.0 * 19.0),
+        (("solid.torus", json!({"major": 30, "minor": 8, "body_name": "P"})), 4.0 * PI * PI * 30.0 * 7.0),
+    ] {
+        let mut s = design(&[make, ("solid.shell", json!({"body": "P", "faces": [], "thickness": 2}))]);
+        let (pairs, _) = analysed(&mut s, "P", json!({}));
+        one_exact_wall(&pairs, 2.0, 1e-9);
+        let (area, _) = midsurface_area(&mut s, "P", json!({}));
+        assert!((area - want).abs() <= 1e-6 * want, "{area} against {want}");
+    }
+}
+
+/// #24341: a shelled frustum (radii 20 and 10, height 30, ends open, wall 2) is a wall between
+/// coaxial cones of one half-angle a (tan a = 1/3): its sheet is the cone halfway between, the
+/// offset of one face by 1 along its normal. That keeps the face's slant length L = sqrt(1000) and
+/// moves each end's radius by cos a, so its area is pi (r_bottom + r_top) L with the sum
+/// 30 - 2 cos a (the outer face moved in) or 30 - 4 / cos a + 2 cos a (the inner face, whose ends
+/// are 2 / cos a in, moved out). Known limit: its ends stand 1 sin a off the end planes along the
+/// generator (the rims cross the wall at a slant), so the sheet's ends are not the true mid
+/// cone's (30 - 2 / cos a), which lies between the two.
+#[test]
+fn a_shelled_frustum_gives_the_cone_halfway_between() {
+    use std::f64::consts::PI;
+    let mut s = design(&[
+        ("solid.cone", json!({"radius": 20, "top_radius": 10, "height": 30, "body_name": "P"})),
+        ("solid.shell", json!({"body": "P", "faces": [[0, 0, 0], [0, 0, 30]], "thickness": 2})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "P", json!({}));
+    let cos = 3.0 / 10.0_f64.sqrt();
+    one_exact_wall(&pairs, 2.0, 1e-9);
+    assert_eq!(leftovers_with(&a, "rim"), 2, "{a}");
+    let (area, _) = midsurface_area(&mut s, "P", json!({}));
+    let slant = 1000.0_f64.sqrt();
+    let from = |sum: f64| PI * sum * slant;
+    let (outer, inner, true_mid) = (from(30.0 - 2.0 * cos), from(30.0 - 4.0 / cos + 2.0 * cos), from(30.0 - 2.0 / cos));
+    assert!((area - outer).abs() <= 1e-6 * outer || (area - inner).abs() <= 1e-6 * inner, "{area}: {outer} or {inner}");
+    assert!(area > inner.min(outer) - 1e-6 && area < inner.max(outer) + 1e-6 && (area - true_mid).abs() < 0.02 * true_mid, "{area}");
+}
+
+/// The loft of two cubic splines, thickened 2 (#24360's case): the wall between the loft and its
+/// thickened offset is an offset wall by definition, its four side strips its rims, and the sheet
+/// is built. A ruled surface's Gauss curvature is at most 0, so by Steiner's formula the sheet
+/// halfway (A(1) = (A(0) + A(2)) / 2 - integral of K) is no smaller than the mean of the two
+/// faces' areas (the pair's `area`) and, the loft twisting little, within a percent of it.
+#[test]
+fn a_thickened_spline_loft_gives_its_mid_sheet() {
+    let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
+    let (pairs, a) = analysed(&mut s, "Body1", json!({}));
+    let p = one_exact_wall(&pairs, 2.0, 1e-6);
+    assert_eq!(leftovers_with(&a, "rim"), 4, "{a}");
+    let (area, warning) = midsurface_area(&mut s, "Body1", json!({}));
+    let mean = num(&p, "area");
+    assert!(area >= mean * (1.0 - 1e-6) && area <= mean * 1.01, "{area} against {mean}");
+    assert!(warning.contains("freeform wall"), "{warning}");
+}
+
+/// The loft of one spline to the same spline 20 higher is an extruded spline wall: developable,
+/// its Gauss curvature 0, so the sheet halfway has exactly the mean of the two faces' areas.
+#[test]
+fn a_thickened_extruded_spline_gives_the_mean_area() {
+    let mut s = design(&spline_loft([[0, 0], [10, 15], [20, -15], [30, 0]]));
+    let (pairs, _) = analysed(&mut s, "Body1", json!({}));
+    let p = one_exact_wall(&pairs, 2.0, 1e-6);
+    let (area, _) = midsurface_area(&mut s, "Body1", json!({}));
+    let mean = num(&p, "area");
+    assert!((area - mean).abs() <= 1e-4 * mean, "{area} against {mean}");
+}
+
+/// The commands of a loft from the cubic spline through `[[0, 0], [10, 15], [20, -15], [30, 0]]`
+/// at z = 0 to the one through `top` at z = 20, thickened 2 into `Body1`.
+fn spline_loft(top: [[i32; 2]; 4]) -> Vec<(&'static str, Value)> {
+    vec![
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 15], [20, -15], [30, 0]]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"})),
+        ("sketch.spline.control_point", json!({"points": top})),
+        ("sketch.finish", json!({})),
+        ("surface.loft", json!({"sections": [{"sketch": "A", "curves": ["s1"]}, {"sketch": "B", "curves": ["s1"]}], "body_name": "L"})),
+        ("surface.thicken", json!({"bodies": ["L"], "thickness": 2, "operation": "new"})),
+    ]
+}
+
+/// `tolerance` is a length more than 0, stored with the feature so a rebuild proves the walls
+/// against it; none given stores none (each wall's default).
+#[test]
+fn the_tolerance_is_checked_and_stored() {
+    for bad in [json!("0 mm"), json!("-1 mm"), json!("30 deg"), json!("nonsense")] {
+        let mut s = plate(ParamCheck::Off);
+        let p = json!({"body": "Plate", "max_thickness": "5 mm", "tolerance": bad});
+        assert!(s.execute("surface.midsurface", &p).is_err(), "{p}");
+        assert!(s.execute("surface.midsurface_analyze", &p).is_err(), "{p}");
+    }
+    let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 0]]));
+    let (pairs, _) = analysed(&mut s, "Body1", json!({"tolerance": "0.001 mm"}));
+    assert!((num(&pairs[0], "tolerance") - 0.001).abs() < 1e-12, "{pairs:?}");
+    s.execute("surface.midsurface", &json!({"body": "Body1", "max_thickness": "5 mm", "tolerance": "0.001 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let stored = s.doc.features.iter().rev().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::SurfaceMidsurface { tolerance, .. } => Some(tolerance.as_ref().map(ToString::to_string)),
+        _ => None,
+    });
+    assert_eq!(stored, Some(Some("0.001 mm".to_string())));
 }

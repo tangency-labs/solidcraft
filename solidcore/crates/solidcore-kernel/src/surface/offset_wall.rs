@@ -1,0 +1,506 @@
+//! A wall between two faces of any surface kind, and the surface halfway through it: the ball
+//! that touches both faces, and whether one face is the other's offset. The geometry under a
+//! mid-surface of a wall whose faces are not two planes or two coaxial cylinders
+//! ([`face_pair`](crate::surface::face_pair) and
+//! [`face_pair_cylinder`](crate::surface::face_pair_cylinder) give those in closed form).
+//!
+//! **The mid-surface.** A wall is the material between two faces `A` and `B` whose outward
+//! normals point apart. Its mid-surface is the set of points as far from `A` as from `B`: the
+//! centres of the largest balls in the wall that touch both. Read over `A`, the ball that touches
+//! `A` at `p = A(u, v)` from the material side has its centre at `c(r) = p - r n`, `n` the
+//! outward unit normal there, and its radius `r` is the root of
+//! `g(r) = d(c(r), B) - r` ([`medial_ball`]). `g(0) = d(p, B) > 0`, and `g` falls as `r` grows:
+//! its derivative is `-(e . n) - 1 <= 0`, `e` the unit vector from the foot on `B` to `c` (the
+//! distance to `B` grows by at most the step), so the root is unique and a bracketed search finds
+//! it from no guess. The wall is `2 r` thick there, and the mid-surface is
+//! `M(u, v) = A(u, v) - r(u, v) n(u, v)`: in `A`'s own parameters, so `A`'s trims, holes and seams
+//! are `M`'s.
+//!
+//! **The offset wall.** Where `B` is `A`'s offset by `-t` into the material, `r = t / 2`
+//! everywhere and `M` is `A`'s offset by `-t / 2`: exactly, while `t / 2` stays inside the
+//! offset's reach (below the least radius of curvature on the material side,
+//! `docs/offset-and-shell.md` §4). Parallel planes, coaxial cylinders, concentric spheres, coaxial
+//! cones of one half-angle and tori of one centre, axis and major radius are such walls, and so is
+//! every sheet a thicken or a shell makes. [`offset_relation`] decides whether a wall is one:
+//! - in closed form for two analytic faces ([`analytic_thickness`]): exact;
+//! - by definition, when one face carries an [`OffsetDefinition`] whose base is the other face's
+//!   surface, or both carry one on one base (a thicken's or a shell's sheet): exact, within the
+//!   definitions' own certified bounds;
+//! - otherwise by a proof: `G`, the certified offset of `A` by the wall's thickness `t`
+//!   ([`certified_offset`]: within `e_G` of `A - t n`), lies within `e_P` of `B`
+//!   ([`certify_nurbs_within_tolerance`]: a Bernstein convex-hull bound in both directions, no
+//!   sampling). `B` then lies within `e = e_G + e_P` (with each face's own certified bound) of
+//!   `A`'s offset by `-t`.
+//!
+//! **The bound.** With `B` within `e` of `O = A - t n`, a centre `c = p - r n` inside `O`'s reach
+//! has `d(c, O) = t - r`, so `g(r)` lies in `[t - 2 r - e, t - 2 r + e]` and its root in
+//! `[(t - e) / 2, (t + e) / 2]`: the wall is `t ± e` thick everywhere, and `A`'s offset by `-t / 2`
+//! is within `e / 2` of the mid-surface. That is the bound a mid-sheet built that way carries.
+//!
+//! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
+
+use crate::blend::fillet_section::station::as_b_spline;
+use crate::error::{Result, SolidError};
+use crate::geom::extent2d::Extent2d;
+use crate::geom::vector3d::{Point3, Vec3};
+use crate::kernel::Kernel;
+use crate::math::det;
+use crate::nurbs::geom::Rectangle;
+use crate::nurbs::srf_basic::Surface as Nurb;
+use crate::nurbs::srf_tool::p1::extract_patch;
+use crate::offset::construction::sheets::certified_offset;
+use crate::query::distance_bound::surface_distance_lower_bound;
+use crate::surface::bspline_coincide::{
+    certify_nurbs_full_coincidence, certify_nurbs_within_tolerance,
+};
+use crate::surface::face_evaluation as fe;
+use crate::surface::face_surface::FaceSurface;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::offset_definition::OffsetDefinition;
+use crate::surface::surface::Surface;
+
+const OP_BALL: &str = "surface::offset_wall::medial_ball";
+const OP_RELATION: &str = "surface::offset_wall::offset_relation";
+
+/// The most steps [`medial_ball`] takes: each either a Newton step inside the bracket or a
+/// bisection of it, so 60 bisections alone shrink any bracket below the rounding of its ends.
+pub const MAX_BALL_STEPS: u32 = 60;
+
+/// One side of a wall: a face's surface over its parameter box, and which way its outward normal
+/// runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Side<'a> {
+    /// The face's surface and parameter box.
+    pub face: &'a FaceSurface,
+    /// `1.0` where the face's outward normal is its surface's normal ([`fe::normal`]), `-1.0`
+    /// where the face uses its surface the other way round.
+    pub outward: f64,
+}
+
+impl Side<'_> {
+    /// The outward unit normal at `uv`.
+    fn normal(&self, k: &Kernel, uv: [f64; 2]) -> Result<Vec3> {
+        Ok(fe::normal(k, self.face, uv)? * self.outward)
+    }
+}
+
+/// The ball inside a wall that touches its first face at a given point and its second face
+/// ([`medial_ball`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ball {
+    /// Its radius: half the wall's thickness there.
+    pub radius: f64,
+    /// Its centre: a point of the mid-surface.
+    pub centre: Point3,
+    /// Where it touches the first face.
+    pub on_first: Point3,
+    /// Where it touches the second face's surface: the centre's nearest point on it, over the
+    /// face's parameter box.
+    pub contact: Point3,
+    /// The contact's parameters on the second face.
+    pub contact_uv: [f64; 2],
+    /// The dot product of the two faces' outward unit normals at the two points: `-1` where they
+    /// point straight apart (a wall of even thickness), larger as they lean toward each other.
+    pub opposed: f64,
+    /// Whether the ball touches the second face's surface square: the line from the contact to
+    /// the centre runs along the surface's normal there (within [`SQUARE_SINE`]). A contact held on
+    /// a side of the face's parameter box, where the ball reaches past the surface's end, is not.
+    pub square: bool,
+}
+
+/// The sine of the largest angle between a ball's radius at its contact and the surface's normal
+/// there for the ball to touch the surface square ([`Ball::square`]): far above the nearest-point
+/// search's own convergence, far below any angle a surface's end makes.
+pub const SQUARE_SINE: f64 = 1e-6;
+
+/// Whether no point of `b`'s surface over its parameter box comes nearer `ball`'s centre than its
+/// radius less `margin`: a certified lower bound of the distance ([`surface_distance_lower_bound`],
+/// Bézier pieces subdivided until the bound reaches that or its budget runs out). The ball's
+/// contact is the nearest point a local search found; this proves no other part of the surface
+/// lies inside the ball by more than `margin`. `false` where the bound falls short or is refused.
+///
+/// # Errors
+/// The kernel's cancellation.
+pub fn ball_clear_of(k: &Kernel, ball: &Ball, b: &Side<'_>, margin: f64) -> Result<bool> {
+    let want = (ball.radius - margin).max(0.0);
+    match surface_distance_lower_bound(
+        k,
+        &b.face.surface,
+        Some(&b.face.uv_domain),
+        ball.centre,
+        want,
+    ) {
+        Ok(lower) => Ok(lower >= want),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether the ball of centre `c` touches the surface at `contact`, whose unit normal is `n`,
+/// square ([`Ball::square`]).
+fn touches_square(c: Point3, contact: Point3, n: Vec3) -> bool {
+    let e = c - contact;
+    let len = e.length();
+    len <= f64::EPSILON || e.cross(n).length() <= SQUARE_SINE * len
+}
+
+/// The ball inside the wall that touches `a` at its parameters `uv` from the material side and
+/// touches `b` (module docs): the root of `g(r) = d(p - r n, b) - r` in `(0, reach]`, found by
+/// Newton steps kept inside a bracket that every step narrows (a bisection where Newton would
+/// leave it), from `guess` on `b`. The distance to `b` is the nearest point of `b`'s surface over
+/// its parameter box ([`fe::nearest`]), each search seeded from the last foot: a local search,
+/// which [`ball_clear_of`] proves where it matters.
+///
+/// `Ok(None)` is an answer: `p` already lies on `b` (no wall), or no ball of radius up to `reach`
+/// touches `b` (no face across within `2 reach`).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `reach` or `slack` that is not finite and positive, or a
+/// side whose `outward` is not `1` or `-1`; `NotConverged` past [`MAX_BALL_STEPS`]; those of the
+/// evaluations and of the nearest-point searches.
+pub fn medial_ball(
+    k: &Kernel,
+    a: &Side<'_>,
+    uv: [f64; 2],
+    b: &Side<'_>,
+    guess: [f64; 2],
+    reach: f64,
+    slack: f64,
+) -> Result<Option<Ball>> {
+    let bad = |reason| SolidError::invalid_input(OP_BALL, reason);
+    if !(reach.is_finite() && reach > 0.0 && slack.is_finite() && slack > 0.0) {
+        return Err(bad("a reach and a slack that are finite and positive"));
+    }
+    for s in [a, b] {
+        if s.outward != 1.0 && s.outward != -1.0 {
+            return Err(bad("a side's outward sense must be 1 or -1"));
+        }
+    }
+    let p = fe::point(k, a.face, uv)?;
+    let n = a.normal(k, uv)?;
+    let inward = n * -1.0;
+    let mut foot = fe::nearest(k, b.face, p, guess)?;
+    if foot.distance <= slack {
+        return Ok(None);
+    }
+    // g at the far end of the bracket: still positive, no ball within reach touches b
+    let far = fe::nearest(k, b.face, p + inward * reach, foot.uv)?;
+    if far.distance - reach > 0.0 {
+        return Ok(None);
+    }
+    let (mut lo, mut hi) = (0.0_f64, reach);
+    // two walls straight apart: g(r) = d0 - 2 r, root d0 / 2
+    let mut r = (0.5 * foot.distance).min(reach);
+    let stop = 4.0 * f64::EPSILON * (1.0 + reach);
+    for _ in 0..MAX_BALL_STEPS {
+        k.check_cancelled(OP_BALL)?;
+        let c = p + inward * r;
+        foot = fe::nearest(k, b.face, c, foot.uv)?;
+        let g = foot.distance - r;
+        if g > 0.0 {
+            lo = r;
+        } else {
+            hi = r;
+        }
+        if g.abs() <= stop || hi - lo <= stop {
+            let contact_n = b.normal(k, foot.uv)?;
+            return Ok(Some(Ball {
+                radius: r,
+                centre: c,
+                on_first: p,
+                contact: foot.point,
+                contact_uv: foot.uv,
+                opposed: n.dot(contact_n),
+                square: touches_square(c, foot.point, contact_n),
+            }));
+        }
+        // g' = -(e . inward) - 1, e the unit vector from the foot to the centre
+        let slope = if foot.distance > 0.0 {
+            -((c - foot.point) * (1.0 / foot.distance)).dot(inward) - 1.0
+        } else {
+            -1.0
+        };
+        let newton = if slope < -f64::EPSILON {
+            r - g / slope
+        } else {
+            f64::NAN
+        };
+        r = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    Err(SolidError::NotConverged {
+        operation: OP_BALL,
+        iterations: MAX_BALL_STEPS,
+    })
+}
+
+/// How a wall's two faces relate ([`offset_relation`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Relation {
+    /// The second face is the first's offset by `thickness` into the material, by closed form or
+    /// by definition: the wall is `thickness ± bound` thick everywhere, `bound` the faces'
+    /// certified bounds against their definitions (0 for analytic faces).
+    Exact {
+        /// The wall's thickness.
+        thickness: f64,
+        /// The certified bound on how far the wall's thickness departs from `thickness`.
+        bound: f64,
+    },
+    /// The second face is proved within `bound` of the first's offset by `thickness`: the wall is
+    /// `thickness ± bound` thick everywhere.
+    Certified {
+        /// The wall's thickness the proof is about.
+        thickness: f64,
+        /// The proved bound on how far the wall's thickness departs from `thickness`.
+        bound: f64,
+    },
+    /// Neither: not shown to be an offset wall within the budget (its thickness varies by more,
+    /// its faces' parameters are not related as the proof needs, or a step was refused).
+    Unproved,
+}
+
+impl Relation {
+    /// The wall's thickness and the bound on how far it departs from it, for an offset wall.
+    #[must_use]
+    pub const fn thickness(&self) -> Option<(f64, f64)> {
+        match *self {
+            Self::Exact { thickness, bound } | Self::Certified { thickness, bound } => {
+                Some((thickness, bound))
+            }
+            Self::Unproved => None,
+        }
+    }
+}
+
+/// The distance between two analytic surfaces that are offsets of one another, in closed form:
+/// parallel planes (the distance between them), coaxial cones of one half-angle, cylinders among
+/// them (the distance between their lines, `|r_b - r_a| / sqrt(1 + tan^2)` at one point of the
+/// axis), concentric spheres (`|R_a - R_b|`), and tori of one centre, axis and major radius
+/// (`|r_a - r_b|`). Parallel and on one line or point within the kernel's angular and zone
+/// tolerances, as [`crate::surface::face_pair_cylinder::facing_cylinders`] reads coaxial
+/// cylinders. `None` for two surfaces that are not, or not both analytic, or one on the other.
+#[must_use]
+pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
+    let (ia, ib) = (
+        AnalyticSupport::of(a)?.implicit(),
+        AnalyticSupport::of(b)?.implicit(),
+    );
+    let tol = k.tolerances;
+    let sin_tol = det::sin(tol.ang_tol_rad());
+    let zone = tol.zone_tol_3d;
+    let parallel = |x: Vec3, y: Vec3| x.cross(y).length() <= sin_tol;
+    let thickness = match (ia, ib) {
+        (
+            Implicit::Plane {
+                origin: oa,
+                normal: na,
+            },
+            Implicit::Plane {
+                normal: nb,
+                origin: ob,
+            },
+        ) if parallel(na, nb) => (ob - oa).dot(na).abs(),
+        (
+            Implicit::Cone {
+                origin: oa,
+                axis: aa,
+                radius: ra,
+                tan_angle: ta,
+            },
+            Implicit::Cone {
+                origin: ob,
+                axis: ab,
+                radius: rb,
+                tan_angle: tb,
+            },
+        ) if parallel(aa, ab) && (ob - oa).cross(aa).length() <= zone => {
+            // b's radius along a's axis, measured from a's origin: rb + tb ((oa - ob) . ab) + s tb h
+            let s = if aa.dot(ab) < 0.0 { -1.0 } else { 1.0 };
+            if (s * tb - ta).abs() > sin_tol {
+                return None;
+            }
+            let rb_at_oa = rb + tb * (oa - ob).dot(ab);
+            (rb_at_oa - ra).abs() / (1.0 + ta * ta).sqrt()
+        }
+        (
+            Implicit::Sphere {
+                centre: ca,
+                radius: ra,
+            },
+            Implicit::Sphere {
+                centre: cb,
+                radius: rb,
+            },
+        ) if (ca - cb).length() <= zone => (ra - rb).abs(),
+        (
+            Implicit::Torus {
+                centre: ca,
+                axis: aa,
+                major: ma,
+                minor: na,
+            },
+            Implicit::Torus {
+                centre: cb,
+                axis: ab,
+                major: mb,
+                minor: nb,
+            },
+        ) if (ca - cb).length() <= zone && parallel(aa, ab) && (ma - mb).abs() <= zone => {
+            (na - nb).abs()
+        }
+        _ => return None,
+    };
+    (thickness.is_finite() && thickness > zone).then_some(thickness)
+}
+
+/// `s`'s NURBS form over `box_`, its own patch cut out by knot insertion ([`extract_patch`]);
+/// `None` for a surface with no NURBS form in the face's parameters (an implicit offset, a
+/// surface bounded by curves), or a box the form does not span.
+fn patch(k: &Kernel, s: &Surface, box_: &Extent2d) -> Option<Nurb> {
+    let form = as_b_spline(k, s).ok()??;
+    let nurb = form.gw_nurb()?;
+    extract_patch(
+        nurb,
+        Rectangle {
+            ul: box_.u_min(),
+            ur: box_.u_max(),
+            vb: box_.v_min(),
+            vt: box_.v_max(),
+        },
+    )
+    .ok()
+}
+
+/// Whether `x` and `y` are one surface: their NURBS forms over their whole natural domains are
+/// proved identical, exactly ([`certify_nurbs_full_coincidence`], an affine parameter map and a
+/// rational identity of their Bernstein coefficients, no tolerance).
+fn same_surface(k: &Kernel, x: &Surface, y: &Surface) -> bool {
+    let form = |s: &Surface| as_b_spline(k, s).ok().flatten();
+    let (Some(fx), Some(fy)) = (form(x), form(y)) else {
+        return false;
+    };
+    let (Some(nx), Some(ny)) = (fx.gw_nurb(), fy.gw_nurb()) else {
+        return false;
+    };
+    certify_nurbs_full_coincidence(nx, ny, false) == Some(true)
+}
+
+/// A certified sheet's definition, when the sheet's net was proved against it (not sampled).
+fn definition(s: &Surface) -> Option<&OffsetDefinition> {
+    s.offset_definition().filter(|d| !d.is_uncertified())
+}
+
+/// The thickness `x` and `y`'s definitions give, when one is the other's offset by definition: a
+/// sheet defined as an offset of the other face's surface, or two sheets defined on one base
+/// (their distances along the base's normal differ by the thickness, or add to it where the base's
+/// normal turned with the parameters of one). The candidate nearest `estimate`, with the two
+/// faces' certified bounds.
+fn defined_thickness(k: &Kernel, x: &Surface, y: &Surface, estimate: f64) -> Option<(f64, f64)> {
+    let bounds = x.certified_bound() + y.certified_bound();
+    let mut candidates: Vec<f64> = Vec::new();
+    if let Some(d) = definition(y) {
+        if same_surface(k, d.base(), x) {
+            candidates.push(d.distance().abs());
+        }
+    }
+    if let Some(d) = definition(x) {
+        if same_surface(k, d.base(), y) {
+            candidates.push(d.distance().abs());
+        }
+    }
+    if let (Some(dx), Some(dy)) = (definition(x), definition(y)) {
+        if same_surface(k, dx.base(), dy.base()) {
+            candidates.push((dx.distance() - dy.distance()).abs());
+            candidates.push((dx.distance() + dy.distance()).abs());
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .min_by(|p, q| (p - estimate).abs().total_cmp(&(q - estimate).abs()))
+        .map(|t| (t, bounds))
+}
+
+/// Whether the wall between `a` and `b` is an offset wall, and how that is known (module docs):
+/// in closed form, by definition, or by a proof within `budget` (the largest `e` it may give, mm).
+/// `thickness` is the wall's thickness as its balls read it ([`medial_ball`]); an exact thickness
+/// replaces it, and is taken only when it lies within `budget` (and the definitions' bounds) of
+/// it, so a relation never names a wall other than the one the balls found.
+///
+/// The proof offsets `a`'s patch over its parameter box by `thickness` into the material, within
+/// a quarter of `budget` ([`certified_offset`]), and proves `b`'s patch over its box within what
+/// is left of `budget` of it, both ways ([`certify_nurbs_within_tolerance`]). A refused offset
+/// (one that folds, or does not converge) is [`Relation::Unproved`], as is a face with no NURBS
+/// form in its own parameters.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `thickness` or `budget` that is not finite and positive;
+/// the kernel's cancellation.
+pub fn offset_relation(
+    k: &Kernel,
+    a: &Side<'_>,
+    b: &Side<'_>,
+    thickness: f64,
+    budget: f64,
+) -> Result<Relation> {
+    if !(thickness.is_finite() && thickness > 0.0 && budget.is_finite() && budget > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_RELATION,
+            "a thickness and a budget that are finite and positive",
+        ));
+    }
+    k.check_cancelled(OP_RELATION)?;
+    let (sa, sb) = (&a.face.surface, &b.face.surface);
+    if let Some(t) = analytic_thickness(k, sa, sb) {
+        return Ok(if (t - thickness).abs() <= budget {
+            Relation::Exact {
+                thickness: t,
+                bound: 0.0,
+            }
+        } else {
+            Relation::Unproved
+        });
+    }
+    if let Some((t, bound)) = defined_thickness(k, sa, sb, thickness) {
+        if (t - thickness).abs() <= budget + bound {
+            return Ok(Relation::Exact {
+                thickness: t,
+                bound,
+            });
+        }
+    }
+    let (Some(pa), Some(pb)) = (
+        patch(k, sa, &a.face.uv_domain),
+        patch(k, sb, &b.face.uv_domain),
+    ) else {
+        return Ok(Relation::Unproved);
+    };
+    // into the material: against the outward normal, which is the form's own where outward is 1
+    let d = -a.outward * thickness;
+    let g = match certified_offset(k, &pa, d, 0.25 * budget) {
+        Ok(g) => g,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(Relation::Unproved),
+    };
+    let own = sa.certified_bound() + sb.certified_bound();
+    let left = budget - g.bound - own;
+    if left.is_nan() || left <= 0.0 {
+        return Ok(Relation::Unproved);
+    }
+    Ok(
+        match certify_nurbs_within_tolerance(&g.surface, &pb, left, true) {
+            Some(e) => Relation::Certified {
+                thickness,
+                bound: g.bound + e + own,
+            },
+            None => Relation::Unproved,
+        },
+    )
+}
+
+#[cfg(test)]
+#[path = "offset_wall_tests.rs"]
+mod tests;
