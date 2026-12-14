@@ -2229,6 +2229,8 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
 fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
+    let h = q.height.clamp(16.0, 8192.0) as u32;
     let shown = window_guides(app);
     let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes), viewport_height_px: h };
     // A path outside the request's folders is refused before anything is drawn.
@@ -2639,6 +2641,8 @@ fn dispatch_background(
 }
 
 fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> Outcome {
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
+    let h = q.height.clamp(16.0, 8192.0) as u32;
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
