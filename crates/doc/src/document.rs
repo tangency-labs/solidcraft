@@ -1726,6 +1726,12 @@ pub enum FeatureKind {
         /// one id per matrix. Kept across count changes so survivors keep their identity (#12116).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         occurrences: Vec<u64>,
+        /// The placements this pattern of components copies from, for the components it does not
+        /// copy from their first placement: at most one occurrence id per component, a root-level
+        /// placement picked by its path. A component none of them places is copied from its first
+        /// placement, as every component was before; so is every component of an older design.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seeds: Vec<u64>,
         /// Join the bodies it copies from and their copies where they touch or overlap (#21625):
         /// a part made of one patterned sector is one body, whatever the count. Copies that touch
         /// nothing stay bodies of their own. Off: every copy is a body of its own, as before.

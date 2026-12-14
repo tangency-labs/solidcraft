@@ -4169,7 +4169,11 @@ fn separate_placements(
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
-        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        // A pattern copying the part from this placement loses the part, as when the placement is
+        // deleted: left naming a placement that is gone, it would copy the first one instead.
+        let placement = std::collections::BTreeSet::from([occurrence]);
+        s.doc_mut().remove_pattern_seeds(&placement)?;
+        s.doc_mut().remove_occurrences(&placement);
         s.refresh();
         frames = combine_frames(s);
         placements = None;
@@ -5030,8 +5034,9 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked placements that are each their component's first, root-level one (#29369). Other
-/// picked placements are placed once beside themselves, and the reply says so.
+/// do picked root-level placements, each of a different component (#29369): the Pattern copies
+/// each component from the placement picked. Other picked placements are placed once beside
+/// themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -5114,6 +5119,7 @@ fn finish_pattern(
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join,
             blend_copies_together,
         };
@@ -5145,16 +5151,17 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // Placements picked for a new pattern that are each a root-level placement of a different
     // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
-    // timeline feature that keeps its name and places its copies from their seed, so they follow
-    // it when a joint moves it (#29369). A body or feature pattern redefined into one does too
-    // (#22942); an edited pattern of components keeps what it is given. So does a
-    // pattern made with a component placed moved or turned active: its feature goes into that
-    // component's frame, while the placements it copies are at the root.
+    // timeline feature that keeps its name and places its copies from the placements picked (its
+    // `seeds` name those that are not their component's first), so they follow them when a joint
+    // moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
+    // edited pattern of components keeps what it is given. So does a pattern made with a component
+    // placed moved or turned active: its feature goes into that component's frame, while the
+    // placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
     let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
-    let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    let picked = if comps.is_empty() && !edits_components && at_root() { root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -5162,8 +5169,8 @@ fn finish_pattern(
         }
         shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     }
-    if !comps.is_empty() || firsts.is_some() {
-        let mut components = firsts.unwrap_or_default();
+    if !comps.is_empty() || picked.is_some() {
+        let (mut components, seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -5194,6 +5201,7 @@ fn finish_pattern(
                 placements: Vec::new(),
                 components,
                 occurrences: Vec::new(),
+                seeds,
                 join: false,
                 blend_copies_together,
             },
@@ -5228,25 +5236,39 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of each component's first, root-level \
-     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
-     `name` is not used, and the copies do not follow the placements they copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, each of a \
+     different component and none a copy another pattern places, made with no component placed moved or turned active, is \
+     kept as a timeline feature, so no feature is made, `name` is not used, and the copies do not follow the placements they \
+     copy when those move";
 
-/// The components of `paths` when each is the first, root-level placement of its component and no
-/// component is picked twice: a pattern of those components places the same copies, from the
-/// same seeds (`reconcile_component_patterns` places a component's copies from its first
-/// placement). `None` otherwise, or when there are none.
-fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
-    let mut components = Vec::new();
+/// The components of `paths` when each is a root-level placement of its component, no component
+/// is picked twice and none is a copy a pattern places, with the picked placements that are not
+/// their component's first (a Pattern's `seeds`): a pattern of those components, copying each
+/// from the placement picked (`reconcile_component_patterns`), places the same copies. `None`
+/// otherwise, or when there are none.
+fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let copies: std::collections::HashSet<u64> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (mut components, mut seeds) = (Vec::new(), Vec::new());
     for path in paths {
         let [id] = path.as_slice() else { return None };
         let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+        if o.parent != 0 || copies.contains(id) || components.contains(&o.component) {
             return None;
+        }
+        if doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) {
+            seeds.push(*id);
         }
         components.push(o.component);
     }
-    (!components.is_empty()).then_some(components)
+    (!components.is_empty()).then_some((components, seeds))
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5586,6 +5608,7 @@ impl Session {
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join: false,
             blend_copies_together: false,
             body_name_template: None,
