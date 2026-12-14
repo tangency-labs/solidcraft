@@ -25,7 +25,7 @@ use std::collections::BinaryHeap;
 
 use cad_geom::interval::norm3_upper;
 
-use crate::blend::fillet_section::interval::{round_down, Ivl};
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
@@ -393,31 +393,43 @@ pub fn surface_solve_distance_lower_bound(
 
 /// The distance to the whole affine plane is a lower bound for any of its domains.
 /// For its axes x,y and origin o the exact bound is |(p-o).(x cross y)|/|x cross y|.
+/// With `S` bounding the largest component of `p-o`, the six triple products of the
+/// difference, cross and dot round by at most `gamma_10 * 6 S X Y` in total.
+/// The denominator is bounded above by its rounded length plus cross-product error.
+/// `None` when the axes are not proved independent or the bound is not finite.
+#[must_use]
+pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point3) -> Option<f64> {
+    let at = plane.position();
+    let (o, x, y) = (at.origin(), at.x_axis(), at.y_axis());
+    let (xs, ys) = (x.max_dimension(), y.max_dimension());
+    let offset = p - o;
+    // Each stored coordinate difference rounds once. Widen its magnitude to bound
+    // the exact displacement, even when both world coordinates are large.
+    let size = round_up(offset.max_dimension());
+    let n = x.cross(y);
+    let n_err = gamma(2) * 2.0 * xs * ys * 3.0_f64.sqrt();
+    let n_lo = n.length() * (1.0 - gamma(4)) - n_err;
+    if n_lo.is_nan() || n_lo <= 0.0 {
+        return None;
+    }
+    let n_hi = round_up(n.length() * (1.0 + gamma(4)) + n_err);
+    let dot = offset.dot(n).abs();
+    let err = gamma(10) * 6.0 * size * xs * ys;
+    let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
+    lo.is_finite().then_some(lo.max(0.0))
+}
+
+/// A certified lower bound on positive depth along the plane's normal, or against it
+/// when `reverse` is set. Zero when no positive depth on that side is proved.
 /// The cross and dot products are enclosed component by component. Exact zero
 /// components of the normal contribute zero even for a distant tangent origin.
 /// The upper norm bound scales before squaring to enclose subnormal products.
 /// `None` when the axes are not proved independent or the bound is not finite.
 #[must_use]
-pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point3) -> Option<f64> {
-    plane_projection_lower_bound(plane, p, Ivl::mig)
-}
-
-/// A certified lower bound on positive depth along the plane's normal, or against it
-/// when `reverse` is set. Zero when no positive depth on that side is proved.
-#[must_use]
 pub fn plane_side_distance_lower_bound(
     plane: &crate::surface::plane::Plane,
     p: Point3,
     reverse: bool,
-) -> Option<f64> {
-    plane_projection_lower_bound(plane, p, |dot| if reverse { -dot.hi } else { dot.lo })
-}
-
-/// Use the same error bound for the signed projection and its absolute value.
-fn plane_projection_lower_bound(
-    plane: &crate::surface::plane::Plane,
-    p: Point3,
-    projection: impl FnOnce(Ivl) -> f64,
 ) -> Option<f64> {
     let at = plane.position();
     let [x0, x1, x2] = at.x_axis().to_array().map(Ivl::from);
@@ -442,9 +454,8 @@ fn plane_projection_lower_bound(
     if !dot.is_finite() {
         return None;
     }
-    let lo = Ivl::from(projection(dot).max(0.0))
-        .div_ulp(Ivl::from(n_hi))
-        .lo;
+    let projection = if reverse { -dot.hi } else { dot.lo };
+    let lo = Ivl::from(projection.max(0.0)).div_ulp(Ivl::from(n_hi)).lo;
     lo.is_finite().then_some(lo.max(0.0))
 }
 
