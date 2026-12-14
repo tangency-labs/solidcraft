@@ -86,6 +86,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+use super::line_maths::LineCoords;
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -963,7 +964,9 @@ pub struct Resolved {
     pub points: Vec<Vec3>,
     /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
     /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
-    /// extension lines then start a gap past the rim instead of from the centre inside the part.
+    /// extension lines then start a gap past the rim instead of from the centre inside the part. A
+    /// dimension between centres has one where an end's centre annotation is drawn along its
+    /// extension line (`Lookup::centre_reach`): the extension line then starts past it.
     /// `[None, None]` for all other dimensions.
     pub reach: [Option<[Vec3; 2]>; 2],
 }
@@ -2144,8 +2147,8 @@ impl<'a> Lookup<'a> {
                 let value = if *diameter { 2.0 * radius } else { radius };
                 Ok(Found::new(Measured { value, foreshortened: false }, points.to_vec(), exact))
             }
-            DimensionKind::Centres { a, b, direction, reading } => {
-                let (a, b) = (self.centre_end(drawing, a, basis)?, self.centre_end(drawing, b, basis)?);
+            DimensionKind::Centres { a: end_a, b: end_b, direction, reading } => {
+                let (a, b) = (self.centre_end(drawing, end_a, basis)?, self.centre_end(drawing, end_b, basis)?);
                 let exact = a.exact() && b.exact();
                 let flat = |line: [Vec3; 2]| line.map(|p| basis.to_local(p));
                 // To a line: its point square to the other end, kept at the line's depth.
@@ -2169,7 +2172,11 @@ impl<'a> Lookup<'a> {
                 // Square to a line is read as the view shows it, never as a longer true length.
                 let out_of_plane = measured.foreshortened;
                 measured.foreshortened = in_3d.is_some_and(|in_3d| out_of_plane || !in_3d);
-                Ok(Found::new(measured, vec![from, to], exact))
+                // An annotation's own stroke along an extension line serves as it (ISO 129-1): the
+                // extension line starts past it, as past a hole's rim.
+                let across = LineCoords::forward(*direction, basis.to_local(to) - basis.to_local(from)).map(|coords| coords.unit.perp());
+                let reach = [(end_a, from), (end_b, to)].map(|(end, at)| self.centre_reach(drawing, d.view, end, at, across, basis));
+                Ok(Found { reach, ..Found::new(measured, vec![from, to], exact) })
             }
             DimensionKind::CentreAngle { a, b, reading, other_side } => {
                 let rays = at_pitch_centre(a, b);
@@ -2270,6 +2277,50 @@ impl<'a> Lookup<'a> {
                 Ended::Along { line, exact }
             }
         })
+    }
+
+    /// How far end `end` of a dimension between centres on view `view`, measured at `at`, is drawn along
+    /// its extension line, square to the measuring direction (`across`, on the view's axes): a mark's
+    /// arm there (its circle's radius and the arm's overshoots), a centre line's overshoot past its own
+    /// end, or a centre line's whole drawn length. None for a model point or edge, a pitch circle,
+    /// and a mark whose arms are off the view's axes (along an edge, or on a turned view). Overshoots
+    /// are paper millimetres, read in model millimetres through the view's scale.
+    fn centre_reach(&mut self, drawing: &Drawing, view: u64, end: &CentreEnd, at: Vec3, across: Option<Vec2>, basis: &Plane) -> Option<[Vec3; 2]> {
+        let factor = drawing.resolve_view(view).ok()?.scale.value.factor();
+        let model = |paper: f64| (factor > 0.0).then(|| paper / factor);
+        match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id)?;
+                let turned = drawing.view(view).is_some_and(|v| v.rotation != 0.0);
+                let across = across?;
+                if mark.along.is_some() || turned {
+                    return None;
+                }
+                let [plus_x, plus_y, minus_x, minus_y] = mark.ends();
+                let (axis, plus, minus) = match (across.x.abs() <= 1e-5, across.y.abs() <= 1e-5) {
+                    (true, false) => (basis.y, plus_y, minus_y),
+                    (false, true) => (basis.x, plus_x, minus_x),
+                    _ => return None,
+                };
+                let (radius, _, _) = self.whole_arc(&mark.edge, basis).ok()?;
+                Some([at - axis * (radius + model(minus)?), at + axis * (radius + model(plus)?)])
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id)?;
+                let (ends, _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let other = ends.get(1 - usize::from(*end).min(1))?;
+                let past = model(*line.ends().get(usize::from(*end))?)?;
+                Some([at, at + (at - *other).normalized()? * past])
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id)?;
+                let ([first, last], _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let way = (last - first).normalized()?;
+                let [past_first, past_last] = line.ends();
+                Some([first - way * model(past_first)?, last + way * model(past_last)?])
+            }
+            CentreEnd::Circle(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
     }
 
     /// Line `line` of an angle of `drawing` on the view through `basis`, as two points, and whether

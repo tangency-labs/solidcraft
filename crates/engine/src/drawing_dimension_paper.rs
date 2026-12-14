@@ -475,11 +475,12 @@ fn pieces(
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+        // A hole's rim, or a centre annotation's own stroke, reaches along the extension line.
+        (DimensionKind::Linear { direction, .. } | DimensionKind::Centres { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            // Only reach along a rim projected square to the measurement direction, so each
+            // Only reach along a stroke projected square to the measurement direction, so each
             // extension line stays colinear with the measured point and starts a gap past the outer
-            // rim.
+            // end.
             let reach = reach.map(|seg| {
                 seg.filter(|&(r0, r1)| {
                     let len = r0.dist(r1);
@@ -488,7 +489,7 @@ fn pieces(
             });
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
-        (DimensionKind::Length { direction, .. } | DimensionKind::Centres { direction, .. }, &[a, b]) => {
+        (DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }

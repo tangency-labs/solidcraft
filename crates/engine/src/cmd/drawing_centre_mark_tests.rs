@@ -902,6 +902,46 @@ fn a_dimension_between_centre_marks_lines_and_circles_follows_the_holes() {
     assert_eq!((a, b), (&CentreEnd::Mark(copied_mark), &CentreEnd::Line(copied_line)), "on the copies");
     assert_eq!(inspect(&mut s, &json!(ids::encode(copied.id)))["text"], "30.00");
 }
+
+/// A centre mark's arm along an extension line, and a centre line's overshoot past its own end,
+/// serve as the extension line (ISO 129-1): a dimension between centres reaches over them, so its
+/// extension line starts past them and is not drawn over them. A distance at a slant reaches over
+/// no mark, whose arms lie on the sheet's axes.
+#[test]
+fn a_dimension_between_centres_starts_its_extension_lines_past_the_annotations() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let mark = |s: &mut Session, rim: usize| {
+        run(s, ADD, json!({"view": on_view, "edge": {"body": "Plate", "index": rims[rim]}, "overshoot_mm": 2.0}))["mark"].clone()
+    };
+    let (top, left, right) = (mark(&mut s, 0), mark(&mut s, 1), mark(&mut s, 2));
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rims[rim]}});
+    let line_params = json!({"view": on_view, "a": centre(1), "b": centre(2), "overshoot_mm": 3.0});
+    let line = run(&mut s, "drawing.center_line.add", line_params)["line"].clone();
+    let add = |s: &mut Session, a: Value, b: Value, direction: &str| {
+        let mut params = centres(view, a, b);
+        params["kind"]["centres"]["direction"] = json!(direction);
+        ids::decode(run(s, DIMENSION_ADD, params)["dimension"].as_str().unwrap()).unwrap()
+    };
+    let across = add(&mut s, json!({"mark": left}), json!({"mark": right}), "horizontal");
+    let up = add(&mut s, json!({"line_end": {"line": line, "end": "a"}}), json!({"mark": top}), "vertical");
+    let slant = add(&mut s, json!({"mark": top}), json!({"mark": left}), "aligned");
+    let drawing = s.drawing("test").unwrap().clone();
+    let read = s.doc.resolve_dimensions(&s.model, &drawing, &[across, up, slant]).unwrap();
+    let (left_hole, right_hole, top_hole) =
+        (Vec3::new(24.019_237_886_466_84, 0.0, 35.0), Vec3::new(75.980_762_113_533_16, 0.0, 35.0), Vec3::new(50.0, 0.0, 80.0));
+    let close = |got: Option<[Vec3; 2]>, want: [Vec3; 2]| got.is_some_and(|[p, q]| p.dist(want[0]) < 1e-6 && q.dist(want[1]) < 1e-6);
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    // Each mark's arm square to the distance: the hole's radius, 4, and the arm's overshoot, 2 at 1:1.
+    let arm = |hole: Vec3, way: Vec3| [[hole - way * 6.0, hole + way * 6.0], [hole + way * 6.0, hole - way * 6.0]];
+    let either = |got: Option<[Vec3; 2]>, hole: Vec3, way: Vec3| arm(hole, way).into_iter().any(|want| close(got, want));
+    assert!(either(read[0].reach[0], left_hole, z) && either(read[0].reach[1], right_hole, z), "up and down the marks' arms: {:?}", read[0].reach);
+    // The line's own end `a`, at the left hole, and its 3 mm overshoot out past it, away from `b`.
+    assert!(close(read[1].reach[0], [left_hole, left_hole - x * 3.0]), "the line's overshoot: {:?}", read[1].reach);
+    assert!(either(read[1].reach[1], top_hole, x), "across the top mark's arms: {:?}", read[1].reach);
+    assert_eq!(read[2].reach, [None, None], "a slanted distance reaches over no arm");
+}
 fn centre_angle(view: u64, a: Value, b: Value) -> Value {
     json!({"view": ids::encode(view), "kind": {"centre_angle": {"a": a, "b": b}}})
 }
