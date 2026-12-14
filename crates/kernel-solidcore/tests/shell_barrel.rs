@@ -336,8 +336,10 @@ fn issue_32441_shell_after_step_rounded_hole_and_boss() {
         let v_box_in = (40.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * h_in;
         let a_in = a + wall;
         let r_in = (round - wall).max(0.0);
-        let depth_in = if open_top { depth + wall } else { depth };
-        let v_hole_in = PI * a_in * a_in * depth_in + rim_vol(a_in, r_in);
+        // When the top face is open, the inner cavity opens at the top face's own hole rim
+        // (`radius = a + round`) over the top thickness `wall`, while below `z = 20 - wall`
+        // the offset hole has radius `a + wall` and rim round `round - wall`.
+        let v_hole_in = PI * a_in * a_in * depth + rim_vol(a_in, r_in) + if open_top { PI * (a + round) * (a + round) * wall } else { 0.0 };
         v_outer - (v_box_in - v_hole_in)
     };
 
@@ -446,7 +448,9 @@ fn issue_32441_shell_after_step_rounded_hole_and_boss() {
         let t = 0.8_f64;
         let v_outer = 40.0 * 40.0 * 20.0 - PI * 25.0 * 20.0 - rim_vol(5.0, 1.0);
         let h_in = 20.0 - 2.0 * t;
-        let v_in = (40.0 - 2.0 * t).powi(2) * h_in - PI * (5.0 + t).powi(2) * h_in - rim_vol(5.0 + t, 1.0 - t);
+        let s_in = 40.0 - 2.0 * t;
+        let a_in = 5.0 + t;
+        let v_in = s_in * s_in * h_in - PI * a_in * a_in * h_in - rim_vol(a_in, 1.0 - t);
         let want = v_outer - v_in;
         let part = step_roundtrip(&rounded);
         match shell(&part, &[], t) {
@@ -472,7 +476,9 @@ fn issue_32441_shell_after_step_rounded_hole_and_boss() {
         let rounded = fillet(&joined, &[Vec3::new(6.0, 0.0, 18.0)], 1.0).unwrap();
         let t = 0.8_f64;
         let v_outer = 40.0 * 40.0 * 10.0 + PI * 36.0 * 8.0 - boss_rim_removed(6.0, 1.0);
-        let v_in = (40.0 - 2.0 * t).powi(2) * (10.0 - 2.0 * t) + PI * (6.0 - t).powi(2) * 8.0 - boss_rim_removed(6.0 - t, 1.0 - t);
+        let s_in = 40.0 - 2.0 * t;
+        let b_in = 6.0 - t;
+        let v_in = s_in * s_in * (10.0 - 2.0 * t) + PI * b_in * b_in * 8.0 - boss_rim_removed(b_in, 1.0 - t);
         let want = v_outer - v_in;
         let part = step_roundtrip(&rounded);
         match shell(&part, &[], t) {
