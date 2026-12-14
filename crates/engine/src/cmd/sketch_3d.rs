@@ -1064,12 +1064,12 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
-    // A model edge picked with the drawn line, `{edge: [x,y,z], body?}`, is included first
-    // (#27810), at its true height, as 3D Coincident takes it. Equal and Tangent take drawn
-    // curves only.
-    let takes_fixed_line = matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear");
+    // A model edge picked with the drawn curve, `{edge: [x,y,z], body?}`, is included first
+    // (#27810), at its true height, as 3D Coincident takes it. Equal takes drawn curves only.
+    let takes_fixed_edge =
+        matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear" | "sketch.constraint.tangent");
     let included;
-    let p = if plane.is_none() && takes_fixed_line && p.get(plane_key).is_some_and(|v| v.get("edge").is_some()) {
+    let p = if plane.is_none() && takes_fixed_edge && p.get(plane_key).is_some_and(|v| v.get("edge").is_some()) {
         included = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
         &included
     } else {
@@ -1077,6 +1077,26 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     };
     let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let sk = sketch_store::read(&s.doc, id)?;
+    // `tangent_relation` and `tangent_to_plane` read 2D curve coordinates and plane frames to pick
+    // the closer end; resolve `sk.frame` transiently when the stored sketch has none yet.
+    let sk_with_frame;
+    let sk = if sk.frame.0.is_some() {
+        sk
+    } else if let Some(sketch_plane) = s
+        .world_state()
+        .ok()
+        .and_then(|st| st.sketch(id).map(|ss| ss.plane))
+        .or_else(|| super::sketch_project::wire_context(s, id, &[]).map(|(_, _, pl, _)| pl))
+    {
+        sk_with_frame = {
+            let mut copy = sk.clone();
+            copy.frame = solidcraft_sketch::SketchFrame(Some(sketch_plane));
+            copy
+        };
+        &sk_with_frame
+    } else {
+        sk
+    };
     let line_of = text(line_key).unwrap_or_default();
     let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
     let (Some(a), Some(b)) =
@@ -1089,11 +1109,20 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         ("sketch.constraint.parallel", Some(_)) => {
             return Err(bad(cmd, format!("parallel to the plane `{other}` takes a drawn 3D line (sketch.constraint.on_plane holds a point on it)")));
         }
+        ("sketch.constraint.perpendicular", Some(plane)) if sk.is_drawn_line(&line_of) => {
+            WireConstraintKind::PerpendicularToPlane { line: line_of, plane }
+        }
+        ("sketch.constraint.perpendicular", Some(_)) => {
+            return Err(bad(cmd, format!("perpendicular to the plane `{other}` takes a drawn 3D line")));
+        }
+        ("sketch.constraint.tangent", Some(plane)) => sk
+            .tangent_to_plane(&line_of, plane)
+            .ok_or_else(|| bad(cmd, format!("tangent to the plane `{other}` takes a drawn 3D line, arc or control-point spline")))?,
         (_, Some(_)) => {
             return Err(bad(
                 cmd,
                 format!(
-                    "`{other}`: of the relations, only Parallel takes a plane (a line square to an origin plane is sketch.constraint.along_axis; a point on a plane, sketch.constraint.on_plane)"
+                    "`{other}`: of the relations, only Parallel, Perpendicular and Tangent take a plane (a line square to an origin plane is sketch.constraint.along_axis; a point on a plane, sketch.constraint.on_plane)"
                 ),
             ));
         }
@@ -1102,10 +1131,12 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         ("sketch.constraint.perpendicular", None) if sk.is_line_operand(&a) && sk.is_line_operand(&b) => WireConstraintKind::Perpendicular { a, b },
         ("sketch.constraint.collinear", None) if sk.is_line_operand(&a) && sk.is_line_operand(&b) => WireConstraintKind::Collinear { a, b },
         ("sketch.constraint.equal", None) => sk.equal_kind(&a, &b).ok_or_else(|| bad(cmd, "Equal takes two drawn 3D lines or two drawn 3D arcs"))?,
-        ("sketch.constraint.tangent", None) => sk
-            .tangent_kind(&a, &b)
-            .or_else(|| sk.tangent_kind(&b, &a))
-            .ok_or_else(|| bad(cmd, "Tangent takes a drawn 3D line and a drawn 3D arc that meet at an end (join them first)"))?,
+        ("sketch.constraint.tangent", None) => sk.tangent_relation(&a, &b).ok_or_else(|| {
+            bad(
+                cmd,
+                "Tangent takes a drawn 3D line, arc or control-point spline with a curve it can be tangent to (a drawn 3D line and a drawn 3D arc must meet at an end), or a plane or planar face",
+            )
+        })?,
         _ => {
             return Err(bad(
                 cmd,

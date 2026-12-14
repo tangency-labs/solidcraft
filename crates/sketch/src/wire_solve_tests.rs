@@ -1508,3 +1508,82 @@ fn an_impossible_moved_fillet_fails_and_reports_only_real_constraint_ids() {
     let known: std::collections::HashSet<&str> = sk.wire_constraints.iter().map(|c| c.id.as_str()).collect();
     assert!(rep.failing.iter().all(|id| !id.is_empty() && known.contains(id.as_str())), "unexpected ids: {:?}", rep.failing);
 }
+
+#[test]
+fn perpendicular_to_plane_lifts_even_from_in_plane_start_and_tangent_plane_works() {
+    let mut sk = Sketch::new();
+    // Line drawn flat inside XY, start fixed at (2, 3, 0): nudge lifts it perpendicular to XY.
+    let l = line(&mut sk, v(2.0, 3.0, 0.0), v(12.0, 3.0, 0.0));
+    fix_all(&mut sk, &format!("{l}.start"));
+    sk.add_wire_constraint(WireConstraintKind::PerpendicularToPlane { line: l.clone(), plane: OriginPlane::Xy.into() }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let d = at(&sk, &format!("{l}.end")) - at(&sk, &format!("{l}.start"));
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "lifted along Z: {d:?}");
+
+    // Drawn 3D arc in a vertical XZ plane tangent to XY at its start.
+    let arc = sk.add_drawn_arc_in(&[v(0.0, 0.0, 4.0), v(5.0, 0.0, 9.0), v(10.0, 0.0, 4.0)], WireSpace::Component).unwrap();
+    let k = sk.tangent_to_plane(&arc, OriginPlane::Xy.into()).unwrap();
+    sk.add_wire_constraint(k).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let s = at(&sk, &format!("{arc}.start"));
+    assert!(s.z.abs() < 1e-6, "arc end on XY: {s:?}");
+
+    // Drawn 3D control-point spline tangent to XY at its start.
+    let sp = sk.add_drawn_control_in(&[v(0.0, 0.0, 2.0), v(4.0, 0.0, 6.0), v(8.0, 2.0, 9.0), v(12.0, 4.0, 12.0)], 3, WireSpace::Component).unwrap();
+    let k = sk.tangent_to_plane(&format!("{sp}.start"), OriginPlane::Xy.into()).unwrap();
+    sk.add_wire_constraint(k).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert!(at(&sk, &format!("{sp}.0")).z.abs() < 1e-6 && at(&sk, &format!("{sp}.1")).z.abs() < 1e-6);
+
+    // JSON round-trip and validation without frame resolved.
+    let json = serde_json::to_string(&sk.wire_constraints).unwrap();
+    let back: Vec<WireConstraint> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, sk.wire_constraints);
+    sk.validate_wire_constraints().unwrap();
+}
+
+#[test]
+fn tangent_curve_solves_3d_lines_arcs_and_control_splines_to_2d_curves() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let l2 = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+
+    // 1. Free 3D line tangent to 2D circle.
+    let l3 = line(&mut sk, v(-5.0, 14.0, 3.0), v(8.0, 15.0, 5.0));
+    let k1 = sk.tangent_relation(&l3, &c2).unwrap();
+    sk.add_wire_constraint(k1).unwrap();
+
+    // 2. Drawn 3D arc (in XZ plane, perpendicular to XY!) tangent to 2D circle at (10, 0, 0).
+    let a3 = sk.add_drawn_arc_in(&[v(11.0, 0.5, 2.0), v(15.0, 0.5, 7.0), v(20.0, 0.5, 2.0)], WireSpace::Component).unwrap();
+    let k2 = sk.tangent_relation(&a3, &c2).unwrap();
+    sk.add_wire_constraint(k2).unwrap();
+
+    // 3. Drawn 3D control-point spline tangent to 2D line at its start.
+    let sp = sk.add_drawn_control_in(&[v(4.0, 2.0, 3.0), v(9.0, 4.0, 5.0), v(14.0, 8.0, 9.0), v(18.0, 10.0, 14.0)], 3, WireSpace::Component).unwrap();
+    let k3 = sk.tangent_relation(&format!("{sp}.start"), &l2).unwrap();
+    sk.add_wire_constraint(k3).unwrap();
+
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+
+    // 3D line lies in XY at distance 10 from origin.
+    let (ls, le) = (at(&sk, &format!("{l3}.start")), at(&sk, &format!("{l3}.end")));
+    assert!(ls.z.abs() < 1e-6 && le.z.abs() < 1e-6, "l3 in XY: {ls:?} {le:?}");
+    let d = (le - ls).normalized().unwrap();
+    assert!((ls.cross(d).len() - 10.0).abs() < 1e-5, "l3 tangent distance 10: {ls:?} {le:?}");
+
+    // 3D arc start lies on 2D circle and shares tangent there.
+    let a_s = at(&sk, &format!("{a3}.start"));
+    assert!(a_s.z.abs() < 1e-6 && ((a_s.x * a_s.x + a_s.y * a_s.y).sqrt() - 10.0).abs() < 1e-5, "a3 on circle: {a_s:?}");
+
+    // Control spline's first two control points lie on l2 (y = 0, z = 0).
+    let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
+    assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+}

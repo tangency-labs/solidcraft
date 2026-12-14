@@ -1447,6 +1447,15 @@ fn edge_geom(
 /// record; none for a mesh body or an intersection curve the record holds no curve for.
 fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
     let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Vec::new() };
+    if let Some(circle) = solidcraft_kernel::edge_circle(&body.body, e)
+        && let Some((origin, x_axis, y_axis)) = cad_geom::constraint::values::circle_frame(circle.center, *circle.axis, circle.start)
+    {
+        let frame = solidcraft_kernel::api::record::brep::Frame { origin, x_axis, y_axis };
+        return vec![WireCurve {
+            curve: solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius: circle.radius },
+            interval: [0.0, circle.angle],
+        }];
+    }
     let Ok(record) = crate::kernel::brep_record(&body.body) else { return Vec::new() };
     record
         .edges

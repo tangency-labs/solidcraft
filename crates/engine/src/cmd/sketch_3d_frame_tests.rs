@@ -1878,8 +1878,9 @@ fn relations_3d_square_up_a_frame_corner_and_hold_it_to_the_origin_planes() {
     assert_eq!(h["type"], "plane_distance", "{h}");
     assert!((fit(&s, &z, 1).z - 50.0).abs() < 1e-6);
     assert!(s.execute("sketch.dimension", &json!({"entities": [format!("{far}.end"), "xy"], "value": 25})).is_err());
-    let e = s.execute("sketch.constraint.perpendicular", &json!({"a": x, "b": "xy"})).unwrap_err().to_string();
-    assert!(e.contains("only Parallel takes a plane") && e.contains("along_axis"), "{e}");
+    let e = s.execute("sketch.constraint.collinear", &json!({"a": x, "b": "xy"})).unwrap_err().to_string();
+    assert!(e.contains("Parallel, Perpendicular and Tangent take a plane") && e.contains("along_axis"), "{e}");
+    assert!(s.execute("sketch.constraint.perpendicular", &json!({"a": x, "b": "xy"})).is_err());
 }
 
 #[test]
@@ -2935,4 +2936,99 @@ fn fix_reads_the_at_form_of_a_3d_point_and_refuses_one_out_of_range_as_3d() {
     run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}@0")}));
     let err = s.execute("sketch.constraint.fix", &json!({"entity": format!("{a}@99")})).unwrap_err().to_string();
     assert!(err.contains("is not a drawn 3D curve or point"), "{err}");
+}
+
+#[test]
+fn perpendicular_3d_line_to_origin_plane_construction_plane_and_planar_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "30 deg", "name": "Tilted"}));
+    let sketch = sketch_3d_on_xy(&mut s);
+
+    let l_xy = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_xy}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_xy, "b": "xy"}));
+    let d = fit(&s, &l_xy, 1) - fit(&s, &l_xy, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+
+    let l_face = run(&mut s, "sketch.line3d", json!({"points": [[5, 5, 10], [15, 10, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_face}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_face, "b": {"body": "Body1", "face": [20, 10, 10]}}));
+    let d = fit(&s, &l_face, 1) - fit(&s, &l_face, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+
+    let l_plane = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [0, 30, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_plane}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_plane, "b": "Tilted"}));
+    let d = fit(&s, &l_plane, 1) - fit(&s, &l_plane, 0);
+    let expected = Vec3::new(0.0, -0.5, 0.75_f64.sqrt());
+    assert!(d.cross(expected).len() < 1e-5 * d.len(), "perpendicular to Tilted plane: {d:?}");
+
+    // Save and reopen, then update parameter driving the face.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name": "h", "expression": "22 mm"}));
+    let d = solved_fit(&reopened, sketch, &l_face, 1) - solved_fit(&reopened, sketch, &l_face, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+}
+
+#[test]
+fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "d", "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+
+    let c2 = run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 8}))["curves"][0].as_str().unwrap().to_string();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 25], [20, 25]]}))["curves"][0].as_str().unwrap().to_string();
+
+    // 1. 3D line tangent to 2D circle.
+    let w_line = run(&mut s, "sketch.line3d", json!({"points": [[24, 12, 3], [38, 11, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_line, "b": c2}));
+    let (ls, le) = (fit(&s, &w_line, 0), fit(&s, &w_line, 1));
+    assert!(ls.z.abs() < 1e-6 && le.z.abs() < 1e-6, "{ls:?} {le:?}");
+    let dir = (le - ls).normalized().unwrap();
+    assert!(((ls - Vec3::new(30.0, 0.0, 0.0)).cross(dir).len() - 8.0).abs() < 1e-5, "{ls:?} {le:?}");
+
+    // 2. 3D arc tangent to 2D line.
+    let w_arc = run(&mut s, "sketch.arc3d", json!({"start": [5, 22, 4], "through": [10, 22, 9], "end": [15, 22, 4]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc, "b": l2}));
+    let arc_start = fit(&s, &w_arc, 0);
+    assert!((arc_start.y - 25.0).abs() < 1e-6 && arc_start.z.abs() < 1e-6, "arc on 2D line: {arc_start:?}");
+
+    // 3. 3D line tangent to circular model edge (auto-included at Z=10) + rollback on straight face edge refusal.
+    let w_cyl = run(&mut s, "sketch.line3d", json!({"points": [[10, -5, 10], [10, 12, 14]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_cyl, "b": {"body": "Body1", "edge": [10, 0, 10]}}));
+    let (cs, ce) = (fit(&s, &w_cyl, 0), fit(&s, &w_cyl, 1));
+    assert!((cs.z - 10.0).abs() < 1e-6 && (ce.z - 10.0).abs() < 1e-6, "tangent line on top rim Z=10: {cs:?} {ce:?}");
+    let cdir = (ce - cs).normalized().unwrap();
+    assert!(((cs - Vec3::new(0.0, 0.0, 10.0)).cross(cdir).len() - 10.0).abs() < 1e-5, "{cs:?} {ce:?}");
+
+    // 4. 3D control-point spline tangent to 2D line, and 3D arc tangent to top planar face.
+    let sp = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[2, 23, 2], [8, 28, 4], [14, 34, 8], [20, 40, 12]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": format!("{sp}.start"), "b": l2}));
+    let (sp0, sp1) = (fit(&s, &sp, 0), fit(&s, &sp, 1));
+    assert!((sp0.y - 25.0).abs() < 1e-6 && sp0.z.abs() < 1e-6 && (sp1.y - 25.0).abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+
+    let face_arc = run(&mut s, "sketch.arc3d", json!({"start": [-5, -5, 12], "through": [0, -5, 17], "end": [5, -5, 12]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": face_arc, "b": {"body": "Body1", "face": [0, 0, 10]}}));
+    assert!((fit(&s, &face_arc, 0).z - 10.0).abs() < 1e-6);
+
+    // Changing cylinder diameter updates the tangent line on reopen.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name": "d", "expression": "30 mm"}));
+    let (rs, re) = (solved_fit(&reopened, sketch, &w_cyl, 0), solved_fit(&reopened, sketch, &w_cyl, 1));
+    let rdir = (re - rs).normalized().unwrap();
+    assert!(((rs - Vec3::new(0.0, 0.0, 10.0)).cross(rdir).len() - 15.0).abs() < 1e-5, "{rs:?} {re:?}");
 }
