@@ -1401,7 +1401,6 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 
 - `accent` (retired: a `#rrggbb` is folded into the accent option of the theme in use as a Custom hue and vividness inside that theme's limits, `""` resets it; a theme that opted out or offers no Custom keeps its own colours; anything else is an error. Set the accent with `theme_options` instead: `{"theme_options": {"onyx": {"accent": 1}}}` picks a swatch by position, `{"accent": {"hue": 212, "vividness": 55}}` a Custom colour, and the reply's `theme_accent` is the resolved `#rrggbb`)
 - `angle_decimals`
-- `assembly_move_handles` (default false): true makes explicit Assembly Move show the permitted joint-motion handles; false opens the Move/Copy panel on a jointed part like on any other.
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
 - `background_image` (string, default empty: a picture's file, shown behind the model and covering the window from its centre; a photo stored turned by its EXIF orientation is shown upright, #19138).
 - `background_shader` (string, default empty: none; `plugin-id/shader-id` draws that installed plugin's background effect behind the model, `shaders@0.1`).

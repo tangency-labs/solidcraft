@@ -3720,13 +3720,15 @@ pub(crate) mod tests {
         let (mut h, arm, _) = joint_drive_design();
         let occurrence = h.app.session.doc.assembly.joints.iter().find(|joint| joint.id == arm).unwrap().b.occurrence;
         h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
-        h.app.preferences.assembly_move_handles = true;
         let client = std::sync::Arc::new(());
         let movement = begin_joint_drive(&mut h, &client, arm);
         let r = joint_drive(&mut h, &client, json!({"action": "update", "movement": movement, "value": 30}));
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.app.preview.active);
+        // Move, then the Move/Copy panel's Joint Handles button.
         h.app.start("occurrence.move");
+        crate::dialogs_move::ask_handles(h.app.dialog.as_mut().unwrap());
+        crate::joint_handles::sync(&mut h.app);
         assert!(h.app.viewport.joint_handles.is_some());
         let r = joint_drive(&mut h, &client, json!({"action": "finish", "movement": movement}));
         assert_eq!(r["ok"], false, "{r}");

@@ -33,11 +33,6 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
-            /// Joint motion handles for Move went from on to off by default. False only in preferences
-            /// saved before that, which all carry `assembly_move_handles: true` whether it was chosen
-            /// or not: [`migrate`] reads that as off once and sets this, so handles turned on later stay.
-            #[serde(default)]
-            assembly_move_handles_migrated: bool = true;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.

@@ -4836,12 +4836,6 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
     }
-    // The same for joint motion handles: every file saved while they were Move's default carries
-    // `true`; it reads as the new default, off, once, and handles turned on from then on stay.
-    if !p.assembly_move_handles_migrated {
-        p.assembly_move_handles = false;
-        p.assembly_move_handles_migrated = true;
-    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5039,7 +5033,6 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
-        o.insert("assembly_move_handles_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -8570,7 +8563,6 @@ mod tests {
             ("auto_operation", json!(false), PAGE_TOOLS),
             ("new_body_default", json!(true), PAGE_TOOLS),
             ("placement_handles", json!(true), PAGE_TOOLS),
-            ("assembly_move_handles", json!(true), PAGE_TOOLS),
             ("joint_rotation_coarse", json!(12.0), PAGE_TOOLS),
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),

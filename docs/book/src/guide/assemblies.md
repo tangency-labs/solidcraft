@@ -133,18 +133,21 @@ rims, too.
 
 **Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
 Move**, **Move/Copy**, or right-click the selected face and choose **Move**: the Move/Copy panel
-opens on the part, the same as on a part no joint holds. A part that one joint holds to a fixed
-part moves only along that joint's free axes there. To swing or slide a jointed part by hand,
-drag it in Assemble mode, or drag a part that joints hold to something grounded anywhere.
+opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
+the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
+parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
+Assemble mode, or drag a part that joints hold to something grounded anywhere.
 
-**Joint motion handles (off by default).** Turn on **Use joint motion handles for Move** under
-**Preferences → Tools → Assembly Move**, and Move shows handles for the joint's free axes
-instead of the panel. Thick straight
+**Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
+it closes the panel and shows handles for the joint's free axes in the view, for this move only;
+the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy
+can't place, gets the handles straight from **Assemble → Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
 starts. A face selected for measurement does not open Move.
-If the selected part has no free joint value, Move shows a warning instead of handles.
+If the part has no free joint value, **Joint Handles** shows a warning instead of handles, and
+so does Move on a grounded part.
 Check rigid joints, grounding, joint limits and parameter-driven values; OK or Escape
 dismisses the warning without changing those constraints.
 

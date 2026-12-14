@@ -253,9 +253,6 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
                 // Move/Copy on the component: it moves by its placement, at the placement named.
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
