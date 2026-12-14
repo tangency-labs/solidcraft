@@ -136,8 +136,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             if !edges.is_empty() {
-                let i = body_at(st, body, &crate::plain(edges))?;
-                let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                 // A design may carry an order the fill does not build yet: refused, not built lower.
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
@@ -148,11 +146,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     points: crate::plain(points),
                     crown: *crown,
                 };
-                // The loop's picks may also lie on the other surfaces (#23659): the kernel sews
-                // the ones they lie on to the named body for the fill.
-                let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
-                let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                made.push(kernel::patch_edges_across(&bodies, &crate::plain(edges), &spec)?);
+                made.push(from_shown(doc, st, f, |st| {
+                    let i = body_at(st, body, &crate::plain(edges))?;
+                    let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
+                    // The loop's picks may also lie on the other surfaces (#23659): the kernel
+                    // sews the ones they lie on to the named body for the fill.
+                    let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
+                    let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
+                    Ok(kernel::patch_edges_across(&bodies, &crate::plain(edges), &spec)?)
+                })?);
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
@@ -1158,18 +1160,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
-            let i = body_at(st, body, &crate::plain(faces))?;
-            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let picks = if *chain { smooth_chain(&mb, &crate::plain(faces)) } else { crate::plain(faces) };
-            let mut picked: Vec<usize> = Vec::new();
-            for p in &picks {
-                let fi =
-                    crate::appearance::face_index_at(&mb, *p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
-                if !picked.contains(&fi) {
-                    picked.push(fi);
+            let made = from_shown(doc, st, f, |st| {
+                let i = body_at(st, body, &crate::plain(faces))?;
+                let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
+                let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
+                let mut picked: Vec<usize> = Vec::new();
+                for p in &picks {
+                    let fi = crate::appearance::face_index_at(mb, *p)
+                        .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
+                    if !picked.contains(&fi) {
+                        picked.push(fi);
+                    }
                 }
-            }
-            let made = Traced::step(kernel::offset_surface(&mb.body, &picked, d, tol)?, &[&mb.traced()]);
+                Ok(Traced::step(kernel::offset_surface(&mb.body, &picked, d, tol)?, &[&mb.traced()]))
+            })?;
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -1257,10 +1261,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 RuledCorners::Mitre => kernel::RuledCorners::Mitre,
                 RuledCorners::Round => kernel::RuledCorners::Round,
             };
-            let mb = st.body(body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
-            let made = Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]);
+            let made = from_shown(doc, st, f, |st| {
+                let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
+            })?;
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -1269,15 +1275,24 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::SurfaceUntrim { face, holes, outer, in_place } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let fi = crate::appearance::face_index_at(&mb, face.point.0)
-                .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
-            let which = match holes {
-                None => kernel::UntrimHoles::All,
-                Some(points) => kernel::UntrimHoles::At(&crate::plain(points)),
-            };
+            let hole_points = holes.as_ref().map(|points| crate::plain(points));
             // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
             let replace = *in_place && mb.body.is_surface();
-            let made = mb.traced().then(kernel::untrim(&mb.body, fi, which, *outer, replace)?);
+            let build = |mb: &ModelBody| -> Result<Traced> {
+                let fi = crate::appearance::face_index_at(mb, face.point.0)
+                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
+                let which = match &hole_points {
+                    None => kernel::UntrimHoles::All,
+                    Some(points) => kernel::UntrimHoles::At(points),
+                };
+                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, *outer, replace)?))
+            };
+            // The body kept stays in its own frame; a new one is made in this feature's.
+            let made = if replace {
+                build(&mb)?
+            } else {
+                from_shown(doc, st, f, |st| build(st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?))?
+            };
             if replace {
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(made);
@@ -2034,6 +2049,18 @@ fn mutual_trim(
         }
     }
     Ok(())
+}
+
+/// Builds a new sheet from bodies read where they are shown from `f`'s component, where the new
+/// sheet is kept: its picks are in that frame, as a blend's are (#31349). A design saved with
+/// picks where a moved part is modelled finds none there, and builds from the part's own frame as
+/// before.
+fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, build: impl Fn(&ModelState) -> Result<T>) -> Result<T> {
+    let shown = crate::eval::state_in_frame(doc, st, f.component)?;
+    match build(&shown) {
+        Err(e) if matches!(shown, std::borrow::Cow::Owned(_)) => build(st).or(Err(e)),
+        made => made,
+    }
 }
 
 /// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
