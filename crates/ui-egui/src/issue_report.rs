@@ -3408,6 +3408,99 @@ mod tests {
     }
 
     #[test]
+    fn ticket_report_that_could_not_be_sent_goes_back_to_its_form_with_what_was_typed() {
+        // #26540: after a failed send the window offered only Retry and Copy details. Back to the
+        // form shows what was typed again, and the copy kept for Retry goes, so sending again
+        // keeps one copy, never two. Both ways of keeping it: in memory (the web) and the folder.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let frame = |app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| show(app, ui.ctx()));
+            out.textures_delta.clear();
+        };
+        // Pictures for the PR, only when asked for: SOLIDCRAFT_REPORT_EVIDENCE names a folder.
+        let picture = |app: &mut SolveApp, name: &str, size: egui::Vec2| {
+            let Ok(folder) = std::env::var("SOLIDCRAFT_REPORT_EVIDENCE") else { return };
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut textures = Default::default();
+            for step in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if step == 5 {
+                    std::fs::create_dir_all(&folder).unwrap();
+                    let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                    image.save(std::path::Path::new(&folder).join(name)).unwrap();
+                }
+            }
+        };
+        for folder in [false, true] {
+            let dir = temp_dir("back-to-form");
+            let (mut app, _, _, _) = ticket_app(false, None);
+            if folder {
+                app.tickets.queue_dir = Some(dir.clone());
+            }
+            // A report kept earlier, from another window, is not this form's to drop.
+            let other = payload::build(
+                &payload::Form { app: "solidcraft".into(), title: "Shell fails".into(), description: "Too thin".into(), ..Default::default() },
+                payload::Ticks::default(),
+                &evidence_with_design(),
+                "t",
+            );
+            tickets::send(&mut app, other);
+            let ctx = crate::fonts::test_context();
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+            assert_eq!(tickets::queued(&app), 1);
+
+            let mut draft = draft_for(&app, None, None);
+            let mut t = ticket::new_ticket(&mut app, &draft, None);
+            t.form.title = "Fillet fails".into();
+            t.form.description = "It refused".into();
+            let id = t.id;
+            let report = ticket::outgoing(&draft, &t);
+            draft.ticket = Some(Box::new(t));
+            app.issue_report.draft = Some(draft);
+            let send = |app: &mut SolveApp, report: payload::Outgoing| {
+                tickets::send_for(app, report, id);
+                frames_until(app, &ctx, |a| a.tickets.sending.is_none());
+                assert!(matches!(app.tickets.outcome, Some(tickets::Outcome::Queued(_))), "{:?}", app.tickets.outcome);
+                assert_eq!(tickets::queued(app), 2, "this report is kept beside the other one");
+            };
+            send(&mut app, report.clone());
+            if !folder {
+                picture(&mut app, "1-could-not-send-1280x720.png", egui::vec2(1280.0, 720.0));
+                picture(&mut app, "2-could-not-send-small-640x480.png", egui::vec2(640.0, 480.0));
+            }
+
+            frame(&mut app, &ctx, Vec::new());
+            let at = crate::scenario::handle_at("report:back_to_form").expect("the error offers Back to the form");
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, &ctx, vec![button(true)]);
+            frame(&mut app, &ctx, vec![button(false)]);
+            frame(&mut app, &ctx, Vec::new());
+
+            assert_eq!(app.tickets.outcome, None, "the form shows again");
+            let ticket = app.issue_report.draft.as_ref().and_then(|d| d.ticket.as_ref()).expect("the window is still open");
+            assert_eq!((ticket.form.title.as_str(), ticket.form.description.as_str()), ("Fillet fails", "It refused"));
+            assert_eq!(tickets::queued(&app), 1, "this form's copy went, the other report stays");
+            assert!(app.tickets.last.is_none());
+            if !folder {
+                picture(&mut app, "3-back-to-the-form-1280x720.png", egui::vec2(1280.0, 720.0));
+            }
+            if folder {
+                let kept = tickets::queue::load(&tickets::queue::list(&dir)[0]).unwrap();
+                assert_eq!(kept.ticket["title"], json!("Shell fails"));
+            }
+
+            // Sent again and failed again: still one copy of it.
+            send(&mut app, report);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn ticket_report_sends_a_step_again_once_when_it_went_unanswered() {
         // The first part of an upload gets no answer (a connection that hung, #17932): it goes
         // again and the report opens, instead of waiting in the queue.

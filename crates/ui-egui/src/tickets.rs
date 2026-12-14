@@ -148,6 +148,9 @@ pub struct Tickets {
     /// The queue folder; None: no queue (reports made offline wait in memory for this run).
     pub queue_dir: Option<PathBuf>,
     memory_queue: Vec<payload::Outgoing>,
+    /// The dialog that last sent its form, and that report's [`same_report`]: going back to the
+    /// form drops the copy kept for Retry (#26540).
+    form_sent: Option<(u64, String)>,
     /// A draft's page to open in the browser (on the next frame, which has the context).
     open_url: Option<String>,
     /// The agent report being sent or waiting in the dialog (`agent`), and the agents' reports
@@ -209,7 +212,34 @@ pub fn send_for(app: &mut SolveApp, report: payload::Outgoing, owner: u64) {
         app.tickets.outcome = Some(Outcome::AlreadySent(url));
         return;
     }
+    app.tickets.form_sent = Some((owner, same));
     start(app, report, None);
+}
+
+/// Back to the form of dialog `owner` after its report failed to send (#26540). What was typed
+/// is still in the form and goes again from there, so the copy kept for Retry goes: a later Retry
+/// never sends the old text, and sending again never leaves two. Reports kept from other
+/// dialogs or earlier runs stay.
+pub fn back_to_form(app: &mut SolveApp, owner: u64) {
+    if app.tickets.owner != owner || app.tickets.sending.is_some() {
+        return;
+    }
+    app.tickets.outcome = None;
+    let Some((_, same)) = app.tickets.form_sent.take_if(|(o, _)| *o == owner) else {
+        return;
+    };
+    if app.tickets.last.as_ref().is_some_and(|r| same_report(r) == same) {
+        app.tickets.last = None;
+    }
+    app.tickets.memory_queue.retain(|r| same_report(r) != same);
+    if let Some(dir) = app.tickets.queue_dir.clone() {
+        for folder in queue::list(&dir) {
+            if queue::load(&folder).is_ok_and(|r| same_report(&r) == same) {
+                queue::remove(&folder);
+            }
+        }
+    }
+    log(app, "back to the form: the copy kept to send later is dropped");
 }
 
 /// Send the last report again (Retry), or the oldest waiting in the queue.
