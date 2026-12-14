@@ -5588,3 +5588,48 @@ fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
     reopened.refresh();
     assert!((volume(&reopened, "B") - before).abs() < 1e-6);
 }
+
+/// An error that names another feature takes that feature's new name at once, and keeps it
+/// through a later suppress and an undo: the cached result does not bring back the old name.
+#[test]
+fn timeline_rename_renames_the_feature_in_the_errors_that_name_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Base"}));
+    let hole = |s: &mut Session, sketch: &str, height: u32| {
+        run(s, "sketch.create", json!({"plane": {"face": [20, 15, height]}, "name": sketch}));
+        run(s, "sketch.circle.center", json!({"center": [20, 15], "radius": height / 5}));
+        run(s, "sketch.finish", json!({}));
+    };
+    hole(&mut s, "SkBoss", 10);
+    run(&mut s, "solid.extrude", json!({"sketch": "SkBoss", "distance": 10, "operation": "join", "name": "Boss"}));
+    hole(&mut s, "SkPocket", 20);
+    run(&mut s, "solid.extrude", json!({"sketch": "SkPocket", "distance": -5, "operation": "cut", "name": "Pocket"}));
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let fresh = |s: &Session| {
+        let mut f = Session::new((*s.doc).clone());
+        f.refresh();
+        errors(&f)
+    };
+    let check = |s: &Session, name: &str| {
+        let live = errors(s);
+        assert!(live.first().is_some_and(|e| e.contains(name)), "{live:?}");
+        assert_eq!(live, fresh(s));
+    };
+    let suppress = |s: &mut Session, on: bool| {
+        let id = s.doc.features.iter().find(|f| f.name == "Boss" || f.name == "Nub").unwrap().id;
+        run(s, "timeline.suppress", json!({"feature": id, "suppressed": on}));
+    };
+
+    suppress(&mut s, true);
+    check(&s, "Boss");
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    check(&s, "Nub");
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, "Boss");
+
+    // Renamed while nothing fails: a suppress afterwards reads the new name too.
+    suppress(&mut s, false);
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    suppress(&mut s, true);
+    check(&s, "Nub");
+}
