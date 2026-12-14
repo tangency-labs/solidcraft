@@ -221,6 +221,8 @@ pub struct Ap {
     /// Whether the user has edited any look parameter in this dialog session since opening or
     /// committing, so picking or changing targets previews the look right away.
     pub touched: bool,
+    /// The preview that failed last: it is not tried again until the look or the targets change.
+    failed_preview: Option<Value>,
     /// What the last drop or Apply did.
     pub note: Option<String>,
 }
@@ -266,6 +268,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 applied: None,
                 live: false,
                 touched: false,
+                failed_preview: None,
                 note: None,
             }),
             vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
@@ -480,9 +483,13 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
         Ok(_) => {
             k.applied = Some(p);
             k.live = true;
+            k.failed_preview = None;
             "Appearance applied".into()
         }
-        Err(e) => e,
+        Err(e) => {
+            k.failed_preview = Some(p);
+            e
+        }
     });
 }
 
@@ -507,11 +514,12 @@ fn sync_live_preview(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before
     let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     match selected_params(k, &picked) {
         None => {
+            k.failed_preview = None;
             if k.live {
                 revert_live(app, k);
             }
         }
-        Some(p) if (k.touched || k.live) && k.applied.as_ref() != Some(&p) => {
+        Some(p) if (k.touched || k.live) && k.applied.as_ref() != Some(&p) && k.failed_preview.as_ref() != Some(&p) => {
             live_apply(app, k, &picked);
         }
         Some(_) => {}
@@ -1542,6 +1550,59 @@ mod tests {
         h.app.start("solid.box");
         assert!(h.app.session.doc.appearances.faces.is_empty());
         assert_eq!(h.app.session.undo.len(), before);
+    }
+
+    /// A live preview the engine refuses is not run again on every frame: only a change of the
+    /// look or of the targets tries it again.
+    #[test]
+    fn a_failed_live_preview_is_retried_only_when_the_look_or_targets_change() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+        let before = h.app.session.undo.len();
+        h.app.start("appearance.assign");
+        h.frames(3);
+        fn ap(h: &mut crate::scenario::Harness) -> &mut Ap {
+            let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+            k
+        }
+        // A face pick at `point` on Body1; off the box, `appearance.assign` refuses it ("no face at").
+        fn pick_face(h: &mut crate::scenario::Harness, point: Vec3) {
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Body1".into(), index: 0, point }];
+        }
+        fn failed(h: &mut crate::scenario::Harness) -> bool {
+            ap(h).note.as_deref().is_some_and(|n| n != "Appearance applied")
+        }
+        ap(&mut h).faces = true;
+        pick_face(&mut h, Vec3::new(50.0, 50.0, 50.0));
+        ap(&mut h).touched = true;
+        h.frames(1);
+        assert!(failed(&mut h), "the preview on a point off the box fails: {:?}", ap(&mut h).note);
+        assert_eq!(h.app.session.undo.len(), before);
+
+        // Nothing changed: later frames do not run the failing assign again.
+        ap(&mut h).note = None;
+        h.frames(3);
+        assert_eq!(ap(&mut h).note, None, "the failed preview was run again with the same look and targets");
+
+        // Another target tries again.
+        pick_face(&mut h, Vec3::new(60.0, 60.0, 60.0));
+        h.frames(1);
+        assert!(failed(&mut h), "a target change retries the preview: {:?}", ap(&mut h).note);
+        ap(&mut h).note = None;
+        h.frames(2);
+        assert_eq!(ap(&mut h).note, None);
+
+        // A look change tries again too.
+        ap(&mut h).color = [10, 20, 30];
+        h.frames(1);
+        assert!(failed(&mut h), "a look change retries the preview: {:?}", ap(&mut h).note);
+
+        // A face on the box previews as before, in one undo step.
+        pick_face(&mut h, Vec3::new(5.0, 5.0, 10.0));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.faces.iter().map(|f| f.look.color).collect::<Vec<_>>(), vec![[10, 20, 30]]);
+        assert_eq!(h.app.session.undo.len(), before + 1);
     }
 
     #[test]
