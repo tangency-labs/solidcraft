@@ -8917,3 +8917,55 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
         assert!((got - exact).abs() <= 1e-6 * exact, "tip {h}: {got} against {exact}: {measured}");
     }
 }
+
+/// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
+/// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
+/// from y = -1 out and up to 0.5 mm over the entry face's plane.
+fn a_hole_beside_a_body_inside_its_part() -> Session {
+    let mut s = Session::default();
+    let wedge = json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 30, "top_x_min": 0, "top_x_max": 40, "top_z_min": 0, "top_z_max": 10, "body_name": "Wedge"});
+    run(&mut s, "solid.wedge", wedge);
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -1], "length": 10, "width": 4, "height": 1.5, "operation": "new", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [0, 0, 0], "direction": [0, 0, -1], "diameter": 4.2, "depth": 15, "targets": ["Wedge"], "name": "Hole"}),
+    );
+    s
+}
+
+/// Opens `fixture`, saved with its model from [`a_hole_beside_a_body_inside_its_part`] by a build
+/// whose run-on read every body: it left the block's material over the entry face out of the
+/// hole's tools, though the hole doesn't cut the block, so the wedge kept 1.446 mm³ of its own
+/// there (the 2.1 mm disc past y = -1, 0.5 mm high). This version drills it: the design is shown
+/// as saved at first, the rebuild beside the window says the wedge came out differently and keeps
+/// it as saved, and Undo shows it rebuilt.
+fn opens_a_hole_saved_while_its_run_on_read_every_body(fixture: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let wedge = body_volume(&a_hole_beside_a_body_inside_its_part(), "Wedge");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = body_volume(&opened, "Wedge");
+    assert!((1.0..2.0).contains(&(saved - wedge)), "shown as saved at first: {} mm³ more than rebuilt", saved - wedge);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Wedge came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((body_volume(&opened, "Wedge") - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((body_volume(&opened, "Wedge") - wedge).abs() < 1e-6, "{}", body_volume(&opened, "Wedge") - wedge);
+}
+
+/// #31891: `hole-run-on-every-body-0.62.0.sc`, written by the 0.62.0 release CLI. That release
+/// numbered its kernel results otherwise, so its features are evaluated again whatever their
+/// fingerprints.
+#[test]
+fn a_hole_saved_by_0_62_0_while_its_run_on_read_every_body_says_it_came_out_differently() {
+    opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-0.62.0.sc");
+}
+
+/// #31891: `hole-run-on-every-body-before-31891.sc`, saved by a build of main from just before the
+/// change, which numbers its kernel results as this version does: only the salt in the hole's
+/// fingerprint has it evaluated again.
+#[test]
+fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() {
+    opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-before-31891.sc");
+}
