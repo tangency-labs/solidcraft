@@ -1020,7 +1020,8 @@ fn a_turned_over_outline_with_sides_drawn_again_keeps_its_region() {
 
 /// Where two of the shared lines cross, end in the middle of one another or run past each other
 /// the outline is not turned over, it is another shape: the region on the other side of the saved
-/// lines is not the picked one and the extrude is refused instead of building it.
+/// lines is not the picked one: the turned-over rule does not take it. The pick then builds what
+/// the older choice built, with its warning, and is never refused.
 #[test]
 fn shared_lines_that_cross_do_not_make_a_turned_over_outline() {
     let right = new_line([[20., -10.], [20., 0.]]);
@@ -1033,8 +1034,10 @@ fn shared_lines_that_cross_do_not_make_a_turned_over_outline() {
         ("the triangle with its tip cut off", tip_cut, OUTLINE.to_vec()),
     ] {
         let s = loose_outline(&sides, &steps);
-        let (error, _) = result(&s, "E1");
-        assert!(error.is_some(), "{name}: built {} {:?}", volume(&s), result(&s, "E1"));
+        let (error, warning) = result(&s, "E1");
+        assert_eq!(error, None, "{name}: refused");
+        assert!(warning.is_some_and(|w| w.contains("any more")), "{name}: built without the warning");
+        assert!(volume(&s) > 0.0, "{name}: no body");
     }
 }
 
@@ -1124,4 +1127,77 @@ fn a_notch_over_a_wall_and_a_cut_corner_do_not_leave_the_corner() {
     let (error, _) = result(&s, "E1");
     assert_eq!(error, None, "{:?}", result(&s, "E1"));
     assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+}
+
+/// A closed polygon `l1`…`ln` on XY whose every corner is dimensioned from the origin; `dims`
+/// replaces the written value of a corner's coordinate (`(corner, "x" | "y", expression)`).
+fn dimensioned_polygon(points: &[[f64; 2]], parameter: (&str, &str), dims: &[(usize, &str, &str)], profile: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": parameter.0, "expression": parameter.1}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    let n = points.len();
+    for i in 0..n {
+        run(&mut s, "sketch.line", json!({"points": [points[i], points[(i + 1) % n]], "connect": false}));
+    }
+    for i in 0..n {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("l{}.end", i + 1), "b": format!("l{}.start", (i + 1) % n + 1)}));
+    }
+    for (i, p) in points.iter().enumerate() {
+        for (axis, written) in [("x", p[0]), ("y", p[1])] {
+            let value = dims.iter().find(|d| d.0 == i && d.1 == axis).map_or(format!("{written} mm"), |d| d.2.to_string());
+            run(
+                &mut s,
+                "sketch.dimension",
+                json!({"entities": ["origin", format!("l{}.start", i + 1)], "type": format!("distance_{axis}"), "value": value}),
+            );
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [profile], "name": "E1"}));
+    s
+}
+
+/// A size change leaves the pick with no region the new rules can tell: the program builds the
+/// region it chose before them, and says so. Never a refusal for a design that built with a warning.
+fn assert_older_choice_warns(s: &mut Session, name: &str, expression: &str) {
+    run(s, "parameters.change", json!({"name": name, "expression": expression}));
+    let (error, warning) = result(s, "E1");
+    assert_eq!(error, None, "{name} = {expression}: refused");
+    let warning = warning.unwrap_or_default();
+    assert!(
+        warning.contains("is bounded by exactly") && warning.contains("any more"),
+        "{name} = {expression}: built without the warning: {warning:?}"
+    );
+    assert!(volume(s) > 0.0, "{name} = {expression}");
+}
+
+/// A waist whose left wall is pulled past the corner it met: the picked region comes apart, and the
+/// pick still builds the part the older rule took, with its warning.
+#[test]
+fn a_waist_pulled_apart_builds_the_older_choice_with_its_warning() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
+    for profile in [json!({"curves": curves}), json!({"point": [80, 65]})] {
+        for size in ["74 mm", "70 mm"] {
+            let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], profile.clone());
+            assert_older_choice_warns(&mut s, "W", size);
+        }
+    }
+}
+
+/// A plate whose right side is five short lines: the top corner is lowered below the bottom edge, so
+/// the side turns over. The pick keeps building the part the older rule took, with its warning.
+#[test]
+fn a_side_of_five_short_lines_turned_over_builds_the_older_choice_with_its_warning() {
+    let points = [[60., 60.], [80., 60.], [80.6, 62.], [81., 64.], [81., 66.], [80.6, 68.], [80., 70.], [60., 70.]];
+    let rows: Vec<(usize, String)> = (1..=4).map(|k| (k + 1, format!("60 mm + (H - 60 mm) * {k}/5"))).collect();
+    let mut dims: Vec<(usize, &str, &str)> = rows.iter().map(|(i, e)| (*i, "y", e.as_str())).collect();
+    dims.push((6, "y", "H"));
+    let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"]);
+    for profile in [json!({"curves": curves}), json!({"point": [65, 62]})] {
+        for size in ["58.5 mm", "40 mm"] {
+            let mut s = dimensioned_polygon(&points, ("H", "70 mm"), &dims, profile.clone());
+            assert_older_choice_warns(&mut s, "H", size);
+        }
+    }
 }

@@ -383,39 +383,52 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
             mirrored && lacking_deleted && !rival && end_to_end
         })
         .collect();
-    let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
-    let best = live().map(|profile| count(profile, true)).max()?;
-    if best == 0 || best.saturating_mul(2) < stored.len() {
+    let select = |eligible: &[bool]| -> Option<(Vec<usize>, String)> {
+        let live = || ss.profiles.iter().zip(eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
+        let best = live().map(|profile| count(profile, true)).max()?;
+        if best == 0 || best.saturating_mul(2) < stored.len() {
+            return None;
+        }
+        let fewest = live().filter(|profile| count(profile, true) == best).map(|profile| count(profile, false)).min()?;
+        let mut chosen = ss
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(index, profile)| eligible.get(*index) == Some(&true) && count(profile, true) == best && count(profile, false) == fewest);
+        let (index, profile) = chosen.next()?;
+        if chosen.next().is_some() {
+            return None;
+        }
+        let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
+        let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
+        let new: Vec<String> =
+            solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
+        let mut changes = Vec::new();
+        if !gone.is_empty() {
+            changes.push(format!("{} no longer on it", quoted(&gone)));
+        }
+        if !new.is_empty() {
+            changes.push(format!("{} new", quoted(&new)));
+        }
+        let note = format!(
+            "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
+            ss.name,
+            quoted(curves),
+            changes.join(", "),
+            curves.len()
+        );
+        Some((vec![index], note))
+    };
+    // Where the rules above find no region, the choice the program made before them stands: the
+    // same count over every region, with the same warning. A design that built with a warning is
+    // never refused by the rules above.
+    if let Some(found) = select(&eligible) {
+        return Some(found);
+    }
+    if eligible.iter().all(|ok| *ok) {
         return None;
     }
-    let fewest = live().filter(|profile| count(profile, true) == best).map(|profile| count(profile, false)).min()?;
-    let mut chosen = ss
-        .profiles
-        .iter()
-        .enumerate()
-        .filter(|(index, profile)| eligible.get(*index) == Some(&true) && count(profile, true) == best && count(profile, false) == fewest);
-    let (index, profile) = chosen.next()?;
-    if chosen.next().is_some() {
-        return None;
-    }
-    let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
-    let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
-    let new: Vec<String> = solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
-    let mut changes = Vec::new();
-    if !gone.is_empty() {
-        changes.push(format!("{} no longer on it", quoted(&gone)));
-    }
-    if !new.is_empty() {
-        changes.push(format!("{} new", quoted(&new)));
-    }
-    let note = format!(
-        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
-        ss.name,
-        quoted(curves),
-        changes.join(", "),
-        curves.len()
-    );
-    Some((vec![index], note))
+    select(&vec![true; eligible.len()])
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
