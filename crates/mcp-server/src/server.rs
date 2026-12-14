@@ -203,6 +203,10 @@ pub trait Tools {
     fn resource_list_changed(&self) -> bool {
         false
     }
+    /// Whether this app may send `notifications/tools/list_changed` (`capabilities.tools.listChanged`).
+    fn tool_list_changed(&self) -> bool {
+        false
+    }
     /// Subscribe this session to updates for resource `uri` (`resources/subscribe`). Called only
     /// when [`Tools::resource_subscribe`] is `true` and `uri` is a non-empty string.
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
@@ -576,7 +580,7 @@ impl<T: Tools> Server<T> {
     /// What the server tells a client at `initialize` that it serves: the tools always, and the
     /// rest only when the app has some.
     fn capabilities(&self) -> Value {
-        let mut capabilities = json!({"tools": {"listChanged": false}});
+        let mut capabilities = json!({"tools": {"listChanged": self.tools.tool_list_changed()}});
         if !self.tools.resources().is_empty() || !self.tools.resource_templates().is_empty() {
             let mut resources = json!({"listChanged": self.tools.resource_list_changed()});
             if self.tools.resource_subscribe() {
