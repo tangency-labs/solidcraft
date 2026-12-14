@@ -23334,6 +23334,72 @@ fn a_round_run_on_across_a_pocket_rounds_only_the_span_picked() {
     assert!((v - e).abs() < 1e-6, "{v} vs {e}");
 }
 
+/// The pocket of [`round_split_step_edge`]: a column of radius 1.3 about (1, 9.5), above the
+/// cone r + z = -2.5 as [`ring_with_step_and_pocket`]'s pocket, cut across the step's floor
+/// edge (the plane x = 2 lies 1 from its axis).
+fn split_step_pocket() -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let column = make_cylinder([1.0, 9.5, -30.0], 1.3, 30.0).unwrap();
+    boolean(column, ring_above(-2.5), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// The ring of [`ring_with_step_and_pocket`] with no pocket, less [`split_step_pocket`], which
+/// cuts the step's floor edge in two spans (from the bore to y about 8.67, and from y about
+/// 10.33 to the outer wall), both rounded `radius`; the result checked valid and one solid.
+fn round_split_step_edge(radius: f64) -> Result<Body, Error> {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let (b, _) = ring_with_step_and_pocket(RingPocket::None);
+    let b = boolean(b, split_step_pocket(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let spans = [
+        nearest_edge(&b, step_edge_at(7.9)),
+        nearest_edge(&b, step_edge_at(11.2)),
+    ];
+    assert_ne!(spans[0], spans[1], "two spans");
+    blend(&b, Blend::Round, &spans, &[radius], &[], Corners::Filled)?;
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radius}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{radius}");
+    Ok(b)
+}
+
+/// tangency-labs/solidcraft#20515 with #24996: the two spans of the step's floor edge either side
+/// of a pocket cut across it ([`round_split_step_edge`]) lie on one round's surface, so the
+/// kernel notes them as rounds to build in turns (run-ons along each other's rails), and above
+/// R0.3599 (the largest radius it names) it refuses them with `EndOverflowsSideEdge`, where an
+/// end on the pocket's wall overflows. That refusal reaches the rounds in turns first, as on
+/// main, where they were its only answer; each turn alone meets the same end refusal, so they
+/// do not build, and the round is run on across the pocket. Main (2979eefe29, measured) refused
+/// R0.6 and R1 with `TooLarge` (size 0.35989638, `why: None`) and built R0.3 at
+/// 5674.269312593932, unchanged here.
+///
+/// Expected (mm^3): the hand construction, as in
+/// [`a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`]: the ring with no pocket with
+/// its whole step floor edge rounded (the spans and the run-on between them), then the pocket's
+/// column subtracted with one boolean.
+#[test]
+fn rounds_either_side_of_a_pocket_across_their_edge_run_on_across_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    for radius in [0.6, 1.0] {
+        let b = round_split_step_edge(radius).unwrap_or_else(|e| panic!("{radius}: {e:?}"));
+        let hand = round_ring_step(RingPocket::None, radius).unwrap();
+        let expected = boolean(hand, split_step_pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (v, e) = (volume(&b), volume(&expected));
+        assert!((v - e).abs() < 1e-6, "{radius}: {v} vs {e}");
+    }
+    // the control main built: R0.3 ends on the pocket's wall
+    let v = volume(&round_split_step_edge(0.3).unwrap());
+    assert!((v - 5674.269312593932).abs() < 1e-6, "{v}");
+}
+
 /// tangency-labs/solidcraft#20515: a caller's judge ([`BlendOptions::judge`]) of a round run on
 /// across a pocket is asked once, of the body the caller keeps (the pocket cut again), not of
 /// the filled part the round is built on first.

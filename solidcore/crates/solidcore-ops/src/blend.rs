@@ -3482,41 +3482,9 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {}
             }
-            // (#20515) a concave round whose end on an opening's wall overflows the edge where
-            // one of its faces meets that wall: the round on the part before the opening was
-            // cut, the opening then cut through it ([`past_opening::round_past_opening`])
-            let past_opening = in_turn == InTurn::No
-                && kind == Blend::Round
-                && corners == Corners::Filled
-                && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::TooLarge {
-                        why: Some(RoomReason::EndOverflowsSideEdge),
-                        ..
-                    }
-                );
-            if past_opening {
-                // the kernel error the refusal noted, put back where the attempt is given up:
-                // the refusal stands, with its own note
-                let note = crate::session::note();
-                match past_opening::round_past_opening(body, order, edges, &each, options) {
-                    Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
-                    }
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
-                }
-            }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // and (#19967) chamfers for bands that meet near them, built in turns; where they
-            // do not build, the refusal stands
+            // do not build, the refusal goes on to the attempts below
             let in_turns = in_turn == InTurn::No
                 && matches!(kind, Blend::Round | Blend::Chamfer)
                 && corners == Corners::Filled
@@ -3532,6 +3500,41 @@ fn blend_impl_in(
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
+                }
+            }
+            // (#20515) a concave round whose end on an opening's wall overflows the edge where
+            // one of its faces meets that wall: the round on the part before the opening was
+            // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
+            // after the rounds in turns above, main's only answer to this refusal, so a round
+            // that built in turns there keeps that result
+            let past_opening = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    }
+                );
+            if past_opening {
+                // the kernel error noted so far (the refusal's, or what the rounds in turns
+                // above left, as on main), put back where the attempt is given up: the refusal
+                // stands, with that note
+                let note = crate::session::note();
+                match past_opening::round_past_opening(body, order, edges, &each, options) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             let full_round = in_turn == InTurn::No
