@@ -122,7 +122,9 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
                     // No command an exporter runs reaches a file, not even a font or a linked design.
                     let export = || {
                         solidcraft_io::vfs::scoped(Some(Default::default()), || {
-                            craft_plugin_wasm::run_export(host, &package.manifest, &package.component, &exporter.entry, options).1
+                            let (host, exported) =
+                                craft_plugin_wasm::run_export(host, &package.manifest, &package.component, &exporter.entry, options);
+                            exported.map_err(|error| super::messages::with_log(error, host.messages))
                         })
                     };
                     match progress {
