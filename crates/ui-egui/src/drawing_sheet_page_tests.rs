@@ -3401,6 +3401,97 @@ fn the_kind_table_answers_as_before() {
     }
 }
 
+/// Each editor's page, command and whether it opens when its record is selected alone; each kind's
+/// Browser row under its sheet; and which kinds keep a double-click from the title block's cell under
+/// them: all read the workspace's one table of kinds, and answer as the lists they replaced did (#32740).
+#[test]
+fn the_browser_selection_and_title_cell_lists_answer_as_before() {
+    use crate::drawing_workspace::kinds::{self, BrowserRow, Editor};
+    use solidcraft_engine::doc::drawing::RecordKind;
+    // (editor, its page, its command and the parameter naming the record, whether it opens on a selection).
+    let editors = [
+        (Editor::View, "view", ("drawing.view.edit", "view"), true),
+        (Editor::Dimension, "dimension", ("drawing.dimension.edit", "dimension"), true),
+        (Editor::Note, "note", ("drawing.note.edit", "note"), true),
+        (Editor::Balloon, "balloon", ("drawing.balloon.edit", "balloon"), true),
+        (Editor::PartsList, "parts_list", ("drawing.table.edit", "table"), false),
+        (Editor::RevisionTable, "revision_table", ("drawing.table.edit", "table"), false),
+        (Editor::RevisionTag, "revision_tag", ("drawing.revision.tag.edit", "tag"), true),
+        (Editor::FeatureFrame, "feature_frame", ("drawing.gdt.frame.edit", "frame"), true),
+        (Editor::DatumFeature, "datum_feature", ("drawing.gdt.datum.edit", "datum"), true),
+    ];
+    for (editor, page, command, on_select) in editors {
+        assert_eq!((editor.page(), editor.command(), editor.opens_on_select()), (page, command, on_select), "{editor:?}");
+    }
+
+    let row = |order, name, icon| Some(BrowserRow { order, name, icon });
+    let browser = |kind: RecordKind| match kind {
+        RecordKind::Table => row(0, "table", "drawing_edit_table"),
+        RecordKind::Dimension => row(1, "dimension", "dimension"),
+        RecordKind::Balloon => row(2, "balloon", ""),
+        RecordKind::Note => row(3, "note", ""),
+        RecordKind::SheetImage => row(4, "image", ""),
+        RecordKind::RevisionTag => row(5, "revision_tag", ""),
+        RecordKind::View => None,
+        // As before: a GD&T frame and a datum have no Browser row, so no Open there, though both have an
+        // editor. A bug, kept here as it is; a later commit of #32740 lists them.
+        RecordKind::FeatureFrame | RecordKind::DatumFeature => None,
+        RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
+        | RecordKind::Sketch
+        | RecordKind::Fill => None,
+    };
+    let records = [
+        RecordKind::View,
+        RecordKind::Dimension,
+        RecordKind::Balloon,
+        RecordKind::Note,
+        RecordKind::CentreMark,
+        RecordKind::CentreLine,
+        RecordKind::CentreCircle,
+        RecordKind::PlacedSymbol,
+        RecordKind::SheetImage,
+        RecordKind::RevisionTag,
+        RecordKind::FeatureFrame,
+        RecordKind::DatumFeature,
+        RecordKind::Table,
+        RecordKind::Sketch,
+        RecordKind::Fill,
+    ];
+    for kind in records {
+        assert_eq!(kinds::browser_row(kind), browser(kind), "{kind:?}");
+    }
+
+    let drawn = [
+        ObjectKind::SheetBorder,
+        ObjectKind::DrawingBorder,
+        ObjectKind::TitleBlock,
+        ObjectKind::PartsList,
+        ObjectKind::RevisionTable,
+        ObjectKind::SheetImage,
+        ObjectKind::View,
+        ObjectKind::Dimension,
+        ObjectKind::Note,
+        ObjectKind::CentreMark,
+        ObjectKind::CentreLine,
+        ObjectKind::ViewLabel,
+        ObjectKind::Balloon,
+        ObjectKind::RevisionTag,
+        ObjectKind::Sketch,
+        ObjectKind::Fill,
+        ObjectKind::PlacedSymbol,
+        ObjectKind::FeatureFrame,
+        ObjectKind::DatumFeature,
+        ObjectKind::Provenance,
+    ];
+    for kind in drawn {
+        let before = matches!(kind, ObjectKind::PartsList | ObjectKind::RevisionTable);
+        assert_eq!(kinds::covers_title_cells(kind), before, "{kind:?}");
+    }
+}
+
 /// A drag from one of several selected things moves them all together by the pointer's way, as
 /// a sketch drags its selected geometry, in one undo step: here a view, a note on the sheet and a
 /// dimension on another view. The view's own dimension goes with it once, not twice.

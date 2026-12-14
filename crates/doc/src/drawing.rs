@@ -489,9 +489,10 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
-    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
-    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    /// Every kind's ids, each with the kind of record they are. The struct is taken apart field by field,
+    /// so a new kind does not compile until it is listed here, and [`OnSheet::is_empty`],
+    /// [`OnSheet::contains`] and every reader of the kinds (the Browser's rows) count it.
+    pub fn by_kind(&self) -> [(RecordKind, &[u64]); 15] {
         let OnSheet {
             views,
             dimensions,
@@ -510,32 +511,32 @@ impl OnSheet {
             datum_features,
         } = self;
         [
-            views,
-            dimensions,
-            balloons,
-            images,
-            tags,
-            tables,
-            notes,
-            centre_marks,
-            centre_lines,
-            centre_circles,
-            sketches,
-            fills,
-            placed_symbols,
-            feature_frames,
-            datum_features,
+            (RecordKind::View, views.as_slice()),
+            (RecordKind::Dimension, dimensions.as_slice()),
+            (RecordKind::Balloon, balloons.as_slice()),
+            (RecordKind::SheetImage, images.as_slice()),
+            (RecordKind::RevisionTag, tags.as_slice()),
+            (RecordKind::Table, tables.as_slice()),
+            (RecordKind::Note, notes.as_slice()),
+            (RecordKind::CentreMark, centre_marks.as_slice()),
+            (RecordKind::CentreLine, centre_lines.as_slice()),
+            (RecordKind::CentreCircle, centre_circles.as_slice()),
+            (RecordKind::Sketch, sketches.as_slice()),
+            (RecordKind::Fill, fills.as_slice()),
+            (RecordKind::PlacedSymbol, placed_symbols.as_slice()),
+            (RecordKind::FeatureFrame, feature_frames.as_slice()),
+            (RecordKind::DatumFeature, datum_features.as_slice()),
         ]
     }
 
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.kinds().iter().all(|ids| ids.is_empty())
+        self.by_kind().iter().all(|(_, ids)| ids.is_empty())
     }
 
     /// Whether `object` is on the sheet, of any kind.
     pub fn contains(&self, object: u64) -> bool {
-        self.kinds().iter().any(|ids| ids.contains(&object))
+        self.by_kind().iter().any(|(_, ids)| ids.contains(&object))
     }
 }
 

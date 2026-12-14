@@ -763,6 +763,20 @@ fn each_record_list_names_its_own_kind() {
     }
 }
 
+/// What is on a sheet is listed by kind, each list under the kind of record it holds (#32740): the
+/// Browser reads its rows from these.
+#[test]
+fn what_is_on_a_sheet_is_listed_by_kind() {
+    let d = plate();
+    let on = d.on_sheet(d.sheets[0].id);
+    for (kind, ids) in on.by_kind() {
+        assert!(ids.iter().all(|id| d.record_kind(*id) == Some(kind)), "{kind:?}: {ids:?}");
+    }
+    let count = |kind: RecordKind| on.by_kind().iter().find(|(of, _)| *of == kind).map_or(0, |(_, ids)| ids.len());
+    assert_eq!([count(RecordKind::View), count(RecordKind::Dimension), count(RecordKind::Balloon)], [3, 3, 1]);
+    assert_eq!(on.by_kind().iter().map(|(_, ids)| ids.len()).sum::<usize>(), 7, "nothing else: {on:?}");
+}
+
 /// A list edited by number keeps its other items in order, and refuses a number past its end, one
 /// given twice and a count its rule refuses, each before the count is asked when it comes first.
 #[test]
