@@ -534,7 +534,7 @@ fn a_dimensions_first_end_is_at_the_point_given_first() {
         let r = add(&mut s, view, json!({"linear": {"a": a, "b": b, "direction": "horizontal"}}));
         let arrows = r["layout"]["arrows"].as_array().unwrap_or_else(|| panic!("{r}")).clone();
         assert_eq!(arrows.len(), 2, "{r}");
-        let at = |end: &str| arrows.iter().find(|one| one["end"] == end).unwrap_or_else(|| panic!("{r}"))["tip_mm"][0].as_f64().unwrap();
+        let at = |end: &str| arrows.iter().find(|one| one["end"] == end).unwrap_or_else(|| panic!("{r}"))["tip"][0].as_f64().unwrap();
         (at("first"), at("second"))
     };
     let (first, second) = first_tip([0, 0, 0], [80, 0, 0]);

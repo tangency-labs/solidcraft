@@ -1,5 +1,5 @@
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
@@ -187,27 +187,41 @@ fn a_dimensions_text_and_tips_stay_put_whatever_its_lines_end_in() {
 
 /// `kind` on paper through a view at 1:1 turned by `rotation` degrees, a dot at its first end and
 /// nothing at its second, its members reading `members`: each arrow's end and tip, and the dots' centres.
+/// Text level on the sheet is laid out on paper's axes, not the view's: the ends are the same.
 fn ended(kind: DimensionKind, points: &[[f64; 2]], rotation: f64, members: &[f64]) -> (Vec<(LineEnd, Vec2)>, Vec<Vec2>) {
     let mut resolved = read(points, "40.00");
     let measured = |value| Measured { value, foreshortened: false };
     resolved.members = members.iter().map(|value| Member { measured: measured(*value), text: "1".into() }).collect();
-    let on = paper_group(
-        &dimension(kind, 10.0, TextPlace::Centred),
-        &resolved,
-        &view_at("1:1"),
-        rotation,
-        None,
-        LineGroup::DEFAULT,
-        [EndStyle::Dot, EndStyle::None],
-        TextDirection::Aligned,
-        &PaperFonts::new("", "en", true),
-        ViewShape::default(),
-        TEXT_MM,
-    )
-    .unwrap();
-    assert_eq!(on.layout.arrows.len(), on.layout.arrow_ends.len());
-    let dots = on.group.items.iter().filter(|item| matches!(item, Item::Fill { .. })).map(|item| fill_box(item).center()).collect();
-    (on.layout.arrow_ends.iter().copied().zip(on.layout.arrows.iter().map(|(tip, _)| *tip)).collect(), dots)
+    let dimension = dimension(kind, 10.0, TextPlace::Centred);
+    // A turned view's frame already puts its points where they are on paper.
+    let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(rotation);
+    let Plane { origin, x, y } = NamedView::Front.basis();
+    let basis = Plane { origin, x: x * cos - y * sin, y: x * sin + y * cos };
+    let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let drawn = |direction| {
+        let on = paper_group(
+            &dimension,
+            &resolved,
+            &frame,
+            rotation,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::Dot, EndStyle::None],
+            direction,
+            &PaperFonts::new("", "en", true),
+            ViewShape::default(),
+            TEXT_MM,
+        )
+        .unwrap();
+        assert_eq!(on.layout.arrows.len(), on.layout.arrow_ends.len());
+        let dots = on.group.items.iter().filter(|item| matches!(item, Item::Fill { .. })).map(|item| fill_box(item).center()).collect();
+        let tips = on.layout.arrows.iter().map(|(tip, _)| *tip);
+        (on.layout.arrow_ends.iter().copied().zip(tips).collect::<Vec<_>>(), dots)
+    };
+    let (aligned, level) = (drawn(TextDirection::Aligned), drawn(TextDirection::Unidirectional));
+    let same = aligned.0.len() == level.0.len() && aligned.0.iter().all(|(end, tip)| level.0.iter().any(|(e, t)| e == end && t.dist(*tip) < 1e-6));
+    assert!(same, "{aligned:?} {level:?}");
+    aligned
 }
 
 /// The tips `ended` gives for `end`, after checking a dot is at every first end and nowhere else.
