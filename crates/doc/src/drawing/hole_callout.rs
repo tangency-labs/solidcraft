@@ -281,7 +281,7 @@ pub fn hole_measured(doc: &Document, references: &[crate::model_ref::Reference<'
             Reference::Point(point) => point.edges.iter().flat_map(|edge| edge_faces(edge)).collect(),
             Reference::Face(face) => FaceName::parse(&face.name).ok().into_iter().collect(),
         };
-        for hole in faces.iter().filter_map(|face| bore_of(doc, face)) {
+        for hole in faces.iter().filter_map(|face| hole_of_bore(doc, face)) {
             match &found {
                 Some(other) if *other != hole => return Err("the quantity counts one hole's copies, and this dimension measures two holes".into()),
                 Some(_) => {}
@@ -296,7 +296,7 @@ pub fn hole_measured(doc: &Document, references: &[crate::model_ref::Reference<'
 /// sketch point, [`bore_prefix`]): the feature its base names, which drilled it, never the pattern
 /// or mirror a copy's mark names ([`FaceName::feature`] gives that one); none for a face of no Hole
 /// feature's bore.
-fn bore_of(doc: &Document, face: &FaceName) -> Option<HoleRef> {
+fn hole_of_bore(doc: &Document, face: &FaceName) -> Option<HoleRef> {
     let Base::Made { feature, role } = &face.base else { return None };
     let role = role.to_string();
     if !is_bore_role(&role) {
