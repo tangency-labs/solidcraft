@@ -405,6 +405,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // What the configurations say of the old teeth goes to the new ones.
     let held = s.doc.hold_feature_configuration(&ids);
     let old_kinds = super::parts::feature_kinds(s, &ids);
+    let drawn = super::parts::outlines(s, &ids);
     for id in ids.iter().rev() {
         // A sketch goes with its extrude, so one already gone is no failure; any other is.
         if s.doc.feature(*id).is_none() {
@@ -421,13 +422,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
     let new_kinds = super::parts::feature_kinds(s, &made);
     s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
-    // Joints on the old faces follow to the new ones. Not across turning the gear inside out, and
-    // not on the sides of the teeth when their number (or their points) changes: the outline's
-    // curves are numbered in order, so a name would land on another tooth.
+    // Joints on the old faces follow to the new ones, except across turning the gear inside out.
     if was.internal == g.internal {
-        let teeth = old_kinds.iter().filter(|(_, k)| *k != "Sketch").nth(usize::from(was.internal)).map(|(id, _)| format!("F{id}:side"));
-        let renumbered = teeth.filter(|_| (was.teeth, was.flank_points) != (g.teeth, g.flank_points));
-        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, renumbered.as_deref());
+        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
     }
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.

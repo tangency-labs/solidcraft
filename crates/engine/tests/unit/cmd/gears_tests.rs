@@ -484,3 +484,30 @@ fn a_joint_on_a_tooth_flank_is_reported_lost_when_the_tooth_count_changes() {
     run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
     assert_ne!(face(&s), before);
 }
+
+/// A point of the tooth outline is numbered along it: with more flank points the same id is
+/// another point, so an origin on it is left to be reported as lost.
+#[test]
+fn an_origin_on_a_tooth_outline_point_is_not_moved_to_another_outline() {
+    let mut s = crate::session();
+    let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let comp = g["component"].as_u64().unwrap();
+    let (sketch, point) = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| f.component == comp)
+        .find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.points.last().map(|p| (f.id, p.id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "joint.origin", json!({"name": "On", "occurrence": g["occurrence"], "sketch": sketch, "point": point}));
+    let snap = |s: &Session| s.doc.assembly.origins.first().map(|o| format!("{:?}", o.origin.snap)).unwrap_or_default();
+    let before = snap(&s);
+    run(&mut s, "gear.edit", json!({"component": g["component"], "flank_points": 16}));
+    assert_eq!(snap(&s), before, "left on the outline that is gone");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
+    assert_ne!(snap(&s), before);
+}

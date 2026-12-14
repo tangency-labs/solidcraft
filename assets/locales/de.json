@@ -7653,8 +7653,6 @@
   "ui.copy_details_tip": "Die vollständige Meldung kopieren, um sie nachzuschlagen oder zu melden.",
   "ui.corner": "Ecke",
   "ui.corners": "Ecken",
-  "ui.cosmetic_thread_markings": "Kosmetische Gewindemarkierungen",
-  "ui.cosmetic_thread_markings_help": "Schematische Markierungen an zylindrischen Gewindewänden anzeigen. Ändert nur die Anzeige, nie das Design oder Exporte.",
   "ui.counterbore": "Zylindersenkung",
   "ui.countersink": "Senkung",
   "ui.crash_card.closed": "SolidCraft wurde unerwartet beendet",
