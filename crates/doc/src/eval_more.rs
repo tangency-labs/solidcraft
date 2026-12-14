@@ -1986,6 +1986,8 @@ pub(super) fn sheet_eval(
             end_setback,
             start_extension,
             end_extension,
+            k_factor,
+            bend_allowance,
         } if surface_flange_sheet(doc, st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
@@ -2179,13 +2181,41 @@ pub(super) fn sheet_eval(
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where
             // it turns away (see `SurfaceSheet::flanges_on`).
             let k = sk.sheet.k_factor;
+            // The K-factor these flanges' bends unfold by in place of the rule's (#32315): the
+            // one given, or the one a bend turning `angle` takes its given allowance from,
+            // BA = θ (R + K T).
+            let own_k = match (k_factor, bend_allowance) {
+                (Some(_), Some(_)) => return Err(DocError::Invalid("give the flange a K-factor or a bend allowance, not both".into())),
+                (Some(e), None) => {
+                    let k = val(vals, e, Kind::Unitless)?;
+                    if !(0.0..=1.0).contains(&k) {
+                        return Err(DocError::Invalid(
+                            "the flange's K-factor must be between 0 and 1 (a bend allowance may give one outside it)".into(),
+                        ));
+                    }
+                    Some((k, false))
+                }
+                (None, Some(e)) => {
+                    let ba = val(vals, e, Kind::Length)?;
+                    if !(ba > 0.0 && ba.is_finite()) {
+                        return Err(DocError::Invalid("the flange's bend allowance must be more than 0".into()));
+                    }
+                    Some((ba, true))
+                }
+                (None, None) => None,
+            };
+            let k_at = move |angle: f64| match own_k {
+                Some((ba, true)) => Some((ba / angle - rr) / t),
+                Some((k, false)) => Some(k),
+                None => None,
+            };
             let spread = picks
                 .iter()
                 .flat_map(|(edge, runs)| {
                     runs.iter().map(move |&(_, _, _, angle, flip)| {
                         let toward = edge.far_face != flip;
                         let setback = if toward { rr + t } else { rr } * (angle / 2.0).det_tan();
-                        angle * (rr + k * t) - 2.0 * setback
+                        angle * (rr + k_at(angle).unwrap_or(k) * t) - 2.0 * setback
                     })
                 })
                 .fold(0.0, f64::max);
@@ -2207,6 +2237,13 @@ pub(super) fn sheet_eval(
                     }
                     _ => sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?,
                 };
+                if own_k.is_some() {
+                    for &joint in &joints {
+                        if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                            bend.k_factor = k_at(bend.angle);
+                        }
+                    }
+                }
                 square.push(sides);
                 if let Some((relief, size)) = own {
                     for &joint in &joints {

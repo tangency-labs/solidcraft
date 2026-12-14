@@ -4865,6 +4865,89 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
     assert!(parts(volumes(&app)), "{:?}", volumes(&app));
 }
 
+/// Split Body's Splitting tool takes a whole surface body, picked in the browser or with the body
+/// filter, as a face of it with "Whole surface body" does, and more surface bodies with it. The
+/// cube and surfaces of `split_body_panel_sends_several_whole_surface_bodies`, and a bent sheet
+/// whose first face extended would halve the cube: picked whole, it cuts 437.5 and 562.5 mm³ off
+/// as its two faces do. The body being split and a solid are refused when picked, and on OK.
+#[test]
+fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
+    use crate::dialogs::{Kind, SPLIT_TOOL_BODIES};
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"corner": [0, 0, 5], "length": 10, "width": 10, "height": 10, "body_name": "Cube"}},
+        {"command": "solid.box", "params": {"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}}
+    ]));
+    for (name, points) in [("AtX3", json!([[3, -5], [3, 15]])), ("AtX8", json!([[8, -5], [8, 15]])), ("AtY6", json!([[-5, 6], [15, 6]]))] {
+        app.session.execute("sketch.create", &json!({"plane": "XY", "name": name})).unwrap();
+        let curves = app.session.execute("sketch.line", &json!({"points": points})).unwrap()["created"]["curves"].clone();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.session.execute("surface.extrude", &json!({"sketch": name, "curves": curves, "distance": 20, "body_name": name})).unwrap();
+    }
+    app.session.execute("sketch.create", &json!({"plane": "XY", "name": "Bend"})).unwrap();
+    let curves = app.session.execute("sketch.line", &json!({"points": [[-3, 5], [5, 5], [13, 9]]})).unwrap()["created"]["curves"].clone();
+    app.session.execute("sketch.finish", &json!({})).unwrap();
+    app.session.execute("surface.extrude", &json!({"sketch": "Bend", "curves": curves, "distance": 20, "body_name": "Bend"})).unwrap();
+    let volumes = |app: &SolveApp| {
+        let state = app.session.model.state();
+        let mut v: Vec<f64> =
+            state.bodies.iter().filter(|b| b.name.starts_with("Cube")).map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let near = |v: Vec<f64>, want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    // The tool picked as a body, as the browser does with the Splitting tool active.
+    let tool_pick = |app: &mut SolveApp, name: &str| {
+        let mut d = start(app, vec![Sel::Body { name: "Cube".into() }], "solid.split_body");
+        d.active = 1;
+        d.pick(&app.session, Sel::Body { name: name.into() });
+        d
+    };
+
+    // The body it splits and a solid are refused, saying why, and the tool stays empty.
+    for (name, why) in
+        [("Cube", crate::tr!("ui.split_body.tool_body_itself").to_string()), ("Block", crate::tr!("ui.split_body.tool_body_solid", body = "Block"))]
+    {
+        let d = tool_pick(&mut app, name);
+        assert!(d.inputs[1].items.is_empty(), "{name}: {:?}", d.inputs[1].items);
+        assert_eq!(d.error.as_deref(), Some(why.as_str()), "{name}");
+        let mut forced = d.clone();
+        forced.inputs[1].items = vec![Sel::Body { name: name.into() }];
+        assert_eq!(apply_commands(&app, &forced).err(), Some(why), "{name} on OK");
+    }
+
+    // A bent sheet picked whole cuts with both its faces, whatever the Cut with choice says.
+    let d = tool_pick(&mut app, "Bend");
+    assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "Bend".into() }]);
+    assert!(matches!(d.kind, Kind::Split { sheet: 0 }), "no default changes");
+    let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((p["tool"]["body"].as_str(), p["tool_sheet"].as_str(), p.get("tool_bodies")), (Some("Bend"), Some("body"), None), "{p}");
+    app.session.execute(&command, &p).unwrap();
+    assert!(near(volumes(&app), &[437.5, 562.5]), "{:?}", volumes(&app));
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(volumes(&app), &[1000.0]), "{:?}", volumes(&app));
+
+    // Picked whole, a surface body takes more surface bodies with it, its own name left out.
+    let mut d = tool_pick(&mut app, "AtX3");
+    let mut more = crate::selection::SelInput::new(SPLIT_TOOL_BODIES, crate::selection::BODIES, true);
+    more.items = vec![Sel::Body { name: "AtX8".into() }, Sel::Body { name: "AtX3".into() }, Sel::Body { name: "AtY6".into() }];
+    d.inputs.push(more);
+    let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((p["tool_sheet"].as_str(), &p["tool_bodies"]), (Some("body"), &json!(["AtX8", "AtY6"])), "{p}");
+    let split = app.session.execute(&command, &p).unwrap()["feature"].as_u64().unwrap();
+    let want = [80.0, 120.0, 120.0, 180.0, 200.0, 300.0];
+    assert!(near(volumes(&app), &want), "{:?}", volumes(&app));
+
+    // Edited, it shows as a face of the tool with "Whole surface body" and the other bodies.
+    app.edit_feature(split);
+    let d = app.dialog.take().unwrap();
+    assert!(matches!(d.kind, Kind::Split { sheet: 2 }));
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "AtX3"), "{:?}", d.inputs[1].items);
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    app.editing_state = None;
+    assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", app.session.model.results);
+    assert!(near(volumes(&app), &want), "{:?}", volumes(&app));
+}
+
 /// Runs a primitive's dialog with `sels` pre-selected and returns the new body's centroid.
 fn primitive_on(app: &mut SolveApp, sels: Vec<Sel>, id: &str, edit: impl FnOnce(&mut Dialog)) -> (serde_json::Value, Vec3) {
     let mut d = start(app, sels, id);

@@ -1361,6 +1361,15 @@ pub struct ShownHiddenBody {
     pub point: [f64; 3],
 }
 
+/// A body a hidden Browser folder or group keeps out of the view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HiddenByFolder {
+    /// The body, by name.
+    pub body: String,
+    /// The hidden folder's or group's key, as `tree_folders` takes it (`c0/bodies`).
+    pub folder: String,
+}
+
 /// What `browser.visibility` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserVisibilityResult {
@@ -1375,6 +1384,10 @@ pub struct BrowserVisibilityResult {
     /// What an isolate kept. Only given by an isolate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<Isolated>,
+    /// The bodies asked to show that stay out of the view because the Browser folder or group they
+    /// are in is hidden. Show that folder (`tree_folders`) to see them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_by_folder: Vec<HiddenByFolder>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
